@@ -26,6 +26,7 @@ const IDEMPOTENT_ACK_TIMEOUT_MS = 3_000;
 const MUTATING_ACK_TIMEOUT_MS = 15_000;
 const RESP_HEAD_TIMEOUT_MS = 120_000;
 const UPLOAD_STREAM_HWM_CHUNKS = 2;
+const MAX_UPLOAD_STREAM_CHUNK_BYTES = 256 * 1024;
 const FALLBACK_UPLOAD_CHUNK_BYTES = 64 * 1024;
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -90,10 +91,26 @@ export async function createTransferableRequestBody(
   const rawBody = request.body;
   if (rawBody !== null && rawBody !== undefined) {
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let pendingBuf: Uint8Array | null = null;
+    let pendingOff = 0;
     const transferable = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
           flushConsumed(controller, false);
+          if (pendingBuf) {
+            const end = Math.min(pendingOff + MAX_UPLOAD_STREAM_CHUNK_BYTES, pendingBuf.byteLength);
+            // Copy a tight slice so cross-realm structured clone never duplicates the full oversized backing buffer.
+            const slice = pendingBuf.slice(pendingOff, end);
+            pendingOff = end;
+            if (pendingOff >= pendingBuf.byteLength) {
+              pendingBuf = null;
+              pendingOff = 0;
+            }
+            hooks?.onActivity?.();
+            queuedSizes.push(slice.byteLength);
+            controller.enqueue(slice);
+            return;
+          }
           if (!reader) {
             reader = rawBody.getReader();
           }
@@ -113,6 +130,14 @@ export async function createTransferableRequestBody(
               return;
             }
             if (value && value.byteLength > 0) {
+              if (value.byteLength > MAX_UPLOAD_STREAM_CHUNK_BYTES) {
+                const slice = value.slice(0, MAX_UPLOAD_STREAM_CHUNK_BYTES);
+                pendingBuf = value;
+                pendingOff = MAX_UPLOAD_STREAM_CHUNK_BYTES;
+                queuedSizes.push(slice.byteLength);
+                controller.enqueue(slice);
+                return;
+              }
               queuedSizes.push(value.byteLength);
               controller.enqueue(value);
               return;
@@ -121,6 +146,8 @@ export async function createTransferableRequestBody(
         },
         cancel(reason) {
           queuedSizes.length = 0;
+          pendingBuf = null;
+          pendingOff = 0;
           const r = reader;
           reader = null;
           if (r) {

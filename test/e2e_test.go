@@ -674,3 +674,293 @@ func TestFullV7Tunnel_HTTP_Cookie_WS_ClientIP_E2E(t *testing.T) {
 		t.Fatalf("WS echo mismatch: got %q", echoBuf.String())
 	}
 }
+
+// TestFullV8Tunnel_LargePayload_Backpressure_And_MemoryZeroReturn verifies multi-megabyte
+// streaming download/upload integrity under CREDIT backpressure, mid-stream stream cancellation,
+// concurrent mixed streams, and strict zero-return of Agent's GlobalMemUsed budget.
+func TestFullV8Tunnel_LargePayload_Backpressure_And_MemoryZeroReturn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	dlSize := 16 * 1024 * 1024
+	ulSize := 8 * 1024 * 1024
+	if !testing.Short() {
+		dlSize = 64 * 1024 * 1024
+		ulSize = 32 * 1024 * 1024
+	}
+
+	// Deterministic pseudo-random pattern (fast to generate, low compressibility).
+	makePattern := func(n int) ([]byte, string) {
+		buf := make([]byte, n)
+		var x uint32 = 0x12345678
+		for i := 0; i < n; i++ {
+			x ^= x << 13
+			x ^= x >> 17
+			x ^= x << 5
+			buf[i] = byte(x)
+		}
+		sum := sha256.Sum256(buf)
+		return buf, fmt.Sprintf("%x", sum)
+	}
+	dlPayload, dlWantSHA := makePattern(dlSize)
+	ulPayload, ulWantSHA := makePattern(ulSize)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/big-download":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(dlPayload)))
+			// Stream in 64 KiB chunks so mid-stream cancellation stops promptly.
+			for off := 0; off < len(dlPayload); off += 65536 {
+				end := off + 65536
+				if end > len(dlPayload) {
+					end = len(dlPayload)
+				}
+				if _, err := w.Write(dlPayload[off:end]); err != nil {
+					return
+				}
+			}
+		case "/big-upload":
+			h := sha256.New()
+			n, err := io.Copy(h, r.Body)
+			if err != nil {
+				http.Error(w, "read err", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"bytes":%d,"sha256":"%x"}`, n, h.Sum(nil))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+
+	sigSrv, err := signaling.NewSignalServer(signaling.ServerOptions{
+		Addr:         "127.0.0.1:0",
+		SignalSecret: "cluster-secret-load-test",
+	})
+	if err != nil {
+		t.Fatalf("NewSignalServer: %v", err)
+	}
+	defer sigSrv.Shutdown()
+	sigHTTP := httptest.NewServer(sigSrv.Handler())
+	defer sigHTTP.Close()
+
+	id, _ := agent.GenerateEphemeralIdentity()
+	pol, _ := proxy.NewDestinationPolicy(backend.URL, "")
+	hp, _ := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	wp, _ := proxy.NewWSProxy(proxy.WSProxyOptions{Policy: pol})
+	ag, err := agent.New(agent.Config{
+		NodeID:       "loadnode",
+		SignalURL:    strings.Replace(sigHTTP.URL, "http://", "ws://", 1) + "/ws",
+		SignalSecret: "cluster-secret-load-test",
+		AccessSecret: "owner-pass-load",
+		Identity:     id,
+		HTTPProxy:    hp,
+		WSProxy:      wp,
+		ICEMDNS:      false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agCtx, agCancel := context.WithCancel(ctx)
+	defer agCancel()
+	go func() { _ = ag.RunSignalingLoop(agCtx) }()
+
+	regDeadline := time.Now().Add(5 * time.Second)
+	for sigSrv.Broker.GetAgent("loadnode") == nil && time.Now().Before(regDeadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if sigSrv.Broker.GetAgent("loadnode") == nil {
+		t.Fatal("agent failed to register with live SignalServer")
+	}
+
+	_, vMux, _, _, cleanup := dialLiveVisitor(t, ctx, sigHTTP.URL, "loadnode", "owner-pass-load", nil)
+	defer cleanup()
+
+	// 1. Large streaming download with deliberate slow-consumer pauses to exercise CREDIT backpressure.
+	{
+		reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindHTTP, FetchCtx: protocol.FetchCtxSameOriginClient, Method: "GET", Target: "/big-download",
+		})
+		st, err := vMux.OpenStream(reqTLV, false)
+		if err != nil {
+			t.Fatalf("OpenStream(/big-download): %v", err)
+		}
+		hdrRaw, err := st.ReadResponseHeaders(ctx)
+		if err != nil {
+			t.Fatalf("ReadResponseHeaders(/big-download): %v", err)
+		}
+		rh, err := protocol.DecodeResponseHeaders(hdrRaw)
+		if err != nil || rh.Status != 200 {
+			t.Fatalf("unexpected /big-download status=%d err=%v", rh.Status, err)
+		}
+		h := sha256.New()
+		buf := make([]byte, 32*1024)
+		var total int64
+		pauses := 0
+		for {
+			n, rerr := st.Read(buf)
+			if n > 0 {
+				_, _ = h.Write(buf[:n])
+				total += int64(n)
+				if pauses < 4 && total >= int64((pauses+1)*512*1024) {
+					pauses++
+					time.Sleep(15 * time.Millisecond)
+				}
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				t.Fatalf("read /big-download failed at %d bytes: %v", total, rerr)
+			}
+		}
+		_ = st.Close()
+		gotSHA := fmt.Sprintf("%x", h.Sum(nil))
+		if int(total) != dlSize || gotSHA != dlWantSHA {
+			t.Fatalf("/big-download mismatch: bytes=%d/%d sha=%s/%s", total, dlSize, gotSHA, dlWantSHA)
+		}
+	}
+
+	// 2. Large streaming upload with SHA-256 verification.
+	{
+		reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: protocol.FetchCtxSameOriginClient,
+			Method:   "POST",
+			Target:   "/big-upload",
+			Headers:  []protocol.HeaderField{{Name: "content-length", Value: fmt.Sprintf("%d", ulSize)}},
+		})
+		st, err := vMux.OpenStream(reqTLV, true)
+		if err != nil {
+			t.Fatalf("OpenStream(/big-upload): %v", err)
+		}
+		writeErrCh := make(chan error, 1)
+		go func() {
+			if _, werr := io.Copy(st, bytes.NewReader(ulPayload)); werr != nil {
+				writeErrCh <- werr
+				return
+			}
+			writeErrCh <- st.CloseWrite()
+		}()
+		hdrRaw, err := st.ReadResponseHeaders(ctx)
+		if err != nil {
+			t.Fatalf("ReadResponseHeaders(/big-upload): %v", err)
+		}
+		rh, err := protocol.DecodeResponseHeaders(hdrRaw)
+		if err != nil || rh.Status != 200 {
+			t.Fatalf("unexpected /big-upload status=%d err=%v", rh.Status, err)
+		}
+		respBody, err := io.ReadAll(st)
+		_ = st.Close()
+		if err != nil {
+			t.Fatalf("ReadAll(/big-upload): %v", err)
+		}
+		if werr := <-writeErrCh; werr != nil {
+			t.Fatalf("upload write failed: %v", werr)
+		}
+		var upRes struct {
+			Bytes  int    `json:"bytes"`
+			SHA256 string `json:"sha256"`
+		}
+		if err := json.Unmarshal(respBody, &upRes); err != nil {
+			t.Fatalf("decode /big-upload response %q: %v", string(respBody), err)
+		}
+		if upRes.Bytes != ulSize || upRes.SHA256 != ulWantSHA {
+			t.Fatalf("/big-upload mismatch: got bytes=%d sha=%s want bytes=%d sha=%s", upRes.Bytes, upRes.SHA256, ulSize, ulWantSHA)
+		}
+	}
+
+	// 3. Concurrent burst: 12 mid-stream cancelled downloads + 12 full 512 KiB uploads.
+	{
+		var wg sync.WaitGroup
+		errCh := make(chan error, 24)
+		smallUpload, smallWantSHA := makePattern(512 * 1024)
+
+		for i := 0; i < 12; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+					Kind: protocol.StreamKindHTTP, FetchCtx: protocol.FetchCtxSameOriginClient, Method: "GET", Target: "/big-download",
+				})
+				st, err := vMux.OpenStream(reqTLV, false)
+				if err != nil {
+					errCh <- fmt.Errorf("cancel-dl %d open: %w", idx, err)
+					return
+				}
+				if _, err := st.ReadResponseHeaders(ctx); err != nil {
+					st.Reset(protocol.ErrCodeCancel)
+					errCh <- fmt.Errorf("cancel-dl %d hdr: %w", idx, err)
+					return
+				}
+				buf := make([]byte, 32*1024)
+				_, _ = st.Read(buf)
+				st.Reset(protocol.ErrCodeCancel)
+			}(i)
+
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+					Kind:     protocol.StreamKindHTTP,
+					FetchCtx: protocol.FetchCtxSameOriginClient,
+					Method:   "POST",
+					Target:   "/big-upload",
+					Headers:  []protocol.HeaderField{{Name: "content-length", Value: fmt.Sprintf("%d", len(smallUpload))}},
+				})
+				st, err := vMux.OpenStream(reqTLV, true)
+				if err != nil {
+					errCh <- fmt.Errorf("burst-ul %d open: %w", idx, err)
+					return
+				}
+				defer st.Close()
+				if _, err := io.Copy(st, bytes.NewReader(smallUpload)); err != nil {
+					errCh <- fmt.Errorf("burst-ul %d copy: %w", idx, err)
+					return
+				}
+				if err := st.CloseWrite(); err != nil {
+					errCh <- fmt.Errorf("burst-ul %d closeWrite: %w", idx, err)
+					return
+				}
+				hdrRaw, err := st.ReadResponseHeaders(ctx)
+				if err != nil {
+					errCh <- fmt.Errorf("burst-ul %d hdr: %w", idx, err)
+					return
+				}
+				rh, err := protocol.DecodeResponseHeaders(hdrRaw)
+				if err != nil || rh.Status != 200 {
+					errCh <- fmt.Errorf("burst-ul %d status=%d err=%v", idx, rh.Status, err)
+					return
+				}
+				body, err := io.ReadAll(st)
+				if err != nil {
+					errCh <- fmt.Errorf("burst-ul %d body: %w", idx, err)
+					return
+				}
+				var upRes struct {
+					Bytes  int    `json:"bytes"`
+					SHA256 string `json:"sha256"`
+				}
+				if err := json.Unmarshal(body, &upRes); err != nil || upRes.Bytes != len(smallUpload) || upRes.SHA256 != smallWantSHA {
+					errCh <- fmt.Errorf("burst-ul %d mismatch: %s", idx, string(body))
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			t.Fatal(e)
+		}
+	}
+
+	// 4. Zero-leak invariant: Agent's GlobalMemUsed MUST return strictly to 0 after streams settle.
+	memDeadline := time.Now().Add(5 * time.Second)
+	for ag.GlobalMemUsed() != 0 && time.Now().Before(memDeadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if used := ag.GlobalMemUsed(); used != 0 {
+		t.Fatalf("Agent GlobalMemUsed leaked after load burst: got %d bytes, want 0", used)
+	}
+}

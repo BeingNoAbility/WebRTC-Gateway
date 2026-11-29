@@ -1,32 +1,38 @@
 # WebRTC Gateway Release Notes
 
-## [v5.0.0-beta.1] - 2026-11-29
+## [v5.0.0-rc.1] - 2026-11-29
 
-> Beta 预发布版本（pre-release）：WebRTC Gateway 首个 Beta 里程碑，在 P2PMux V8 安全加固基线上新增交互式配置生成器、`-check` 上线前预检、Safari 17–26.x 流桥接回退、通用 XHR 上传进度与活跃会话 SW 保活，适合非关键生产或公开内测验证。预发布标签不移动 `:latest`（可通过 `:v5.0.0-beta.1` 或 `:beta` 拉取）。
+> 候选发布版本（Release Candidate / pre-release）：`v5.0.0` Stable 契约冻结前的候选里程碑，完成真实 Firefox / Safari 回退 / `coturn` UDP·TLS TURN / 真实 Nginx·Caddy·Apache 反代 / 128 MiB 大文件压测 / `beta.1` 原地升级全矩阵验证，并修复实测暴露的 Firefox 首载 SW 会话误驱逐与大文件 XHR 上传分块进度问题。预发布标签不移动 `:latest`（可通过 `:v5.0.0-rc.1` 或 `:rc` 拉取）。
 >
 > **English readers**: see [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md) for the full English release notes.
 
-### 本次 Beta 新增与关键修复
+### 本次 RC 关键加固与变更
 
-- **交互式配置生成器与分级上手文档**：文档站新增中英文[交互式配置生成器](https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator)，按域名条件、HTTPS 接入方式（Nginx / Caddy / CDN / 直出 TLS）与内网目标点选，自动生成配对最小化 `server.yaml` / `agent.yaml`、独立公网/内网 Docker Compose 或 systemd 单元、反代片段与 DNS 核对清单（并在 CI 中以真实 `bin/signal -check` / `bin/agent -check` 校验）。
-- **CLI `-check` 只读预检与排错提示**：`signal` 与 `agent` 新增 `-check` 标志，在不绑定端口、不向磁盘创建新密钥文件的前提下校验 YAML 严格字段、域名隔离策略、TLS 证书与静态根路径，并为常见 Fail-Closed 启动拦截附带可执行排错提示。
-- **Safari 17–26.x 流桥接回退与通用 XHR 上传进度**：自动探测每请求 `MessagePort` 是否支持 Transferable `ReadableStream`，不支持时无缝回退至按需背压的 `ArrayBuffer` 分块流（Chromium / Firefox / Safari 27+ 继续走零拷贝快路径）；恢复 Window 与 Classic Dedicated Worker 下同源异步 XHR 的背压驱动 `xhr.upload.onprogress` 事件（并在 Portal / Go 代理层剥离内部追踪头）。
-- **活跃会话 SW 保活与 Portal HUD / 横幅优化**：主窗口可见或存在活跃 `VirtualWebSocket` 时每 20 s 发送 `ExtendableMessageEvent` 保活，避免浏览器 30 s 空闲回收 SW 导致长连接 SPA 中途断连；Tier 2 警示条改为非重叠且可按会话关闭（状态抽屉保留常驻标识），悬浮 SmartPill HUD 支持视口限位拖拽、收起为圆点与按会话隐藏。
-- **P0/P1 安全与生命周期加固**：修复慢速下载 `FIN` 后 `PoolMux` 32 MiB 预算释放、取消响应流发送 `RESP_DONE`、`WSProxy.closeBackend` 保留客户端发起的 RFC 6455 关闭帧、Agent 信令 WS 建连禁用 HTTP 重定向、WebDAV `Destination` 校验可写能力路径前缀、子路径 `-mint-link` 追加 `&path=`、以及不完整 TURN 凭据 Fail-Closed 拦截。
+- **Firefox / Gecko 首载 SW 会话保护**：在 `SessionRegistry` 中引入 15 秒未提交导航客户端宽限窗口（`CLIENT_PRUNE_GRACE_MS`），避免 Gecko 在文档提交前 `clients.get(resultingClientId)` 返回 `undefined` 时触发 `maybePruneClosedClients()` / `pruneDeadSessions()` 误驱逐导致首屏 `503`。
+- **大文件 XHR 上传流畅进度与慢链路保活**：在 SW `stream_bridge.ts` 中对 `request.body` 产出的超 256 KiB 单块数据做紧凑 `.slice()` 分片（≤256 KiB 保持零拷贝），既恢复实测大文件上传的平滑 `xhr.upload.onprogress` 进度回传，又在慢速公网上传期间持续刷新 120 s 响应头超时保活。
+- **长会话 SPA 资源清理与 Agent 重启 Cookie 一致性**：Portal 在 WebSocket 关闭时通过 `BRIDGE_WS_CLOSED` 通知 SW `SessionRegistry` 清理 `wsByClient` 映射；Agent 重启静默重连后以权威快照覆盖过期的非 `HttpOnly` `CookieMirror` 状态（同时保留未确认的离线变更）。
+- **配置生成器通用化、内网反代模板与随机密钥安全**：以 5 套正交通用场景取代特定应用命名；新增内网反向代理目标模式，直接生成 Nginx / Caddy / Apache 示例配置（支持自签忽略证书、上游 Host/SNI、WebSocket 透传与路径前缀剥离）；浏览器本地 Web Crypto 自动生成高熵随机口令并 Fail-Closed 拒绝占位值。
+- **5.0 契约冻结前统一环境变量与 CLI 加固**：统一重命名 `P2P_HIDE_DOTFILES` → `HIDE_DOTFILES`（Agent）与 `SIGNAL_ALLOW_ALL_ORIGINS` → `ALLOW_ALL_ORIGINS`（Signal）；为 `-proxy` / `TARGET_PROXY` 增加启动期与 `-check` 协议白名单 Fail-Closed 校验（`http`/`https`/`socks5`/`socks5h`）；`docker-compose.yml` 补齐 `VERSION` 构建参数，移除启动提示中的不安全默认口令示例。
+- **CI 确定性修复与回归测试沉淀**：修复 Chrome CDP 跨导航卸载导致的超时抖动（`Target.detachedFromTarget` 立即拒绝在途命令）与 Go Fuzz 时间窗口关闭竞态（切换为确定性 `-fuzztime=20000x`）；新增常驻 Safari 17–26.x 流回退 Chrome E2E（Suite 6）与 Go 大文件背压及内存预算归零回归测试。
 
-### 核心架构特性
+### 发布前自动化验证摘要
 
-- **P2PMux V8 统一多路复用数据面与流式 WebSocket**：单一 `RTCPeerConnection` 预协商 `1` 条分片控制通道（`id=0` `p2pctrl`）+ `12` 条有序多路复用通道（`id=1..12` `p2p_01..p2p_12`），按单调 `StreamID` 统一承载 HTTP 与流式 WebSocket（零动态 DCEP 通道）；采用 8 字节定长帧头、纯载荷字节 `CREDIT` 流控、原生 Transferable `ReadableStream` IPC（Safari 17–26.x 自动回退 `ArrayBuffer` 分块流）与二进制 TLV 编码，流式压缩采用标准库 `compress/gzip` 与浏览器原生 `DecompressionStream('gzip')`。
-- **对称 3 态认证、RFC 9383 SPAKE2+ 与静默重连**：信令仅传输结构化 `SessionDescriptor` 并由双端确定性合成 16 行 SDP；Agent 持久化 Ed25519 密钥对长度前缀转录签名并在建连后校验远端真实 DTLS 证书指纹；DTLS 控制通道内执行对称 3 态认证与 RFC 9383 SPAKE2+（P-256、300,000 轮 PBKDF2 + HKDF）双向零知识口令认证，并在认证前原子拒收非控制通道帧；支持可实时吊销、限路径、限只读且原子落盘的 Ed25519 能力令牌。
-- **两档沙箱隔离、启动期显式源与 W3C Fetch 抗 CSRF 门禁**：单一 Go `cmd/signal` 二进制于启动期预渲染内嵌内容哈希资产与 ETag，非回环绑定要求显式配置 `-portal-origin` + `-sandbox-origin`（本地回环省略双源时默认启用 `*.localhost` 本地开发模式，也可显式传入 `-dev`），提供 Tier 1 跨站通配符隔离与 Tier 2 受限隔离，配合 `CookieMirror` / `ProxyCookieJar` 隔离 `HttpOnly` Cookie。
-- **纯管道代理、`O_NOFOLLOW` 静态适配器与严苛门禁**：HTTP/WS 统一复用单目标 `DestinationPolicy`；`-file` / `-dir` 通过 Go `os.Root` 只读适配器默认强制 `O_NOFOLLOW` 拒绝软链与点文件并默认下发 `CSP: sandbox`；通过 Go `-race`/`gosec`/`govulncheck`/Fuzz、黑盒信令一致性测试、配置生成器与 Go `-check` 跨运行时一致性测试及真实 Chrome CDP E2E 校验。
+- **跨浏览器与回退路径**：通过真实 Mozilla Firefox 155（Gecko）全链路 E2E、Chromium CDP 5 大套件（含 Portal + SW 双侧模拟 Safari 17–26.x `DataCloneError` 回退）。
+- **TURN 与真实反代矩阵**：通过真实 `coturn` 容器 UDP `turn:` 与 TLS `turns:` 强制纯中继校验；通过公网前端 Nginx/Caddy、内网自签 HTTPS 反代 Nginx/Caddy/Apache 共 5 套真实容器验证及直出 TLS 证书原子热重载验证。
+- **压测与原地升级**：通过真实 Chrome 128 MiB 流式下载 + 64 MiB XHR 上传 + 40 路并发 HTTP/SSE/Range/Gzip + 60 轮 WS 抖动 + 两次 Agent 重启压测（`webrtc_agent_mux_inbound_bytes` 与 `webrtc_agent_active_streams` 严格归零）；通过官方 `v5.0.0-beta.1` 产物无缝原地升级演练（Ed25519 密钥、TOFU、活跃与已吊销能力令牌完全兼容）。
+- **门禁与供应链**：`scripts/gate.sh --full`、`go test -race -tags embedweb ./...`、`govulncheck`、`npm audit`（生产及文档依赖均为 0 漏洞）与 6 平台 12 个 `CGO_ENABLED=0` 静态二进制交叉编译全部通过。
+
+### 从 `v5.0.0-beta.1` 升级说明
+
+- **状态与密钥完全兼容**：`bound-keys.json`、`agent.ed25519.key`、`.state.json`（含活跃及已吊销能力令牌）及访客浏览器端 IndexedDB TOFU 均支持无缝原地升级。
+- **环境变量重命名（如显式配置过）**：若曾设置 `P2P_HIDE_DOTFILES` 请改为 `HIDE_DOTFILES`；若曾设置 `SIGNAL_ALLOW_ALL_ORIGINS` 请改为 `ALLOW_ALL_ORIGINS`。
 
 ### 容器镜像拉取
 
 ```bash
-docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.0-beta.1
-docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.0-beta.1
-# 或拉取 beta 通道最新构建（不会影响 :latest）
-docker pull ghcr.io/beingnoability/webrtc-p2p-server:beta
-docker pull ghcr.io/beingnoability/webrtc-p2p-agent:beta
+docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.0-rc.1
+docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.0-rc.1
+# 或拉取 rc 通道最新构建（不会影响 :latest）
+docker pull ghcr.io/beingnoability/webrtc-p2p-server:rc
+docker pull ghcr.io/beingnoability/webrtc-p2p-agent:rc
 ```

@@ -39,7 +39,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-force-rekey` | `FORCE_REKEY` | `force_rekey` | `false` | Force-rotate bound Ed25519 key on signaling server (requires valid secret and server policy) |
 | `-state-file` | `STATE_FILE` | `state_file` | `<identity-key>.state.json` (empty if ephemeral) | Persistent capability and revocation state JSON path (cross-process locked + `0600` atomic union merge across restarts) |
 | `-ephemeral-identity` | `EPHEMERAL_IDENTITY` | `ephemeral_identity` | `false` | In-memory ephemeral identity key (breaks pinned links across restarts; cannot combine with `-identity-key` or `-mint-link`) |
-| `-hide-dotfiles` | `P2P_HIDE_DOTFILES` | `hide_dotfiles` | `true` | Hide dotfiles and dot-prefixed directories |
+| `-hide-dotfiles` | `HIDE_DOTFILES` | `hide_dotfiles` | `true` | Hide dotfiles and dot-prefixed directories |
 | `-follow-symlinks` | `FOLLOW_SYMLINKS` | `follow_symlinks` | `false` | Opt-in bounded symlink traversal strictly confined to root and active capability `path_prefix` (default Fail-Closed `O_NOFOLLOW` rejects all symlinks) |
 | `-file-inline-active` | `FILE_INLINE_ACTIVE` | `file_inline_active` | `false` | Permit inline scripts in served static files (disables default all-file `CSP: sandbox`) |
 | `-upstream-host` | `UPSTREAM_HOST` | `upstream_host` | empty | Override upstream virtual-host `Host` header (RFC 9110 `host[:port]`, valid with `-target` only; also applies to `Origin`, `Location`, and CookieJar) |
@@ -85,7 +85,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-node-secrets-file` | `NODE_SECRETS_FILE` | `node_secrets_file` | empty | Per-node secret map file (YAML/JSON `node_id: secret`, minimum 16 bytes each; overrides global secret with no fallback) |
 | `-allow-force-rekey` | `ALLOW_FORCE_REKEY` | `allow_force_rekey` | auto (`false` under shared secret, `true` under per-node secrets) | Allow authenticated Agents to rotate bound Ed25519 keys via `force_rekey` |
 | `-allow-anonymous-agents` | `ALLOW_ANONYMOUS_AGENTS` | `allow_anonymous_agents` | `false` | Explicitly allow anonymous Agent registration (local/isolated testing only) |
-| `-allow-all-origins` | `SIGNAL_ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | Permit all WebSocket Origins (dev/testing only) |
+| `-allow-all-origins` | `ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | Permit all WebSocket Origins (dev/testing only) |
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | Self-signed cert limited to loopback and configured domains (no LAN IP leak; mutually exclusive with `-tls-cert`/`-tls-key`) |
 | `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | Per-IP (IPv6 aggregated by `/64`) concurrent WS limit and 10 s message budget |
 | `-static` | `STATIC_DIR` | `static_dir` | empty | External web directory overriding build-time embedded `web.DistFS` |

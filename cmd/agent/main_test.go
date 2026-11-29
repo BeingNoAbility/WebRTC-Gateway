@@ -109,6 +109,18 @@ func TestAgentCLIHelpers(t *testing.T) {
 	if err := validateTURNConfig("turns:turn.example.com:5349?transport=tcp", "user", "pass"); err != nil {
 		t.Fatalf("valid TURN config must pass: %v", err)
 	}
+
+	// 8. Outbound -proxy URL scheme Fail-Closed validation.
+	for _, validProxy := range []string{"", "http://127.0.0.1:8080", "https://proxy.example:8443", "socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"} {
+		if _, err := parseTargetProxyURL(validProxy); err != nil {
+			t.Fatalf("expected valid -proxy %q to pass, got %v", validProxy, err)
+		}
+	}
+	for _, badProxy := range []string{"ftp://127.0.0.1:21", "sock5://127.0.0.1:1080", "ws://127.0.0.1:8080", "http://", "not-a-url"} {
+		if _, err := parseTargetProxyURL(badProxy); err == nil {
+			t.Fatalf("expected invalid -proxy %q to fail closed", badProxy)
+		}
+	}
 }
 
 func TestAgentCheckAndStartupHints(t *testing.T) {
@@ -189,5 +201,27 @@ func TestAgentCheckAndStartupHints(t *testing.T) {
 	// 6. Negative: mutually exclusive -check and -mint-link rejected.
 	if err := runAgent([]string{"-check", "-mint-link", "2h"}); err == nil {
 		t.Fatal("expected -check + -mint-link to fail closed")
+	}
+
+	// 7. Negative: unsupported -proxy scheme rejected during -check.
+	if err := runAgent([]string{
+		"-id", "homeserver",
+		"-signal", "ws://127.0.0.1:8888/ws",
+		"-target", "http://127.0.0.1:8080",
+		"-proxy", "ftp://127.0.0.1:21",
+		"-ephemeral-identity",
+		"-check",
+	}); err == nil {
+		t.Fatal("expected unsupported -proxy scheme to fail closed during -check")
+	}
+
+	// 8. Unified HIDE_DOTFILES env var is honored (and invalid boolean fails closed).
+	t.Setenv("HIDE_DOTFILES", "not-a-bool")
+	if err := runAgent([]string{"-id", "homeserver", "-signal", "ws://127.0.0.1:8888/ws", "-dir", dir, "-ephemeral-identity", "-check"}); err == nil {
+		t.Fatal("expected invalid HIDE_DOTFILES boolean to fail closed")
+	}
+	t.Setenv("HIDE_DOTFILES", "false")
+	if err := runAgent([]string{"-id", "homeserver", "-signal", "ws://127.0.0.1:8888/ws", "-dir", dir, "-ephemeral-identity", "-check"}); err != nil {
+		t.Fatalf("expected valid HIDE_DOTFILES=false to pass -check, got: %v", err)
 	}
 }

@@ -171,7 +171,7 @@ func runSignal(args []string) error {
 	if err != nil {
 		return err
 	}
-	allowAllOrigins, _, err := config.ResolveBool(*allowAllOriginsFlag, explicit["allow-all-origins"], "SIGNAL_ALLOW_ALL_ORIGINS", nil, fileCfg.AllowAllOrigins, false)
+	allowAllOrigins, _, err := config.ResolveBool(*allowAllOriginsFlag, explicit["allow-all-origins"], "ALLOW_ALL_ORIGINS", nil, fileCfg.AllowAllOrigins, false)
 	if err != nil {
 		return err
 	}

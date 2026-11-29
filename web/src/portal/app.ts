@@ -92,6 +92,16 @@ function mergeCookieDeltas(deltas: CookieDelta[] | undefined): void {
   }
 }
 
+function replaceCookieSnapshot(initialCookies: CookieDelta[] | undefined): void {
+  liveCookieSnapshot.replaceSnapshot(initialCookies ?? []);
+  if (activeMeta) {
+    activeMeta = {
+      ...activeMeta,
+      initialCookies: liveCookieSnapshot.snapshot(),
+    };
+  }
+}
+
 function exportLiveCookieSnapshot(): CookieDelta[] {
   return liveCookieSnapshot.snapshot();
 }
@@ -404,7 +414,7 @@ async function mountSandboxAndApp(
     const swAlive = await activeBridge.pingSw(3_000);
     if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
     if (swAlive && appFrame) {
-      activeBridge.setContext(mux, nextSandboxOrigin, activeMeta, appFrame);
+      activeBridge.setContext(mux, nextSandboxOrigin, activeMeta, appFrame, true);
       setBanner(false);
       return;
     }
@@ -577,7 +587,7 @@ function startRouteConnection(): void {
           () => transport?.getMux() ?? null,
           (snap) => pill.updateStats(snap)
         );
-        mergeCookieDeltas(info.meta.initialCookies);
+        replaceCookieSnapshot(info.meta.initialCookies);
         void mountSandboxAndApp(info, isCap);
       },
       onDisconnected: (reason, willReconnect) => {

@@ -186,15 +186,35 @@ export class CDPClient {
           else p.resolve(msg.result || {});
         }
       } else if (msg.method) {
+        if (msg.method === 'Target.detachedFromTarget' && msg.params?.sessionId) {
+          this.rejectSession(msg.params.sessionId, 'CDP session detached');
+        }
         const set = this.listeners.get(msg.method);
         if (set) {
           for (const fn of set) fn(msg.params || {}, msg.sessionId);
         }
       }
     });
+    const rejectAll = (reason) => {
+      for (const [id, p] of this.pending) {
+        this.pending.delete(id);
+        p.reject(new Error(reason));
+      }
+    };
+    ws.addEventListener('close', () => rejectAll('CDP WebSocket closed'));
+    ws.addEventListener('error', () => rejectAll('CDP WebSocket error'));
   }
 
-  send(method, params = {}, sessionId = undefined) {
+  rejectSession(sessionId, reason) {
+    for (const [id, p] of this.pending) {
+      if (p.sessionId === sessionId) {
+        this.pending.delete(id);
+        p.reject(new Error(`${reason} during ${p.method}`));
+      }
+    }
+  }
+
+  send(method, params = {}, sessionId = undefined, timeoutMs = 20_000) {
     const id = this.nextId++;
     const payload = { id, method, params };
     if (sessionId) payload.sessionId = sessionId;
@@ -202,9 +222,10 @@ export class CDPClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`CDP timeout on ${method}`));
-      }, 20_000);
+      }, timeoutMs);
       this.pending.set(id, {
         method,
+        sessionId,
         resolve: (v) => {
           clearTimeout(timer);
           resolve(v);
@@ -306,7 +327,7 @@ export async function launchHeadlessChrome(userDataDir, extraArgs = []) {
   };
 }
 
-export async function openPageTab(cdp, url) {
+export async function openPageTab(cdp, url, opts = {}) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const attachedSessions = new Set([sessionId]);
@@ -388,6 +409,9 @@ export async function openPageTab(cdp, url) {
   await cdp.send('Page.enable', {}, sessionId);
   await cdp.send('Network.enable', {}, sessionId);
   await cdp.send('Runtime.enable', {}, sessionId);
+  if (opts.initScript) {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: opts.initScript }, sessionId);
+  }
   await cdp.send('Target.setAutoAttach', {
     autoAttach: true,
     waitForDebuggerOnStart: true,
@@ -395,11 +419,12 @@ export async function openPageTab(cdp, url) {
   }, sessionId);
   await cdp.send('Page.navigate', { url }, sessionId);
 
-  const evalInSession = async (sid, expression) => {
+  const evalInSession = async (sid, expression, timeoutMs = 20_000) => {
     const res = await cdp.send(
       'Runtime.evaluate',
       { expression, awaitPromise: true, returnByValue: true },
-      sid
+      sid,
+      timeoutMs
     );
     if (res.exceptionDetails) {
       throw new Error(
@@ -414,7 +439,7 @@ export async function openPageTab(cdp, url) {
    * matching `urlPredicate` using its auto-attached CDP Target session (never leaks
    * duplicate sessions and never cross-matches another tab's iframes).
    */
-  const evalInChildFrame = async (urlPredicate, expression) => {
+  const evalInChildFrame = async (urlPredicate, expression, timeoutMs = 20_000) => {
     const { targetInfos } = await cdp.send('Target.getTargets');
     const ownTargets = targetInfos.filter(
       (t) => (t.type === 'iframe' || t.type === 'page') && childSessionsByTarget.has(t.targetId)
@@ -430,13 +455,16 @@ export async function openPageTab(cdp, url) {
       throw new Error(`Child iframe target ${frameTarget.targetId} detached before eval`);
     }
     await entry.ready;
-    return evalInSession(entry.sid, expression);
+    if (childSessionsByTarget.get(frameTarget.targetId) !== entry) {
+      throw new Error(`Child iframe target ${frameTarget.targetId} detached before eval`);
+    }
+    return evalInSession(entry.sid, expression, timeoutMs);
   };
 
   return {
     targetId,
     sessionId,
-    eval: (expr) => evalInSession(sessionId, expr),
+    eval: (expr, timeoutMs = 20_000) => evalInSession(sessionId, expr, timeoutMs),
     evalInChildFrame,
     getGatewayErrors: () => [...gatewayErrors],
     getExceptions: () => [...uncaughtExceptions],

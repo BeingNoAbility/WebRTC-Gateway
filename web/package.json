@@ -1,6 +1,6 @@
 {
   "name": "webrtc-gateway-web",
-  "version": "5.0.0-beta.1",
+  "version": "5.0.0-rc.1",
   "private": true,
   "description": "Zero-Client WebRTC P2P Gateway Web Portal & Service Worker",
   "scripts": {
