@@ -16,6 +16,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Multi--Arch-2496ED?logo=docker)](https://github.com/BeingNoAbility/WebRTC-Gateway/pkgs/container/webrtc-p2p-server)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions)](https://github.com/BeingNoAbility/WebRTC-Gateway/actions/workflows/ci.yml)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E7%88%B1%E5%8F%91%E7%94%B5-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
 
 > [!IMPORTANT]
 > **版本状态**：当前为 **v5.0.0-rc.1** 候选发布版本（Release Candidate），现行线协议为 `P2PMux V8`（规范见[协议规范](docs/guide/protocol-specification.md)；[V7 架构 RFC](docs/rfcs/v7.0-architecture.md) 为历史架构决策记录）。版本演进与历史变更见 [CHANGELOG](CHANGELOG.md)。
@@ -133,6 +134,12 @@ sequenceDiagram
 - [V7 架构决策记录 (RFC，历史)](docs/rfcs/v7.0-architecture.md)
 - [贡献者开发指南 (`CONTRIBUTING.md`)](CONTRIBUTING.md)
 - [测试策略与本地门禁 (`scripts/gate.sh`)](docs/TESTING_CHECKLIST.md)
+
+---
+
+## 赞助与支持
+
+如果这个项目帮到了你，欢迎点个 Star，或通过 [爱发电 (Afdian)](https://afdian.com/a/BeingNoAbility) 赞助支持项目的持续维护与演进。
 
 ---
 

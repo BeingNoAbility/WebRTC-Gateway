@@ -16,6 +16,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Multi--Arch-2496ED?logo=docker)](https://github.com/BeingNoAbility/WebRTC-Gateway/pkgs/container/webrtc-p2p-server)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions)](https://github.com/BeingNoAbility/WebRTC-Gateway/actions/workflows/ci.yml)
+[![Sponsor](https://img.shields.io/badge/Sponsor-Afdian-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
 
 > [!IMPORTANT]
 > **Release Status**: Current pre-release is **v5.0.0-rc.1** (Release Candidate), using the `P2PMux V8` wire protocol (see the [Protocol Specification](docs/en/guide/protocol-specification.md); the [V7 Architecture RFC](docs/en/rfcs/v7.0-architecture.md) is a historical decision record). Full version history is recorded in [CHANGELOG](CHANGELOG.md).
@@ -133,6 +134,12 @@ sequenceDiagram
 - [V7 Architecture Decision Record (RFC, historical)](docs/en/rfcs/v7.0-architecture.md)
 - [Contributor Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md)
 - [Testing Strategy & Machine Gate (`scripts/gate.sh`)](docs/en/TESTING_CHECKLIST.md)
+
+---
+
+## Sponsor
+
+If you find this project helpful, feel free to star the repo or support ongoing maintenance via [Afdian](https://afdian.com/a/BeingNoAbility).
 
 ---
 
