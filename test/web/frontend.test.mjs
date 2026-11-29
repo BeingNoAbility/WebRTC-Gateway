@@ -3266,6 +3266,76 @@ test('Lifecycle & UX regressions: SW keepalive, XHR upload progress pipeline, Sm
     xhrNative.dispatchEvent(new Event('abort'));
     assert.equal(tracker.activeCount, 0);
     assert.equal(openChannels, 0);
+
+    // Regression: when HTTP 200 HEADERS_RECEIVED overtakes SW BroadcastChannel `{ phase: 'end' }`,
+    // finalize synchronously before `xhr.onload` and ignore the late BroadcastChannel end message.
+    {
+      const xhrFast = makeMockXhr();
+      xhrFast.readyState = 1;
+      xhrFast.status = 0;
+      const fastEvents = [];
+      xhrFast.upload.addEventListener('progress', (e) => fastEvents.push({ t: 'progress', l: e.loaded, tot: e.total }));
+      xhrFast.upload.addEventListener('load', (e) => fastEvents.push({ t: 'load', l: e.loaded, tot: e.total }));
+      xhrFast.upload.addEventListener('loadend', (e) => fastEvents.push({ t: 'loadend', l: e.loaded, tot: e.total }));
+      const idFast = tracker.track(xhrFast, new Uint8Array(1024 * 1024));
+      assert.ok(idFast);
+      activeCh.onmessage({ data: { type: 'P2P_UPLOAD_PROGRESS', id: idFast, phase: 'progress', loaded: 262144, total: 1048576 } });
+      xhrFast.readyState = 2;
+      xhrFast.status = 200;
+      const lateCh = activeCh;
+      xhrFast.dispatchEvent(new Event('readystatechange'));
+      assert.deepEqual(fastEvents, [
+        { t: 'progress', l: 262144, tot: 1048576 },
+        { t: 'progress', l: 1048576, tot: 1048576 },
+        { t: 'load', l: 1048576, tot: 1048576 },
+        { t: 'loadend', l: 1048576, tot: 1048576 },
+      ]);
+      assert.equal(tracker.activeCount, 0);
+      assert.equal(openChannels, 0);
+      // Late BroadcastChannel end arriving after response must not duplicate events.
+      lateCh.onmessage?.({ data: { type: 'P2P_UPLOAD_PROGRESS', id: idFast, phase: 'end', loaded: 1048576, total: 1048576 } });
+      assert.equal(fastEvents.length, 4);
+    }
+
+    // Negative: early 413/503 responses MUST NOT falsely synthesize 100% upload completion.
+    {
+      const xhrErr = makeMockXhr();
+      xhrErr.readyState = 1;
+      xhrErr.status = 0;
+      const errEvents = [];
+      xhrErr.upload.addEventListener('progress', (e) => errEvents.push({ t: 'progress', l: e.loaded }));
+      xhrErr.upload.addEventListener('load', () => errEvents.push({ t: 'load' }));
+      const idErr = tracker.track(xhrErr, new Uint8Array(1024 * 1024));
+      activeCh.onmessage({ data: { type: 'P2P_UPLOAD_PROGRESS', id: idErr, phase: 'progress', loaded: 262144, total: 1048576 } });
+      xhrErr.readyState = 2;
+      xhrErr.status = 503;
+      xhrErr.dispatchEvent(new Event('readystatechange'));
+      assert.deepEqual(errEvents, [{ t: 'progress', l: 262144 }]);
+      xhrErr.dispatchEvent(new Event('loadend'));
+      assert.equal(tracker.activeCount, 0);
+      assert.equal(openChannels, 0);
+    }
+
+    // Negative: native isTrusted upload.load suppresses readystatechange synthetic finalization.
+    {
+      const xhrNativeLoad = makeMockXhr();
+      xhrNativeLoad.readyState = 1;
+      xhrNativeLoad.status = 0;
+      const synth = [];
+      xhrNativeLoad.upload.addEventListener('progress', (e) => { if (!e.isTrusted) synth.push('progress'); });
+      xhrNativeLoad.upload.addEventListener('load', (e) => { if (!e.isTrusted) synth.push('load'); });
+      tracker.track(xhrNativeLoad, new Uint8Array(1024));
+      const nativeLoadEv = new Event('load');
+      Object.defineProperty(nativeLoadEv, 'isTrusted', { value: true });
+      xhrNativeLoad.upload.dispatchEvent(nativeLoadEv);
+      xhrNativeLoad.readyState = 2;
+      xhrNativeLoad.status = 200;
+      xhrNativeLoad.dispatchEvent(new Event('readystatechange'));
+      assert.deepEqual(synth, []);
+      xhrNativeLoad.dispatchEvent(new Event('loadend'));
+      assert.equal(tracker.activeCount, 0);
+      assert.equal(openChannels, 0);
+    }
   }
 
   // 5. SmartPill geometry clamping, 4-quadrant drawer placement & new i18n keys.
