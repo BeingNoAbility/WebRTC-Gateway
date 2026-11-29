@@ -52,9 +52,42 @@ func StaticPathPrefixFromContext(ctx context.Context) string {
 	return v
 }
 
-// AllowsDestination validates a request AFTER policy.Resolve() against BOTH the canonical decoded
-// destination path AND RawPath (eliminates %2F differential bypass, percent-encoding, query,
-// and TargetSubpath+PathPrefix mismatch bypasses).
+// AllowsPath validates a resolved destination against the capability scope's PathPrefix using
+// BOTH the canonical decoded path AND RawPath (eliminates %2F differential bypass and
+// TargetSubpath+PathPrefix mismatch bypasses).
+func (c *CapabilityScope) AllowsPath(dest *ResolvedDestination) bool {
+	if c == nil {
+		return true
+	}
+	if dest == nil || dest.URL == nil {
+		return false
+	}
+	if c.PathPrefix == "" || c.PathPrefix == "/" {
+		return true
+	}
+	cleanPrefix := path.Clean("/" + c.PathPrefix)
+	allowedPrefix := cleanPrefix
+	if dest.TargetSubpath != "" &&
+		cleanPrefix != dest.TargetSubpath &&
+		!strings.HasPrefix(cleanPrefix, dest.TargetSubpath+"/") {
+		allowedPrefix = path.Clean(dest.TargetSubpath + cleanPrefix)
+	}
+	cleanReq := cleanPathPreserveSlash(dest.URL.Path)
+	if cleanReq != allowedPrefix && !strings.HasPrefix(cleanReq, allowedPrefix+"/") {
+		return false
+	}
+	// H-7: When RawPath preserves %2F, require literal '/' boundary for allowedPrefix so
+	// `/public%2Fsecret` can NEVER bypass PathPrefix="/public"!
+	if dest.URL.RawPath != "" {
+		if dest.URL.RawPath != allowedPrefix && !strings.HasPrefix(dest.URL.RawPath, allowedPrefix+"/") {
+			return false
+		}
+	}
+	return true
+}
+
+// AllowsDestination validates a request AFTER policy.Resolve() against both Readonly method rules
+// and PathPrefix confinement (AllowsPath).
 func (c *CapabilityScope) AllowsDestination(kind uint8, method string, dest *ResolvedDestination) bool {
 	if c == nil {
 		return true
@@ -72,27 +105,7 @@ func (c *CapabilityScope) AllowsDestination(kind uint8, method string, dest *Res
 			return false
 		}
 	}
-	if c.PathPrefix != "" && c.PathPrefix != "/" {
-		cleanPrefix := path.Clean("/" + c.PathPrefix)
-		allowedPrefix := cleanPrefix
-		if dest.TargetSubpath != "" &&
-			cleanPrefix != dest.TargetSubpath &&
-			!strings.HasPrefix(cleanPrefix, dest.TargetSubpath+"/") {
-			allowedPrefix = path.Clean(dest.TargetSubpath + cleanPrefix)
-		}
-		cleanReq := cleanPathPreserveSlash(dest.URL.Path)
-		if cleanReq != allowedPrefix && !strings.HasPrefix(cleanReq, allowedPrefix+"/") {
-			return false
-		}
-		// H-7: When RawPath preserves %2F, require literal '/' boundary for allowedPrefix so
-		// `/public%2Fsecret` can NEVER bypass PathPrefix="/public"!
-		if dest.URL.RawPath != "" {
-			if dest.URL.RawPath != allowedPrefix && !strings.HasPrefix(dest.URL.RawPath, allowedPrefix+"/") {
-				return false
-			}
-		}
-	}
-	return true
+	return c.AllowsPath(dest)
 }
 
 // AllowsDestinationHeader validates RFC 4918 WebDAV Destination headers (e.g. COPY/MOVE)
@@ -148,7 +161,7 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 		if err != nil {
 			return false
 		}
-		if !capScope.AllowsDestination(protocol.StreamKindHTTP, "MOVE", resolved) {
+		if !capScope.AllowsPath(resolved) {
 			return false
 		}
 	}
@@ -577,6 +590,7 @@ var forbiddenRequestHeaders = map[string]bool{
 	"forwarded":               true,
 	"x-p2p-dest-host":         true,
 	"x-p2p-dest-scheme":       true,
+	"x-p2p-upload-id":         true,
 }
 
 var methodOverrideHeaders = map[string]bool{

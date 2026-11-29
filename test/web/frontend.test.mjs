@@ -2836,6 +2836,32 @@ test('Release Audit Stage 3 Web/SW/Portal P1 Regressions (G4, G11, G14, G16, G22
     cm.commitPendingMutations(rest.watermark, rest.keys);
     assert.equal(cm.peekPendingMutations(32).mutations.length, 0);
 
+    // 5a-2: CookieMirror.prepareOutboundBatch() consolidates 32-item capping, overflow queueing,
+    // idempotent commit(), and stale client seq rejection.
+    const cmBatch = new cookieSyncMod.CookieMirror();
+    cmBatch.applyClientMutations([
+      { op: 'set', name: 'p1', value: 'v1', path: '/' },
+      { op: 'set', name: 'p2', value: 'v2', path: '/' },
+    ]);
+    const inline35 = [];
+    for (let i = 0; i < 35; i++) {
+      inline35.push({ op: 'set', name: `in${i}`, value: `iv${i}`, path: '/' });
+    }
+    const ob1 = cmBatch.prepareOutboundBatch(inline35);
+    assert.equal(ob1.mutations.length, 32, 'prepareOutboundBatch must cap outbound mutations at 32');
+    assert.equal(ob1.mutations[0].name, 'in0');
+    const deltas1 = ob1.commit({ clientId: 'c-batch', seq: 2 });
+    assert.equal(deltas1.length, 35, 'commit must return deltas for both sent and overflow inline mutations');
+    assert.deepEqual(ob1.commit({ clientId: 'c-batch', seq: 2 }), [], 'repeated commit must be idempotent');
+    // Stale seq must not apply or queue inline mutations (including overflow).
+    const obStale = cmBatch.prepareOutboundBatch(inline35);
+    assert.deepEqual(obStale.commit({ clientId: 'c-batch', seq: 1 }), []);
+    // Next batch drains the 2 previously pending + 3 overflow inline mutations (5 total).
+    const ob2 = cmBatch.prepareOutboundBatch([]);
+    assert.equal(ob2.mutations.length, 5, 'pending + inline overflow must drain on next request');
+    ob2.commit();
+    assert.equal(cmBatch.prepareOutboundBatch([]).mutations.length, 0);
+
     // 5b: fetch_router with Portal returning 503 RESP_ERROR (no REQ_ACK) preserves pending cookie mutations.
     const reg = new sessionRegMod.SessionRegistry(new Set(['https://portal.example']));
     const bCh = new MessageChannel();
@@ -2878,7 +2904,7 @@ test('Release Audit Stage 3 Web/SW/Portal P1 Regressions (G4, G11, G14, G16, G22
     }
   }
 
-  // 6. P1-10 (G16): createTransferableRequestBody invokes progressRef.touch() on upload chunks & EOF.
+  // 6. P1-10 (G16): createTransferableRequestBody invokes hooks.onActivity() on upload chunks & EOF.
   {
     let touches = 0;
     const req = new Request('https://sbx-1.sandbox.example/big-upload', {
@@ -2893,7 +2919,7 @@ test('Release Audit Stage 3 Web/SW/Portal P1 Regressions (G4, G11, G14, G16, G22
       duplex: 'half',
     });
     const { hasBody, bodyStream } = await streamBridgeMod.createTransferableRequestBody(req, {
-      touch() { touches++; },
+      onActivity() { touches++; },
     });
     assert.equal(hasBody, true);
     const reader = bodyStream.getReader();
@@ -2973,5 +2999,304 @@ test('Release Audit Stage 3 Web/SW/Portal P1 Regressions (G4, G11, G14, G16, G22
     assert.notEqual(i18nMod.t('common.error'), 'common.error');
     i18nMod.setLang('en');
     assert.notEqual(i18nMod.t('common.error'), 'common.error');
+  }
+});
+
+test('Lifecycle & UX regressions: SW keepalive, XHR upload progress pipeline, SmartPill geometry & i18n', async () => {
+  // 1. SW keepalive sends ExtendableMessageEvent only from direct root appFrame when visible or WS active.
+  {
+    const keepaliveMod = await loadTsModule('web/src/patch/sw_keepalive.ts');
+    const posted = [];
+    const fakeSwHandle = {
+      getController: () => ({
+        postMessage(msg) {
+          posted.push(msg);
+        },
+      }),
+      getReady: async () => ({ active: null }),
+      addMessageListener: () => {},
+    };
+
+    // Negative: nested child iframe MUST NOT spawn keepalive timers.
+    const childCtrl = keepaliveMod.installSwKeepalive(fakeSwHandle, {
+      intervalMs: 10,
+      isDirectAppFrame: false,
+      isDocumentVisible: () => true,
+      hasActiveActivity: () => true,
+    });
+    childCtrl.pingNow();
+    assert.equal(posted.length, 0, 'nested sub-iframe must not send SW keepalive');
+    childCtrl.stop();
+
+    // Direct root appFrame: ticks when visible, pauses when hidden+idle, keeps ticking when hidden+active WS.
+    let visible = true;
+    let wsActive = false;
+    const rootCtrl = keepaliveMod.installSwKeepalive(fakeSwHandle, {
+      intervalMs: 20,
+      isDirectAppFrame: true,
+      isDocumentVisible: () => visible,
+      hasActiveActivity: () => wsActive,
+    });
+    try {
+      rootCtrl.pingNow();
+      assert.equal(posted.length, 1);
+      assert.equal(posted[0].type, 'P2P_SW_KEEPALIVE');
+
+      visible = false;
+      wsActive = false;
+      rootCtrl.pingNow();
+      assert.equal(posted.length, 1, 'hidden tab with no active WS must skip keepalive');
+
+      wsActive = true;
+      rootCtrl.pingNow();
+      assert.equal(posted.length, 2, 'hidden tab with active WebSocket must continue keepalive');
+    } finally {
+      rootCtrl.stop();
+    }
+    const afterStopCount = posted.length;
+    rootCtrl.pingNow();
+    assert.equal(posted.length, afterStopCount, 'stopped keepalive controller must remain silent');
+  }
+
+  // 2. SW collectRequestHeaders strips x-p2p-upload-id unconditionally and validates sameOriginClient + ID format.
+  {
+    const reqGood = new Request('https://sbx-1.sandbox.example/upload', {
+      method: 'POST',
+      headers: {
+        'x-p2p-upload-id': 'u_0123456789abcdef01234567',
+        'content-length': '1048576',
+        'content-type': 'application/octet-stream',
+      },
+      body: new Uint8Array(16),
+    });
+    const collectedGood = fetchMod.collectRequestHeaders(reqGood, 'https://sbx-1.sandbox.example', [], true);
+    assert.equal(collectedGood.uploadProgressId, 'u_0123456789abcdef01234567');
+    assert.equal(collectedGood.declaredUploadTotal, 1048576);
+    assert.ok(
+      !collectedGood.headers.some((h) => h.name === 'x-p2p-upload-id'),
+      'x-p2p-upload-id MUST be stripped before forwarding to Portal/Agent'
+    );
+
+    // Negative: cross-origin or malformed upload ID must be ignored AND still stripped!
+    const reqCross = new Request('https://sbx-1.sandbox.example/upload', {
+      method: 'POST',
+      headers: { 'x-p2p-upload-id': 'u_0123456789abcdef01234567' },
+      body: new Uint8Array(8),
+    });
+    const collectedCross = fetchMod.collectRequestHeaders(reqCross, 'https://sbx-1.sandbox.example', [], false);
+    assert.equal(collectedCross.uploadProgressId, '');
+    assert.ok(!collectedCross.headers.some((h) => h.name === 'x-p2p-upload-id'));
+
+    const reqBadId = new Request('https://sbx-1.sandbox.example/upload', {
+      method: 'POST',
+      headers: { 'x-p2p-upload-id': '../bad id!' },
+      body: new Uint8Array(8),
+    });
+    const collectedBad = fetchMod.collectRequestHeaders(reqBadId, 'https://sbx-1.sandbox.example', [], true);
+    assert.equal(collectedBad.uploadProgressId, '');
+    assert.ok(!collectedBad.headers.some((h) => h.name === 'x-p2p-upload-id'));
+  }
+
+  // 3. createTransferableRequestBody reports ONLY genuinely pulled bytes (no pre-fill phantom bytes)
+  //    and never emits onComplete when aborted/cancelled mid-upload (plus Firefox arrayBuffer fallback).
+  {
+    const uploadProgMod = await loadTsModule('web/src/sw/upload_progress.ts');
+    const emitted = [];
+    let clock = 1000;
+    const sink = uploadProgMod.createUploadProgressSink('u_testuploadid0001', 256, {
+      post: (m) => emitted.push(m),
+      now: () => clock,
+      throttleMs: 50,
+    });
+    const req = new Request('https://sbx-1.sandbox.example/upload', {
+      method: 'POST',
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new Uint8Array(64));
+          c.enqueue(new Uint8Array(64));
+          c.enqueue(new Uint8Array(64));
+          c.enqueue(new Uint8Array(64));
+          c.close();
+        },
+      }),
+      duplex: 'half',
+    });
+    const { hasBody, bodyStream } = await streamBridgeMod.createTransferableRequestBody(req, sink);
+    assert.equal(hasBody, true);
+    // Allow initial highWaterMark pre-fill ticks without consumer reading -> MUST report 0 phantom bytes!
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(emitted.length, 0, 'pre-fill queue must not emit phantom upload progress before consumer reads');
+
+    const reader = bodyStream.getReader();
+    let totalRead = 0;
+    while (true) {
+      clock += 60;
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalRead += value.byteLength;
+    }
+    assert.equal(totalRead, 256);
+    assert.ok(emitted.some((m) => m.phase === 'progress' && m.loaded > 0 && m.loaded < 256), 'must emit incremental progress');
+    const last = emitted[emitted.length - 1];
+    assert.equal(last.phase, 'end');
+    assert.equal(last.loaded, 256);
+    assert.equal(last.total, 256);
+
+    // Negative: cancelling mid-upload MUST NOT fire onComplete ('end').
+    const abortedMsgs = [];
+    const abortSink = uploadProgMod.createUploadProgressSink('u_testuploadid0002', 256, {
+      post: (m) => abortedMsgs.push(m),
+      now: () => 2000,
+    });
+    const reqAbort = new Request('https://sbx-1.sandbox.example/upload', {
+      method: 'POST',
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new Uint8Array(64));
+          c.enqueue(new Uint8Array(64));
+          c.enqueue(new Uint8Array(64));
+        },
+      }),
+      duplex: 'half',
+    });
+    const { bodyStream: abortStream } = await streamBridgeMod.createTransferableRequestBody(
+      reqAbort,
+      abortSink
+    );
+    const abortReader = abortStream.getReader();
+    await abortReader.read();
+    await abortReader.cancel('user aborted');
+    assert.ok(!abortedMsgs.some((m) => m.phase === 'end'), 'cancelled upload must never emit synthetic end/load');
+
+    // Firefox fallback (request.body === undefined): yields chunked stream with smooth upload progress.
+    const ffMsgs = [];
+    let ffClock = 5000;
+    const ffSink = uploadProgMod.createUploadProgressSink('u_testuploadid0003', 150 * 1024, {
+      post: (m) => ffMsgs.push(m),
+      now: () => (ffClock += 60),
+      throttleMs: 50,
+    });
+    const fakeFirefoxReq = {
+      method: 'POST',
+      body: undefined,
+      arrayBuffer: async () => new Uint8Array(150 * 1024).buffer,
+    };
+    const ffRes = await streamBridgeMod.createTransferableRequestBody(fakeFirefoxReq, ffSink);
+    assert.equal(ffRes.hasBody, true);
+    const ffReader = ffRes.bodyStream.getReader();
+    let ffTotal = 0;
+    let ffChunks = 0;
+    while (true) {
+      const { done, value } = await ffReader.read();
+      if (done) break;
+      ffTotal += value.byteLength;
+      ffChunks++;
+    }
+    assert.equal(ffTotal, 150 * 1024);
+    assert.equal(ffChunks, 3, '150 KiB Firefox fallback must stream in 64 KiB chunks');
+    assert.equal(ffMsgs[ffMsgs.length - 1].phase, 'end');
+    assert.equal(ffMsgs[ffMsgs.length - 1].loaded, 150 * 1024);
+  }
+
+  // 4. XhrUploadProgressTracker: synthetic monotonic progress, FormData Content-Length total,
+  //    isTrusted native suppression, and clean channel teardown on abort/loadend.
+  {
+    const trackerMod = await loadTsModule('web/src/patch/xhr_upload_progress.ts');
+    let openChannels = 0;
+    let activeCh = null;
+    const tracker = new trackerMod.XhrUploadProgressTracker(() => {
+      openChannels++;
+      activeCh = {
+        onmessage: null,
+        close() {
+          openChannels--;
+          if (activeCh === this) activeCh = null;
+        },
+      };
+      return activeCh;
+    });
+
+    const makeMockXhr = () => {
+      const xhr = new EventTarget();
+      xhr.upload = new EventTarget();
+      return xhr;
+    };
+
+    // Empty body is ignored (no channel opened).
+    const emptyXhr = makeMockXhr();
+    assert.equal(tracker.track(emptyXhr, null), null);
+    assert.equal(tracker.track(emptyXhr, new Uint8Array(0)), null);
+    assert.equal(openChannels, 0);
+
+    // Track FormData (client total=0 -> adopts SW Content-Length total) + monotonic progress + load/loadend.
+    const xhr1 = makeMockXhr();
+    const events1 = [];
+    xhr1.upload.addEventListener('progress', (e) => events1.push({ t: 'progress', l: e.loaded, tot: e.total, c: e.lengthComputable }));
+    xhr1.upload.addEventListener('load', (e) => events1.push({ t: 'load', l: e.loaded, tot: e.total }));
+    xhr1.upload.addEventListener('loadend', (e) => events1.push({ t: 'loadend', l: e.loaded, tot: e.total }));
+    const id1 = tracker.track(xhr1, new FormData());
+    assert.ok(id1);
+    assert.equal(openChannels, 1);
+    activeCh.onmessage({ data: { type: 'P2P_UPLOAD_PROGRESS', id: id1, phase: 'progress', loaded: 500, total: 1000 } });
+    // Out-of-order lower loaded must be ignored (monotonic).
+    activeCh.onmessage({ data: { type: 'P2P_UPLOAD_PROGRESS', id: id1, phase: 'progress', loaded: 300, total: 1000 } });
+    activeCh.onmessage({ data: { type: 'P2P_UPLOAD_PROGRESS', id: id1, phase: 'end', loaded: 1000, total: 1000 } });
+    assert.deepEqual(events1, [
+      { t: 'progress', l: 500, tot: 1000, c: true },
+      { t: 'progress', l: 1000, tot: 1000, c: true },
+      { t: 'load', l: 1000, tot: 1000 },
+      { t: 'loadend', l: 1000, tot: 1000 },
+    ]);
+    assert.equal(tracker.activeCount, 0);
+    assert.equal(openChannels, 0, 'idle BroadcastChannel must close when activeCount drops to 0');
+
+    // Negative: trusted native progress suppresses synthetic progress (zero double-counting).
+    const xhrNative = makeMockXhr();
+    const syntheticSeen = [];
+    xhrNative.upload.addEventListener('progress', (e) => {
+      if (!e.isTrusted) syntheticSeen.push(e.loaded);
+    });
+    const idNative = tracker.track(xhrNative, new Uint8Array(1000));
+    const fakeTrusted = new Event('progress');
+    Object.defineProperty(fakeTrusted, 'isTrusted', { value: true });
+    xhrNative.upload.dispatchEvent(fakeTrusted);
+    activeCh.onmessage({ data: { type: 'P2P_UPLOAD_PROGRESS', id: idNative, phase: 'progress', loaded: 500, total: 1000 } });
+    activeCh.onmessage({ data: { type: 'P2P_UPLOAD_PROGRESS', id: idNative, phase: 'end', loaded: 1000, total: 1000 } });
+    assert.deepEqual(syntheticSeen, [], 'trusted native progress must suppress synthetic events');
+    xhrNative.dispatchEvent(new Event('abort'));
+    assert.equal(tracker.activeCount, 0);
+    assert.equal(openChannels, 0);
+  }
+
+  // 5. SmartPill geometry clamping, 4-quadrant drawer placement & new i18n keys.
+  {
+    const pillMod = await loadTsModule('web/src/portal/ui/smart_pill.ts');
+    const vp = { width: 1280, height: 720 };
+    assert.deepEqual(pillMod.clampHudCoords(-50, -20, 160, 32, vp, 8), { left: 8, top: 8 });
+    assert.deepEqual(pillMod.clampHudCoords(2000, 1000, 160, 32, vp, 8), { left: 1112, top: 680 });
+    assert.deepEqual(pillMod.computeDrawerPlacement({ left: 1100, top: 660, width: 160, height: 32 }, vp), {
+      vertical: 'above',
+      horizontal: 'right',
+    });
+    assert.deepEqual(pillMod.computeDrawerPlacement({ left: 20, top: 20, width: 160, height: 32 }, vp), {
+      vertical: 'below',
+      horizontal: 'left',
+    });
+    assert.deepEqual(pillMod.computeDrawerPlacement({ left: 1100, top: 20, width: 160, height: 32 }, vp), {
+      vertical: 'below',
+      horizontal: 'right',
+    });
+    assert.deepEqual(pillMod.computeDrawerPlacement({ left: 20, top: 660, width: 160, height: 32 }, vp), {
+      vertical: 'above',
+      horizontal: 'left',
+    });
+
+    const i18nMod = await loadTsModule('web/src/portal/i18n.ts');
+    for (const lang of ['zh', 'en']) {
+      i18nMod.setLang(lang);
+      for (const k of ['banner.dismiss', 'pill.minimize', 'pill.restore', 'pill.hide', 'pill.hideTitle', 'pill.dragHint']) {
+        assert.notEqual(i18nMod.t(k), k, `missing i18n key ${k} for ${lang}`);
+      }
+    }
   }
 });

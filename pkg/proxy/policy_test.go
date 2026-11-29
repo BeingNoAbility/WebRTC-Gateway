@@ -388,4 +388,21 @@ func TestFetchContextFailClosed(t *testing.T) {
 	if !pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://app.internal.example/subapp/docs/ok.txt"}}, subScope) {
 		t.Fatal("Destination inside /subapp/docs must be allowed")
 	}
+	// AllowsDestinationHeader checks path confinement directly (independent of Readonly method gating).
+	roScope := &CapabilityScope{PathPrefix: "/public", Readonly: true}
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/public/view.txt"}}, roScope) {
+		t.Fatal("in-prefix Destination header on readonly scope must pass AllowsPath check")
+	}
+	if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/secret/view.txt"}}, roScope) {
+		t.Fatal("out-of-prefix Destination header on readonly scope must fail closed")
+	}
+
+	// 9. Internal gateway upload-progress tracking header must never leak upstream.
+	upHdrs := pol.SanitizeRequestHeaders(
+		[]protocol.HeaderField{{Name: "X-P2P-Upload-Id", Value: "u_0123456789abcdef01234567"}},
+		protocol.FetchCtxSameOriginClient, "POST", dest, "198.51.100.1", nil, false, false,
+	)
+	if upHdrs.Get("X-P2P-Upload-Id") != "" {
+		t.Fatalf("internal X-P2P-Upload-Id header leaked upstream: %q", upHdrs.Get("X-P2P-Upload-Id"))
+	}
 }

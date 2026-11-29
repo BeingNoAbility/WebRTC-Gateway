@@ -9,17 +9,24 @@ import { installCookiePatch, parseDocumentCookieAssignment, type CookieParseCont
 import {
   buildPatchedRequestInit,
   installFetchAndXhrPatch,
-  installWorkerFetchPatch,
+  installWorkerFetchAndXhrPatch,
+  installXhrPatch,
   isSameCanonicalRequestUrl,
 } from './fetch_xhr_patch';
 import { installNavigationPatch } from './nav_patch';
+import { installSwKeepalive } from './sw_keepalive';
 import type { PrivateSWHandle, RuntimePatchConfig } from './types';
 import { installVirtualWebSocket } from './ws_client_patch';
+import { XhrUploadProgressTracker, computeXhrBodyByteLength } from './xhr_upload_progress';
 
 export {
   buildPatchedRequestInit,
+  computeXhrBodyByteLength,
+  installSwKeepalive,
+  installXhrPatch,
   isSameCanonicalRequestUrl,
   parseDocumentCookieAssignment,
+  XhrUploadProgressTracker,
   type CookieParseContext,
 };
 
@@ -129,7 +136,7 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
     if (cfg) {
       g.__P2P_GW_PATCH_INSTALLED__ = true;
       if (isWorker) {
-        installWorkerFetchPatch(cfg);
+        installWorkerFetchAndXhrPatch(cfg);
       } else {
         const swHandle = captureAndStubServiceWorker();
         const notifyPortalSwEvicted = () => {
@@ -145,7 +152,7 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
         };
         const cookieState = installCookiePatch(cfg, swHandle, notifyPortalSwEvicted);
         installFetchAndXhrPatch(cfg, cookieState, notifyPortalSwEvicted);
-        installVirtualWebSocket(
+        const wsHandle = installVirtualWebSocket(
           cfg,
           swHandle,
           () => cookieState.getUnsyncedMutationsPayload(),
@@ -153,6 +160,9 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
           (deltas) => cookieState.applyDeltas(deltas)
         );
         installNavigationPatch(cfg, swHandle);
+        installSwKeepalive(swHandle, {
+          hasActiveActivity: () => wsHandle.getOpenSocketCount() > 0,
+        });
       }
     }
   }

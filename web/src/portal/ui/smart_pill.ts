@@ -1,20 +1,71 @@
 /**
- * V7 SmartPill Floating Status HUD & Ring-Buffered Log Drawer
- * - Stable click delegation (zero accidental toggle jitter).
+ * SmartPill Floating Status HUD & Ring-Buffered Log Drawer
+ * - Viewport-clamped free dragging via W3C Pointer Events (`setPointerCapture` + iframe pointer guard).
+ * - Three clean presentation modes: `'pill'` (default), `'minimized'` (compact draggable status dot),
+ *   and `'hidden'` (session-only hide, restored on page reload or returning to landing view).
+ * - Quadrant-aware floating drawer anchored to the pill so expansion never shifts HUD coordinates
+ *   or clips outside viewport edges.
  * - Bounded 200-line ring buffer for #logBox (prevents unbounded DOM/memory growth).
- * - Explicit Ed25519 key verification badge & same-site mode indicator.
  */
 
 import type { TunnelStatsSnapshot } from '../core/stats_collector';
 import { t } from '../i18n';
 
 const MAX_LOG_LINES = 200;
+const DRAG_THRESHOLD_PX = 4;
+const VIEWPORT_MARGIN_PX = 8;
+
+export type SmartPillViewMode = 'pill' | 'minimized' | 'hidden';
+
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+export interface HudCoords {
+  left: number;
+  top: number;
+}
+
+export interface DrawerPlacement {
+  vertical: 'above' | 'below';
+  horizontal: 'left' | 'right';
+}
 
 export interface SmartPillHandlers {
   onShare: () => void;
   onSettings: () => void;
   onReconnect: () => void;
   onResetSandbox?: () => void;
+}
+
+export function clampHudCoords(
+  left: number,
+  top: number,
+  elWidth: number,
+  elHeight: number,
+  viewport: ViewportSize,
+  margin = VIEWPORT_MARGIN_PX
+): HudCoords {
+  const safeMargin = Math.max(0, margin);
+  const maxLeft = Math.max(safeMargin, viewport.width - Math.max(0, elWidth) - safeMargin);
+  const maxTop = Math.max(safeMargin, viewport.height - Math.max(0, elHeight) - safeMargin);
+  return {
+    left: Math.round(Math.min(maxLeft, Math.max(safeMargin, left))),
+    top: Math.round(Math.min(maxTop, Math.max(safeMargin, top))),
+  };
+}
+
+export function computeDrawerPlacement(
+  anchorRect: { left: number; top: number; width: number; height: number },
+  viewport: ViewportSize
+): DrawerPlacement {
+  const centerX = anchorRect.left + anchorRect.width / 2;
+  const centerY = anchorRect.top + anchorRect.height / 2;
+  return {
+    vertical: centerY < viewport.height / 2 ? 'below' : 'above',
+    horizontal: centerX < viewport.width / 2 ? 'left' : 'right',
+  };
 }
 
 function formatRate(bps: number): string {
@@ -24,11 +75,19 @@ function formatRate(bps: number): string {
 }
 
 export class SmartPill {
+  private readonly host: HTMLElement;
   private readonly root: HTMLElement;
+  private readonly pillBar: HTMLElement;
   private readonly pillBtn: HTMLButtonElement;
+  private readonly quickMinBtn: HTMLButtonElement;
+  private readonly dotBtn: HTMLButtonElement;
   private readonly dotEl: HTMLElement;
+  private readonly minDotEl: HTMLElement;
   private readonly labelEl: HTMLElement;
   private readonly drawerEl: HTMLElement;
+  private readonly drawerHeadEl: HTMLElement;
+  private readonly drawerMinBtn: HTMLButtonElement;
+  private readonly drawerHideBtn: HTMLButtonElement;
   private readonly metaEl: HTMLElement;
   private readonly statsEl: HTMLElement;
   private readonly shareBtn: HTMLButtonElement;
@@ -37,12 +96,24 @@ export class SmartPill {
   private readonly resetSandboxBtn: HTMLButtonElement;
   private readonly clearLogBtn: HTMLButtonElement;
   private readonly logBox: HTMLElement;
+
   private expanded = false;
+  private viewMode: SmartPillViewMode = 'pill';
   private logCount = 0;
+  private customPos: HudCoords | null = null;
+  private suppressClickUntil = 0;
+  private lastStatus = 'idle';
+  private lastNodeId = '';
+  private readonly boundOnResize: () => void;
 
   constructor(container: HTMLElement, handlers: SmartPillHandlers) {
+    this.host = container;
     this.root = document.createElement('div');
     this.root.className = 'p2p-pill-wrap';
+
+    // Default pill bar: draggable status pill + quick 1-click minimize button.
+    this.pillBar = document.createElement('div');
+    this.pillBar.className = 'p2p-pill-bar';
 
     this.pillBtn = document.createElement('button');
     this.pillBtn.type = 'button';
@@ -53,12 +124,45 @@ export class SmartPill {
     this.labelEl.textContent = t('status.idle');
     this.pillBtn.append(this.dotEl, this.labelEl);
 
+    this.quickMinBtn = document.createElement('button');
+    this.quickMinBtn.type = 'button';
+    this.quickMinBtn.className = 'p2p-pill-min-btn';
+    this.quickMinBtn.textContent = '−';
+
+    this.pillBar.append(this.pillBtn, this.quickMinBtn);
+
+    // Minimized compact draggable status dot.
+    this.dotBtn = document.createElement('button');
+    this.dotBtn.type = 'button';
+    this.dotBtn.className = 'p2p-pill-dot-btn';
+    this.minDotEl = document.createElement('span');
+    this.minDotEl.className = 'p2p-dot p2p-dot-idle';
+    this.dotBtn.append(this.minDotEl);
+
+    // Floating quadrant-aware drawer anchored to the pill.
     this.drawerEl = document.createElement('div');
-    this.drawerEl.className = 'p2p-pill-drawer';
+    this.drawerEl.className = 'p2p-pill-drawer p2p-drawer-above p2p-drawer-right';
     this.drawerEl.style.display = 'none';
+
+    this.drawerHeadEl = document.createElement('div');
+    this.drawerHeadEl.className = 'p2p-pill-drawer-head';
 
     this.metaEl = document.createElement('div');
     this.metaEl.className = 'p2p-pill-meta';
+
+    const drawerControls = document.createElement('div');
+    drawerControls.className = 'p2p-pill-drawer-controls';
+
+    this.drawerMinBtn = document.createElement('button');
+    this.drawerMinBtn.type = 'button';
+    this.drawerMinBtn.className = 'p2p-pill-ctrl-btn';
+
+    this.drawerHideBtn = document.createElement('button');
+    this.drawerHideBtn.type = 'button';
+    this.drawerHideBtn.className = 'p2p-pill-ctrl-btn p2p-pill-hide-btn';
+
+    drawerControls.append(this.drawerMinBtn, this.drawerHideBtn);
+    this.drawerHeadEl.append(this.metaEl, drawerControls);
 
     this.statsEl = document.createElement('div');
     this.statsEl.className = 'p2p-pill-stats';
@@ -88,27 +192,89 @@ export class SmartPill {
     this.clearLogBtn.type = 'button';
     this.clearLogBtn.className = 'p2p-btn p2p-btn-secondary p2p-btn-sm';
 
-    btnRow.append(this.shareBtn, this.settingsBtn, this.reconnectBtn, this.resetSandboxBtn, this.clearLogBtn);
+    btnRow.append(
+      this.shareBtn,
+      this.settingsBtn,
+      this.reconnectBtn,
+      this.resetSandboxBtn,
+      this.clearLogBtn
+    );
 
     this.logBox = document.createElement('div');
     this.logBox.className = 'p2p-log-box';
     this.logBox.id = 'logBox';
 
-    this.drawerEl.append(this.metaEl, this.statsEl, btnRow, this.logBox);
-    this.root.append(this.pillBtn, this.drawerEl);
+    this.drawerEl.append(this.drawerHeadEl, this.statsEl, btnRow, this.logBox);
+    this.root.append(this.pillBar, this.dotBtn, this.drawerEl);
     container.appendChild(this.root);
 
+    this.attachDragHandle(this.pillBtn);
+    this.attachDragHandle(this.dotBtn);
+    this.attachDragHandle(this.drawerHeadEl, true);
+
     this.pillBtn.addEventListener('click', (ev) => {
+      if (this.consumeSuppressedClick()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
       ev.stopPropagation();
       this.setExpanded(!this.expanded);
     });
+    this.quickMinBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.setViewMode('minimized');
+    });
+    this.dotBtn.addEventListener('click', (ev) => {
+      if (this.consumeSuppressedClick()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+      ev.stopPropagation();
+      this.setViewMode('pill');
+    });
+    this.drawerMinBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.setViewMode('minimized');
+    });
+    this.drawerHideBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.setViewMode('hidden');
+    });
+
     this.shareBtn.addEventListener('click', () => handlers.onShare());
     this.settingsBtn.addEventListener('click', () => handlers.onSettings());
     this.reconnectBtn.addEventListener('click', () => handlers.onReconnect());
     this.resetSandboxBtn.addEventListener('click', () => handlers.onResetSandbox?.());
     this.clearLogBtn.addEventListener('click', () => this.clearLogs());
 
+    this.boundOnResize = () => {
+      this.reclampPosition();
+      if (this.expanded) {
+        this.updateDrawerPlacement();
+      }
+    };
+    window.addEventListener('resize', this.boundOnResize);
+
     this.refreshLabels();
+    this.syncViewMode();
+  }
+
+  getViewMode(): SmartPillViewMode {
+    return this.viewMode;
+  }
+
+  setViewMode(mode: SmartPillViewMode): void {
+    if (mode !== 'pill') {
+      this.expanded = false;
+      this.drawerEl.style.display = 'none';
+    }
+    this.viewMode = mode;
+    this.syncViewMode();
+    if (mode !== 'hidden') {
+      this.reclampPosition();
+    }
   }
 
   refreshLabels(): void {
@@ -117,17 +283,35 @@ export class SmartPill {
     this.reconnectBtn.textContent = t('pill.reconnect');
     this.resetSandboxBtn.textContent = t('pill.resetSandbox');
     this.clearLogBtn.textContent = t('pill.clearLogs');
+    this.pillBtn.title = t('pill.dragHint');
+    this.quickMinBtn.title = t('pill.minimize');
+    this.quickMinBtn.setAttribute('aria-label', t('pill.minimize'));
+    this.drawerMinBtn.textContent = t('pill.minimize');
+    this.drawerMinBtn.title = t('pill.minimize');
+    this.drawerHideBtn.textContent = t('pill.hide');
+    this.drawerHideBtn.title = t('pill.hideTitle');
+    this.updateStatusText();
   }
 
   setExpanded(open: boolean): void {
+    if (open && this.viewMode !== 'pill') {
+      this.viewMode = 'pill';
+      this.syncViewMode();
+    }
     this.expanded = open;
     this.drawerEl.style.display = open ? 'flex' : 'none';
+    if (open) {
+      this.updateDrawerPlacement();
+    }
   }
 
   setStatus(status: string, nodeId: string): void {
-    this.dotEl.className = `p2p-dot p2p-dot-${status}`;
-    const txt = t(`status.${status}`);
-    this.labelEl.textContent = nodeId ? `${nodeId} · ${txt}` : txt;
+    this.lastStatus = status;
+    this.lastNodeId = nodeId;
+    const dotCls = `p2p-dot p2p-dot-${status}`;
+    this.dotEl.className = dotCls;
+    this.minDotEl.className = dotCls;
+    this.updateStatusText();
   }
 
   setSessionInfo(info: {
@@ -177,5 +361,148 @@ export class SmartPill {
   clearLogs(): void {
     this.logBox.replaceChildren();
     this.logCount = 0;
+  }
+
+  destroy(): void {
+    window.removeEventListener('resize', this.boundOnResize);
+    document.body.classList.remove('p2p-hud-dragging');
+    this.host.classList.remove('p2p-hud-dragging-host');
+    this.root.remove();
+  }
+
+  private updateStatusText(): void {
+    const txt = t(`status.${this.lastStatus}`);
+    const full = this.lastNodeId ? `${this.lastNodeId} · ${txt}` : txt;
+    this.labelEl.textContent = full;
+    const dotLabel = `${full} — ${t('pill.restore')}`;
+    this.dotBtn.title = dotLabel;
+    this.dotBtn.setAttribute('aria-label', dotLabel);
+  }
+
+  private syncViewMode(): void {
+    this.root.setAttribute('data-view-mode', this.viewMode);
+    if (this.viewMode === 'hidden') {
+      this.host.style.display = 'none';
+      return;
+    }
+    this.host.style.display = '';
+    this.pillBar.style.display = this.viewMode === 'pill' ? 'inline-flex' : 'none';
+    this.dotBtn.style.display = this.viewMode === 'minimized' ? 'inline-flex' : 'none';
+  }
+
+  private consumeSuppressedClick(): boolean {
+    if (Date.now() < this.suppressClickUntil) {
+      this.suppressClickUntil = 0;
+      return true;
+    }
+    return false;
+  }
+
+  private applyPosition(left: number, top: number): void {
+    this.customPos = { left, top };
+    this.host.style.left = `${left}px`;
+    this.host.style.top = `${top}px`;
+    this.host.style.right = 'auto';
+    this.host.style.bottom = 'auto';
+  }
+
+  private reclampPosition(): void {
+    if (!this.customPos || this.viewMode === 'hidden') return;
+    const rect = this.host.getBoundingClientRect();
+    const clamped = clampHudCoords(
+      this.customPos.left,
+      this.customPos.top,
+      rect.width,
+      rect.height,
+      { width: window.innerWidth, height: window.innerHeight }
+    );
+    this.applyPosition(clamped.left, clamped.top);
+  }
+
+  private updateDrawerPlacement(): void {
+    const rect = this.host.getBoundingClientRect();
+    const placement = computeDrawerPlacement(rect, {
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    this.drawerEl.classList.toggle('p2p-drawer-above', placement.vertical === 'above');
+    this.drawerEl.classList.toggle('p2p-drawer-below', placement.vertical === 'below');
+    this.drawerEl.classList.toggle('p2p-drawer-left', placement.horizontal === 'left');
+    this.drawerEl.classList.toggle('p2p-drawer-right', placement.horizontal === 'right');
+  }
+
+  private attachDragHandle(handleEl: HTMLElement, ignoreInteractiveChildren = false): void {
+    let activePointerId: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    let startLeft = 0;
+    let startTop = 0;
+    let elWidth = 0;
+    let elHeight = 0;
+    let dragged = false;
+
+    const finishDrag = (ev: PointerEvent) => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+      activePointerId = null;
+      try {
+        handleEl.releasePointerCapture?.(ev.pointerId);
+      } catch {
+        // ignore
+      }
+      document.body.classList.remove('p2p-hud-dragging');
+      this.host.classList.remove('p2p-hud-dragging-host');
+      if (dragged) {
+        dragged = false;
+        this.suppressClickUntil = Date.now() + 250;
+      }
+    };
+
+    handleEl.addEventListener('pointerdown', (ev: PointerEvent) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      if (
+        ignoreInteractiveChildren &&
+        ev.target instanceof Element &&
+        ev.target.closest('button, a, input, select, textarea')
+      ) {
+        return;
+      }
+      const rect = this.host.getBoundingClientRect();
+      activePointerId = ev.pointerId;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      startLeft = rect.left;
+      startTop = rect.top;
+      elWidth = rect.width;
+      elHeight = rect.height;
+      dragged = false;
+      try {
+        handleEl.setPointerCapture?.(ev.pointerId);
+      } catch {
+        // ignore
+      }
+    });
+
+    handleEl.addEventListener('pointermove', (ev: PointerEvent) => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragged) {
+        if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+        dragged = true;
+        document.body.classList.add('p2p-hud-dragging');
+        this.host.classList.add('p2p-hud-dragging-host');
+      }
+      const clamped = clampHudCoords(startLeft + dx, startTop + dy, elWidth, elHeight, {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
+      this.applyPosition(clamped.left, clamped.top);
+      if (this.expanded) {
+        this.updateDrawerPlacement();
+      }
+    });
+
+    handleEl.addEventListener('pointerup', finishDrag);
+    handleEl.addEventListener('pointercancel', finishDrag);
   }
 }
