@@ -27,6 +27,14 @@ const (
 	agentSignalReadTimeout  = 60 * time.Second
 )
 
+// noRedirectSignalingHTTPClient refuses HTTP redirects on signaling WebSocket upgrades so
+// Go net/http never forwards Authorization headers across same-host https->http downgrades (P1-3 / G1).
+var noRedirectSignalingHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func jitterDuration(base time.Duration) time.Duration {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -119,6 +127,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
 	conn, resp, err := websocket.Dial(dialCtx, dialURL, &websocket.DialOptions{
+		HTTPClient: noRedirectSignalingHTTPClient,
 		HTTPHeader: hdr,
 	})
 	dialCancel()

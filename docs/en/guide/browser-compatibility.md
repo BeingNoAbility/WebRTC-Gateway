@@ -14,7 +14,7 @@ WebRTC Gateway runs strictly on standard Web APIs (WebRTC DataChannel, Service W
 | **Microsoft Edge** | Chromium / Blink | **Tier 1** | Shared CDP E2E suite | Edge 87+ (native WebCrypto `Ed25519` on 137+, automatic pure-JS fallback on earlier builds); select locally via `EDGE_BIN` or `BROWSER_BIN` |
 | **Brave / Vivaldi / Opera** | Chromium / Blink | Tier 2 | Community verified | Chromium 87+ base (native WebCrypto or automatic pure-JS Ed25519 fallback); aggressive WebRTC privacy blockers may require TURN relay |
 | **Mozilla Firefox** | Gecko | Tier 2 | Community verified | Firefox 103+ (native WebCrypto `Ed25519` on 129+, automatic pure-JS fallback on earlier builds); SW falls back to `arrayBuffer()` when `FetchEvent.request.body === undefined` |
-| **Apple Safari (macOS / iOS)** | WebKit | Tier 2 | Community verified | Requires Safari 17+ (native WebCrypto `Ed25519` and Transferable `ReadableStream`); subject to iOS suspension and `getRemoteCertificates()` limits below |
+| **Apple Safari (macOS / iOS)** | WebKit | Tier 2 | Community verified | Requires Safari 17+ (native WebCrypto `Ed25519`; Safari 27+ uses native Transferable `ReadableStream`, while Safari 17–26.x automatically fall back to pull-throttled `MessagePort` `ArrayBuffer` chunk streaming); subject to iOS suspension and `getRemoteCertificates()` limits below |
 | **Android Chromium Browsers** | Chromium / Blink | Tier 2 | Community verified | Modern Chrome Android and Edge Mobile |
 
 > [!NOTE]
@@ -26,18 +26,19 @@ WebRTC Gateway runs strictly on standard Web APIs (WebRTC DataChannel, Service W
 
 ### 1. Background Suspension and `P2P_SW_EVICTED` Port Recovery
 
-- **Platform behavior**: Mobile browsers may terminate idle Service Workers or suspend sockets when backgrounded.
-- **Gateway recovery path**:
+- **Platform behavior**: Browsers may terminate idle Service Workers after ~30 seconds of no fetch/message events, or suspend sockets when mobile tabs are backgrounded.
+- **Gateway keepalive and recovery path**:
   1. Bootstrap `/__p2p_gw__/bridge.html` exists strictly before `appFrame` mounts and is removed immediately upon `P2P_BRIDGE_READY` (zero temporal overlap);
-  2. When a sandbox request finds no attached `bridgePort` or receives no `REQ_ACK` from Portal within **3000 ms** (confirmed dead via a **3000 ms** `BRIDGE_PING`), SW evicts that tab's stale port (preserving `cookieMirror` and `clientIds`) and broadcasts `P2P_SW_EVICTED` to the tab's nested `appFrame` clients;
-  3. `patch.js` inside `appFrame` relays `P2P_SW_EVICTED` to `window.parent` (Portal), and Portal spawns an ephemeral `bridge.html` to hand off a fresh `MessagePort` (never invoking `location.reload()` or `sessionStorage` reload guards, avoiding Safari ITP / Firefox ETP reload loops);
-  4. If WebRTC disconnects, Portal runs unified silent reconnect over a fresh `RTCPeerConnection` reusing the tab's in-memory `(w0, w1)` SPAKE2+ verifier, keeping `appFrame` mounted without re-prompting for a password.
+  2. While the direct root `appFrame` is visible or owns an active `VirtualWebSocket`, `patch.js` sends a lightweight `ExtendableMessageEvent` (`P2P_SW_KEEPALIVE`) every **20 seconds** to reset the browser's 30 s idle Service Worker timer, preventing WebSocket-driven SPAs from losing SW state mid-session;
+  3. If background suspension still terminates the Service Worker, any subsequent sandbox request that finds no attached `bridgePort` or receives no `REQ_ACK` from Portal within **3000 ms** (confirmed dead via a **3000 ms** `BRIDGE_PING`) evicts that tab's stale port and broadcasts `P2P_SW_EVICTED` to the tab's nested `appFrame` clients;
+  4. `patch.js` inside `appFrame` relays `P2P_SW_EVICTED` to `window.parent` (Portal), and Portal spawns an ephemeral `bridge.html` to hand off a fresh `MessagePort` (never invoking `location.reload()` or `sessionStorage` reload guards, avoiding Safari ITP / Firefox ETP reload loops);
+  5. If WebRTC disconnects, Portal runs unified silent reconnect over a fresh `RTCPeerConnection` reusing the tab's in-memory `(w0, w1)` SPAKE2+ verifier, keeping `appFrame` mounted without re-prompting for a password.
 
 ### 2. Storage Partitioning, Transferable Streams, and Engine Limits
 
 - **Session cookies**: Backend `HttpOnly` cookies live exclusively in the Agent's `ProxyCookieJar` and do not depend on browser third-party cookies, remaining unaffected by Safari ITP;
 - **In-memory `CookieMirror`**: Non-`HttpOnly` cookies are never written to real browser `document.cookie` (preventing cross-node leakage and stale cookies); `patch.js` maintains an in-memory mirror synchronized bidirectionally via P2PMux V8 inline request/response TLVs;
-- **Native Transferable `ReadableStream` and decompression**: Service Worker and Portal transfer request/response bodies natively as Transferable `ReadableStream`s (automatically falling back to `arrayBuffer()` when Firefox exposes `FetchEvent.request.body === undefined`), and decompress compressible responses via native `DecompressionStream('gzip')` with zero third-party JS dependencies;
+- **Native Transferable `ReadableStream`, Safari chunked fallback, XHR upload progress restoration, and streaming decompression**: Service Worker and Portal prefer zero-copy Transferable `ReadableStream`s for request/response bodies, transparently falling back on browsers without Transferable `ReadableStream` support (such as Safari 17–26.x) to pull-throttled `ArrayBuffer` chunk streaming over the same per-request `MessagePort` (and to chunked `arrayBuffer()` streaming on Firefox when `FetchEvent.request.body === undefined`); to compensate for Chromium suppressing `xhr.upload.onprogress` under Service Worker interception, `patch.js` and the SW restore backpressure-paced W3C `xhr.upload` progress events for same-origin async XHRs in both Windows and classic `DedicatedWorker`s (stepping aside automatically whenever an engine fires native `isTrusted` progress events, while stripping the internal tracking header before forwarding upstream); compressible responses are decompressed via native `DecompressionStream('gzip')` with zero third-party JS dependencies;
 - **WebKit / Safari and Dedicated Worker boundaries**:
   - On WebKit/Safari builds that do not expose `RTCDtlsTransport.getRemoteCertificates()`, the browser relies on the underlying DTLS stack matching the signed SDP fingerprint line (Agent always verifies the live remote DTLS certificate directly);
   - `patch.js` injects into window document contexts only: a page's `DedicatedWorker` can issue `fetch` / XHR through the Service Worker normally, but does not receive the window-level `WebSocket` tunnel patch (`new WebSocket()` must originate from or be proxied through the window context).

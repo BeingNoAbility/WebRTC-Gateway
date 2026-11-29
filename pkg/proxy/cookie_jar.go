@@ -371,6 +371,7 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 					Value:   surv.wireValue(),
 					Path:    surv.path,
 					Expires: expMs,
+					Secure:  surv.secure,
 				})
 				return
 			}

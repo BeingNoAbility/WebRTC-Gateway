@@ -387,3 +387,20 @@ func TestRegression_P1_4_BrowserAlignedCookieValuesAndAttributePreservation(t *t
 		t.Fatalf("P1-4 regression: JS update downgraded Secure; SameSite=None cookie: crossSite=%q", crossSiteHdr)
 	}
 }
+
+func TestRegression_P1_15_SurvivingSiblingAfterDeletePreservesSecureFlag(t *testing.T) {
+	u, _ := url.Parse("https://sub.app.example/")
+	jar := NewProxyCookieJar()
+
+	// Set both parent-domain and host-only Secure visible cookies on same (name, path).
+	jar.SaveResponseCookies(u, []string{
+		"__Secure-tok=parent; Domain=app.example; Path=/; Secure",
+		"__Secure-tok=host; Path=/; Secure",
+	})
+
+	// Delete the host-only cookie; surviving parent-domain sibling MUST emit delta with Secure=true.
+	deltas := jar.SaveResponseCookies(u, []string{"__Secure-tok=; Path=/; Max-Age=0; Secure"})
+	if len(deltas) != 1 || deltas[0].Op != "set" || deltas[0].Value != "parent" || !deltas[0].Secure {
+		t.Fatalf("P1-15 regression: surviving sibling delta lost Secure flag: %+v", deltas)
+	}
+}

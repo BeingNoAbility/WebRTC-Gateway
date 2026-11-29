@@ -52,6 +52,8 @@ const landingFormEl = document.getElementById('landingForm') as HTMLFormElement;
 const versionBadgeEl = document.getElementById('versionBadge') as HTMLElement;
 const statusBannerEl = document.getElementById('statusBanner') as HTMLElement;
 const sameSiteBannerEl = document.getElementById('sameSiteBanner') as HTMLElement;
+const sameSiteBannerTextEl = document.getElementById('sameSiteBannerText') as HTMLElement;
+const sameSiteBannerCloseEl = document.getElementById('sameSiteBannerClose') as HTMLButtonElement;
 const stageEl = document.getElementById('appStage') as HTMLElement;
 const modalHostEl = document.getElementById('modalHost') as HTMLElement;
 const hudHostEl = document.getElementById('hudHost') as HTMLElement;
@@ -142,24 +144,38 @@ const pill = new SmartPill(hudHostEl, {
   },
 });
 
+let tier2BannerDismissed = false;
+
+function syncTier2BannerVisibility(): void {
+  const visible = restrictedSandbox && !tier2BannerDismissed;
+  sameSiteBannerEl.style.display = visible ? 'flex' : 'none';
+  if (restrictedSandbox) {
+    sameSiteBannerEl.setAttribute('data-sandbox-tier', 'tier2');
+  }
+  document.body.classList.toggle('p2p-has-tier2-banner', visible);
+}
+
 function refreshStaticText(): void {
   landingSubEl.textContent = t('landing.subtitle');
   nodeInputEl.placeholder = t('landing.nodePlaceholder');
   connectBtnEl.textContent = t('landing.connect');
-  sameSiteBannerEl.textContent = metaCfg.sameSiteMode
+  sameSiteBannerTextEl.textContent = metaCfg.sameSiteMode
     ? t('banner.sameSite')
     : t('banner.fixedSandbox');
+  sameSiteBannerCloseEl.title = t('banner.dismiss');
+  sameSiteBannerCloseEl.setAttribute('aria-label', t('banner.dismiss'));
   versionBadgeEl.textContent = metaCfg.version;
   pill.refreshLabels();
 }
 
+sameSiteBannerCloseEl.addEventListener('click', () => {
+  tier2BannerDismissed = true;
+  syncTier2BannerVisibility();
+});
+
 subscribeLang(() => refreshStaticText());
 refreshStaticText();
-
-if (restrictedSandbox) {
-  sameSiteBannerEl.style.display = 'block';
-  sameSiteBannerEl.setAttribute('data-sandbox-tier', 'tier2');
-}
+syncTier2BannerVisibility();
 
 function setBanner(visible: boolean, text = '', isError = false): void {
   statusBannerEl.style.display = visible ? 'block' : 'none';
@@ -172,6 +188,9 @@ function showLanding(): void {
   landingEl.style.display = 'flex';
   stageEl.style.display = 'none';
   setBanner(false);
+  if (pill.getViewMode() === 'hidden') {
+    pill.setViewMode('pill');
+  }
   pill.setStatus('idle', '');
 }
 

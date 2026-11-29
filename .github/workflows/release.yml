@@ -47,7 +47,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ steps.validate_tag.outputs.tag }}
+          ref: refs/tags/${{ steps.validate_tag.outputs.tag }}
           persist-credentials: false
 
       - name: Set up Go
@@ -116,7 +116,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.verify-release-readiness.outputs.tag }}
+          ref: refs/tags/${{ needs.verify-release-readiness.outputs.tag }}
           persist-credentials: false
 
       - name: Set up Go
@@ -187,7 +187,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.verify-release-readiness.outputs.tag }}
+          ref: refs/tags/${{ needs.verify-release-readiness.outputs.tag }}
           persist-credentials: false
 
       - name: Download all build artifacts

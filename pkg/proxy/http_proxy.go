@@ -115,8 +115,10 @@ func (p *HTTPProxy) HandleStream(
 		return
 	}
 
-	// Step 2: Enforce capability token scope against canonical decoded destination + RawPath!
-	if !capScope.AllowsDestination(protocol.StreamKindHTTP, method, dest) {
+	// Step 2: Enforce capability token scope against canonical decoded destination + RawPath
+	// and validate RFC 4918 WebDAV Destination header against PathPrefix (P1-4 / G2).
+	if !capScope.AllowsDestination(protocol.StreamKindHTTP, method, dest) ||
+		!p.policy.AllowsDestinationHeader(reqHdr.Headers, capScope) {
 		p.writeSimpleError(stream, isHead, http.StatusForbidden, "forbidden by share capability scope")
 		return
 	}

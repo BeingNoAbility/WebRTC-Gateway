@@ -4,38 +4,38 @@ layout: home
 hero:
   name: "WebRTC Gateway"
   text: "浏览器零客户端的 P2P 内网穿透网关"
-  tagline: "无需安装客户端、插件或根证书，在标准浏览器中经端到端 DTLS 隧道直连内网 Web 服务、NAS 与私有云。"
+  tagline: "访客打开标准浏览器即可端到端直连你的内网网页、NAS 与文件，无需安装客户端、插件或自定义根证书。"
   image:
     src: /logo.svg
     alt: WebRTC Gateway Logo
   actions:
     - theme: brand
-      text: 快速开始
-      link: /guide/
+      text: 交互式配置生成器
+      link: /guide/config-generator
     - theme: alt
-      text: 架构原理
-      link: /guide/architecture
+      text: 五分钟上手
+      link: /guide/quickstart
     - theme: alt
       text: GitHub 仓库
       link: https://github.com/BeingNoAbility/WebRTC-Gateway
 
 features:
   - icon: 🌐
-    title: 浏览器零客户端依赖
-    details: 访客无需下载 App、安装插件或信任私有根证书，使用标准浏览器打开门户链接即可直连。Chrome / Edge 经 CI 自动化验证，其他浏览器见兼容性矩阵。
+    title: 访客零客户端接入
+    details: 用 Chrome、Edge、Safari 或 Firefox 打开链接就能访问内网服务，不需要安装 VPN、App、浏览器插件或受信任根证书。
   - icon: ⚡
-    title: P2PMux V8 统一多路复用数据面
-    details: 单一 PeerConnection 预协商 1 条分片控制通道与 12 条有序多路复用通道，按单调 StreamID 统一承载 HTTP 与流式 WebSocket，8 字节帧头与纯载荷字节 CREDIT 流控。
+    title: P2P 端到端直连，不经中转
+    details: 信令服务器只负责牵线，业务流量全部经 WebRTC 加密通道在浏览器与内网之间直连传输；严苛对称 NAT 可选配用户自建 TURN（仅转发密文）。
   - icon: 🔒
-    title: Ed25519 身份与 DTLS SPAKE2+ 认证
-    details: 信令采用结构化描述符确定性合成 SDP，Agent 持久化 Ed25519 密钥验签并校验远端真实 DTLS 证书，DTLS 通道内完成 RFC 9383 SPAKE2+ 双向零知识认证。
+    title: 访问口令永不经过服务器
+    details: 内网 Agent 自动生成持久化身份密钥防止中间人冒充，访问口令只在端到端加密通道内双向校验，信令服务器看不到口令与数据。
   - icon: 🧩
-    title: 跨站双域沙箱与内存 CookieMirror
-    details: Portal 与应用沙箱运行在启动期显式配置的跨站源（本地 -dev 使用 *.localhost），通过原生 Transferable 流与内存 CookieMirror 隔离非 HttpOnly Cookie，支持 HTTP/HTTPS、206 Range 与 WebSocket。
+    title: 应用开箱即用，Cookie 互相隔离
+    details: 透明代理现有 HTTP、自签 HTTPS、音视频拖拽与 WebSocket 应用，无需改动业务代码；浏览器跨站沙箱自动隔离各应用 Cookie 与存储。
   - icon: 📂
-    title: 只读 O_NOFOLLOW 静态适配器
-    details: 支持通过 -dir / -file 经 Go os.Root 只读托管静态目录或单文件，默认 O_NOFOLLOW 拒绝全部软链与点文件并下发 CSP sandbox，支持可吊销 Ed25519 能力链接。
+    title: 一条命令安全分享文件与目录
+    details: 支持只读分享本地文件夹或单个大文件，默认拒绝软链与隐藏文件，并支持随时签发或吊销限时、限路径、只读的临时分享链接。
   - icon: 🛡️
-    title: 最小权限与单一权威 Go 信令
-    details: 容器默认以 UID 10001 非特权用户与只读根文件系统运行；Go 信令单二进制内置前端资产，支持节点绑定持久化与逐节点密钥隔离。
+    title: 简单部署，默认 Fail-Closed 安全
+    details: 服务端单二进制内嵌全部前端页面，支持独立 Docker 容器与 -check 上线前配置预检；交互式配置生成器按点选自动生成两端配置与反代模板。
 ---

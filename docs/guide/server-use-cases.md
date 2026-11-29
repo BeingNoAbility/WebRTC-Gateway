@@ -1,8 +1,9 @@
 # 服务端典型用例与部署模板 (Server Use Cases)
 
-> 适合：按不同运维拓扑（本机、反向代理、Docker 等）部署信令与门户服务的运维者。
+> [!TIP]
+> **不想手动套模板？** 直接在 [交互式配置生成器](./config-generator) 点选你的域名与反代方式，一键导出 `server.yaml`、独立公网端 `docker-compose.yml`、Nginx / Caddy 片段与 `-check` 校验命令（快捷预设：[双域 + Nginx](./config-generator?preset=nas-tier1-nginx) · [单域名同站](./config-generator?preset=truenas-single-domain) · [无泛域 + Caddy](./config-generator?preset=no-wildcard-caddy) · [前置 CDN](./config-generator?preset=cdn-cloudflare)）。
 
-本页按不同运维拓扑给出单一权威 Go 信令与门户服务端（`cmd/signal`）的完整部署模板与安全边界。基础域名规划见 [生产部署指南](./deployment)，完整参数表见 [Agent 与服务端配置](./agent-configuration)。
+本页保留各运维拓扑的完整静态参考模板与安全边界（含逐节点密钥、CDN 回源与 `-static` 覆盖等进阶用法）。基础域名规划见 [生产部署指南](./deployment)，完整参数表见 [Agent 与服务端配置](./agent-configuration)。
 
 ---
 
@@ -219,9 +220,10 @@ pve-console: "replace-with-pve-only-secret"
 
 ## 用例 5：Tier 2 单根域同站通配符（仅限互信应用）
 
-**结论**：当暂时只有单个根域名且仅穿透个人互信内网服务时，可显式开启 `-allow-same-site-sandbox`（环境变量 `ALLOW_SAME_SITE_SANDBOX=true`），使用 `https://portal.example.com` 搭配 `https://*.sbx.example.com` 泛域证书（服务端自动下发 `Origin-Agent-Cluster: ?1`）。
+**结论**：当暂时只有单个根域名且仅穿透个人互信内网服务时，可显式开启 `-allow-same-site-sandbox`（环境变量 `ALLOW_SAME_SITE_SANDBOX=true`），使用 `https://portal.example.com` 搭配 `https://*.sbx.example.com`（直连 `-tls-cert` 时须使用同时包含 `portal.example.com` 与 `*.sbx.example.com` 的多 SAN 证书，或由前置 Nginx/Caddy 按 SNI 分别托管两张证书；服务端自动下发 `Origin-Agent-Cluster: ?1`）。
 
 ```bash
+# 证书须同时覆盖 portal.example.com 与 *.sbx.example.com SAN
 SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ./bin/signal \
   -addr 0.0.0.0:443 \
@@ -245,13 +247,14 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ### 6.1 公网 VPS 仅启动信令容器
 
 ```bash
+# 若宿主机反代使用自定义 Docker Compose 网桥子网，请将 172.17.0.0/16 替换为实际网桥 CIDR
 cat <<'EOF' > .env
 PORTAL_ORIGIN=https://portal.example.com
 SANDBOX_ORIGIN=https://*.sandbox.example.net
 SIGNAL_URL=wss://portal.example.com/ws
 SIGNAL_SECRET=replace-with-random-cluster-secret
 ACCESS_SECRET=unused-on-server-only-host
-TRUSTED_PROXIES=127.0.0.0/8,::1/128
+TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16
 EOF
 
 docker compose up -d server

@@ -250,7 +250,9 @@ func New(cfg Config) (*Agent, error) {
 
 func isLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.Trim(host, "[]"))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+	// Match Go net/http httpproxy.useProxy() exact loopback bypass ("localhost" or loopback IP only;
+	// never exempt *.localhost subdomains because HTTP_PROXY forwards them off-host, P1-3 / G1).
+	if h == "localhost" {
 		return true
 	}
 	if ip, err := netip.ParseAddr(h); err == nil && ip.IsLoopback() {

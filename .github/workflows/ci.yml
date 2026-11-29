@@ -111,6 +111,12 @@ jobs:
             }
           ' "$embedded_files"
 
+      - name: Verify Config Generator Parity Against Built Binaries (-check)
+        env:
+          AGENT_BIN: ${{ github.workspace }}/bin/agent
+          SIGNAL_BIN: ${{ github.workspace }}/bin/signal
+        run: node --test test/docs/config_generator.test.mjs
+
       - name: Run Chrome CDP Browser E2E Suites (Embedded DistFS)
         env:
           AGENT_BIN: ${{ github.workspace }}/bin/agent

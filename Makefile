@@ -6,6 +6,7 @@ LDFLAGS := -s -w -buildid= -X main.Version=v$(VERSION)
 all: build
 
 build-web:
+	[ -d web/node_modules ] || npm --prefix web ci
 	npm --prefix web run build
 
 build-agent:

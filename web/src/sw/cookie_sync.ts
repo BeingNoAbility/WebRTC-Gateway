@@ -6,6 +6,7 @@
  *   and non-destructive peek/commit watermarks so failed tunnel sends never lose mutations.
  */
 
+import { MAX_REQUEST_COOKIE_MUTATIONS } from '../protocol/tlv';
 import {
   CookieMirrorStore,
   cookiePathMatches,
@@ -19,6 +20,17 @@ import {
 } from '../shared/ipc';
 
 export { cookiePathMatches, type MirrorCookieEntry };
+
+export interface OutboundCookieBatch {
+  /** Bounded list of mutations (`<= maxCount`) ready for one upstream HTTP/WS request. */
+  readonly mutations: ClientCookieMutation[];
+  /**
+   * Idempotently commits peeked pending mutations and applies inline mutations to the local mirror,
+   * re-queuing any overflow beyond `maxCount` for subsequent requests. Returns normalized
+   * CookieDeltas for sibling-tab & Portal snapshot broadcast.
+   */
+  commit: (opts?: { clientId?: string; seq?: number }) => CookieDelta[];
+}
 
 const COOKIE_SYNC_ACK_TIMEOUT_MS = 50;
 const textDecoder = new TextDecoder();
@@ -85,19 +97,101 @@ export class CookieMirror extends CookieMirrorStore {
   }
 
   /**
-   * Non-destructively peeks queued client mutations along with a watermark version so
-   * failed tunnel sends never lose pending mutations.
+   * Non-destructively peeks up to `maxCount` queued client mutations along with their exact keys
+   * and watermark version so failed tunnel sends never lose pending mutations and >32 queues drain
+   * across consecutive requests without silent truncation (P1-9 / G22).
    */
-  peekPendingMutations(): { mutations: ClientCookieMutation[]; watermark: number } {
-    if (this.pendingMutations.size === 0) return { mutations: [], watermark: this.mutVerSeq };
-    const mutations: ClientCookieMutation[] = [];
-    for (const entry of this.pendingMutations.values()) {
-      mutations.push(entry.mut);
+  peekPendingMutations(maxCount = MAX_REQUEST_COOKIE_MUTATIONS): {
+    mutations: ClientCookieMutation[];
+    keys: string[];
+    watermark: number;
+  } {
+    if (this.pendingMutations.size === 0 || maxCount <= 0) {
+      return { mutations: [], keys: [], watermark: this.mutVerSeq };
     }
-    return { mutations, watermark: this.mutVerSeq };
+    const mutations: ClientCookieMutation[] = [];
+    const keys: string[] = [];
+    let maxVer = 0;
+    for (const [k, entry] of this.pendingMutations) {
+      mutations.push(entry.mut);
+      keys.push(k);
+      if (entry.ver > maxVer) maxVer = entry.ver;
+      if (mutations.length >= maxCount) break;
+    }
+    return { mutations, keys, watermark: maxVer };
   }
 
-  commitPendingMutations(watermark: number): void {
+  /**
+   * Builds a bounded outbound mutation batch (`<= MAX_REQUEST_COOKIE_MUTATIONS`) combining
+   * non-destructively peeked pending mutations with inline request/WS mutations, returning an
+   * idempotent `commit()` handle to invoke once upstream delivery is acknowledged.
+   */
+  prepareOutboundBatch(
+    inlineMutations: ClientCookieMutation[],
+    maxCount = MAX_REQUEST_COOKIE_MUTATIONS
+  ): OutboundCookieBatch {
+    const cap = Math.max(0, maxCount);
+    const sentInline = inlineMutations.slice(0, cap);
+    const overflowInline = inlineMutations.length > cap ? inlineMutations.slice(cap) : [];
+    const pendingBudget = Math.max(0, cap - sentInline.length);
+    const peeked =
+      pendingBudget > 0
+        ? this.peekPendingMutations(pendingBudget)
+        : { mutations: [] as ClientCookieMutation[], keys: [] as string[], watermark: 0 };
+    const mutations = peeked.mutations.concat(sentInline);
+
+    let committed = false;
+    return {
+      mutations,
+      commit: (opts) => {
+        if (committed) return [];
+        committed = true;
+        if (peeked.keys.length > 0) {
+          this.commitPendingMutations(peeked.watermark, peeked.keys);
+        }
+        if (sentInline.length === 0 && overflowInline.length === 0) {
+          return [];
+        }
+        if (opts?.clientId && typeof opts.seq === 'number' && opts.seq > 0) {
+          const prev = this.clientLastSeq.get(opts.clientId) ?? 0;
+          if (opts.seq <= prev) {
+            return [];
+          }
+        }
+        const deltas: CookieDelta[] = [];
+        if (sentInline.length > 0) {
+          deltas.push(
+            ...this.applyClientMutations(sentInline, {
+              clientId: opts?.clientId,
+              seq: opts?.seq,
+              queueForUpstream: false,
+            })
+          );
+        }
+        if (overflowInline.length > 0) {
+          deltas.push(
+            ...this.applyClientMutations(overflowInline, {
+              clientId: sentInline.length === 0 ? opts?.clientId : undefined,
+              seq: sentInline.length === 0 ? opts?.seq : undefined,
+              queueForUpstream: true,
+            })
+          );
+        }
+        return deltas;
+      },
+    };
+  }
+
+  commitPendingMutations(watermark: number, committedKeys?: Iterable<string>): void {
+    if (committedKeys) {
+      for (const k of committedKeys) {
+        const entry = this.pendingMutations.get(k);
+        if (entry && entry.ver <= watermark) {
+          this.pendingMutations.delete(k);
+        }
+      }
+      return;
+    }
     for (const [k, entry] of this.pendingMutations) {
       if (entry.ver <= watermark) {
         this.pendingMutations.delete(k);
@@ -106,8 +200,8 @@ export class CookieMirror extends CookieMirrorStore {
   }
 
   drainPendingMutations(): ClientCookieMutation[] {
-    const { mutations, watermark } = this.peekPendingMutations();
-    this.commitPendingMutations(watermark);
+    const { mutations, keys, watermark } = this.peekPendingMutations(this.pendingMutations.size);
+    this.commitPendingMutations(watermark, keys);
     return mutations;
   }
 }

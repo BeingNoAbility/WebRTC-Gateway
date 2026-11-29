@@ -14,7 +14,7 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 | **Microsoft Edge** | Chromium / Blink | **Tier 1** | 与 Chrome 共用 CDP 套件 | Edge 87+（137+ 原生 WebCrypto `Ed25519`，更早版本自动纯 JS 回退）；本地可通过 `EDGE_BIN` 或 `BROWSER_BIN` 指定二进制运行 |
 | **Brave / Vivaldi / Opera** | Chromium / Blink | Tier 2 | 社区验证 | Chromium 87+ 内核（自动适配原生或纯 JS Ed25519 回退）；部分隐私扩展若禁用 WebRTC 本地候选，可能需配合 TURN 中继 |
 | **Mozilla Firefox** | Gecko | Tier 2 | 社区验证 | Firefox 103+（129+ 原生 WebCrypto `Ed25519`，更早版本自动纯 JS 回退）；SW 对 `FetchEvent.request.body === undefined` 自动回退 `arrayBuffer()` 读取请求体 |
-| **Apple Safari (macOS / iOS)** | WebKit | Tier 2 | 社区验证 | 需 Safari 17+（原生 WebCrypto `Ed25519` 与 Transferable `ReadableStream`）；受 iOS 后台冻结与 `getRemoteCertificates()` 差异约束，见下文 |
+| **Apple Safari (macOS / iOS)** | WebKit | Tier 2 | 社区验证 | 需 Safari 17+（原生 WebCrypto `Ed25519`；Safari 27+ 走原生 Transferable `ReadableStream`，Safari 17–26.x 自动回退同端口 `ArrayBuffer` 拉取分块流控桥接）；受 iOS 后台冻结与 `getRemoteCertificates()` 差异约束，见下文 |
 | **Android Chromium 浏览器** | Chromium / Blink | Tier 2 | 社区验证 | Chrome Android、Edge Mobile 等现代版本 |
 
 > [!NOTE]
@@ -26,18 +26,19 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 
 ### 1. 后台冻结与 Service Worker `P2P_SW_EVICTED` 端口热恢复
 
-- **系统表现**：移动端浏览器切入后台或锁屏后可能终止空闲的 Service Worker 进程，或触发 WebRTC 连接降级。
-- **网关恢复流程**：
+- **系统表现**：浏览器空闲约 30 秒或移动端切入后台锁屏后可能终止空闲 Service Worker 进程，或触发 WebRTC 连接降级。
+- **网关保活与恢复流程**：
   1. 引导用 `/__p2p_gw__/bridge.html` 仅在挂载 `appFrame` 前短暂存在，端口移交完成即从 DOM 移除（零时间重叠）；
-  2. 沙箱内发起新请求时，若 Service Worker 发现 `bridgePort` 缺失或在 **3000 ms** 内未收到 Portal 的 `REQ_ACK` 响应（经 **3000 ms** `BRIDGE_PING` 探活确认端口失效），立即按标签页淘汰失效端口（保留 `cookieMirror` 与 `clientIds`）并向所属 `appFrame` 广播 `P2P_SW_EVICTED`；
-  3. 注入在 `appFrame` 内的 `patch.js` 收到 `P2P_SW_EVICTED` 后经 `window.parent.postMessage` 通知 Portal，由 Portal 重新短暂挂载 `bridge.html` 向 Service Worker 移交新的 `MessagePort`（不调用 `location.reload()` 或依赖 `sessionStorage` 刷新守卫，从结构上避免 Safari ITP / Firefox ETP 刷新死循环）；
-  4. 若 WebRTC 传输断开，Portal 通过统一静默重连新建 `RTCPeerConnection` 并复用当前 Tab 内存派生的 SPAKE2+ 验证器 `(w0, w1)` 静默完成重认证，期间保持 `appFrame` 挂载不销毁且不重弹密码框。
+  2. 顶层 `appFrame` 处于可见状态或持有活跃 `VirtualWebSocket` 期间，`patch.js` 每 **20 秒**向受控 Service Worker 发送轻量 `ExtendableMessageEvent`（`P2P_SW_KEEPALIVE`），重置浏览器 30 秒空闲回收计时器，避免纯 WebSocket SPA 在活跃浏览期间因 SW 误回收而重建 `appFrame`；
+  3. 若标签页进入后台休眠仍导致 Service Worker 被终止，沙箱内发起新请求时 SW 发现 `bridgePort` 缺失或在 **3000 ms** 内未收到 Portal 的 `REQ_ACK` 响应（经 **3000 ms** `BRIDGE_PING` 探活确认端口失效），立即按标签页淘汰失效端口并向所属 `appFrame` 广播 `P2P_SW_EVICTED`；
+  4. 注入在 `appFrame` 内的 `patch.js` 收到 `P2P_SW_EVICTED` 后经 `window.parent.postMessage` 通知 Portal，由 Portal 重新短暂挂载 `bridge.html` 向 Service Worker 移交新的 `MessagePort`（不调用 `location.reload()` 或依赖 `sessionStorage` 刷新守卫，从结构上避免 Safari ITP / Firefox ETP 刷新死循环）；
+  5. 若 WebRTC 传输断开，Portal 通过统一静默重连新建 `RTCPeerConnection` 并复用当前 Tab 内存派生的 SPAKE2+ 验证器 `(w0, w1)` 静默完成重认证，期间保持 `appFrame` 挂载不销毁且不重弹密码框。
 
 ### 2. 存储分区、Transferable 流与引擎限制
 
 - **跨站 Cookie 与会话保持**：目标应用的 `HttpOnly` Cookie 完全由 Agent 内存中的 `ProxyCookieJar` 维护，不依赖浏览器第三方 Cookie，因此不受 Safari ITP 拦截；
 - **纯内存 `CookieMirror`**：非 `HttpOnly` Cookie 不会写入真实浏览器 `document.cookie`（杜绝跨节点污染与残留），而是由 `patch.js` 在沙箱内存中维护镜像并经 P2PMux V8 行内请求/响应 TLV 双向同步；
-- **原生 Transferable `ReadableStream` 与流式解压**：Service Worker 与 Portal 间直接通过可转移 `ReadableStream` 传递请求/响应体（在 Firefox `FetchEvent.request.body === undefined` 场景自动回退 `arrayBuffer()`），并使用浏览器原生 `DecompressionStream('gzip')` 解压 Agent 下发的可压缩响应，零第三方 JS 压缩库依赖；
+- **原生 Transferable `ReadableStream`、Safari 分块回退、XHR 上传进度恢复与流式解压**：Service Worker 与 Portal 间优先通过可转移 `ReadableStream` 零拷贝传递请求/响应体；在不支持转移 `ReadableStream` 的浏览器（如 Safari 17–26.x）上自动经同一单请求 `MessagePort` 透明回退为拉取流控的 `ArrayBuffer` 分块传输（在 Firefox `FetchEvent.request.body === undefined` 场景自动分块流式回退）；针对 Chromium 在 SW 拦截下抑制 `xhr.upload.onprogress` 的平台限制，`patch.js` 与 SW 为 Window 及常规 `DedicatedWorker` 中的同源异步 XHR 恢复受背压驱动的 W3C `xhr.upload` 进度事件（若引擎已原生派发 `isTrusted` 进度事件则自动让位，且内部关联头严格在 SW 与代理层剥离）；同时使用浏览器原生 `DecompressionStream('gzip')` 解压 Agent 下发的可压缩响应，零第三方 JS 压缩库依赖；
 - **WebKit / Safari 与 Dedicated Worker 已知边界**：
   - WebKit/Safari 若未暴露 `RTCDtlsTransport.getRemoteCertificates()`，浏览器侧依赖底层 DTLS 栈对已签名 SDP 指纹行的绑定校验（Agent 侧始终直接校验远端真实 DTLS 证书）；
   - `patch.js` 仅注入窗口文档上下文，Web 页面内的 `DedicatedWorker` 可经 Service Worker 正常发起 `fetch` / XHR 请求，但不具备 `window` 级 `WebSocket` 隧道补丁（`new WebSocket()` 需由主窗口或经主窗口中转）。

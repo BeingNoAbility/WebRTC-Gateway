@@ -22,19 +22,54 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   overflow: hidden;
 }
+body {
+  display: flex;
+  flex-direction: column;
+}
 #sameSiteBanner {
   display: none;
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
+  position: relative;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
   z-index: 40;
   background: #78350f;
   color: #fef3c7;
   font-size: 12px;
+  line-height: 1.4;
   text-align: center;
-  padding: 6px 12px;
+  padding: 6px 36px 6px 12px;
   border-bottom: 1px solid #f59e0b;
+}
+.p2p-banner-text {
+  display: inline-block;
+}
+.p2p-banner-close {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid rgba(254, 243, 199, 0.3);
+  background: rgba(120, 53, 15, 0.6);
+  color: #fef3c7;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.p2p-banner-close:hover {
+  background: rgba(254, 243, 199, 0.16);
+}
+.p2p-banner-close:focus-visible {
+  outline: 2px solid #fef3c7;
+  outline-offset: 1px;
 }
 .p2p-status-banner {
   display: none;
@@ -53,17 +88,22 @@ html, body {
   max-width: 90vw;
   text-align: center;
 }
+body.p2p-has-tier2-banner .p2p-status-banner {
+  top: 44px;
+}
 .p2p-status-error {
   border-color: var(--danger);
   color: #fecaca;
 }
 #landingView {
   display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: 100%;
   padding: 20px;
+  overflow-y: auto;
 }
 #landingError {
   display: none;
@@ -129,9 +169,15 @@ html, body {
 #landingForm { display: flex; flex-direction: column; gap: 12px; }
 #appStage {
   display: none;
-  position: fixed;
-  inset: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  width: 100%;
   z-index: 10;
+}
+body.p2p-hud-dragging #appStage {
+  pointer-events: none;
+  user-select: none;
 }
 .p2p-hidden-bridge {
   display: none;
@@ -140,6 +186,7 @@ html, body {
   border: 0;
 }
 .p2p-app-frame {
+  display: block;
   width: 100%;
   height: 100%;
   border: 0;
@@ -152,45 +199,144 @@ html, body {
   z-index: 60;
 }
 .p2p-pill-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.p2p-pill-bar {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(19, 27, 49, 0.92);
+  box-shadow: 0 6px 20px rgba(0,0,0,0.4);
+  overflow: hidden;
 }
 .p2p-pill-btn {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: rgba(19, 27, 49, 0.92);
+  padding: 7px 10px 7px 12px;
+  border: 0;
+  background: transparent;
   color: var(--text);
   font-size: 12px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  white-space: nowrap;
+}
+.p2p-hud-dragging-host .p2p-pill-btn,
+.p2p-hud-dragging-host .p2p-pill-dot-btn,
+.p2p-hud-dragging-host .p2p-pill-drawer-head {
+  cursor: grabbing;
+}
+.p2p-pill-min-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  align-self: stretch;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid rgba(42, 55, 92, 0.8);
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
   cursor: pointer;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.4);
+}
+.p2p-pill-min-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+.p2p-pill-dot-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: rgba(19, 27, 49, 0.88);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.4);
+}
+.p2p-pill-dot-btn:hover {
+  border-color: var(--primary);
 }
 .p2p-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   display: inline-block;
+  flex-shrink: 0;
 }
 .p2p-dot-idle { background: var(--muted); }
 .p2p-dot-connecting, .p2p-dot-waiting, .p2p-dot-authenticating, .p2p-dot-auth_required { background: var(--warn); }
 .p2p-dot-connected { background: var(--ok); }
 .p2p-dot-disconnected, .p2p-dot-error { background: var(--danger); }
 .p2p-pill-drawer {
+  position: absolute;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: min(440px, 92vw);
+  width: min(440px, calc(100vw - 16px));
   max-height: 65vh;
   background: rgba(19, 27, 49, 0.96);
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 12px;
   box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+}
+.p2p-drawer-above {
+  bottom: calc(100% + 8px);
+  top: auto;
+}
+.p2p-drawer-below {
+  top: calc(100% + 8px);
+  bottom: auto;
+}
+.p2p-drawer-right {
+  right: 0;
+  left: auto;
+}
+.p2p-drawer-left {
+  left: 0;
+  right: auto;
+}
+.p2p-pill-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.p2p-pill-drawer-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.p2p-pill-ctrl-btn {
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.p2p-pill-ctrl-btn:hover {
+  color: var(--text);
+  border-color: var(--primary);
 }
 .p2p-pill-meta, .p2p-pill-stats {
   font-size: 12px;

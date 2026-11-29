@@ -38,6 +38,7 @@ export default withMermaid(
 
           nav: [
             { text: '首页', link: '/' },
+            { text: '配置生成器', link: '/guide/config-generator' },
             { text: '指南概览', link: '/guide/' },
             {
               text: '典型用例',
@@ -48,7 +49,6 @@ export default withMermaid(
               ],
             },
             { text: '架构与协议', link: '/guide/architecture' },
-            { text: '生产部署', link: '/guide/deployment' },
             { text: '故障排查与 FAQ', link: '/guide/troubleshooting' },
             { text: 'GitHub 仓库', link: 'https://github.com/BeingNoAbility/WebRTC-Gateway' },
           ],
@@ -58,15 +58,16 @@ export default withMermaid(
               text: '用户指南',
               collapsed: false,
               items: [
-                { text: '文档概览', link: '/guide/' },
+                { text: '交互式配置生成器', link: '/guide/config-generator' },
                 { text: '五分钟上手', link: '/guide/quickstart' },
+                { text: '文档概览', link: '/guide/' },
+                { text: '生产部署与域名规划', link: '/guide/deployment' },
                 { text: 'Agent 典型用例', link: '/guide/agent-use-cases' },
                 { text: '本地反代协作模式', link: '/guide/reverse-proxy-recipes' },
                 { text: '服务端部署用例', link: '/guide/server-use-cases' },
+                { text: '只读文件与目录适配器', link: '/guide/file-server' },
                 { text: '系统架构与核心设计', link: '/guide/architecture' },
                 { text: '浏览器兼容性矩阵', link: '/guide/browser-compatibility' },
-                { text: '生产部署指南', link: '/guide/deployment' },
-                { text: '只读文件与目录适配器', link: '/guide/file-server' },
                 { text: '安全机制与密码学边界', link: '/guide/security' },
                 { text: '故障排查与常见问题', link: '/guide/troubleshooting' },
               ],
@@ -123,6 +124,7 @@ export default withMermaid(
 
           nav: [
             { text: 'Home', link: '/en/' },
+            { text: 'Config Generator', link: '/en/guide/config-generator' },
             { text: 'Overview', link: '/en/guide/' },
             {
               text: 'Use Cases',
@@ -133,7 +135,6 @@ export default withMermaid(
               ],
             },
             { text: 'Architecture', link: '/en/guide/architecture' },
-            { text: 'Deployment', link: '/en/guide/deployment' },
             { text: 'FAQ & Troubleshooting', link: '/en/guide/troubleshooting' },
             { text: 'GitHub', link: 'https://github.com/BeingNoAbility/WebRTC-Gateway' },
           ],
@@ -143,15 +144,16 @@ export default withMermaid(
               text: 'User Guide',
               collapsed: false,
               items: [
-                { text: 'Overview', link: '/en/guide/' },
+                { text: 'Interactive Config Generator', link: '/en/guide/config-generator' },
                 { text: 'Quickstart', link: '/en/guide/quickstart' },
+                { text: 'Overview', link: '/en/guide/' },
+                { text: 'Production Deployment', link: '/en/guide/deployment' },
                 { text: 'Agent Use Cases', link: '/en/guide/agent-use-cases' },
                 { text: 'Local Reverse-Proxy Recipes', link: '/en/guide/reverse-proxy-recipes' },
                 { text: 'Server Use Cases', link: '/en/guide/server-use-cases' },
+                { text: 'Read-Only Static Adapter', link: '/en/guide/file-server' },
                 { text: 'Architecture & Design', link: '/en/guide/architecture' },
                 { text: 'Browser Compatibility', link: '/en/guide/browser-compatibility' },
-                { text: 'Production Deployment', link: '/en/guide/deployment' },
-                { text: 'Read-Only Static Adapter', link: '/en/guide/file-server' },
                 { text: 'Security & Cryptography', link: '/en/guide/security' },
                 { text: 'Troubleshooting & FAQ', link: '/en/guide/troubleshooting' },
               ],

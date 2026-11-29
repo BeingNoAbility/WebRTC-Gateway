@@ -81,7 +81,9 @@ export function rewriteBackendUrl(rawUrl: string, ctx: UrlRewriteContext): strin
   }
 
   const rel = `${parsed.pathname}${parsed.search}${parsed.hash}`;
-  const prefix = eff.crossOriginBase ? eff.curUrl.origin : '';
+  // P1-2 (G4): Preserve current origin when pathname starts with `//` so browsers never
+  // re-parse a same-origin URL (`https://sbx//evil/x`) as a cross-origin scheme-relative URL.
+  const prefix = eff.crossOriginBase || rel.startsWith('//') ? eff.curUrl.origin : '';
 
   if (parsed.origin === eff.curUrl.origin) {
     return `${prefix}${rel}`;

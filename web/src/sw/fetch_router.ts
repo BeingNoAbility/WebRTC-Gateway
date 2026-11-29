@@ -11,6 +11,7 @@
 
 import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
 import type { ClientCookieMutation } from '../shared/ipc';
+import { UPLOAD_PROGRESS_HEADER, isValidUploadId } from '../shared/upload_progress';
 import {
   broadcastClientCookieDeltas,
   decodeClientMutationsHeader,
@@ -25,6 +26,7 @@ import {
 } from './html_injector';
 import type { SessionRegistry, TabSession } from './session_registry';
 import { DeadBridgePortError, executeTunnelRequest } from './stream_bridge';
+import { createUploadProgressSink } from './upload_progress';
 
 export const GATEWAY_ASSET_PREFIX = '/__p2p_gw__/';
 export const GATEWAY_ENTER_PATH = '/__p2p_gw__/enter';
@@ -495,16 +497,26 @@ export function collectRequestHeaders(
   combinedMutations: ClientCookieMutation[];
   fetchCtx: number;
   credentialsOmit: boolean;
+  uploadProgressId: string;
+  declaredUploadTotal: number;
 } {
   const credentialsOmit = request.credentials === 'omit';
   const out: HeaderField[] = [];
   let inlineMutations: ClientCookieMutation[] = [];
   let inlineMutationSeq = 0;
   let hasReferer = false;
+  let uploadProgressId = '';
+  let declaredUploadTotal = 0;
 
   request.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
     if (lower === 'x-p2p-tab-id') return;
+    if (lower === UPLOAD_PROGRESS_HEADER) {
+      if (sameOriginClient && isValidUploadId(value.trim())) {
+        uploadProgressId = value.trim();
+      }
+      return;
+    }
     if (lower === 'x-p2p-cookie-seq') {
       const n = Number.parseInt(value, 10);
       if (Number.isFinite(n) && n > 0) inlineMutationSeq = n;
@@ -515,6 +527,15 @@ export function collectRequestHeaders(
         inlineMutations = inlineMutations.concat(decodeClientMutationsHeader(value));
       }
       return;
+    }
+    if (lower === 'content-length') {
+      const trimmed = value.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number.parseInt(trimmed, 10);
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+          declaredUploadTotal = parsed;
+        }
+      }
     }
     if (lower === 'referer') hasReferer = true;
     out.push({ name: lower, value });
@@ -543,7 +564,16 @@ export function collectRequestHeaders(
   if (credentialsOmit) {
     fetchCtx |= FetchCtxFlag.CREDENTIALS_OMIT;
   }
-  return { headers: out, inlineMutations, inlineMutationSeq, combinedMutations, fetchCtx, credentialsOmit };
+  return {
+    headers: out,
+    inlineMutations,
+    inlineMutationSeq,
+    combinedMutations,
+    fetchCtx,
+    credentialsOmit,
+    uploadProgressId,
+    declaredUploadTotal,
+  };
 }
 
 export function isInjectableHtmlContentType(ct: string): boolean {
@@ -810,44 +840,39 @@ export async function handleFetchEvent(
 
   const session = auth.session;
   const target = `${reqUrl.pathname}${reqUrl.search}`;
-  const isOmit = req.credentials === 'omit';
-  const peeked =
-    auth.sameOriginClient && !isOmit
-      ? session.cookieMirror.peekPendingMutations()
-      : { mutations: [] as ClientCookieMutation[], watermark: 0 };
   const {
     headers: reqHeaders,
     inlineMutations,
     inlineMutationSeq,
-    combinedMutations,
     fetchCtx,
     credentialsOmit,
-  } = collectRequestHeaders(req, swScope.location.origin, peeked.mutations, auth.sameOriginClient);
+    uploadProgressId,
+    declaredUploadTotal,
+  } = collectRequestHeaders(req, swScope.location.origin, [], auth.sameOriginClient);
 
+  const cookieBatch =
+    auth.sameOriginClient && !credentialsOmit
+      ? session.cookieMirror.prepareOutboundBatch(inlineMutations)
+      : null;
+  const combinedMutations = cookieBatch ? cookieBatch.mutations : [];
   const method = req.method.toUpperCase();
 
-  let mutationsCommitted = false;
   const commitMutationsOnAck = () => {
-    if (mutationsCommitted) return;
-    mutationsCommitted = true;
-    if (auth.sameOriginClient && !credentialsOmit) {
-      if (peeked.mutations.length > 0) {
-        session.cookieMirror.commitPendingMutations(peeked.watermark);
-      }
-      if (inlineMutations.length > 0) {
-        const inlineDeltas = session.cookieMirror.applyClientMutations(inlineMutations, {
-          clientId: event.clientId,
-          seq: inlineMutationSeq,
-          queueForUpstream: false,
-        });
-        if (inlineDeltas.length > 0) {
-          event.waitUntil(
-            broadcastClientCookieDeltas(swScope, session, event.clientId, inlineDeltas).catch(() => {})
-          );
-        }
-      }
+    if (!cookieBatch) return;
+    const inlineDeltas = cookieBatch.commit({
+      clientId: event.clientId,
+      seq: inlineMutationSeq,
+    });
+    if (inlineDeltas.length > 0) {
+      event.waitUntil(
+        broadcastClientCookieDeltas(swScope, session, event.clientId, inlineDeltas).catch(() => {})
+      );
     }
   };
+
+  const uploadProgressSink = uploadProgressId
+    ? createUploadProgressSink(uploadProgressId, declaredUploadTotal)
+    : undefined;
 
   let activeSession = session;
   let tunnelResp;
@@ -861,7 +886,8 @@ export async function handleFetchEvent(
       reqHeaders,
       fetchCtx,
       combinedMutations,
-      commitMutationsOnAck
+      commitMutationsOnAck,
+      uploadProgressSink
     );
     activeSession = res.session;
     tunnelResp = res.response;
@@ -886,8 +912,8 @@ export async function handleFetchEvent(
     });
   }
 
-  // Fallback commit if RESP_START arrived without a separate REQ_ACK.
-  commitMutationsOnAck();
+  // P1-9 (G22): Do NOT unconditionally commit mutations here — stream_bridge invokes
+  // commitMutationsOnAck() strictly on REQ_ACK or RESP_START, never on synthetic 503 RESP_ERROR.
   event.waitUntil(tunnelResp.done);
 
   try {

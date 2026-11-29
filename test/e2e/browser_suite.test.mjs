@@ -241,6 +241,48 @@ function startMockAppBackend() {
         return;
       }
 
+      if (url.pathname === '/upload-sink') {
+        let receivedBytes = 0;
+        req.on('data', (c) => {
+          receivedBytes += c.length;
+        });
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              receivedBytes,
+              leakedUploadHeader: Boolean(req.headers['x-p2p-upload-id']),
+            })
+          );
+        });
+        return;
+      }
+
+      if (url.pathname === '/upload-worker.js') {
+        const js =
+          'self.onmessage = function(ev) {\n' +
+          '  var size = (ev.data && ev.data.size) || (512 * 1024);\n' +
+          '  var progress = [];\n' +
+          '  var uploadLoaded = 0;\n' +
+          '  var xhr = new XMLHttpRequest();\n' +
+          '  xhr.upload.onprogress = function(e) {\n' +
+          '    progress.push({ loaded: e.loaded, total: e.total, computable: e.lengthComputable });\n' +
+          '  };\n' +
+          '  xhr.upload.onload = function(e) { uploadLoaded = e.loaded || size; };\n' +
+          '  xhr.onload = function() {\n' +
+          '    var body = null;\n' +
+          '    try { body = JSON.parse(xhr.responseText); } catch (_) {}\n' +
+          '    self.postMessage({ status: xhr.status, progress: progress, uploadLoaded: uploadLoaded, body: body });\n' +
+          '  };\n' +
+          '  xhr.onerror = function() { self.postMessage({ status: 0, error: "xhr-error" }); };\n' +
+          '  xhr.open("POST", "/upload-sink");\n' +
+          '  xhr.send(new Uint8Array(size));\n' +
+          '};\n';
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+        res.end(js);
+        return;
+      }
+
       if (url.pathname === '/download-cn') {
         const body = Buffer.from('chinese-download-ok', 'utf8');
         const rawHttp = Buffer.concat([
@@ -645,10 +687,29 @@ test('V7 Suite 1: Embedded DistFS & 3-Tier Sandbox Deployment (Local / Tier 1 Fi
     assert.equal(tier1Origin, `https://app.example.net:${tier1Port}`, 'Fixed sandbox MUST mount exact configured origin');
     const fixedBannerState = await tier1Tab.eval(`(() => {
       const b = document.getElementById('sameSiteBanner');
-      return { visible: b && getComputedStyle(b).display !== 'none', tier: b?.getAttribute('data-sandbox-tier') || '' };
+      const s = document.getElementById('appStage');
+      const bRect = b.getBoundingClientRect();
+      const sRect = s.getBoundingClientRect();
+      return {
+        visible: b && getComputedStyle(b).display !== 'none',
+        tier: b?.getAttribute('data-sandbox-tier') || '',
+        nonOverlapping: sRect.top >= Math.floor(bRect.bottom) && bRect.height > 0,
+      };
     })()`);
     assert.equal(fixedBannerState.visible, true, 'Fixed single-host sandbox MUST show Tier 2 restricted warning banner');
     assert.equal(fixedBannerState.tier, 'tier2');
+    assert.equal(fixedBannerState.nonOverlapping, true, 'Tier 2 warning banner MUST NOT overlap #appStage');
+    const dismissedBannerState = await tier1Tab.eval(`(() => {
+      document.getElementById('sameSiteBannerClose').click();
+      const b = document.getElementById('sameSiteBanner');
+      const s = document.getElementById('appStage');
+      return {
+        visible: getComputedStyle(b).display !== 'none',
+        stageTop: Math.round(s.getBoundingClientRect().top),
+      };
+    })()`);
+    assert.equal(dismissedBannerState.visible, false, 'Clicking Tier 2 banner close button MUST dismiss it for the session');
+    assert.equal(dismissedBannerState.stageTop, 0, 'Dismissing Tier 2 banner MUST expand #appStage to full viewport height');
     const tier1Ready = await waitFor(
       () => tier1Tab.evalInChildFrame((u) => u.startsWith(tier1Origin) && !u.includes('/__p2p_gw__/'), `document.getElementById('app-status')?.textContent === 'READY'`),
       15_000,
@@ -822,12 +883,116 @@ test('V7 Suites 2 & 3: SPAKE2+, 40x 204 POST, WS send+close/1008/1011/2.5MiB, Sp
         ws.onerror = () => { clearTimeout(t); reject(new Error('ws big error')); };
       });
 
-      return { statuses204, postEcho, sendCloseRes, close1008, close1011, wsBig };
+      // 6. Generic XHR upload.onprogress in BOTH Window AND Classic Dedicated Worker (512 KiB binary).
+      const winXhrUpload = await new Promise((resolve, reject) => {
+        const size = 512 * 1024;
+        const progress = [];
+        let uploadLoaded = 0;
+        const xhr = new XMLHttpRequest();
+        const t = setTimeout(() => reject(new Error('window xhr upload timeout')), 15000);
+        xhr.upload.onprogress = (e) => {
+          progress.push({ loaded: e.loaded, total: e.total, computable: e.lengthComputable });
+        };
+        xhr.upload.onload = (e) => {
+          uploadLoaded = e.loaded || size;
+        };
+        xhr.onload = () => {
+          clearTimeout(t);
+          resolve({ status: xhr.status, progress, uploadLoaded, body: JSON.parse(xhr.responseText) });
+        };
+        xhr.onerror = () => { clearTimeout(t); reject(new Error('window xhr upload error')); };
+        xhr.open('POST', '/upload-sink');
+        xhr.send(new Uint8Array(size));
+      });
+
+      const workerXhrUpload = await new Promise((resolve, reject) => {
+        const w = new Worker('/upload-worker.js');
+        const t = setTimeout(() => { w.terminate(); reject(new Error('worker xhr upload timeout')); }, 15000);
+        w.onmessage = (ev) => {
+          clearTimeout(t);
+          w.terminate();
+          resolve(ev.data);
+        };
+        w.onerror = (err) => {
+          clearTimeout(t);
+          w.terminate();
+          reject(new Error('worker error: ' + (err.message || 'unknown')));
+        };
+        w.postMessage({ size: 512 * 1024 });
+      });
+
+      return { statuses204, postEcho, sendCloseRes, close1008, close1011, wsBig, winXhrUpload, workerXhrUpload };
     })()`);
 
     assert.equal(suite2Res.statuses204.length, 40);
     assert.ok(suite2Res.statuses204.every((s) => s === 204), 'all 40 early-204 POSTs must complete without pool deadlock');
     assert.deepEqual(suite2Res.postEcho, { hello: 'v7-post', ok: true });
+    for (const [label, up] of [
+      ['Window XHR', suite2Res.winXhrUpload],
+      ['Dedicated Worker XHR', suite2Res.workerXhrUpload],
+    ]) {
+      assert.equal(up.status, 200, `${label} upload must return 200`);
+      assert.equal(up.body.receivedBytes, 512 * 1024, `${label} backend must receive full 512 KiB`);
+      assert.equal(up.body.leakedUploadHeader, false, `${label} internal x-p2p-upload-id must NOT leak upstream`);
+      assert.ok(up.progress.length >= 1, `${label} must emit xhr.upload.onprogress events under SW interception`);
+      const lastProg = up.progress[up.progress.length - 1];
+      assert.equal(lastProg.computable, true, `${label} progress lengthComputable must be true`);
+      assert.equal(lastProg.total, 512 * 1024, `${label} progress total must equal 512 KiB`);
+      assert.equal(lastProg.loaded, 512 * 1024, `${label} final loaded must reach 512 KiB`);
+      assert.equal(up.uploadLoaded, 512 * 1024, `${label} xhr.upload.onload must fire`);
+    }
+
+    // Verify SmartPill HUD drag (without click toggle), minimize/restore, and session-only hide.
+    const hudRes = await tab.eval(`(() => {
+      const host = document.getElementById('hudHost');
+      const pillBtn = document.querySelector('.p2p-pill-btn');
+      const drawer = document.querySelector('.p2p-pill-drawer');
+      const minBtn = document.querySelector('.p2p-pill-min-btn');
+      const dotBtn = document.querySelector('.p2p-pill-dot-btn');
+      const hideBtn = document.querySelector('.p2p-pill-hide-btn');
+
+      // 1. Minimize via quick '-' button -> dot visible, pill hidden
+      minBtn.click();
+      const afterMin = {
+        mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
+        dotVisible: getComputedStyle(dotBtn).display !== 'none',
+      };
+
+      // 2. Restore via clicking minimized dot -> pill visible
+      dotBtn.click();
+      const afterRestore = {
+        mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
+        pillVisible: getComputedStyle(pillBtn).display !== 'none',
+      };
+
+      // 3. Pointer drag moves #hudHost within viewport and suppresses accidental drawer toggle
+      const beforeRect = host.getBoundingClientRect();
+      pillBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: beforeRect.left + 10, clientY: beforeRect.top + 10, bubbles: true }));
+      pillBtn.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: beforeRect.left - 120, clientY: beforeRect.top - 90, bubbles: true }));
+      pillBtn.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: beforeRect.left - 120, clientY: beforeRect.top - 90, bubbles: true }));
+      pillBtn.click(); // immediate post-drag click must be swallowed
+      const afterDragRect = host.getBoundingClientRect();
+      const afterDrag = {
+        movedLeft: afterDragRect.left < beforeRect.left - 50,
+        movedUp: afterDragRect.top < beforeRect.top - 40,
+        drawerStillClosed: getComputedStyle(drawer).display === 'none',
+      };
+
+      // 4. Open drawer & click session-only Hide -> #hudHost hidden
+      pillBtn.click();
+      const drawerOpened = getComputedStyle(drawer).display !== 'none';
+      hideBtn.click();
+      const afterHide = {
+        mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
+        hostHidden: getComputedStyle(host).display === 'none',
+      };
+      return { afterMin, afterRestore, afterDrag, drawerOpened, afterHide };
+    })()`);
+    assert.deepEqual(hudRes.afterMin, { mode: 'minimized', dotVisible: true });
+    assert.deepEqual(hudRes.afterRestore, { mode: 'pill', pillVisible: true });
+    assert.deepEqual(hudRes.afterDrag, { movedLeft: true, movedUp: true, drawerStillClosed: true });
+    assert.equal(hudRes.drawerOpened, true);
+    assert.deepEqual(hudRes.afterHide, { mode: 'hidden', hostHidden: true });
     assert.equal(suite2Res.sendCloseRes.code, 1000);
     assert.equal(suite2Res.sendCloseRes.wasClean, true);
     await waitFor(() => backend.wsReceivedTexts.includes('final-msg-before-close'), 5_000, 'backend received final-msg-before-close');

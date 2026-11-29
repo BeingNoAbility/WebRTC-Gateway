@@ -1,6 +1,8 @@
 import { rewriteBackendUrl } from '../shared/url_rewrite';
+import { UPLOAD_PROGRESS_HEADER } from '../shared/upload_progress';
 import type { CookieBridgeState } from './cookie_patch';
 import { makeRewriteCtx, type RuntimePatchConfig } from './types';
+import { XhrUploadProgressTracker } from './xhr_upload_progress';
 
 /**
  * Compares a potentially relative rewritten URL against an existing Request's canonical absolute URL
@@ -54,8 +56,104 @@ export function buildPatchedRequestInit(
   };
   if (typeof ReadableStream !== 'undefined' && reqInit.body instanceof ReadableStream) {
     reqInit.duplex = 'half';
+    // P1-12 (G28): Fetch spec forbids combining a ReadableStream body with keepalive: true.
+    reqInit.keepalive = false;
   }
   return reqInit;
+}
+
+export interface XhrPatchOptions {
+  cookieState?: CookieBridgeState;
+  notifyPortalSwEvicted?: () => void;
+  uploadTracker?: XhrUploadProgressTracker;
+}
+
+/**
+ * Installs generic XMLHttpRequest URL rewriting, optional cookie mutation sync / SW eviction
+ * detection (Window), and W3C `xhr.upload` progress restoration (both Window & Classic Workers).
+ */
+export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions = {}): void {
+  if (typeof XMLHttpRequest === 'undefined' || !XMLHttpRequest.prototype) return;
+
+  const xhrProto = XMLHttpRequest.prototype;
+  const origOpen = xhrProto.open;
+  const origSend = xhrProto.send;
+  const uploadTracker = opts.uploadTracker ?? new XhrUploadProgressTracker();
+  const xhrMeta = new WeakMap<XMLHttpRequest, { sameOrigin: boolean; async: boolean }>();
+
+  xhrProto.open = function (
+    this: XMLHttpRequest,
+    method: string,
+    url: string | URL,
+    async?: boolean,
+    username?: string | null,
+    password?: string | null
+  ): void {
+    uploadTracker.reset(this);
+    const ctx = makeRewriteCtx(cfg);
+    const rewritten = rewriteBackendUrl(String(url), ctx);
+    const baseHref = typeof document !== 'undefined' ? document.baseURI : location.href;
+    let sameOrigin = false;
+    try {
+      sameOrigin = new URL(rewritten, baseHref).origin === location.origin;
+    } catch {
+      sameOrigin = false;
+    }
+    const isAsync = async ?? true;
+    xhrMeta.set(this, { sameOrigin, async: isAsync });
+    return origOpen.call(this, method, rewritten, isAsync, username ?? null, password ?? null);
+  };
+
+  xhrProto.send = function (
+    this: XMLHttpRequest,
+    body?: Document | XMLHttpRequestBodyInit | null
+  ): void {
+    const meta = xhrMeta.get(this);
+    if (meta?.sameOrigin) {
+      let pendingMaxSeq = 0;
+      let hasMuts = false;
+      if (opts.cookieState) {
+        const pending = opts.cookieState.getUnsyncedMutationsPayload();
+        hasMuts = Boolean(pending.b64);
+        pendingMaxSeq = pending.maxSeq;
+        if (hasMuts) {
+          try {
+            this.setRequestHeader('X-P2P-Cookie-Mutations', pending.b64);
+            this.setRequestHeader('X-P2P-Cookie-Seq', String(pending.maxSeq));
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (meta.async) {
+        const uploadId = uploadTracker.track(this, body);
+        if (uploadId) {
+          try {
+            this.setRequestHeader(UPLOAD_PROGRESS_HEADER, uploadId);
+          } catch {
+            uploadTracker.reset(this);
+          }
+        }
+      }
+
+      if (opts.notifyPortalSwEvicted || (opts.cookieState && hasMuts)) {
+        // Attach eviction recovery listener unconditionally for ALL same-origin Window XHRs!
+        this.addEventListener(
+          'load',
+          () => {
+            if (this.getResponseHeader('x-p2p-sw-evicted') === '1') {
+              opts.notifyPortalSwEvicted?.();
+            } else if (hasMuts && this.status !== 502 && this.status !== 503) {
+              opts.cookieState?.pruneUnsyncedUpTo(pendingMaxSeq);
+            }
+          },
+          { once: true }
+        );
+      }
+    }
+    return origSend.call(this, body);
+  };
 }
 
 export function installWorkerFetchPatch(cfg: RuntimePatchConfig): void {
@@ -72,6 +170,11 @@ export function installWorkerFetchPatch(cfg: RuntimePatchConfig): void {
     }
     return origFetch(new Request(nextUrl, buildPatchedRequestInit(input, init)));
   };
+}
+
+export function installWorkerFetchAndXhrPatch(cfg: RuntimePatchConfig): void {
+  installWorkerFetchPatch(cfg);
+  installXhrPatch(cfg);
 }
 
 export function installFetchAndXhrPatch(
@@ -142,60 +245,6 @@ export function installFetchAndXhrPatch(
     });
   };
 
-  // Patch XMLHttpRequest (URL rewrite + inline cookie mutations + unconditional SW eviction detection).
-  const xhrProto = XMLHttpRequest.prototype;
-  const origOpen = xhrProto.open;
-  const origSend = xhrProto.send;
-  const xhrMeta = new WeakMap<XMLHttpRequest, { sameOrigin: boolean }>();
-
-  xhrProto.open = function (
-    this: XMLHttpRequest,
-    method: string,
-    url: string | URL,
-    async?: boolean,
-    username?: string | null,
-    password?: string | null
-  ): void {
-    const rewritten = rewriteBackendUrl(String(url), makeRewriteCtx(cfg));
-    let sameOrigin = false;
-    try {
-      sameOrigin = new URL(rewritten, document.baseURI).origin === location.origin;
-    } catch {
-      sameOrigin = false;
-    }
-    xhrMeta.set(this, { sameOrigin });
-    return origOpen.call(this, method, rewritten, async ?? true, username ?? null, password ?? null);
-  };
-
-  xhrProto.send = function (
-    this: XMLHttpRequest,
-    body?: Document | XMLHttpRequestBodyInit | null
-  ): void {
-    const meta = xhrMeta.get(this);
-    if (meta?.sameOrigin) {
-      const pending = cookieState.getUnsyncedMutationsPayload();
-      const hasMuts = Boolean(pending.b64);
-      if (hasMuts) {
-        try {
-          this.setRequestHeader('X-P2P-Cookie-Mutations', pending.b64);
-          this.setRequestHeader('X-P2P-Cookie-Seq', String(pending.maxSeq));
-        } catch {
-          // ignore
-        }
-      }
-      // Attach eviction recovery listener unconditionally for ALL same-origin XHRs (even when !pending.b64)!
-      this.addEventListener(
-        'load',
-        () => {
-          if (this.getResponseHeader('x-p2p-sw-evicted') === '1') {
-            notifyPortalSwEvicted();
-          } else if (hasMuts && this.status !== 502 && this.status !== 503) {
-            cookieState.pruneUnsyncedUpTo(pending.maxSeq);
-          }
-        },
-        { once: true }
-      );
-    }
-    return origSend.call(this, body);
-  };
+  // Patch XMLHttpRequest (URL rewrite + inline cookie mutations + upload progress + SW eviction detection).
+  installXhrPatch(cfg, { cookieState, notifyPortalSwEvicted });
 }

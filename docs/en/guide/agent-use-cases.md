@@ -1,8 +1,9 @@
 # Agent Use Cases & Recipes
 
-> Audience: Agent administrators who have run the local setup and want to expose a NAS, intranet app, static files, or share links.
+> [!TIP]
+> **Exposing a single app or folder?** Use the [Interactive Config Generator](./config-generator) to generate a minimal `agent.yaml` paired with your signaling server, standalone `docker-compose.yml`, and `-check` command (presets: [NAS / Web App](./config-generator?preset=nas-tier1-nginx) · [TrueNAS / PVE Self-Signed HTTPS](./config-generator?preset=truenas-single-domain) · [Folder Share + Temp Link](./config-generator?preset=file-share)).
 
-This guide provides ready-to-use Agent configurations, launch commands, and security boundaries organized by real-world scenarios. See [Agent & Server Configuration](./agent-configuration) for the full parameter reference, [Read-Only Static Adapter](./file-server) for `os.Root` details, and [Security & Cryptography](./security) for threat models.
+This page provides static reference recipes and advanced operational patterns (multi-Agent systemd templates, `-upstream-host` virtual hosts, capability revocation, TURN/proxy egress, and key rotation). See [Agent & Server Configuration](./agent-configuration) for the full parameter reference, [Read-Only Static Adapter](./file-server) for `os.Root` details, and [Security & Cryptography](./security) for threat models.
 
 ---
 
@@ -191,7 +192,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-docs.secret \
 | :--- | :--- | :--- |
 | **Best fit** | Interactive ad-hoc sharing by an operator | SSH workflows, CI notifications, scheduled scripts |
 | **Requires running Agent daemon** | Yes (uses active Owner DTLS session) | **Yes** (CLI signs, prints URL, and exits; a daemon must serve the node) |
-| **Visible in Portal & instant revoke** | **Immediate** (lists active connections, disconnects on revoke, and persists atomically to `-state-file`) | **After daemon restart** (CLI persists records to `-state-file`, but a running daemon only loads state on startup; use short TTLs) |
+| **Visible in Portal & instant revoke** | **Immediate** (lists active connections, disconnects on revoke, and persists atomically to `-state-file`) | **Live auto-sync** (CLI atomically union-merges into `-state-file` under a cross-process lock; the running daemon reloads on list/auth via file-change checks and sweeps offline `-revoke-cap` revocations every ≤15 s to drop active sessions) |
 | **Identity key requirement** | Uses live daemon key automatically | Must point to the same persistent `-identity-key` as the daemon (never pair with `-ephemeral-identity`) |
 
 ### 5.2 Offline Short-Lived Read-Only Share Link (With Running Daemon)

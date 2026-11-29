@@ -30,7 +30,7 @@ Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (us
 | Error Message | Cause | Fix |
 | :--- | :--- | :--- |
 | `SIGNAL_SECRET is required` / `at least 16 bytes` | Missing or too-short cluster admission secret on Signal | Set a `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` of at least 16 bytes, or pass `-allow-anonymous-agents` for local dev |
-| `both -portal-origin and -sandbox-origin are required` | Signal started without explicit origins or `-dev` | Configure `-portal-origin` + `-sandbox-origin` (add `-allow-same-site-sandbox` for Tier 2 single-root setups), or pass `-dev` for loopback dev |
+| `non-loopback bind requires explicit -portal-origin and -sandbox-origin` / `must be configured together` | Signal bound to a non-loopback `-addr` without explicit origins, or configured only one of `-portal-origin` / `-sandbox-origin` | Configure both `-portal-origin` and `-sandbox-origin` (add `-allow-same-site-sandbox` for Tier 2 single-root setups); for local dev bind a loopback `-addr` (defaults to `*.localhost`, or pass `-dev` explicitly) |
 | `ACCESS_SECRET is required` | Missing visitor secret on Agent | Set `ACCESS_SECRET` / `ACCESS_SECRET_FILE`, or pass `-allow-public` explicitly |
 | `Specify exactly ONE of -target, -dir, or -file` | Zero or multiple backend modes set | Specify exactly one of `-target`, `-dir`, or `-file` |
 | `unknown field ...` | Typo or invalid YAML key in config file | Check keys against `configs/*.example.yaml` (`KnownFields(true)` is enforced) |
@@ -75,7 +75,7 @@ No. Visitors open the Portal URL or share link in any standard modern browser (C
 No. Signaling only exchanges small JSON handshake messages; payload data travels directly peer-to-peer between browser and Agent. Bandwidth transits a relay only if both peers sit behind symmetric NATs and you configure a self-hosted TURN server.
 
 ### Q: How can I share a read-only subpath temporarily without giving out my main password?
-Use the Share modal inside an authenticated Owner session (or `./bin/agent -mint-link 2h -mint-path /public -mint-readonly`) to mint a `?pk=...&cap=...` Ed25519 capability link. Owners can revoke active tokens immediately from the Share modal.
+Use the Share modal inside an authenticated Owner session (or `./bin/agent -portal-url https://portal.example.com -mint-link 2h -mint-path /public -mint-readonly`) to mint a `?pk=...&cap=...&path=%2Fpublic` Ed25519 capability link. Owners can revoke active tokens immediately from the Share modal (or offline via `./bin/agent -revoke-cap <jti>`).
 
 ### Q: Will switching between Wi-Fi and cellular lose my current SPA route?
 Portal's unified silent reconnect automatically builds a fresh `RTCPeerConnection` and silently re-authenticates with the tab's in-memory SPAKE2+ verifier, keeping `appFrame` mounted without reloading or re-prompting for a password.

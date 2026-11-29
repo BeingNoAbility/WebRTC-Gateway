@@ -160,8 +160,7 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
           return;
         }
 
-        const { mutations: pendingMuts, watermark } = bound.cookieMirror.peekPendingMutations();
-        const cookieMutations = pendingMuts.concat(inlineMutations);
+        const cookieBatch = bound.cookieMirror.prepareOutboundBatch(inlineMutations);
         const wsId = `ws_${Date.now().toString(36)}_${(++wsSeq).toString(36)}`;
         registry.registerClientWebSocket(bound, clientId, wsId);
 
@@ -174,18 +173,10 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
               target,
               protocols,
               fetchCtx: FetchCtxFlag.SAME_ORIGIN_CLIENT,
-              cookieMutations,
+              cookieMutations: cookieBatch.mutations,
             },
             [wsPort]
           );
-          bound.cookieMirror.commitPendingMutations(watermark);
-          if (inlineMutations.length > 0) {
-            bound.cookieMirror.applyClientMutations(inlineMutations, {
-              clientId,
-              seq: inlineSeq,
-              queueForUpstream: false,
-            });
-          }
         } catch {
           registry.evictDeadPort(bound.tabId, bound.port);
           try {
@@ -194,9 +185,24 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
             // ignore
           }
           wsPort.close();
+          return;
+        }
+        const inlineDeltas = cookieBatch.commit({ clientId, seq: inlineSeq });
+        if (inlineDeltas.length > 0) {
+          await broadcastClientCookieDeltas(sw, bound, clientId, inlineDeltas).catch(() => {});
         }
       })()
     );
+    return;
+  }
+
+  if (data.type === 'P2P_SW_KEEPALIVE') {
+    // Standard ExtendableMessageEvent resets the browser's ~30s idle SW termination timer
+    // while WebSocket-driven SPAs run without HTTP fetches. Never emit P2P_SW_EVICTED here
+    // so an active page reading cached state / direct WS isn't prematurely torn down.
+    if (clientId && registry.isBoundClient(clientId)) {
+      event.waitUntil(Promise.resolve());
+    }
     return;
   }
 

@@ -4,7 +4,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,5 +84,110 @@ func TestAgentCLIHelpers(t *testing.T) {
 	var cfg agentFileConfig
 	if err := config.LoadYAMLFile(cfgPath, &cfg); err == nil {
 		t.Fatal("expected missing config file to fail")
+	}
+
+	// 6. P1-5 (G11): formatShareLink appends &path= for non-root path prefixes and reports placeholder portal URL.
+	link, placeholder := formatShareLink("https://portal.example.com/", "homeserver", "PKHASH", "TOK", "/public/docs")
+	if placeholder || link != "https://portal.example.com/#homeserver?pk=PKHASH&cap=TOK&path=%2Fpublic%2Fdocs" {
+		t.Fatalf("P1-5 (G11) subpath share link mismatch: link=%q placeholder=%v", link, placeholder)
+	}
+	rootLink, rootPlaceholder := formatShareLink("", "homeserver", "PKHASH", "TOK", "/")
+	if !rootPlaceholder || rootLink != "https://portal.example.com/#homeserver?pk=PKHASH&cap=TOK" {
+		t.Fatalf("P1-5 (G11) root/placeholder share link mismatch: link=%q placeholder=%v", rootLink, rootPlaceholder)
+	}
+
+	// 7. P1-6 (G29): validateTURNConfig enforces username + password when -turn-url is set.
+	if err := validateTURNConfig("", "", ""); err != nil {
+		t.Fatalf("empty TURN config must pass: %v", err)
+	}
+	if err := validateTURNConfig("turn:turn.example.com:3478", "", "pass"); err == nil {
+		t.Fatal("P1-6 (G29): missing -turn-user must fail closed")
+	}
+	if err := validateTURNConfig("turn:turn.example.com:3478", "user", ""); err == nil {
+		t.Fatal("P1-6 (G29): missing -turn-pass must fail closed")
+	}
+	if err := validateTURNConfig("turns:turn.example.com:5349?transport=tcp", "user", "pass"); err != nil {
+		t.Fatalf("valid TURN config must pass: %v", err)
+	}
+}
+
+func TestAgentCheckAndStartupHints(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("ACCESS_SECRET", "")
+	t.Setenv("ACCESS_SECRET_FILE", "")
+	t.Setenv("TURN_PASS", "")
+	t.Setenv("TURN_PASS_FILE", "")
+	t.Setenv("CONFIG_FILE", "")
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "node.ed25519.key")
+	statePath := filepath.Join(dir, "node.state.json")
+
+	// 1. Valid agent YAML passes -check without creating identity key or state files on disk.
+	cfgPath := filepath.Join(dir, "agent.yaml")
+	cfgYAML := "node_id: \"homeserver\"\nsignal_url: \"wss://portal.example.com/ws\"\ntarget_url: \"http://127.0.0.1:8080\"\nidentity_key: " + keyPath + "\nstate_file: " + statePath + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SIGNAL_SECRET", "cluster-secret-16bytes")
+	t.Setenv("ACCESS_SECRET", "visitor-secret-pass")
+	if err := runAgent([]string{"-config", cfgPath, "-check"}); err != nil {
+		t.Fatalf("expected valid agent YAML -check to pass, got: %v", err)
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("agent -check must not create identity key on disk (stat err=%v)", err)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("agent -check must not create state file on disk (stat err=%v)", err)
+	}
+
+	// 2. Negative: corrupted existing identity key fails closed in -check.
+	if err := os.WriteFile(keyPath, []byte("not-a-valid-pem"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAgent([]string{"-config", cfgPath, "-check"}); err == nil {
+		t.Fatal("expected corrupted existing identity key to fail -check")
+	}
+	_ = os.Remove(keyPath)
+
+	// 3. Negative: missing ACCESS_SECRET fails closed with actionable hint.
+	t.Setenv("ACCESS_SECRET", "")
+	err := runAgent([]string{"-config", cfgPath, "-check"})
+	if err == nil {
+		t.Fatal("expected missing ACCESS_SECRET to fail closed")
+	}
+	if hint := agentStartupHint(err); !strings.Contains(hint, "ACCESS_SECRET") || !strings.Contains(hint, "-allow-public") {
+		t.Fatalf("expected ACCESS_SECRET hint, got %q (err=%v)", hint, err)
+	}
+
+	// 4. Negative: missing target/dir/file fails closed with actionable hint.
+	t.Setenv("ACCESS_SECRET", "visitor-secret-pass")
+	err = runAgent([]string{"-id", "homeserver", "-signal", "ws://127.0.0.1:8888/ws", "-ephemeral-identity", "-check"})
+	if err == nil {
+		t.Fatal("expected missing target/dir/file to fail closed")
+	}
+	if hint := agentStartupHint(err); !strings.Contains(hint, "-target") || !strings.Contains(hint, "-dir") {
+		t.Fatalf("expected target/dir/file hint, got %q (err=%v)", hint, err)
+	}
+
+	// 5. Negative: plaintext non-loopback ws:// with SIGNAL_SECRET fails closed with hint.
+	err = runAgent([]string{
+		"-id", "homeserver",
+		"-signal", "ws://portal.example.com/ws",
+		"-target", "http://127.0.0.1:8080",
+		"-ephemeral-identity",
+		"-check",
+	})
+	if err == nil {
+		t.Fatal("expected plaintext non-loopback ws:// with SIGNAL_SECRET to fail closed")
+	}
+	if hint := agentStartupHint(err); !strings.Contains(hint, "wss://") {
+		t.Fatalf("expected wss:// hint, got %q (err=%v)", hint, err)
+	}
+
+	// 6. Negative: mutually exclusive -check and -mint-link rejected.
+	if err := runAgent([]string{"-check", "-mint-link", "2h"}); err == nil {
+		t.Fatal("expected -check + -mint-link to fail closed")
 	}
 }

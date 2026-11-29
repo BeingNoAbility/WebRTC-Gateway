@@ -51,15 +51,19 @@ export function validateWebSocketSubprotocols(protocols: string[]): void {
   }
 }
 
+export interface VirtualWebSocketHandle {
+  getOpenSocketCount: () => number;
+}
+
 export function installVirtualWebSocket(
   cfg: RuntimePatchConfig,
   swHandle: PrivateSWHandle | null,
   getPendingMutations: () => { list: ClientCookieMutation[]; maxSeq: number },
   onMutationsSent: (maxSeq: number) => void,
   onCookieDeltas: (deltas: CookieDelta[]) => void
-): void {
+): VirtualWebSocketHandle {
   const NativeWS = window.WebSocket;
-  if (!swHandle) return;
+  if (!swHandle) return { getOpenSocketCount: () => 0 };
 
   const openSockets = new Set<VirtualWebSocket>();
   window.addEventListener('pagehide', () => {
@@ -429,4 +433,8 @@ export function installVirtualWebSocket(
 
   (window as unknown as { WebSocket: typeof WebSocket }).WebSocket =
     VirtualWebSocket as unknown as typeof WebSocket;
+
+  return {
+    getOpenSocketCount: () => openSockets.size,
+  };
 }

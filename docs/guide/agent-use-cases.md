@@ -1,8 +1,9 @@
 # Agent 典型用例与配置模板 (Agent Use Cases)
 
-> 适合：已跑通本机体验，想把 NAS、内网应用、静态文件或分享链接接入网关的 Agent 管理员。
+> [!TIP]
+> **只需配单个内网服务或文件夹？** 可直接在 [交互式配置生成器](./config-generator) 点选目标类型与运行方式，自动生成与公网信令端配对好的 `agent.yaml`、独立 `docker-compose.yml` 与 `-check` 预检命令（快捷预设：[NAS / Web 应用](./config-generator?preset=nas-tier1-nginx) · [TrueNAS / PVE 自签 HTTPS](./config-generator?preset=truenas-single-domain) · [只读目录 + 分享外链](./config-generator?preset=file-share)）。
 
-本页按真实业务场景给出内网 Agent 的完整配置模板、启动命令与安全边界。完整参数字典见 [Agent 与服务端配置](./agent-configuration)，静态适配器原理见 [只读文件与目录适配器](./file-server)，安全模型见 [安全机制与密码学边界](./security)。
+本页按真实业务场景给出内网 Agent 的静态配置模板与进阶运维方案（多 Agent systemd 模板、虚拟主机 `-upstream-host`、能力链接吊销、TURN 代理与密钥轮换）。完整参数字典见 [Agent 与服务端配置](./agent-configuration)，静态适配器原理见 [只读文件与目录适配器](./file-server)，安全模型见 [安全机制与密码学边界](./security)。
 
 ---
 
@@ -191,7 +192,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-docs.secret \
 | :--- | :--- | :--- |
 | **适用场景** | 管理员日常在浏览器内临时分享给他人 | SSH 运维、CI 构建完成推送、定时脚本自动出链 |
 | **是否需要常驻 Agent** | 是（当前已建立的 Owner DTLS 会话） | **是**（CLI 仅读私钥签名打印 URL 后退出，须另有常驻 daemon 运行） |
-| **Portal 列表可见与即时吊销** | **即时支持**（在线查看活跃连接并一键吊销；原子持久化至 `-state-file`） | **重启后可见**（CLI 会将记录持久化至 `-state-file`，但常驻 daemon 仅在启动时加载状态文件，在线不自动重载；建议设置短 TTL） |
+| **Portal 列表可见与即时吊销** | **即时支持**（在线查看活跃连接并一键吊销；原子持久化至 `-state-file`） | **在线自动同步**（CLI 通过跨进程锁原子并集合并写入 `-state-file`；常驻 daemon 在列表/鉴权时按文件变更轻量重载，且每 ≤15 秒后台巡检自动踢下线被 `-revoke-cap` 离线吊销的活跃会话） |
 | **密钥一致性要求** | 自动使用常驻 Agent 密钥 | 必须与常驻 daemon 使用同一份持久化 `-identity-key`（不可与 `-ephemeral-identity` 混用） |
 
 ### 5.2 CLI 离线签发短期只读分享链接（配合常驻 daemon）

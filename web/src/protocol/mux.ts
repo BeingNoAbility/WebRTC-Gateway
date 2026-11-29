@@ -366,8 +366,7 @@ export class PoolStream extends BaseStream {
   onEnd(cb: () => void): void {
     this.endCb = cb;
     if (this.pendingEnd && this.pendingChunks.length === 0 && !this.terminated) {
-      this.pendingEnd = false;
-      cb();
+      this.fireEnd();
     }
   }
 
@@ -447,7 +446,7 @@ export class PoolStream extends BaseStream {
     this.remoteFin = true;
     this.maybeDetach();
     if (this.endCb && !this.terminated) {
-      this.endCb();
+      this.fireEnd();
     } else {
       this.pendingEnd = true;
     }
@@ -487,7 +486,7 @@ export class PoolStream extends BaseStream {
       this.maybeDetach();
       if (this.dataCb && this.pendingChunks.length === 0) {
         if (this.endCb && !this.terminated) {
-          this.endCb();
+          this.fireEnd();
         } else {
           this.pendingEnd = true;
         }
@@ -505,6 +504,27 @@ export class PoolStream extends BaseStream {
     this.reset(ErrorCode.PROTOCOL_ERROR);
   }
 
+  private fireEnd(): void {
+    if (this.terminated || !this.endCb) return;
+    this.pendingEnd = false;
+    const cb = this.endCb;
+    this.endCb = null;
+    try {
+      cb();
+    } finally {
+      // P0-2 (G15): Once FIN has been delivered and endCb has finished, no more wire bytes can
+      // arrive and closed ReadableStreams never invoke pull(). Always release any unacked tail
+      // memory budget so slow downloads never leak PoolMux's 32 MiB session budget.
+      if (this.deliveredUnackedMem > 0) {
+        const freed = this.deliveredUnackedMem;
+        this.deliveredUnackedBytes = 0;
+        this.deliveredUnackedChunks = 0;
+        this.deliveredUnackedMem = 0;
+        this.mux.releaseSessionBytes(freed);
+      }
+    }
+  }
+
   private drainPending(): void {
     if (!this.dataCb || this.terminated) return;
     while (this.pendingChunks.length > 0 && !this.terminated) {
@@ -516,8 +536,7 @@ export class PoolStream extends BaseStream {
       this.dataCb(item.data);
     }
     if (this.pendingEnd && this.pendingChunks.length === 0 && !this.terminated && this.endCb) {
-      this.pendingEnd = false;
-      this.endCb();
+      this.fireEnd();
     }
   }
 

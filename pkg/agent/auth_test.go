@@ -2,12 +2,16 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -557,3 +561,70 @@ type capTestDC struct {
 func (d *capTestDC) Send(b []byte) error    { d.onSend(b); return nil }
 func (d *capTestDC) BufferedAmount() uint64 { return 0 }
 func (d *capTestDC) Close() error           { return nil }
+
+func TestRegression_P1_3_SignalingNoRedirectDowngradeAndStrictLoopback(t *testing.T) {
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := proxy.NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Plaintext ws://*.localhost with SIGNAL_SECRET must fail closed (Go httpproxy only bypasses exact localhost/loopback IPs).
+	if _, err := New(Config{
+		NodeID:       "nas",
+		SignalURL:    "ws://sub.localhost:8888/ws",
+		SignalSecret: "secret-at-least-16-bytes",
+		AccessSecret: "owner-pass",
+		Identity:     id,
+		HTTPProxy:    hp,
+	}); err == nil {
+		t.Fatal("P1-3 (G1) regression: plaintext ws://sub.localhost with SIGNAL_SECRET must fail closed")
+	}
+
+	// 2. Signaling WebSocket dial MUST NOT follow 302 redirects (which could downgrade https->http with Authorization).
+	var leakedAuth atomic.Bool
+	sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leakedAuth.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sinkSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sinkSrv.URL+"/ws/agent/nas", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	ag, err := New(Config{
+		NodeID:       "nas",
+		SignalURL:    "ws" + strings.TrimPrefix(redirSrv.URL, "http") + "/ws",
+		SignalSecret: "secret-at-least-16-bytes",
+		AccessSecret: "owner-pass",
+		Identity:     id,
+		HTTPProxy:    hp,
+	})
+	if err != nil {
+		t.Fatalf("New agent against loopback redirect server: %v", err)
+	}
+	defer ag.Close()
+
+	dialURL, redacted, err := BuildAgentSignalURL(ag.cfg.SignalURL, ag.cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, runErr := ag.runOneSignalingConn(context.Background(), dialURL, redacted)
+	if runErr == nil {
+		t.Fatal("expected 302 redirect on signaling dial to fail")
+	}
+	if leakedAuth.Load() {
+		t.Fatal("P1-3 (G1) regression: signaling dial followed 302 redirect and leaked Authorization header")
+	}
+}

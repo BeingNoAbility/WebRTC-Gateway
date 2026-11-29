@@ -1,58 +1,46 @@
 # WebRTC Gateway Signaling Server Configuration Example
-# Load explicitly via `-config /path/to/server.yaml` or `CONFIG_FILE=/path/to/server.yaml`.
-# Never auto-loads config files from the current working directory.
+# Tip: Generate a tailored config at https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator
+# Validate before starting:
+#   SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret ./bin/signal -config /etc/webrtc-gateway/server.yaml -check
+# Load explicitly via `-config <path>` or `CONFIG_FILE=<path>` (never auto-loaded from CWD).
+# Pass SIGNAL_SECRET via `SIGNAL_SECRET_FILE` or `SIGNAL_SECRET` env instead of storing it in YAML.
 
+# ==============================================================================
+# Core Settings (usually all you need)
+# ==============================================================================
 addr: "127.0.0.1:8888"
-
-# Optional external directory overriding embedded web assets (leave empty to serve embedded assets).
-static_dir: ""
-
-# TLS settings (either mount PEM cert/key with hot-reload or set tls_auto: true for local/dev self-signed TLS).
-tls_auto: false
-tls_cert: ""
-tls_key: ""
-
-# Cluster admission secret (>= 16 bytes) for Agent HTTP Upgrade Bearer authentication (Fail-Closed unless allow_anonymous_agents: true).
-# Leave empty here and pass via SIGNAL_SECRET_FILE or SIGNAL_SECRET env in production.
-signal_secret: ""
-# Optional YAML/JSON map of `node_id: secret` (>= 16 bytes each) for per-node registration secret isolation.
-node_secrets_file: ""
-# Allow authenticated agents to rotate bound Ed25519 node keys via -force-rekey.
-# Defaults to false under a shared SIGNAL_SECRET and true under isolated per-node node_secrets_file.
-# Uncomment to explicitly override the automatic default:
-# allow_force_rekey: false
-allow_anonymous_agents: false
-
-# Optional JSON file path to persist Ed25519 node-to-key bindings across server restarts.
-bound_keys_file: "/var/lib/webrtc-gateway/bound-keys.json"
-
-# Explicit Startup Origins (no runtime X-Forwarded-Proto guessing):
-#   Tier 1 (Full Cross-Site Wildcard Isolation, recommended):
-#     portal_origin: "https://portal.example.com"
-#     sandbox_origin: "https://*.sandbox.example.net"
-#   Tier 2 (Restricted Same-Site Wildcard, adds Origin-Agent-Cluster):
-#     portal_origin: "https://portal.example.com"
-#     sandbox_origin: "https://*.sbx.example.com"
-#     allow_same_site_sandbox: true
-#   Tier 2 (Restricted Fixed Single-Host Sandbox, distinct eTLD+1):
-#     portal_origin: "https://portal.example.com"
-#     sandbox_origin: "https://app.example.net"
-#   LocalDev (loopback only, *.localhost):
-#     dev: true (leave portal_origin and sandbox_origin empty)
 portal_origin: "https://portal.example.com"
 sandbox_origin: "https://*.sandbox.example.net"
-dev: false
-allow_same_site_sandbox: false
-allow_all_origins: false
+bound_keys_file: "/var/lib/webrtc-gateway/bound-keys.json"
 
-# Per-IP WebSocket connection & signaling message rate limits (IPv6 normalized to /64).
-max_ip_conns: 64
-max_ip_msgs: 120
+# ==============================================================================
+# Optional / Advanced Settings (secure defaults apply; uncomment only if needed)
+# ==============================================================================
 
-# Comma-separated trusted reverse proxy IPs/CIDRs (Fail-Closed default: loopback only).
-trusted_proxies: "127.0.0.0/8,::1/128"
-# Optional single-value client IP header from trusted proxies (e.g. CF-Connecting-IP, Fastly-Client-IP, CloudFront-Viewer-Address, X-Real-IP).
-client_ip_header: ""
+# --- Sandbox Mode Overrides ---
+# Single-domain Tier 2 same-site wildcard (e.g. portal.example.com + *.sbx.example.com):
+# allow_same_site_sandbox: true
+# Local loopback development mode (*.localhost, omit portal_origin & sandbox_origin):
+# dev: true
 
-# Optional loopback-only Prometheus /metrics listen address.
-metrics_addr: "127.0.0.1:9090"
+# --- Direct TLS Termination (leave unset when Nginx / Caddy terminates TLS) ---
+# tls_cert: "/etc/webrtc-gateway/certs/fullchain.pem"
+# tls_key: "/etc/webrtc-gateway/certs/privkey.pem"
+# tls_auto: false
+
+# --- Agent Admission & Key Rotation ---
+# signal_secret: ""                         # Prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env (>= 16 bytes)
+# node_secrets_file: "/etc/webrtc-gateway/node-secrets.yaml"
+# allow_force_rekey: false                  # Auto: false under shared secret, true under per-node secrets
+# allow_anonymous_agents: false             # Local/isolated testing only
+
+# --- Reverse Proxy / CDN Real IP & Rate Limits ---
+# trusted_proxies: "127.0.0.0/8,::1/128"    # Add Docker bridge (e.g. 172.17.0.0/16) or proxy/CDN CIDRs
+# client_ip_header: ""                      # e.g. CF-Connecting-IP, Fastly-Client-IP, X-Real-IP
+# max_ip_conns: 64
+# max_ip_msgs: 120
+
+# --- Frontend Override, Dev & Metrics ---
+# static_dir: ""                            # External web/dist override (default: embedded web.DistFS)
+# allow_all_origins: false                  # Dev/testing only
+# metrics_addr: "127.0.0.1:9090"

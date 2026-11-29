@@ -28,6 +28,23 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+export function formatPortalShareLink(
+  portalOrigin: string,
+  nodeId: string,
+  pkHash: string,
+  token: string,
+  pathPrefix = '/'
+): string {
+  const cleanOrigin = portalOrigin.replace(/\/+$/, '');
+  const trimmedPath = pathPrefix.trim();
+  const normPath = trimmedPath ? (trimmedPath.startsWith('/') ? trimmedPath : `/${trimmedPath}`) : '/';
+  let link = `${cleanOrigin}/#${encodeURIComponent(nodeId)}?pk=${encodeURIComponent(pkHash)}&cap=${encodeURIComponent(token)}`;
+  if (normPath !== '/') {
+    link += `&path=${encodeURIComponent(normPath)}`;
+  }
+  return link;
+}
+
 export class PortalModals {
   private readonly host: HTMLElement;
   private activeOverlay: HTMLElement | null = null;
@@ -321,18 +338,18 @@ export class PortalModals {
       errBox.style.display = 'none';
       mintBtn.disabled = true;
       try {
+        const rawPrefix = pathInput.value.trim();
+        const pathPrefix = rawPrefix ? (rawPrefix.startsWith('/') ? rawPrefix : `/${rawPrefix}`) : '/';
         const res = await ops.mint({
           ttlSec: Number(ttlSelect.value) || 3600,
-          pathPrefix: pathInput.value.trim() || '/',
+          pathPrefix,
           readonly: roCheck.checked,
           maxConns: Math.max(1, Number(maxInput.value) || 4),
         });
         if (!res.ok || !res.token || !res.pkHash) {
           throw new Error(res.error || 'Failed to mint share capability');
         }
-        const cleanOrigin = portalOrigin.replace(/\/+$/, '');
-        const link = `${cleanOrigin}/#${encodeURIComponent(nodeId)}?pk=${encodeURIComponent(res.pkHash)}&cap=${encodeURIComponent(res.token)}`;
-        outInput.value = link;
+        outInput.value = formatPortalShareLink(portalOrigin, nodeId, res.pkHash, res.token, pathPrefix);
         outWrap.style.display = 'flex';
         await refreshList();
       } catch (err) {

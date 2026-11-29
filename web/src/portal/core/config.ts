@@ -77,13 +77,17 @@ export function buildIceServers(prefs: IcePreferences): RTCIceServer[] {
     servers.push({ urls: stunList });
   }
 
-  if (prefs.turnUrl.trim()) {
+  if (prefs.turnUrl.trim() && prefs.turnUser.trim() && prefs.turnPass) {
     const check = validateIceServerUrl(prefs.turnUrl);
     if (check.ok && /^turns?:/i.test(check.normalized)) {
-      const turnServer: RTCIceServer = { urls: check.normalized };
-      if (prefs.turnUser.trim()) turnServer.username = prefs.turnUser.trim();
-      if (prefs.turnPass) turnServer.credential = prefs.turnPass;
-      servers.push(turnServer);
+      // P1-6 (G29): Only emit a TURN entry when BOTH username and credential are present;
+      // browsers throw InvalidAccessError in new RTCPeerConnection() if TURN credentials are missing
+      // (e.g. after reload when in-memory turnPass is intentionally cleared).
+      servers.push({
+        urls: check.normalized,
+        username: prefs.turnUser.trim(),
+        credential: prefs.turnPass,
+      });
     }
   }
   return servers;

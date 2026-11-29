@@ -31,12 +31,17 @@ import {
   type TunnelWsOpenMsg,
   type WsPortToPortalMsg,
 } from '../../shared/ipc';
+import {
+  ChunkedPortUploadWriter,
+  pipePoolStreamToPort,
+  startTransferredUploadPump,
+  type UploadPumpHandle,
+} from '../../shared/port_stream';
 
 const MAX_CONCURRENT_REQ_PORTS = 256;
 const MAX_CONCURRENT_WS_STREAMS = 64;
 const MAX_PENDING_WS_WRITE_BYTES = MAX_WS_MESSAGE_BYTES; // 16 MiB strict per-WS outbound buffer cap
 const WS_CLOSE_ACK_TIMEOUT_MS = 2_000;
-const DOWNLOAD_STREAM_HWM_BYTES = 512 * 1024;
 const MAX_ROUTE_SYNC_LEN = 4096;
 
 const FORBIDDEN_SANDBOX_REQ_HEADERS = new Set([
@@ -69,6 +74,7 @@ const FORBIDDEN_SANDBOX_REQ_HEADERS = new Set([
   'forwarded',
   'x-p2p-dest-host',
   'x-p2p-dest-scheme',
+  'x-p2p-upload-id',
 ]);
 
 const textEncoder = new TextEncoder();
@@ -141,15 +147,6 @@ function sanitizeClientWSCloseCode(code: unknown): number {
     }
   }
   return 1000;
-}
-
-function toUint8Chunk(chunk: unknown): Uint8Array | null {
-  if (chunk instanceof Uint8Array) return chunk;
-  if (ArrayBuffer.isView(chunk)) {
-    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  }
-  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
-  return null;
 }
 
 export class TunnelBridge {
@@ -419,17 +416,23 @@ export class TunnelBridge {
     this.activePorts.add(reqPort);
     let portClosed = false;
     let activeStream: PoolStream | null = null;
-    let uploadReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let transferredUpload: UploadPumpHandle | null = null;
+    let chunkedUpload: ChunkedPortUploadWriter | null = null;
+    let onRespPull: ((bytes: number, chunks: number) => void) | null = null;
 
     const closeBoth = (resetCode?: number, sendDone = false) => {
       if (portClosed) return;
       portClosed = true;
-      if (uploadReader) {
-        const r = uploadReader;
-        uploadReader = null;
-        void r.cancel().catch(() => {});
+      onRespPull = null;
+      if (transferredUpload) {
+        transferredUpload.cancel();
+        transferredUpload = null;
       } else if (reqBodyStream) {
         void reqBodyStream.cancel().catch(() => {});
+      }
+      if (chunkedUpload) {
+        chunkedUpload.cancel();
+        chunkedUpload = null;
       }
       if (sendDone) {
         try {
@@ -444,16 +447,46 @@ export class TunnelBridge {
       }
     };
 
+    const failUpload = (status: number, reason: string, resetCode: number) => {
+      if (portClosed) return;
+      this.failReqPort(reqPort, status, reason);
+      closeBoth(resetCode);
+    };
+
+    const hasChunkedUpload = Boolean(msg.hasBody && !reqBodyStream && msg.chunkedBody);
+    const hasBody = Boolean(msg.hasBody && (reqBodyStream || hasChunkedUpload));
+
     reqPort.onmessage = (ev: MessageEvent) => {
       if (portClosed) return;
       const up = ev.data as RequestPortUpMsg;
-      if (isRecord(up) && up.type === 'RESP_CANCEL') {
-        closeBoth(ErrorCode.CANCEL);
+      if (!isRecord(up) || typeof up.type !== 'string') return;
+      switch (up.type) {
+        case 'RESP_CANCEL':
+          closeBoth(ErrorCode.CANCEL);
+          break;
+        case 'RESP_PULL':
+          if (typeof up.bytes === 'number' && up.bytes > 0 && onRespPull) {
+            const chunks = typeof up.chunks === 'number' && up.chunks > 0 ? Math.trunc(up.chunks) : 1;
+            onRespPull(Math.trunc(up.bytes), chunks);
+          }
+          break;
+        case 'REQ_CHUNK':
+          chunkedUpload?.pushChunk(up.data);
+          break;
+        case 'REQ_END':
+          chunkedUpload?.finish();
+          break;
+        case 'REQ_ERROR':
+          if (hasChunkedUpload) {
+            const reason =
+              typeof up.message === 'string' && up.message ? up.message : 'Upload stream error';
+            failUpload(502, reason, ErrorCode.INTERNAL_ERROR);
+          }
+          break;
       }
     };
     reqPort.start?.();
 
-    const hasBody = Boolean(msg.hasBody && reqBodyStream);
     let stream: PoolStream;
     try {
       stream = await this.mux.openHTTPStream(reqTLV, hasBody);
@@ -480,44 +513,14 @@ export class TunnelBridge {
       return;
     }
 
-    // Pump request body from transferred ReadableStream directly into P2PMux V8 (native backpressure).
-    if (hasBody && reqBodyStream) {
-      void (async () => {
-        const reader = reqBodyStream.getReader();
-        uploadReader = reader;
-        try {
-          while (!portClosed && !stream.isClosed) {
-            const { done, value } = await reader.read();
-            if (done) {
-              if (!portClosed && !stream.isClosed) {
-                await stream.finishWrite();
-              }
-              return;
-            }
-            const bytes = toUint8Chunk(value);
-            if (!bytes) {
-              this.failReqPort(reqPort, 400, 'Invalid request body chunk type');
-              closeBoth(ErrorCode.PROTOCOL_ERROR);
-              return;
-            }
-            if (bytes.byteLength === 0) continue;
-            await stream.writeBody(bytes);
-          }
-        } catch (err) {
-          if (!portClosed && !stream.isClosed) {
-            const reason = err instanceof Error ? err.message : 'Upload stream write failed';
-            this.failReqPort(reqPort, 502, reason);
-            closeBoth(ErrorCode.INTERNAL_ERROR);
-          }
-        } finally {
-          uploadReader = null;
-          try {
-            reader.releaseLock();
-          } catch {
-            // ignore
-          }
-        }
-      })();
+    if (hasChunkedUpload) {
+      chunkedUpload = new ChunkedPortUploadWriter(stream, reqPort, () => portClosed, failUpload);
+      if (!chunkedUpload.requestInitialChunk()) {
+        closeBoth(ErrorCode.CANCEL);
+        return;
+      }
+    } else if (hasBody && reqBodyStream) {
+      transferredUpload = startTransferredUploadPump(reqBodyStream, stream, () => portClosed, failUpload);
     }
 
     // Await response headers on P2PMux V8 stream.
@@ -575,103 +578,24 @@ export class TunnelBridge {
       return;
     }
 
-    // Create a native Transferable ReadableStream backed directly by PoolStream with byte-accurate backpressure.
-    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
-    let unackedBytes = 0;
-    let unackedChunks = 0;
-
-    const flushCredit = () => {
-      if (unackedBytes > 0) {
-        const b = unackedBytes;
-        const c = unackedChunks;
-        unackedBytes = 0;
-        unackedChunks = 0;
-        stream.ackConsumed(b, c);
-      }
-    };
-
-    const queuingStrategy =
-      typeof ByteLengthQueuingStrategy === 'function'
-        ? new ByteLengthQueuingStrategy({ highWaterMark: DOWNLOAD_STREAM_HWM_BYTES })
-        : undefined;
-
-    const respBodyStream = new ReadableStream<Uint8Array>(
+    pipePoolStreamToPort(
+      stream,
+      reqPort,
       {
-        start(controller) {
-          streamController = controller;
-        },
-        pull() {
-          flushCredit();
-        },
-        cancel() {
-          streamController = null;
-          closeBoth(ErrorCode.CANCEL, false);
-        },
+        status: resp.status,
+        respFlags: resp.respFlags ?? 0,
+        headers: resp.headers,
+        cookieDeltas,
       },
-      queuingStrategy
-    );
-
-    // Post RESP_START (transferring respBodyStream) BEFORE attaching stream.onData/onEnd so
-    // buffered single-chunk responses never fire onEnd -> RESP_DONE -> closePort ahead of RESP_START!
-    try {
-      reqPort.postMessage(
-        {
-          type: 'RESP_START',
-          status: resp.status,
-          respFlags: resp.respFlags ?? 0,
-          headers: resp.headers,
-          cookieDeltas,
-          hasBody: true,
-          bodyStream: respBodyStream,
+      {
+        isClosed: () => portClosed,
+        closeBoth,
+        failReqPort: (status, message) => this.failReqPort(reqPort, status, message),
+        setOnRespPull: (fn) => {
+          onRespPull = fn;
         },
-        [respBodyStream as unknown as Transferable]
-      );
-    } catch {
-      streamController = null;
-      closeBoth(ErrorCode.CANCEL, false);
-      return;
-    }
-
-    stream.onData((chunk) => {
-      if (portClosed || !streamController) return;
-      try {
-        streamController.enqueue(chunk);
-        unackedBytes += chunk.byteLength;
-        unackedChunks++;
-        if ((streamController.desiredSize ?? 1) > 0) {
-          flushCredit();
-        }
-      } catch {
-        streamController = null;
-        closeBoth(ErrorCode.CANCEL, false);
       }
-    });
-
-    stream.onEnd(() => {
-      const ctrl = streamController;
-      streamController = null;
-      if (ctrl) {
-        try {
-          ctrl.close();
-        } catch {
-          // ignore
-        }
-      }
-      closeBoth(undefined, true);
-    });
-
-    stream.onReset((err) => {
-      const ctrl = streamController;
-      streamController = null;
-      if (ctrl) {
-        try {
-          ctrl.error(err);
-        } catch {
-          // ignore
-        }
-      }
-      closeBoth(undefined, true);
-    });
+    );
   }
 
   async handleWsOpen(msg: TunnelWsOpenMsg, wsPort: MessagePort): Promise<void> {

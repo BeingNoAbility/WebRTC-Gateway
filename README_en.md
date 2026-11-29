@@ -7,7 +7,7 @@
 ### Browser Zero-Client End-to-End Encrypted P2P WebRTC Gateway
 
 <p align="center">
-  <a href="README.md"><b>简体中文</b></a> · <a href="README_en.md"><b>English</b></a> · <a href="https://beingnoability.github.io/WebRTC-Gateway/en/"><b>Documentation Site</b></a>
+  <a href="README.md"><b>简体中文</b></a> · <a href="README_en.md"><b>English</b></a> · <a href="https://beingnoability.github.io/WebRTC-Gateway/en/guide/config-generator"><b>Interactive Config Generator</b></a> · <a href="https://beingnoability.github.io/WebRTC-Gateway/en/"><b>Documentation Site</b></a>
 </p>
 
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev/)
@@ -45,48 +45,46 @@
 
 ## Quickstart
 
-### Option 1: Local Source Run (`localhost` / `*.localhost` Secure Context)
+### Option 1: Production Deployment (Recommended: Interactive Config Generator)
+
+Real deployments typically run **`signal` on a public VPS** and **`agent` on a home NAS or intranet machine**. Instead of assembling flags by hand, open the **[Interactive Config Generator](https://beingnoability.github.io/WebRTC-Gateway/en/guide/config-generator)** and pick your domains, HTTPS setup (Nginx / Caddy / CDN / direct TLS), and target service to export:
+
+- Minimal `server.yaml` and `agent.yaml` with linked signaling URL and locally generated secrets;
+- Standalone server / agent `docker-compose.yml` or `systemd` unit files;
+- Matching Nginx / Caddy reverse-proxy snippets and a DNS record checklist.
+
+Validate configs read-only with `-check` before starting, or mint an offline read-only share link:
 
 ```bash
-# 1. Build web frontend assets and Go binaries with embedded web assets
-make build
+# Pre-flight validation of YAML keys, origin policy, and TLS paths (no socket bind or disk writes)
+SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
+./bin/signal -config /etc/webrtc-gateway/server.yaml -check
 
-# 2. Start Signal server (-dev enables loopback *.localhost cross-site sandbox; secret >= 16 bytes)
-./bin/signal -addr 127.0.0.1:8888 -dev -signal-secret dev-cluster-secret-16b
-
-# 3. Start intranet Agent (ACCESS_SECRET required unless -allow-public is passed)
-ACCESS_SECRET=change-me ./bin/agent \
-  -id homeserver \
-  -signal ws://127.0.0.1:8888/ws \
-  -signal-secret dev-cluster-secret-16b \
-  -target http://127.0.0.1:8080
-```
-
-Open `http://localhost:8888/#homeserver` in your browser and enter the access secret inside the DTLS auth prompt to reach local port `8080`.
-
-### Option 2: Production Dual-Domain Deployment with Docker Compose
-
-Production deployments fail closed unless explicit cross-site origins (recommended Tier 1 wildcard `PORTAL_ORIGIN` + `SANDBOX_ORIGIN=https://*.sandbox.example.net`, or Tier 2 restricted fixed host `https://app.example.net`) and a `SIGNAL_SECRET` of at least 16 bytes (or explicit `-allow-anonymous-agents`) are configured:
-
-```bash
-cat <<'EOF' > .env
-PORTAL_ORIGIN=https://portal.example.com
-SANDBOX_ORIGIN=https://*.sandbox.example.net
-SIGNAL_URL=wss://portal.example.com/ws
-SIGNAL_SECRET=replace-with-strong-cluster-secret
-ACCESS_SECRET=replace-with-strong-visitor-secret
-EOF
-
-docker compose up -d --build
-```
-
-Mint an offline scoped read-only capability link:
-
-```bash
-./bin/agent -id homeserver -identity-key /path/to/homeserver.ed25519.key \
+# Mint an offline 24h read-only capability share link (no need to share the master password)
+./bin/agent -id homeserver -identity-key /var/lib/webrtc-gateway/homeserver.ed25519.key \
   -mint-link 24h -mint-path /public -mint-readonly \
   -portal-url https://portal.example.com
 ```
+
+### Option 2: Try Locally in 2 Minutes (No Domain Needed)
+
+Download prebuilt `signal` and `agent` binaries from [GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) (or run `make build` from source):
+
+```bash
+# 1. Start local signaling server (-dev enables loopback *.localhost sandbox; secret >= 16 bytes)
+SIGNAL_SECRET=dev-cluster-secret-16b \
+./bin/signal -addr 127.0.0.1:8888 -dev
+
+# 2. Start Agent proxying local port 8080 (replace -target with -dir /srv/share to share a folder)
+SIGNAL_SECRET=dev-cluster-secret-16b \
+ACCESS_SECRET=change-me \
+./bin/agent \
+  -id homeserver \
+  -signal ws://127.0.0.1:8888/ws \
+  -target http://127.0.0.1:8080
+```
+
+Open `http://localhost:8888/#homeserver` in your browser and enter `change-me` to reach local port `8080`.
 
 ---
 
@@ -121,6 +119,8 @@ sequenceDiagram
 
 ## Documentation Map
 
+- [Interactive Config Generator](docs/en/guide/config-generator.md)
+- [Quickstart Guide (5 Minutes)](docs/en/guide/quickstart.md)
 - [Agent Use Cases & Recipes](docs/en/guide/agent-use-cases.md)
 - [Local Reverse-Proxy & Adapter Recipes](docs/en/guide/reverse-proxy-recipes.md)
 - [Server Use Cases & Deployment Recipes](docs/en/guide/server-use-cases.md)

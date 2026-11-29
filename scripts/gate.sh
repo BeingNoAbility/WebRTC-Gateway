@@ -110,6 +110,9 @@ node -e '
   }
 ' "$embedded_files"
 
+step "Docs Config Generator <-> Go (-check) parity tests"
+SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/docs/config_generator.test.mjs
+
 if [ "$FULL" -eq 1 ]; then
   step "Unified Chrome CDP browser E2E suite (embedded web.DistFS)"
   SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/e2e/browser_suite.test.mjs
