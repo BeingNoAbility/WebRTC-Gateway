@@ -8,6 +8,22 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 
 ## [Unreleased]
 
+## [v5.0.0-rc.1] - 2026-11-29
+
+> **Release Candidate (cross-engine Firefox/Safari/TURN/proxy/soak hardening & SemVer 5.0 CLI/env freeze).** Moves `:v5.0.0-rc.1`, `:5.0.0-rc.1`, and `:rc`; `:latest` is not moved.
+
+### Changed
+- **Config Generator Presets, Intranet Reverse-Proxy Templates & Secure Random Secrets**: Replaced application-specific presets with five generic orthogonal templates (`tier1-dual-domain`, `tier2-single-domain`, `tier2-no-wildcard`, `file-share`, `local-try`); added an intranet reverse-proxy target mode generating Nginx, Caddy, and Apache virtual-host snippets (with optional upstream Host/SNI, TLS skip-verify, WebSocket upgrade, and prefix stripping); auto-generated 192-bit/144-bit secrets locally via Web Crypto while failing closed on placeholder strings.
+- **Pre-5.0 Environment Variable Unification**: Renamed `P2P_HIDE_DOTFILES` to `HIDE_DOTFILES` in `cmd/agent` and `SIGNAL_ALLOW_ALL_ORIGINS` to `ALLOW_ALL_ORIGINS` in `cmd/signal` (clean rename ahead of the `5.0.0` SemVer freeze; no legacy aliases).
+- **Docker Compose Build Version Parity**: Added `VERSION` build args (`${VERSION:-v5.0.0-rc.1}`) to both `server` and `agent` services in `docker-compose.yml` so local image builds embed the matching release version instead of `dev`.
+
+### Fixed
+- **Firefox / Gecko First-Load Service Worker Session Eviction**: Added a 15 s reserved-client commit grace window (`CLIENT_PRUNE_GRACE_MS`) in `SessionRegistry` so `maybePruneClosedClients()` and `pruneDeadSessions()` never drop uncommitted navigation clients while W3C `clients.get(resultingClientId)` still returns `undefined` in Gecko.
+- **Large XHR Upload Progress & Slow-WAN Keepalive**: Sliced oversized (>256 KiB) `request.body` upload chunks in `web/src/sw/stream_bridge.ts` using tight `.slice()` buffers (preserving zero-copy for chunks ≤256 KiB), restoring smooth backpressure-paced `xhr.upload.onprogress` events and keeping the 120 s `headTimer` alive on slow large uploads.
+- **Long-Lived SPA Cleanup & Agent-Restart Cookie Convergence**: Emitted `BRIDGE_WS_CLOSED` from Portal to SW `SessionRegistry` to prune closed `wsByClient` entries, and authoritatively replaced stale non-HttpOnly `CookieMirror` snapshots (while preserving unacked offline mutations) after Agent-restart silent reconnects.
+- **Agent `-proxy` Scheme Validation & Startup Hint Hardening**: Enforced Fail-Closed URL scheme validation (`http`, `https`, `socks5`, `socks5h`) on `-proxy` / `TARGET_PROXY` at startup and `-check`, and replaced the insecure `ACCESS_SECRET=change-me` startup hint with `openssl rand -base64 18`.
+- **CI Determinism & Cross-Engine Regression Coverage**: Made `CDPClient` reject pending commands immediately on `Target.detachedFromTarget` / WebSocket close and narrowed Browser E2E Suite 5E's post-reload match to the exact root URL; switched Go fuzz smoke runs from wall-clock `-fuzztime=2s` to deterministic count-based `-fuzztime=20000x`; added permanent Chrome E2E Suite 6 (Safari 17–26.x Transferable `ReadableStream` fallback in both Portal and SW) and Go `TestFullV8Tunnel_LargePayload_Backpressure_And_MemoryZeroReturn`.
+
 ## [v5.0.0-beta.1] - 2026-11-29
 
 > **Beta pre-release (onboarding UX, Safari/XHR/SW-keepalive hardening & P0/P1 fixes).** Moves `:v5.0.0-beta.1`, `:5.0.0-beta.1`, and `:beta`; `:latest` is not moved.
