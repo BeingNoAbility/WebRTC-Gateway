@@ -1,7 +1,7 @@
 # Server Use Cases & Deployment Recipes
 
 > [!TIP]
-> **Skip manual template editing**: Use the [Interactive Config Generator](./config-generator) to export `server.yaml`, a standalone server `docker-compose.yml`, Nginx / Caddy snippets, and `-check` commands (presets: [2 Domains + Nginx](./config-generator?preset=nas-tier1-nginx) · [Single Domain](./config-generator?preset=truenas-single-domain) · [No Wildcard + Caddy](./config-generator?preset=no-wildcard-caddy) · [CDN Fronting](./config-generator?preset=cdn-cloudflare)).
+> **Skip manual template editing**: Use the [Interactive Config Generator](./config-generator) to export `server.yaml`, a standalone server `docker-compose.yml`, Nginx / Caddy snippets, and `-check` commands (starting points: [2 Domains + Wildcard](./config-generator?preset=tier1-dual-domain) · [1 Domain + Wildcard](./config-generator?preset=tier2-single-domain) · [2 Ordinary Domains](./config-generator?preset=tier2-no-wildcard)).
 
 This page keeps full static reference templates and security boundaries across topologies, including advanced setups such as per-node secret maps, CDN fronting, and `-static` overrides. See [Production Deployment](./deployment) for domain planning and [Agent & Server Configuration](./agent-configuration) for the full parameter table.
 

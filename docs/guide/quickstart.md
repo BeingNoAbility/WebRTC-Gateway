@@ -48,10 +48,10 @@ ACCESS_SECRET=change-me \
 
 | 你的场景 | 隔离档位 | 一键打开预设配置 |
 | :--- | :--- | :--- |
-| 有 2 个不同主域名 + 泛域名证书（最推荐） | **Tier 1 跨站通配符**（无提示条） | [NAS / Web 应用（双域名 + Nginx）](./config-generator?preset=nas-tier1-nginx) |
-| 只有 1 个主域名 + 泛域名证书（自用） | **Tier 2 同站通配符**（顶部有可关闭提示条） | [TrueNAS / PVE 后台（单域名 + 自签 HTTPS）](./config-generator?preset=truenas-single-domain) |
-| 有 2 个普通域名，没有泛域名证书 | **Tier 2 固定单域跨站**（顶部有可关闭提示条） | [双普通域名 + Caddy](./config-generator?preset=no-wildcard-caddy) |
-| 只读分享本地文件夹，并给他人临时链接 | 可选任意档位 | [只读目录分享 + 临时外链](./config-generator?preset=file-share) |
+| 有 2 个不同主域名 + 泛域名证书（最推荐） | **Tier 1 跨站通配符**（无提示条） | [双域名 + 泛域证书（推荐）](./config-generator?preset=tier1-dual-domain) |
+| 只有 1 个主域名 + 泛域名证书（自用） | **Tier 2 同站通配符**（顶部有可关闭提示条） | [单域名 + 泛域证书](./config-generator?preset=tier2-single-domain) |
+| 有 2 个普通域名，没有泛域名证书 | **Tier 2 固定单域跨站**（顶部有可关闭提示条） | [双普通域名（无泛域证书）](./config-generator?preset=tier2-no-wildcard) |
+| 只读分享本地文件 / 目录，并给他人临时链接 | 可选任意档位 | [只读分享本地文件 / 目录](./config-generator?preset=file-share) |
 
 正式启动前，建议先执行 `signal -config server.yaml -check` 与 `agent -config agent.yaml -check` 校验配置字段、域名策略与证书路径（只校验不落盘）。
 
