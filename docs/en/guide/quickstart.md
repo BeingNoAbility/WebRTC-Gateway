@@ -48,10 +48,10 @@ Production deployments require public domains and HTTPS. Pick the preset closest
 
 | Your Setup | Isolation Tier | Open Preset in Generator |
 | :--- | :--- | :--- |
-| 2 distinct domains + wildcard certificate (recommended) | **Tier 1 cross-site wildcard** (no warning banner) | [NAS / Web App (2 Domains + Nginx)](./config-generator?preset=nas-tier1-nginx) |
-| Only 1 domain + wildcard certificate (personal use) | **Tier 2 same-site wildcard** (dismissible top banner) | [TrueNAS / PVE (1 Domain + Self-Signed HTTPS)](./config-generator?preset=truenas-single-domain) |
-| 2 ordinary domains, no wildcard certificate | **Tier 2 fixed single-domain cross-site** (dismissible top banner) | [2 Normal Domains + Caddy](./config-generator?preset=no-wildcard-caddy) |
-| Read-only local folder sharing with temporary links | Any tier | [Folder Share + Temp Link](./config-generator?preset=file-share) |
+| 2 distinct domains + wildcard certificate (recommended) | **Tier 1 cross-site wildcard** (no warning banner) | [2 Domains + Wildcard Cert (Recommended)](./config-generator?preset=tier1-dual-domain) |
+| Only 1 domain + wildcard certificate (personal use) | **Tier 2 same-site wildcard** (dismissible top banner) | [1 Domain + Wildcard Cert](./config-generator?preset=tier2-single-domain) |
+| 2 ordinary domains, no wildcard certificate | **Tier 2 fixed single-domain cross-site** (dismissible top banner) | [2 Ordinary Domains (No Wildcard)](./config-generator?preset=tier2-no-wildcard) |
+| Read-only local file / folder sharing with temporary links | Any tier | [Read-Only File / Folder Share](./config-generator?preset=file-share) |
 
 Before starting in production, run `signal -config server.yaml -check` and `agent -config agent.yaml -check` to verify YAML schema, origin rules, and TLS paths without modifying disk state.
 

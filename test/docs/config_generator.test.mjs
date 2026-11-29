@@ -13,6 +13,7 @@ import {
   createDefaultInput,
   deriveSameSiteSandboxBase,
   generateConfigBundle,
+  isPlaceholderSecret,
   shQuote,
   yamlQuote,
 } from '../../docs/.vitepress/theme/config-generator/generator.mjs'
@@ -20,9 +21,30 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..', '..')
 
-test('ConfigGenerator: all built-in presets produce zero validation errors', () => {
+const TEST_SECRETS = {
+  signalSecret: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718',
+  accessSecret: 'k9Lm2Np4Qr7St0Vw3Xy6Za8B',
+}
+
+function withTestSecrets(presetKey = 'tier1-dual-domain', overrides = {}) {
+  return {
+    ...createDefaultInput(presetKey),
+    ...TEST_SECRETS,
+    ...overrides,
+  }
+}
+
+test('ConfigGenerator: all built-in presets produce zero validation errors when valid secrets are supplied', () => {
+  assert.deepEqual(Object.keys(PRESETS), [
+    'tier1-dual-domain',
+    'tier2-single-domain',
+    'tier2-no-wildcard',
+    'file-share',
+    'local-try',
+  ])
+
   for (const presetKey of Object.keys(PRESETS)) {
-    const input = createDefaultInput(presetKey)
+    const input = withTestSecrets(presetKey)
     const out = generateConfigBundle(input)
     const errs = out.issues.filter((i) => i.level === 'error')
     assert.deepEqual(errs, [], `preset "${presetKey}" unexpectedly emitted errors: ${JSON.stringify(errs)}`)
@@ -32,95 +54,224 @@ test('ConfigGenerator: all built-in presets produce zero validation errors', () 
   }
 })
 
-test('ConfigGenerator: negative validation catches Fail-Closed misconfigurations', () => {
-  // 1. Tier 1 with same registrable root domain
-  const sameRootT1 = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    domainTier: 'tier1',
-    portalDomain: 'portal.example.com',
-    sandboxBaseDomain: 'sbx.example.com',
+test('ConfigGenerator: negative validation rejects empty/placeholder secrets and Fail-Closed misconfigurations', () => {
+  // 0. Default input MUST NOT contain pre-filled placeholder secrets and MUST fail closed until populated
+  const rawDefault = createDefaultInput('tier1-dual-domain')
+  assert.equal(rawDefault.signalSecret, '')
+  assert.equal(rawDefault.accessSecret, '')
+  assert.equal(rawDefault.turnPass, '')
+  const rawOut = generateConfigBundle(rawDefault)
+  assert.ok(rawOut.issues.some((i) => i.level === 'error' && i.code === 'empty_signal_secret'))
+  assert.ok(rawOut.issues.some((i) => i.level === 'error' && i.code === 'empty_access_secret'))
+
+  // 0b. Known unsafe placeholder strings MUST be rejected Fail-Closed
+  assert.equal(isPlaceholderSecret('replace-with-random-secret-at-least-16-bytes'), true)
+  assert.equal(isPlaceholderSecret('replace-with-strong-visitor-password'), true)
+  assert.equal(isPlaceholderSecret('changeme'), true)
+  assert.equal(isPlaceholderSecret('password'), true)
+  assert.equal(isPlaceholderSecret(TEST_SECRETS.signalSecret), false)
+
+  const placeholderOut = generateConfigBundle({
+    ...createDefaultInput('tier1-dual-domain'),
+    signalSecret: 'replace-with-random-secret-at-least-16-bytes',
+    accessSecret: 'replace-with-strong-visitor-password',
+    enableTurn: true,
+    turnPass: 'replace-with-turn-password',
   })
+  assert.ok(placeholderOut.issues.some((i) => i.level === 'error' && i.code === 'placeholder_signal_secret'))
+  assert.ok(placeholderOut.issues.some((i) => i.level === 'error' && i.code === 'placeholder_access_secret'))
+  assert.ok(placeholderOut.issues.some((i) => i.level === 'error' && i.code === 'placeholder_turn_pass'))
+
+  // 0c. Short custom access secret emits non-blocking weak_access_secret warning
+  const weakAcc = generateConfigBundle(withTestSecrets('tier1-dual-domain', { accessSecret: 'short99' }))
+  assert.ok(weakAcc.issues.some((i) => i.level === 'warning' && i.code === 'weak_access_secret'))
+  assert.equal(weakAcc.issues.some((i) => i.level === 'error'), false)
+
+  // 1. Tier 1 with same registrable root domain
+  const sameRootT1 = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      domainTier: 'tier1',
+      portalDomain: 'portal.example.com',
+      sandboxBaseDomain: 'sbx.example.com',
+    }),
+  )
   assert.ok(
     sameRootT1.issues.some((i) => i.level === 'error' && i.code === 'tier1_same_root_domain'),
     'expected tier1_same_root_domain error',
   )
 
   // 2. Tier 2 fixed with same registrable root domain
-  const sameRootFixed = generateConfigBundle({
-    ...createDefaultInput('no-wildcard-caddy'),
-    domainTier: 'tier2_fixed',
-    portalDomain: 'portal.example.com',
-    sandboxFixedDomain: 'app.example.com',
-  })
+  const sameRootFixed = generateConfigBundle(
+    withTestSecrets('tier2-no-wildcard', {
+      domainTier: 'tier2_fixed',
+      portalDomain: 'portal.example.com',
+      sandboxFixedDomain: 'app.example.com',
+    }),
+  )
   assert.ok(
     sameRootFixed.issues.some((i) => i.level === 'error' && i.code === 'tier2_fixed_same_root_domain'),
     'expected tier2_fixed_same_root_domain error',
   )
 
   // 3. Short SIGNAL_SECRET (< 16 bytes)
-  const shortSec = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    signalSecret: 'too-short',
-  })
+  const shortSec = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', { signalSecret: 'too-short' }),
+  )
   assert.ok(
     shortSec.issues.some((i) => i.level === 'error' && i.code === 'short_signal_secret'),
     'expected short_signal_secret error',
   )
 
   // 4. Reserved sbx- node ID prefix
-  const reservedNode = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    nodeId: 'sbx-reserved',
-  })
+  const reservedNode = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', { nodeId: 'sbx-reserved' }),
+  )
   assert.ok(
     reservedNode.issues.some((i) => i.level === 'error' && i.code === 'invalid_node_id'),
     'expected invalid_node_id error for sbx-*',
   )
 
   // 5. Incomplete TURN config
-  const badTurn = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    enableTurn: true,
-    turnUrl: 'http://not-turn.example.com',
-    turnUser: '',
-    turnPass: '',
-  })
+  const badTurn = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      enableTurn: true,
+      turnUrl: 'http://not-turn.example.com',
+      turnUser: '',
+      turnPass: '',
+    }),
+  )
   assert.ok(badTurn.issues.some((i) => i.code === 'invalid_turn_url'))
   assert.ok(badTurn.issues.some((i) => i.code === 'incomplete_turn_credentials'))
 
   // 6. Empty ACCESS_SECRET in password mode
-  const emptyPass = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    accessMode: 'password',
-    accessSecret: '   ',
-  })
+  const emptyPass = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', { accessMode: 'password', accessSecret: '   ' }),
+  )
   assert.ok(emptyPass.issues.some((i) => i.code === 'empty_access_secret'))
+
+  // 7. Invalid intranet reverse proxy backend / strip prefix / upstreamHost / sni
+  const badProxy = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentTargetKind: 'reverse_proxy',
+      targetUrl: 'https://127.0.0.1:8443',
+      agentProxyBackendUrl: 'ftp://127.0.0.1:21',
+      agentProxyStripPrefix: '/bad; inject',
+      upstreamHost: 'bad host name',
+      sni: 'bad sni',
+    }),
+  )
+  assert.ok(badProxy.issues.some((i) => i.code === 'invalid_proxy_backend_url'))
+  assert.ok(badProxy.issues.some((i) => i.code === 'invalid_proxy_strip_prefix'))
+  assert.ok(badProxy.issues.some((i) => i.code === 'invalid_upstream_host'))
+  assert.ok(badProxy.issues.some((i) => i.code === 'invalid_sni'))
+})
+
+test('ConfigGenerator: intranet reverse-proxy templates (Nginx, Caddy, Apache) & TLS ignore semantics', () => {
+  // 1. Nginx with HTTPS local proxy + insecure_target + HTTPS backend + backend skip verify + X-Forwarded-Proto + prefix strip
+  const nginxOut = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentTargetKind: 'reverse_proxy',
+      agentProxySoftware: 'nginx',
+      targetUrl: 'https://127.0.0.1:18443',
+      agentProxyBackendUrl: 'https://192.0.2.20:8443',
+      upstreamHost: 'app.internal.example',
+      sni: 'app.internal.example',
+      agentProxyInsecureTarget: true,
+      agentProxyBackendInsecure: true,
+      agentProxyForceHttpsProto: true,
+      agentProxyWebsocket: true,
+      agentProxyStripPrefix: '/app',
+    }),
+  )
+  assert.deepEqual(nginxOut.issues.filter((i) => i.level === 'error'), [])
+  assert.equal(nginxOut.meta.agentReverseProxyKind, 'nginx')
+  assert.match(nginxOut.agent.yaml, /insecure_target: true/)
+  assert.match(nginxOut.agent.yaml, /upstream_host: "app\.internal\.example"/)
+  assert.match(nginxOut.agent.yaml, /sni: "app\.internal\.example"/)
+  assert.match(nginxOut.agent.reverseProxyConfig, /listen 127\.0\.0\.1:18443 ssl;/)
+  assert.match(nginxOut.agent.reverseProxyConfig, /server_name app\.internal\.example;/)
+  assert.match(nginxOut.agent.reverseProxyConfig, /location \/app\/ \{/)
+  assert.match(nginxOut.agent.reverseProxyConfig, /proxy_set_header X-Forwarded-Proto https;/)
+  assert.match(nginxOut.agent.reverseProxyConfig, /proxy_set_header Upgrade \$http_upgrade;/)
+  assert.match(nginxOut.agent.reverseProxyConfig, /proxy_ssl_verify off;/)
+
+  // 2. HTTP proxy target MUST NOT emit insecure_target or sni even if checkbox/field was toggled earlier
+  const caddyHttp = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentTargetKind: 'reverse_proxy',
+      agentProxySoftware: 'caddy',
+      targetUrl: 'http://127.0.0.1:18080',
+      agentProxyBackendUrl: 'https://192.0.2.20:8006',
+      agentProxyInsecureTarget: true,
+      agentProxyBackendInsecure: true,
+      agentProxyForceHttpsProto: true,
+      agentProxyStripPrefix: '/panel',
+      sni: 'ignored-for-http.example',
+    }),
+  )
+  assert.deepEqual(caddyHttp.issues.filter((i) => i.level === 'error'), [])
+  assert.equal(caddyHttp.meta.agentReverseProxyKind, 'caddy')
+  assert.doesNotMatch(caddyHttp.agent.yaml, /insecure_target:/)
+  assert.doesNotMatch(caddyHttp.agent.yaml, /\bsni:/)
+  assert.match(caddyHttp.agent.reverseProxyConfig, /auto_https off/)
+  assert.match(caddyHttp.agent.reverseProxyConfig, /bind 127\.0\.0\.1/)
+  assert.match(caddyHttp.agent.reverseProxyConfig, /handle_path \/panel\/\* \{/)
+  assert.match(caddyHttp.agent.reverseProxyConfig, /header_up X-Forwarded-Proto https/)
+  assert.match(caddyHttp.agent.reverseProxyConfig, /tls_insecure_skip_verify/)
+
+  // 3. Apache reverse proxy (HTTPS backend + WS upgrade + X-Forwarded-Proto + prefix)
+  const apacheOut = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentTargetKind: 'reverse_proxy',
+      agentProxySoftware: 'apache',
+      targetUrl: 'https://127.0.0.1:18443',
+      agentProxyBackendUrl: 'https://192.0.2.30:9443',
+      upstreamHost: 'portal.internal.example',
+      agentProxyInsecureTarget: true,
+      agentProxyBackendInsecure: true,
+      agentProxyForceHttpsProto: true,
+      agentProxyWebsocket: true,
+      agentProxyStripPrefix: '/legacy',
+    }),
+  )
+  assert.deepEqual(apacheOut.issues.filter((i) => i.level === 'error'), [])
+  assert.equal(apacheOut.meta.agentReverseProxyKind, 'apache')
+  assert.match(apacheOut.agent.reverseProxyConfig, /<VirtualHost 127\.0\.0\.1:18443>/)
+  assert.match(apacheOut.agent.reverseProxyConfig, /ServerName portal\.internal\.example/)
+  assert.match(apacheOut.agent.reverseProxyConfig, /SSLEngine on/)
+  assert.match(apacheOut.agent.reverseProxyConfig, /SSLProxyEngine on/)
+  assert.match(apacheOut.agent.reverseProxyConfig, /SSLProxyVerify none/)
+  assert.match(apacheOut.agent.reverseProxyConfig, /RequestHeader set X-Forwarded-Proto "https"/)
+  assert.match(apacheOut.agent.reverseProxyConfig, /ProxyPass\s+\/legacy\/ https:\/\/192\.0\.2\.30:9443\/ upgrade=websocket/)
 })
 
 test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, and escaping invariants', () => {
   // Direct TLS in Docker must bind non-root container port 8443 and map 443:8443
-  const dockerDirectTls = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    tlsMode: 'direct_tls',
-    serverRuntime: 'docker',
-  })
+  const dockerDirectTls = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      tlsMode: 'direct_tls',
+      serverRuntime: 'docker',
+    }),
+  )
   assert.match(dockerDirectTls.server.yaml, /addr: "0\.0\.0\.0:8443"/)
   assert.match(dockerDirectTls.server.dockerCompose, /"443:8443"/)
   assert.match(dockerDirectTls.server.dockerCompose, /CONFIG_FILE=\/etc\/webrtc-gateway\/server\.yaml/)
 
   // Nginx behind Docker includes Docker bridge subnet in trusted_proxies and reverse proxy snippet
-  const dockerNginx = generateConfigBundle(createDefaultInput('nas-tier1-nginx'))
+  const dockerNginx = generateConfigBundle(withTestSecrets('tier1-dual-domain'))
   assert.match(dockerNginx.server.yaml, /trusted_proxies: "127\.0\.0\.0\/8,::1\/128,172\.17\.0\.0\/16"/)
   assert.match(dockerNginx.server.reverseProxyConfig, /proxy_set_header Host \$host;/)
 
-  // Docker Desktop flag rewrites localhost/127.0.0.1 target to host.docker.internal
-  const desktop = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    agentRuntime: 'docker',
-    dockerDesktopHost: true,
-    targetUrl: 'http://127.0.0.1:8096',
-  })
-  assert.match(desktop.agent.yaml, /target_url: "http:\/\/host\.docker\.internal:8096"/)
+  // Docker Desktop flag rewrites localhost/127.0.0.1 target to host.docker.internal (including reverse_proxy mode)
+  const desktop = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentRuntime: 'docker',
+      agentTargetKind: 'reverse_proxy',
+      dockerDesktopHost: true,
+      targetUrl: 'http://127.0.0.1:18080',
+    }),
+  )
+  assert.match(desktop.agent.yaml, /target_url: "http:\/\/host\.docker\.internal:18080"/)
   assert.match(desktop.agent.dockerCompose, /host\.docker\.internal:host-gateway/)
   assert.doesNotMatch(desktop.agent.dockerCompose, /network_mode:\s*"host"/)
 
@@ -132,13 +283,14 @@ test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, and escapin
   assert.equal(shQuote("sec'ret$1"), `'sec'\\''ret$1'`)
 
   // Secrets must NEVER be written into generated YAML files
-  const withCustomSecrets = generateConfigBundle({
-    ...createDefaultInput('nas-tier1-nginx'),
-    signalSecret: 'super-secret-cluster-token-2026',
-    accessSecret: 'super-secret-visitor-pass-2026',
-    enableTurn: true,
-    turnPass: 'super-secret-turn-pass-2026',
-  })
+  const withCustomSecrets = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      signalSecret: 'super-secret-cluster-token-2026',
+      accessSecret: 'super-secret-visitor-pass-2026',
+      enableTurn: true,
+      turnPass: 'super-secret-turn-pass-2026',
+    }),
+  )
   assert.doesNotMatch(withCustomSecrets.server.yaml, /super-secret-/)
   assert.doesNotMatch(withCustomSecrets.agent.yaml, /super-secret-/)
 })
@@ -179,19 +331,66 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
   const scenarios = [
     ...Object.keys(PRESETS).map((preset) => ({
       name: `preset:${preset}`,
-      input: {
-        ...createDefaultInput(preset),
-        // Use non-docker runtime when testing direct host paths for dir/file & temp certs
-        serverRuntime: preset === 'file-share' || preset === 'cdn-cloudflare' ? 'systemd' : PRESETS[preset].serverRuntime,
+      input: withTestSecrets(preset, {
+        serverRuntime: preset === 'file-share' ? 'systemd' : PRESETS[preset].serverRuntime,
         agentRuntime: preset === 'file-share' ? 'systemd' : PRESETS[preset].agentRuntime,
         dirPath: shareDir,
         filePath: shareFile,
-      },
+      }),
     })),
     {
+      name: 'cdn-fronting-https-selfsigned',
+      input: withTestSecrets('tier1-dual-domain', {
+        tlsMode: 'cdn',
+        serverRuntime: 'systemd',
+        agentRuntime: 'systemd',
+        agentTargetKind: 'https_selfsigned',
+        targetUrl: 'https://192.0.2.10:8006',
+        enableMetrics: true,
+      }),
+    },
+    {
+      name: 'intranet-reverse-proxy-nginx-https-insecure',
+      input: withTestSecrets('tier1-dual-domain', {
+        agentRuntime: 'systemd',
+        agentTargetKind: 'reverse_proxy',
+        agentProxySoftware: 'nginx',
+        targetUrl: 'https://127.0.0.1:18443',
+        agentProxyBackendUrl: 'https://192.0.2.20:8443',
+        upstreamHost: 'app.internal.example',
+        sni: 'app.internal.example',
+        agentProxyInsecureTarget: true,
+        agentProxyBackendInsecure: true,
+        agentProxyForceHttpsProto: true,
+        agentProxyStripPrefix: '/app',
+      }),
+    },
+    {
+      name: 'intranet-reverse-proxy-caddy-http',
+      input: withTestSecrets('tier2-single-domain', {
+        agentRuntime: 'systemd',
+        agentTargetKind: 'reverse_proxy',
+        agentProxySoftware: 'caddy',
+        targetUrl: 'http://127.0.0.1:18080',
+        agentProxyBackendUrl: 'http://127.0.0.1:8080',
+        proxyUrl: 'socks5://127.0.0.1:1080',
+      }),
+    },
+    {
+      name: 'intranet-reverse-proxy-apache-https',
+      input: withTestSecrets('tier2-no-wildcard', {
+        agentRuntime: 'systemd',
+        agentTargetKind: 'reverse_proxy',
+        agentProxySoftware: 'apache',
+        targetUrl: 'https://127.0.0.1:18443',
+        agentProxyBackendUrl: 'https://192.0.2.30:9443',
+        upstreamHost: 'portal.internal.example',
+        agentProxyInsecureTarget: true,
+      }),
+    },
+    {
       name: 'single-file-public-turn-metrics',
-      input: {
-        ...createDefaultInput('nas-tier1-nginx'),
+      input: withTestSecrets('tier1-dual-domain', {
         serverRuntime: 'systemd',
         agentRuntime: 'systemd',
         agentTargetKind: 'file',
@@ -200,24 +399,19 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
         enableTurn: true,
         turnUrl: 'turns:turn.example.com:5349?transport=tcp',
         turnUser: 'relay',
-        turnPass: 'turn-pass-123456',
+        turnPass: 'turn-pass-9876543210ab',
         enableMetrics: true,
-      },
-    },
-    {
-      name: 'upstream-host-sni-proxy',
-      input: {
-        ...createDefaultInput('truenas-single-domain'),
-        agentRuntime: 'systemd',
-        upstreamHost: 'truenas.internal.example',
-        sni: 'truenas.internal.example',
-        proxyUrl: 'socks5://127.0.0.1:1080',
-      },
+      }),
     },
   ]
 
   for (const sc of scenarios) {
     const out = generateConfigBundle(sc.input)
+    assert.deepEqual(
+      out.issues.filter((i) => i.level === 'error'),
+      [],
+      `scenario "${sc.name}" had validation errors`,
+    )
     const subDir = path.join(tmpDir, sc.name.replace(/[^a-z0-9_-]/gi, '_'))
     fs.mkdirSync(subDir, { recursive: true })
 
@@ -276,7 +470,7 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
   const exServerPath = path.join(tmpDir, 'server.example.yaml')
   fs.writeFileSync(exServerPath, exServerYaml, { mode: 0o600 })
   execFileSync(signalBin, ['-config', exServerPath, '-check'], {
-    env: { PATH: process.env.PATH || '', HOME: tmpDir, SIGNAL_SECRET: 'example-cluster-secret-24b' },
+    env: { PATH: process.env.PATH || '', HOME: tmpDir, SIGNAL_SECRET: TEST_SECRETS.signalSecret },
     stdio: 'pipe',
   })
 
@@ -289,8 +483,8 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
     env: {
       PATH: process.env.PATH || '',
       HOME: tmpDir,
-      SIGNAL_SECRET: 'example-cluster-secret-24b',
-      ACCESS_SECRET: 'example-visitor-pass',
+      SIGNAL_SECRET: TEST_SECRETS.signalSecret,
+      ACCESS_SECRET: TEST_SECRETS.accessSecret,
     },
     stdio: 'pipe',
   })

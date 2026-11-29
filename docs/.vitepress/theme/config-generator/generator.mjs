@@ -7,197 +7,125 @@
  */
 
 export const DEFAULT_IMAGE_TAG = 'v5.0.0-beta.1'
-export const DEFAULT_SIGNAL_SECRET_PLACEHOLDER = 'replace-with-random-secret-at-least-16-bytes'
-export const DEFAULT_ACCESS_SECRET_PLACEHOLDER = 'replace-with-strong-visitor-password'
-export const DEFAULT_TURN_PASS_PLACEHOLDER = 'replace-with-turn-password'
 
 const NODE_ID_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/
 const HOST_PORT_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$/
+const PROXY_PREFIX_RE = /^\/[^\s"'`\\;{}]*$/
+const PLACEHOLDER_SECRET_PATTERNS = [
+  /^replace[-_ ]?with[-_ ]?/i,
+  /^change[-_ ]?me$/i,
+  /^your[-_ ]?(?:signal|access|turn)?[-_ ]?(?:secret|password|pass|token)$/i,
+  /^(?:example|sample|demo|test|default)[-_ ]?(?:secret|password|pass|token)$/i,
+  /^(?:password|passw0rd|secret|admin|123456|12345678|qwerty)$/i,
+]
+
+export function isPlaceholderSecret(value) {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed) return false
+  return PLACEHOLDER_SECRET_PATTERNS.some((re) => re.test(trimmed))
+}
+
+const BASE_DEFAULTS = {
+  mode: 'production',
+  domainTier: 'tier1',
+  portalDomain: 'portal.example.com',
+  sandboxBaseDomain: 'sandbox.example.net',
+  sandboxFixedDomain: 'app.example.net',
+  sameSiteSandboxBase: 'sbx.example.com',
+  tlsMode: 'nginx',
+  cdnHeader: 'CF-Connecting-IP',
+  cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
+  serverRuntime: 'docker',
+  agentRuntime: 'docker',
+  agentTargetKind: 'http',
+  targetUrl: 'http://127.0.0.1:8080',
+  agentProxySoftware: 'nginx',
+  agentProxyBackendUrl: 'http://127.0.0.1:8080',
+  agentProxyInsecureTarget: false,
+  agentProxyBackendInsecure: false,
+  agentProxyForceHttpsProto: false,
+  agentProxyWebsocket: true,
+  agentProxyStripPrefix: '',
+  dirPath: '/srv/share',
+  filePath: '/srv/share/release.tar.gz',
+  fileInlineActive: false,
+  nodeId: 'my-app',
+  accessMode: 'password',
+  enableTurn: false,
+  turnUrl: 'turn:turn.example.com:3478?transport=udp',
+  turnUser: 'relay-user',
+  upstreamHost: '',
+  sni: '',
+  proxyUrl: '',
+  enableMetrics: false,
+  includeShareLinkCmd: false,
+  dockerDesktopHost: false,
+}
 
 export const PRESETS = {
-  'nas-tier1-nginx': {
+  'tier1-dual-domain': {
+    ...BASE_DEFAULTS,
     mode: 'production',
     domainTier: 'tier1',
-    portalDomain: 'portal.example.com',
-    sandboxBaseDomain: 'sandbox.example.net',
-    sandboxFixedDomain: 'app.example.net',
-    sameSiteSandboxBase: 'sbx.example.com',
     tlsMode: 'nginx',
-    cdnHeader: 'CF-Connecting-IP',
-    cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
-    serverRuntime: 'docker',
-    agentRuntime: 'docker',
-    agentTargetKind: 'http',
-    targetUrl: 'http://127.0.0.1:8096',
-    dirPath: '/srv/share',
-    filePath: '/srv/share/release.tar.gz',
-    fileInlineActive: false,
-    nodeId: 'nas-media',
-    accessMode: 'password',
-    enableTurn: false,
-    turnUrl: 'turn:turn.example.com:3478?transport=udp',
-    turnUser: 'relay-user',
-    upstreamHost: '',
-    sni: '',
-    proxyUrl: '',
-    enableMetrics: false,
-    includeShareLinkCmd: false,
-    dockerDesktopHost: false,
-  },
-  'truenas-single-domain': {
-    mode: 'production',
-    domainTier: 'tier2_samesite',
-    portalDomain: 'portal.example.com',
-    sandboxBaseDomain: 'sandbox.example.net',
-    sandboxFixedDomain: 'app.example.net',
-    sameSiteSandboxBase: 'sbx.example.com',
-    tlsMode: 'nginx',
-    cdnHeader: 'CF-Connecting-IP',
-    cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
-    serverRuntime: 'docker',
-    agentRuntime: 'systemd',
-    agentTargetKind: 'https_selfsigned',
-    targetUrl: 'https://192.0.2.10:8006',
-    dirPath: '/srv/share',
-    filePath: '/srv/share/release.tar.gz',
-    fileInlineActive: false,
-    nodeId: 'admin-panel',
-    accessMode: 'password',
-    enableTurn: false,
-    turnUrl: 'turn:turn.example.com:3478?transport=udp',
-    turnUser: 'relay-user',
-    upstreamHost: '',
-    sni: '',
-    proxyUrl: '',
-    enableMetrics: false,
-    includeShareLinkCmd: false,
-    dockerDesktopHost: false,
-  },
-  'no-wildcard-caddy': {
-    mode: 'production',
-    domainTier: 'tier2_fixed',
-    portalDomain: 'portal.example.com',
-    sandboxBaseDomain: 'sandbox.example.net',
-    sandboxFixedDomain: 'app.example.net',
-    sameSiteSandboxBase: 'sbx.example.com',
-    tlsMode: 'caddy',
-    cdnHeader: 'CF-Connecting-IP',
-    cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
     serverRuntime: 'docker',
     agentRuntime: 'docker',
     agentTargetKind: 'http',
     targetUrl: 'http://127.0.0.1:8080',
-    dirPath: '/srv/share',
-    filePath: '/srv/share/release.tar.gz',
-    fileInlineActive: false,
-    nodeId: 'homeserver',
-    accessMode: 'password',
-    enableTurn: false,
-    turnUrl: 'turn:turn.example.com:3478?transport=udp',
-    turnUser: 'relay-user',
-    upstreamHost: '',
-    sni: '',
-    proxyUrl: '',
-    enableMetrics: false,
-    includeShareLinkCmd: false,
-    dockerDesktopHost: false,
+    nodeId: 'my-app',
+  },
+  'tier2-single-domain': {
+    ...BASE_DEFAULTS,
+    mode: 'production',
+    domainTier: 'tier2_samesite',
+    tlsMode: 'nginx',
+    serverRuntime: 'docker',
+    agentRuntime: 'docker',
+    agentTargetKind: 'http',
+    targetUrl: 'http://127.0.0.1:8080',
+    nodeId: 'my-app',
+  },
+  'tier2-no-wildcard': {
+    ...BASE_DEFAULTS,
+    mode: 'production',
+    domainTier: 'tier2_fixed',
+    tlsMode: 'caddy',
+    serverRuntime: 'docker',
+    agentRuntime: 'docker',
+    agentTargetKind: 'http',
+    targetUrl: 'http://127.0.0.1:8080',
+    nodeId: 'my-app',
   },
   'file-share': {
+    ...BASE_DEFAULTS,
     mode: 'production',
     domainTier: 'tier1',
-    portalDomain: 'portal.example.com',
-    sandboxBaseDomain: 'sandbox.example.net',
-    sandboxFixedDomain: 'app.example.net',
-    sameSiteSandboxBase: 'sbx.example.com',
     tlsMode: 'direct_tls',
-    cdnHeader: 'CF-Connecting-IP',
-    cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
     serverRuntime: 'systemd',
     agentRuntime: 'systemd',
     agentTargetKind: 'dir',
-    targetUrl: 'http://127.0.0.1:8080',
-    dirPath: '/srv/share',
-    filePath: '/srv/share/release.tar.gz',
-    fileInlineActive: false,
     nodeId: 'team-files',
-    accessMode: 'password',
-    enableTurn: false,
-    turnUrl: 'turn:turn.example.com:3478?transport=udp',
-    turnUser: 'relay-user',
-    upstreamHost: '',
-    sni: '',
-    proxyUrl: '',
-    enableMetrics: false,
     includeShareLinkCmd: true,
-    dockerDesktopHost: false,
-  },
-  'cdn-cloudflare': {
-    mode: 'production',
-    domainTier: 'tier1',
-    portalDomain: 'portal.example.com',
-    sandboxBaseDomain: 'sandbox.example.net',
-    sandboxFixedDomain: 'app.example.net',
-    sameSiteSandboxBase: 'sbx.example.com',
-    tlsMode: 'cdn',
-    cdnHeader: 'CF-Connecting-IP',
-    cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
-    serverRuntime: 'systemd',
-    agentRuntime: 'systemd',
-    agentTargetKind: 'http',
-    targetUrl: 'http://127.0.0.1:8080',
-    dirPath: '/srv/share',
-    filePath: '/srv/share/release.tar.gz',
-    fileInlineActive: false,
-    nodeId: 'homeserver',
-    accessMode: 'password',
-    enableTurn: false,
-    turnUrl: 'turn:turn.example.com:3478?transport=udp',
-    turnUser: 'relay-user',
-    upstreamHost: '',
-    sni: '',
-    proxyUrl: '',
-    enableMetrics: true,
-    includeShareLinkCmd: false,
-    dockerDesktopHost: false,
   },
   'local-try': {
+    ...BASE_DEFAULTS,
     mode: 'local',
-    domainTier: 'tier1',
-    portalDomain: 'portal.example.com',
-    sandboxBaseDomain: 'sandbox.example.net',
-    sandboxFixedDomain: 'app.example.net',
-    sameSiteSandboxBase: 'sbx.example.com',
-    tlsMode: 'nginx',
-    cdnHeader: 'CF-Connecting-IP',
-    cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
     serverRuntime: 'cli',
     agentRuntime: 'cli',
     agentTargetKind: 'http',
     targetUrl: 'http://127.0.0.1:8080',
-    dirPath: '/srv/share',
-    filePath: '/srv/share/release.tar.gz',
-    fileInlineActive: false,
-    nodeId: 'homeserver',
-    accessMode: 'password',
-    enableTurn: false,
-    turnUrl: 'turn:turn.example.com:3478?transport=udp',
-    turnUser: 'relay-user',
-    upstreamHost: '',
-    sni: '',
-    proxyUrl: '',
-    enableMetrics: false,
-    includeShareLinkCmd: false,
-    dockerDesktopHost: false,
+    nodeId: 'my-app',
   },
 }
 
-export function createDefaultInput(presetKey = 'nas-tier1-nginx') {
-  const base = PRESETS[presetKey] || PRESETS['nas-tier1-nginx']
+export function createDefaultInput(presetKey = 'tier1-dual-domain') {
+  const base = PRESETS[presetKey] || PRESETS['tier1-dual-domain']
   return {
     ...base,
-    signalSecret: DEFAULT_SIGNAL_SECRET_PLACEHOLDER,
-    accessSecret: DEFAULT_ACCESS_SECRET_PLACEHOLDER,
-    turnPass: DEFAULT_TURN_PASS_PLACEHOLDER,
+    // Never ship static placeholder secrets — browser UI populates high-entropy Web Crypto values on mount.
+    signalSecret: '',
+    accessSecret: '',
+    turnPass: '',
     localPort: '8888',
     tlsCertPath: '/etc/webrtc-gateway/certs/fullchain.pem',
     tlsKeyPath: '/etc/webrtc-gateway/certs/privkey.pem',
@@ -272,6 +200,31 @@ function normalizeNodeId(raw) {
   return String(raw ?? '').trim().toLowerCase()
 }
 
+function normalizeStripPrefix(raw) {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed || trimmed === '/') return ''
+  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  return withLead.replace(/\/+$/, '')
+}
+
+function parseHttpUrlParts(rawUrl, fallbackPort = '18080') {
+  try {
+    const u = new URL(rawUrl)
+    const isHttps = u.protocol === 'https:'
+    const port = u.port || (isHttps ? '443' : '80')
+    const host = u.hostname || '127.0.0.1'
+    return { isHttps, host, port, origin: `${u.protocol}//${u.host}`, valid: true }
+  } catch {
+    return {
+      isHttps: false,
+      host: '127.0.0.1',
+      port: fallbackPort,
+      origin: `http://127.0.0.1:${fallbackPort}`,
+      valid: false,
+    }
+  }
+}
+
 function buildYamlLines(entries) {
   const lines = []
   for (const [key, val] of entries) {
@@ -313,7 +266,9 @@ function normalizeLocalPort(raw) {
   return '8888'
 }
 
-function buildNginxSnippet({ portalHost, sandboxServerName, tlsCertPath, tlsKeyPath, upstreamAddr }) {
+// ---- Public Signaling Reverse-Proxy Templates ----
+
+function buildServerNginxSnippet({ portalHost, sandboxServerName, tlsCertPath, tlsKeyPath, upstreamAddr }) {
   return [
     'map $http_upgrade $connection_upgrade {',
     '    default upgrade;',
@@ -348,7 +303,7 @@ function buildNginxSnippet({ portalHost, sandboxServerName, tlsCertPath, tlsKeyP
   ].join('\n')
 }
 
-function buildCaddySnippet({ portalHost, sandboxServerName, isWildcard, upstreamAddr }) {
+function buildServerCaddySnippet({ portalHost, sandboxServerName, isWildcard, upstreamAddr }) {
   const lines = [`${portalHost}, ${sandboxServerName} {`]
   if (isWildcard) {
     lines.push('    tls {')
@@ -360,6 +315,213 @@ function buildCaddySnippet({ portalHost, sandboxServerName, isWildcard, upstream
   lines.push('}')
   return lines.join('\n')
 }
+
+// ---- Intranet Agent Reverse-Proxy Templates (Nginx / Caddy / Apache) ----
+
+function buildAgentNginxSnippet({
+  listenHost,
+  listenPort,
+  listenHttps,
+  vhostName,
+  backendUrl,
+  backendHttps,
+  backendInsecure,
+  forceHttpsProto,
+  websocket,
+  stripPrefix,
+}) {
+  const lines = ['# /etc/nginx/conf.d/p2p-agent-proxy.conf']
+  if (websocket) {
+    lines.push(
+      'map $http_upgrade $connection_upgrade {',
+      '    default upgrade;',
+      "    ''      close;",
+      '}',
+      '',
+    )
+  }
+
+  const bindHost = listenHost === 'localhost' ? '127.0.0.1' : listenHost
+  const listenDirective = listenHttps
+    ? `    listen ${bindHost}:${listenPort} ssl;`
+    : `    listen ${bindHost}:${listenPort};`
+  const locationPath = stripPrefix ? `${stripPrefix}/` : '/'
+  const proxyPassTarget = stripPrefix
+    ? `${backendUrl.replace(/\/+$/, '')}/`
+    : backendUrl.replace(/\/+$/, '')
+
+  lines.push('server {', listenDirective, `    server_name ${vhostName || '_'};`)
+  if (listenHttps) {
+    lines.push(
+      '',
+      '    # Local TLS certificate for this intranet reverse proxy',
+      '    ssl_certificate     /etc/ssl/certs/local-proxy.pem;',
+      '    ssl_certificate_key /etc/ssl/private/local-proxy.key;',
+    )
+  }
+  lines.push(
+    '',
+    `    location ${locationPath} {`,
+    `        proxy_pass ${proxyPassTarget};`,
+    '        proxy_http_version 1.1;',
+    '        proxy_set_header Host $http_host;',
+    '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    `        proxy_set_header X-Forwarded-Proto ${forceHttpsProto ? 'https' : '$scheme'};`,
+  )
+  if (websocket) {
+    lines.push(
+      '        proxy_set_header Upgrade $http_upgrade;',
+      '        proxy_set_header Connection $connection_upgrade;',
+      '        proxy_read_timeout 3600s;',
+    )
+  }
+  if (backendHttps) {
+    lines.push('        proxy_ssl_server_name on;')
+    if (backendInsecure) {
+      lines.push('        # Skip TLS verification only between this local proxy and a self-signed LAN backend')
+      lines.push('        proxy_ssl_verify off;')
+    }
+  }
+  lines.push(
+    '        proxy_buffering off;',
+    '    }',
+    '}',
+  )
+  return lines.join('\n')
+}
+
+function buildAgentCaddySnippet({
+  listenHost,
+  listenPort,
+  listenHttps,
+  vhostName,
+  backendUrl,
+  backendHttps,
+  backendInsecure,
+  forceHttpsProto,
+  websocket,
+  stripPrefix,
+}) {
+  const bindHost = listenHost === 'localhost' ? '127.0.0.1' : listenHost
+  const lines = ['# /etc/caddy/Caddyfile.p2p-agent']
+  if (!listenHttps) {
+    lines.push('{', '    auto_https off', '}', '')
+  }
+
+  const siteLabel = listenHttps
+    ? vhostName
+      ? `https://${vhostName}:${listenPort}`
+      : `https://${bindHost}:${listenPort}`
+    : vhostName
+      ? `http://${vhostName}:${listenPort}`
+      : `http://${bindHost}:${listenPort}`
+
+  lines.push(`${siteLabel} {`, `    bind ${bindHost}`)
+  if (listenHttps) {
+    lines.push('    # Uses local self-signed internal CA (enable insecure_target on Agent or trust Caddy CA)')
+    lines.push('    tls internal')
+  }
+  if (websocket) {
+    lines.push('    # Caddy proxies HTTP/1.1 WebSocket upgrades automatically')
+  }
+
+  const rpBody = []
+  if (forceHttpsProto) {
+    rpBody.push('header_up X-Forwarded-Proto https')
+  }
+  if (backendHttps && backendInsecure) {
+    rpBody.push('transport http {', '    tls_insecure_skip_verify', '}')
+  }
+
+  const renderReverseProxy = (indent) => {
+    if (rpBody.length === 0) {
+      lines.push(`${indent}reverse_proxy ${backendUrl}`)
+    } else {
+      lines.push(`${indent}reverse_proxy ${backendUrl} {`)
+      for (const l of rpBody) {
+        lines.push(`${indent}    ${l}`)
+      }
+      lines.push(`${indent}}`)
+    }
+  }
+
+  if (stripPrefix) {
+    lines.push(`    handle_path ${stripPrefix}/* {`)
+    renderReverseProxy('        ')
+    lines.push('    }')
+  } else {
+    renderReverseProxy('    ')
+  }
+
+  lines.push('}')
+  return lines.join('\n')
+}
+
+function buildAgentApacheSnippet({
+  listenHost,
+  listenPort,
+  listenHttps,
+  vhostName,
+  backendUrl,
+  backendHttps,
+  backendInsecure,
+  forceHttpsProto,
+  websocket,
+  stripPrefix,
+}) {
+  const bindHost = listenHost === 'localhost' ? '127.0.0.1' : listenHost
+  const mods = ['proxy', 'proxy_http', 'headers']
+  if (websocket) mods.push('proxy_wstunnel')
+  if (listenHttps || backendHttps) mods.push('ssl')
+
+  const locationPath = stripPrefix ? `${stripPrefix}/` : '/'
+  const backendNorm = `${backendUrl.replace(/\/+$/, '')}/`
+  const wsOption = websocket ? ' upgrade=websocket' : ''
+
+  const lines = [
+    '# /etc/apache2/sites-available/p2p-agent-proxy.conf',
+    `# Required Apache modules (Apache >= 2.4.47 for upgrade=websocket): a2enmod ${mods.join(' ')}`,
+    `Listen ${bindHost}:${listenPort}`,
+    '',
+    `<VirtualHost ${bindHost}:${listenPort}>`,
+    `    ServerName ${vhostName || 'localhost'}`,
+    '    ProxyPreserveHost On',
+    '    ProxyRequests Off',
+    '    ProxyTimeout 3600',
+  ]
+  if (listenHttps) {
+    lines.push(
+      '',
+      '    # Local TLS certificate for this intranet reverse proxy',
+      '    SSLEngine on',
+      '    SSLCertificateFile    /etc/ssl/certs/local-proxy.pem',
+      '    SSLCertificateKeyFile /etc/ssl/private/local-proxy.key',
+    )
+  }
+  if (backendHttps) {
+    lines.push('', '    SSLProxyEngine on')
+    if (backendInsecure) {
+      lines.push(
+        '    # Skip TLS verification only between this local proxy and a self-signed LAN backend',
+        '    SSLProxyVerify none',
+        '    SSLProxyCheckPeerCN off',
+        '    SSLProxyCheckPeerName off',
+      )
+    }
+  }
+  if (forceHttpsProto) {
+    lines.push('', '    RequestHeader set X-Forwarded-Proto "https"')
+  }
+  lines.push(
+    '',
+    `    ProxyPass        ${locationPath} ${backendNorm}${wsOption}`,
+    `    ProxyPassReverse ${locationPath} ${backendNorm}`,
+    '</VirtualHost>',
+  )
+  return lines.join('\n')
+}
+
+// ---- Docker Compose & systemd Builders ----
 
 function buildServerDockerCompose({ imageTag, directTls, tlsCertPath, tlsKeyPath }) {
   const ports = directTls
@@ -407,7 +569,7 @@ function buildServerDockerCompose({ imageTag, directTls, tlsCertPath, tlsKeyPath
 }
 
 function buildAgentDockerCompose({ imageTag, nodeId, agentTargetKind, dirPath, filePath, dockerDesktopHost }) {
-  const safeName = (nodeId || 'homeserver').replace(/[^a-z0-9-]/g, '-')
+  const safeName = (nodeId || 'my-app').replace(/[^a-z0-9-]/g, '-')
   const volumes = [
     '      - ./agent.yaml:/etc/webrtc-gateway/agent.yaml:ro',
     '      - agent_identity:/var/lib/webrtc-gateway',
@@ -520,15 +682,15 @@ function buildAgentSystemd({ nodeId, accessMode, enableTurn }) {
 }
 
 /**
- * Generates validated, ready-to-use server + agent configurations, reverse-proxy
- * snippets, DNS checklists, and pre-flight `-check` commands from plain-language inputs.
+ * Generates validated, ready-to-use server + agent configurations, public & intranet
+ * reverse-proxy snippets, DNS checklists, and pre-flight `-check` commands.
  */
 export function generateConfigBundle(rawInput = {}) {
   const input = { ...createDefaultInput(), ...rawInput }
   const isLocal = input.mode === 'local'
   const imageTag = String(input.imageTag || DEFAULT_IMAGE_TAG).trim() || DEFAULT_IMAGE_TAG
   const localPort = normalizeLocalPort(input.localPort)
-  const nodeId = normalizeNodeId(input.nodeId) || 'homeserver'
+  const nodeId = normalizeNodeId(input.nodeId) || 'my-app'
 
   const issues = [] // { level: 'error' | 'warning', code: string }
   const signalSecret = String(input.signalSecret ?? '')
@@ -538,11 +700,24 @@ export function generateConfigBundle(rawInput = {}) {
   if (!NODE_ID_RE.test(nodeId) || nodeId.startsWith('sbx-')) {
     issues.push({ level: 'error', code: 'invalid_node_id' })
   }
-  if (signalSecret.trim().length < 16) {
+
+  // Secret Fail-Closed validation (reject empty, placeholder, and weak machine secrets)
+  if (signalSecret.trim().length === 0) {
+    issues.push({ level: 'error', code: 'empty_signal_secret' })
+  } else if (isPlaceholderSecret(signalSecret)) {
+    issues.push({ level: 'error', code: 'placeholder_signal_secret' })
+  } else if (signalSecret.trim().length < 16) {
     issues.push({ level: 'error', code: 'short_signal_secret' })
   }
-  if (input.accessMode === 'password' && accessSecret.trim().length === 0) {
-    issues.push({ level: 'error', code: 'empty_access_secret' })
+
+  if (input.accessMode === 'password') {
+    if (accessSecret.trim().length === 0) {
+      issues.push({ level: 'error', code: 'empty_access_secret' })
+    } else if (isPlaceholderSecret(accessSecret)) {
+      issues.push({ level: 'error', code: 'placeholder_access_secret' })
+    } else if (accessSecret.trim().length < 12) {
+      issues.push({ level: 'warning', code: 'weak_access_secret' })
+    }
   }
 
   // ---- Resolve origins & server parameters ----
@@ -714,7 +889,7 @@ export function generateConfigBundle(rawInput = {}) {
   let reverseProxyKind = ''
   if (!isLocal && input.tlsMode === 'nginx') {
     reverseProxyKind = 'nginx'
-    reverseProxyConfig = buildNginxSnippet({
+    reverseProxyConfig = buildServerNginxSnippet({
       portalHost: splitHostAndPort(portalHostPort).host,
       sandboxServerName,
       tlsCertPath,
@@ -723,7 +898,7 @@ export function generateConfigBundle(rawInput = {}) {
     })
   } else if (!isLocal && input.tlsMode === 'caddy') {
     reverseProxyKind = 'caddy'
-    reverseProxyConfig = buildCaddySnippet({
+    reverseProxyConfig = buildServerCaddySnippet({
       portalHost: splitHostAndPort(portalHostPort).host,
       sandboxServerName,
       isWildcard: isWildcardSandbox,
@@ -745,16 +920,31 @@ export function generateConfigBundle(rawInput = {}) {
     : `wss://${portalHostPort}/ws`
 
   const agentIsDocker = !isLocal && input.agentRuntime === 'docker'
-  const isTargetMode = input.agentTargetKind === 'http' || input.agentTargetKind === 'https_selfsigned'
-  const insecureTarget = input.agentTargetKind === 'https_selfsigned'
+  const isReverseProxyTarget = input.agentTargetKind === 'reverse_proxy'
+  const isTargetMode =
+    input.agentTargetKind === 'http' ||
+    input.agentTargetKind === 'https_selfsigned' ||
+    isReverseProxyTarget
 
   let resolvedTargetUrl = String(input.targetUrl || '').trim()
   if (isTargetMode && !resolvedTargetUrl) {
-    resolvedTargetUrl = insecureTarget ? 'https://192.0.2.10:8006' : 'http://127.0.0.1:8080'
+    if (input.agentTargetKind === 'https_selfsigned') {
+      resolvedTargetUrl = 'https://192.0.2.10:8006'
+    } else if (isReverseProxyTarget) {
+      resolvedTargetUrl = 'http://127.0.0.1:18080'
+    } else {
+      resolvedTargetUrl = 'http://127.0.0.1:8080'
+    }
   }
   if (isTargetMode && !/^https?:\/\/\S+$/i.test(resolvedTargetUrl)) {
     issues.push({ level: 'error', code: 'invalid_target_url' })
   }
+
+  const targetIsHttps = /^https:\/\//i.test(resolvedTargetUrl)
+  const insecureTarget =
+    input.agentTargetKind === 'https_selfsigned' ||
+    (isReverseProxyTarget && targetIsHttps && Boolean(input.agentProxyInsecureTarget))
+
   let dockerTargetUrl = resolvedTargetUrl
   if (agentIsDocker && input.dockerDesktopHost && isTargetMode) {
     dockerTargetUrl = resolvedTargetUrl.replace(
@@ -780,12 +970,65 @@ export function generateConfigBundle(rawInput = {}) {
     }
     if (!turnUser || !turnPass.trim()) {
       issues.push({ level: 'error', code: 'incomplete_turn_credentials' })
+    } else if (isPlaceholderSecret(turnPass)) {
+      issues.push({ level: 'error', code: 'placeholder_turn_pass' })
     }
   }
 
   const upstreamHost = isTargetMode ? String(input.upstreamHost || '').trim() : ''
-  const sni = isTargetMode ? String(input.sni || '').trim() : ''
+  const sni = isTargetMode && targetIsHttps ? String(input.sni || '').trim() : ''
   const proxyUrl = isTargetMode ? String(input.proxyUrl || '').trim() : ''
+
+  if (upstreamHost && !HOST_PORT_RE.test(upstreamHost.toLowerCase())) {
+    issues.push({ level: 'error', code: 'invalid_upstream_host' })
+  }
+  if (sni && !HOST_PORT_RE.test(sni.toLowerCase())) {
+    issues.push({ level: 'error', code: 'invalid_sni' })
+  }
+
+  // ---- Intranet Reverse Proxy Snippet (Nginx / Caddy / Apache) ----
+  let agentReverseProxyConfig = ''
+  let agentReverseProxyKind = ''
+  if (isReverseProxyTarget) {
+    const sw = ['nginx', 'caddy', 'apache'].includes(input.agentProxySoftware)
+      ? input.agentProxySoftware
+      : 'nginx'
+    agentReverseProxyKind = sw
+
+    const backendUrl = String(input.agentProxyBackendUrl || '').trim() || 'http://127.0.0.1:8080'
+    if (!/^https?:\/\/\S+$/i.test(backendUrl)) {
+      issues.push({ level: 'error', code: 'invalid_proxy_backend_url' })
+    }
+
+    const stripPrefix = normalizeStripPrefix(input.agentProxyStripPrefix)
+    if (stripPrefix && !PROXY_PREFIX_RE.test(stripPrefix)) {
+      issues.push({ level: 'error', code: 'invalid_proxy_strip_prefix' })
+    }
+
+    const listenParts = parseHttpUrlParts(resolvedTargetUrl, '18080')
+    const backendIsHttps = /^https:\/\//i.test(backendUrl)
+    const vhostName = upstreamHost ? splitHostAndPort(upstreamHost).host : ''
+    const proxyParams = {
+      listenHost: listenParts.host,
+      listenPort: listenParts.port,
+      listenHttps: listenParts.isHttps,
+      vhostName,
+      backendUrl,
+      backendHttps: backendIsHttps,
+      backendInsecure: backendIsHttps && Boolean(input.agentProxyBackendInsecure),
+      forceHttpsProto: Boolean(input.agentProxyForceHttpsProto),
+      websocket: input.agentProxyWebsocket !== false,
+      stripPrefix,
+    }
+
+    if (sw === 'nginx') {
+      agentReverseProxyConfig = buildAgentNginxSnippet(proxyParams)
+    } else if (sw === 'caddy') {
+      agentReverseProxyConfig = buildAgentCaddySnippet(proxyParams)
+    } else {
+      agentReverseProxyConfig = buildAgentApacheSnippet(proxyParams)
+    }
+  }
 
   const agentEntries = [
     ['node_id', nodeId],
@@ -927,7 +1170,9 @@ export function generateConfigBundle(rawInput = {}) {
       nodeId,
       certRequirementCode,
       reverseProxyKind,
+      agentReverseProxyKind,
       directTls,
+      targetIsHttps,
     },
     issues,
     dnsRecords,
@@ -950,6 +1195,7 @@ export function generateConfigBundle(rawInput = {}) {
       cli: agentCli,
       checkCmd: agentCheckCmd,
       shareLinkCmd,
+      reverseProxyConfig: agentReverseProxyConfig,
     },
   }
 }
