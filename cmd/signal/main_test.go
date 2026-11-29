@@ -95,4 +95,15 @@ func TestSignalCheckAndStartupHints(t *testing.T) {
 	if err := runSignal([]string{"-check", "-health"}); err == nil {
 		t.Fatal("expected -check + -health to fail closed")
 	}
+
+	// 7. Unified ALLOW_ALL_ORIGINS env var is honored (and invalid boolean fails closed).
+	t.Setenv("SIGNAL_SECRET", "test-cluster-secret-16b")
+	t.Setenv("ALLOW_ALL_ORIGINS", "not-a-bool")
+	if err := runSignal([]string{"-addr", "127.0.0.1:8888", "-dev", "-check"}); err == nil {
+		t.Fatal("expected invalid ALLOW_ALL_ORIGINS boolean to fail closed")
+	}
+	t.Setenv("ALLOW_ALL_ORIGINS", "true")
+	if err := runSignal([]string{"-addr", "127.0.0.1:8888", "-dev", "-check"}); err != nil {
+		t.Fatalf("expected valid ALLOW_ALL_ORIGINS=true to pass -check, got: %v", err)
+	}
 }

@@ -42,6 +42,7 @@ const ENTER_NONCE_TTL_MS = 30_000;
 const EXPECT_ROOT_NAV_TTL_MS = 3_000;
 const MAX_ENTER_NONCES = 64;
 const CLIENT_PRUNE_INTERVAL_MS = 30_000;
+const CLIENT_PRUNE_GRACE_MS = 15_000;
 const ORPHAN_SESSION_GRACE_MS = 10_000;
 export const BRIDGE_PING_TIMEOUT_MS = 3_000;
 export const MAX_CLIENTS_PER_TAB = 64;
@@ -111,6 +112,7 @@ export function sanitizeEnterNextPath(rawNext: string, reqOrigin: string): strin
 export class SessionRegistry {
   private sessions = new Map<string, TabSession>();
   private clientToTab = new Map<string, string>();
+  private clientBoundAt = new Map<string, number>();
   private enterNonces = new Map<string, EnterNonceEntry>();
   private pingWaiters = new Map<
     string,
@@ -202,9 +204,16 @@ export class SessionRegistry {
       if (!isRecord(data) || typeof data.type !== 'string') return;
       if (data.type === 'BRIDGE_META_UPDATE' && isBackendMeta(data.meta)) {
         session.meta = data.meta;
-        if (data.meta.initialCookies && data.meta.initialCookies.length > 0) {
+        if (data.replaceCookies === true) {
+          const deltas = session.cookieMirror.replaceFromAuthoritative(data.meta.initialCookies ?? []);
+          if (deltas.length > 0) {
+            this.onBridgeCookieDeltas?.(session, deltas);
+          }
+        } else if (data.meta.initialCookies && data.meta.initialCookies.length > 0) {
           session.cookieMirror.applyDeltas(data.meta.initialCookies);
         }
+      } else if (data.type === 'BRIDGE_WS_CLOSED' && typeof data.wsId === 'string') {
+        this.unregisterClientWebSocket(session, data.wsId);
       } else if (data.type === 'BRIDGE_COOKIE_DELTAS' && Array.isArray(data.deltas)) {
         const valid = data.deltas.filter(isCookieDelta);
         if (valid.length > 0) {
@@ -363,9 +372,10 @@ export class SessionRegistry {
       }
     }
 
-    // Refresh insertion order.
+    // Refresh insertion order & reserved-client commit grace timestamp.
     this.clientToTab.delete(clientId);
     this.clientToTab.set(clientId, tabId);
+    this.clientBoundAt.set(clientId, Date.now());
     sess.clientIds.delete(clientId);
     sess.clientIds.add(clientId);
 
@@ -392,6 +402,7 @@ export class SessionRegistry {
       sess.clientIds.delete(cid);
       if (this.clientToTab.get(cid) === sess.tabId) {
         this.clientToTab.delete(cid);
+        this.clientBoundAt.delete(cid);
       }
       return true;
     }
@@ -551,6 +562,7 @@ export class SessionRegistry {
     for (const cid of sess.clientIds) {
       if (this.clientToTab.get(cid) === tabId) {
         this.clientToTab.delete(cid);
+        this.clientBoundAt.delete(cid);
       }
     }
     sess.clientIds.clear();
@@ -573,6 +585,15 @@ export class SessionRegistry {
     set.add(wsId);
   }
 
+  unregisterClientWebSocket(session: TabSession, wsId: string): void {
+    if (!wsId) return;
+    for (const [cid, wsIds] of session.wsByClient) {
+      if (wsIds.delete(wsId) && wsIds.size === 0) {
+        session.wsByClient.delete(cid);
+      }
+    }
+  }
+
   async pruneDeadClientWebSockets(swScope: ServiceWorkerGlobalScope): Promise<void> {
     for (const sess of this.sessions.values()) {
       for (const [cid, wsIds] of Array.from(sess.wsByClient.entries())) {
@@ -582,6 +603,7 @@ export class SessionRegistry {
           sess.clientIds.delete(cid);
           if (sess.rootClientId === cid) sess.rootClientId = '';
           this.clientToTab.delete(cid);
+          this.clientBoundAt.delete(cid);
           for (const wsId of wsIds) {
             try {
               sess.port?.postMessage({ type: 'TUNNEL_WS_ABORT', wsId });
@@ -606,13 +628,18 @@ export class SessionRegistry {
       await this.pruneDeadClientWebSockets(swScope);
       for (const [tabId, sess] of Array.from(this.sessions.entries())) {
         if (tabId === excludeTabId) continue;
+        const now = Date.now();
         for (const cid of Array.from(sess.clientIds)) {
+          if (now - (this.clientBoundAt.get(cid) ?? 0) < CLIENT_PRUNE_GRACE_MS) {
+            continue;
+          }
           const client = await swScope.clients.get(cid).catch(() => undefined);
           if (!client) {
             sess.clientIds.delete(cid);
             if (sess.rootClientId === cid) sess.rootClientId = '';
             if (this.clientToTab.get(cid) === tabId) {
               this.clientToTab.delete(cid);
+              this.clientBoundAt.delete(cid);
             }
           }
         }
@@ -641,9 +668,16 @@ export class SessionRegistry {
     this.lastClientPruneAt = now;
     await this.pruneDeadClientWebSockets(swScope);
     for (const [cid, tabId] of Array.from(this.clientToTab.entries())) {
+      // Reserved navigation clients (`resultingClientId` from `/__p2p_gw__/enter` or in-flight
+      // navigations) are invisible to W3C `clients.get(id)` until the response commits (notably in
+      // Firefox/Gecko). Protect freshly bound clients during the commit grace window.
+      if (now - (this.clientBoundAt.get(cid) ?? 0) < CLIENT_PRUNE_GRACE_MS) {
+        continue;
+      }
       const client = await swScope.clients.get(cid).catch(() => undefined);
       if (!client) {
         this.clientToTab.delete(cid);
+        this.clientBoundAt.delete(cid);
         const s = this.sessions.get(tabId);
         if (s) {
           s.clientIds.delete(cid);

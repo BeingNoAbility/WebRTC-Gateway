@@ -76,6 +76,51 @@ export class CookieMirrorStore {
     }
   }
 
+  /**
+   * Atomically replaces the in-memory store with an authoritative snapshot (such as Agent
+   * `AUTH_RESULT.meta.initialCookies`) and returns the minimal CookieDelta diff (`del` for
+   * removed entries and `set` for added or changed entries).
+   */
+  replaceSnapshot(nextCookies: CookieDelta[], now = Date.now()): CookieDelta[] {
+    const prev = new Map<string, MirrorCookieEntry>(this.entries);
+    this.entries.clear();
+    this.applyDeltas(nextCookies, now);
+
+    const deltas: CookieDelta[] = [];
+    for (const [k, oldEntry] of prev) {
+      if (!this.entries.has(k)) {
+        const delDelta: CookieDelta = { op: 'del', name: oldEntry.name, path: oldEntry.path };
+        if (oldEntry.secure) delDelta.secure = true;
+        deltas.push(delDelta);
+      }
+    }
+    for (const [k, cur] of this.entries) {
+      if (cur.expires > 0 && cur.expires <= now) {
+        this.entries.delete(k);
+        continue;
+      }
+      const oldEntry = prev.get(k);
+      if (
+        oldEntry &&
+        oldEntry.value === cur.value &&
+        oldEntry.expires === cur.expires &&
+        Boolean(oldEntry.secure) === Boolean(cur.secure)
+      ) {
+        continue;
+      }
+      const setDelta: CookieDelta = {
+        op: 'set',
+        name: cur.name,
+        value: cur.value,
+        path: cur.path,
+        expires: cur.expires || undefined,
+      };
+      if (cur.secure) setDelta.secure = true;
+      deltas.push(setDelta);
+    }
+    return deltas;
+  }
+
   snapshot(now = Date.now()): CookieDelta[] {
     const out: CookieDelta[] = [];
     for (const [k, e] of this.entries) {

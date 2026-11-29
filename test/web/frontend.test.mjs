@@ -3300,3 +3300,216 @@ test('Lifecycle & UX regressions: SW keepalive, XHR upload progress pipeline, Sm
     }
   }
 });
+
+test('Pre-RC Stability Regressions (G25 wsByClient cleanup & G23 Agent-restart cookie snapshot sync)', async () => {
+  const regMod = await loadTsModule('web/src/sw/session_registry.ts');
+  const bridgeMod = await loadTsModule('web/src/portal/core/bridge.ts');
+
+  // 1. G25: Long-lived SPA WS churn MUST clean up wsByClient via BRIDGE_WS_CLOSED (zero unbounded growth).
+  {
+    const syncedDeltas = [];
+    const reg = new regMod.SessionRegistry(new Set(['https://portal.example.com']), {
+      onBridgeCookieDeltas: (_sess, deltas) => syncedDeltas.push(...deltas),
+    });
+    const ch = new MessageChannel();
+    const attached = reg.attachPort(
+      'tab-g25',
+      'https://portal.example.com',
+      {
+        nodeId: 'demo',
+        backendOrigin: 'http://127.0.0.1:8080',
+        sameSiteMode: false,
+        initialCookies: [
+          { op: 'set', name: 'theme', value: 'dark', path: '/' },
+          { op: 'set', name: 'stale_tok', value: 'old', path: '/' },
+        ],
+      },
+      ch.port1
+    );
+    assert.equal(attached, true);
+    const sess = reg.getSessionByTabId('tab-g25');
+    assert.ok(sess);
+
+    for (let i = 0; i < 100; i++) {
+      reg.registerClientWebSocket(sess, 'client-spa', `ws_${i}`);
+    }
+    assert.equal(sess.wsByClient.get('client-spa')?.size, 100);
+    for (let i = 0; i < 100; i++) {
+      ch.port2.postMessage({ type: 'BRIDGE_WS_CLOSED', wsId: `ws_${i}` });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sess.wsByClient.size, 0, 'BRIDGE_WS_CLOSED must reclaim wsByClient entries and empty client sets');
+
+    // Negative: pruning a closed client MUST NOT emit stale TUNNEL_WS_ABORT after clean closes.
+    const aborts = [];
+    ch.port2.onmessage = (ev) => {
+      if (ev.data?.type === 'TUNNEL_WS_ABORT') aborts.push(ev.data.wsId);
+    };
+    await reg.pruneDeadClientWebSockets({ clients: { get: async () => undefined } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(aborts, [], 'cleaned-up WS IDs must never trigger spurious TUNNEL_WS_ABORT');
+
+    // 2. G23: Authoritative cookie replacement on silent reconnect.
+    // 2a. Same Agent snapshot -> zero redundant deltas.
+    syncedDeltas.length = 0;
+    ch.port2.postMessage({
+      type: 'BRIDGE_META_UPDATE',
+      replaceCookies: true,
+      meta: {
+        nodeId: 'demo',
+        backendOrigin: 'http://127.0.0.1:8080',
+        sameSiteMode: false,
+        initialCookies: [
+          { op: 'set', name: 'theme', value: 'dark', path: '/' },
+          { op: 'set', name: 'stale_tok', value: 'old', path: '/' },
+        ],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(syncedDeltas, [], 'identical snapshot on normal silent reconnect must emit zero redundant deltas');
+
+    // 2b. Queue an offline JS cookie mutation, then simulate Agent restart (empty initialCookies).
+    sess.cookieMirror.applyClientMutations(
+      [{ op: 'set', name: 'draft', value: '1', path: '/' }],
+      { queueForUpstream: true }
+    );
+    ch.port2.postMessage({
+      type: 'BRIDGE_META_UPDATE',
+      replaceCookies: true,
+      meta: {
+        nodeId: 'demo',
+        backendOrigin: 'http://127.0.0.1:8080',
+        sameSiteMode: false,
+        initialCookies: [],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const deletedNames = syncedDeltas.filter((d) => d.op === 'del').map((d) => d.name).sort();
+    assert.deepEqual(deletedNames, ['stale_tok', 'theme'], 'Agent restart must clear stale cookies and emit del deltas');
+    const serialized = sess.cookieMirror.serializeForPath('/');
+    assert.equal(serialized, 'draft=1', 'unsent offline JS cookie mutation must survive authoritative snapshot replacement');
+
+    ch.port1.close();
+    ch.port2.close();
+  }
+
+  // 3. TunnelBridge emits BRIDGE_WS_CLOSED when a WS stream terminates.
+  {
+    const bridge = new bridgeMod.TunnelBridge();
+    const bCh = new MessageChannel();
+    const bridgeDown = [];
+    bCh.port2.onmessage = (ev) => bridgeDown.push(ev.data);
+    bridge.attachBridgePort(bCh.port1);
+    bridge.setContext(
+      {
+        openWSStream: async () => {
+          throw new Error('simulated dial failure');
+        },
+      },
+      'https://sbx.example.net',
+      { nodeId: 'demo', backendOrigin: 'http://127.0.0.1:8080', sameSiteMode: false },
+      null,
+      true
+    );
+    const wsCh = new MessageChannel();
+    await bridge.handleWsOpen(
+      { type: 'TUNNEL_WS_OPEN', wsId: 'ws_fail_1', tabId: 'tab-1', target: '/ws', protocols: [] },
+      wsCh.port1
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      bridgeDown.some((m) => m.type === 'BRIDGE_META_UPDATE' && m.replaceCookies === true),
+      'TunnelBridge.setContext(..., true) must forward replaceCookies flag'
+    );
+    assert.ok(
+      bridgeDown.some((m) => m.type === 'BRIDGE_WS_CLOSED' && m.wsId === 'ws_fail_1'),
+      'TunnelBridge must emit BRIDGE_WS_CLOSED when WS finishes or fails to open'
+    );
+    bridge.destroy();
+    bCh.port2.close();
+    wsCh.port2.close();
+  }
+
+  // 4. Firefox/Gecko W3C reserved-client race: `maybePruneClosedClients` and `pruneDeadSessions`
+  //    MUST NOT evict a freshly bound `resultingClientId` while `clients.get(id)` still returns
+  //    `undefined` prior to document commit!
+  {
+    const reg = new regMod.SessionRegistry(new Set(['https://portal.example.com']));
+    const ch = new MessageChannel();
+    reg.attachPort(
+      'tab-ff-reserved',
+      'https://portal.example.com',
+      { nodeId: 'demo', backendOrigin: 'http://127.0.0.1:8080', sameSiteMode: false },
+      ch.port1
+    );
+    reg.registerEnterNonce('nonce-firefox-reserved-16b', 'tab-ff-reserved', '/');
+    const enterResp = reg.handleEnterNavigation(
+      new URL('https://sbx.example.net/__p2p_gw__/enter?tab=tab-ff-reserved&nonce=nonce-firefox-reserved-16b&next=%2F'),
+      'reserved-ff-uuid-1',
+      '',
+      { method: 'GET', mode: 'navigate', destination: 'iframe' }
+    );
+    assert.equal(enterResp.status, 302);
+    assert.equal(reg.isBoundClient('reserved-ff-uuid-1'), true);
+
+    // Simulate Firefox `clients.get(reservedId) === undefined` during the initial `GET /` FetchEvent!
+    const fakeSwScope = { clients: { get: async () => undefined } };
+    await reg.maybePruneClosedClients(fakeSwScope);
+    assert.equal(
+      reg.isBoundClient('reserved-ff-uuid-1'),
+      true,
+      'maybePruneClosedClients MUST preserve freshly bound reserved resultingClientId during commit grace window'
+    );
+    assert.equal(
+      reg.getSessionByTabId('tab-ff-reserved')?.rootClientId,
+      'reserved-ff-uuid-1',
+      'rootClientId MUST NOT be wiped while initial navigation is committing'
+    );
+
+    ch.port1.close();
+    ch.port2.close();
+  }
+
+  // 5. Oversized single-chunk Request.body (e.g. Chromium xhr.send(Uint8Array)) MUST be sliced to
+  //    <=256 KiB tight chunks so upload progress & headTimer keepalive advance smoothly under backpressure.
+  {
+    const sbMod = await loadTsModule('web/src/sw/stream_bridge.ts');
+    const big = new Uint8Array(1024 * 1024);
+    for (let i = 0; i < big.length; i++) big[i] = (i * 17) & 0xff;
+    const singleChunkReq = {
+      method: 'POST',
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(big);
+          c.close();
+        },
+      }),
+    };
+    const byteTicks = [];
+    let activityTicks = 0;
+    let completed = 0;
+    const { hasBody, bodyStream } = await sbMod.createTransferableRequestBody(singleChunkReq, {
+      onActivity: () => activityTicks++,
+      onBytes: (n) => byteTicks.push(n),
+      onComplete: () => completed++,
+    });
+    assert.equal(hasBody, true);
+    const reader = bodyStream.getReader();
+    const out = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      assert.ok(value.byteLength <= 256 * 1024, `chunk must be <=256 KiB, got ${value.byteLength}`);
+      assert.equal(value.buffer.byteLength, value.byteLength, 'slice must have tight ArrayBuffer (no 64MiB structuredClone amplification)');
+      out.push(value);
+      total += value.byteLength;
+    }
+    assert.equal(total, big.byteLength);
+    assert.equal(out.length, 4);
+    assert.ok(byteTicks.length >= 3, `expected progressive onBytes ticks, got ${JSON.stringify(byteTicks)}`);
+    assert.equal(byteTicks.reduce((a, b) => a + b, 0), big.byteLength);
+    assert.ok(activityTicks >= 4, `expected periodic onActivity keepalive ticks, got ${activityTicks}`);
+    assert.equal(completed, 1);
+  }
+});

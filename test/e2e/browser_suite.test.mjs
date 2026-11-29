@@ -258,6 +258,20 @@ function startMockAppBackend() {
         return;
       }
 
+      if (url.pathname === '/big-blob') {
+        const total = 2 * 1024 * 1024;
+        const buf = Buffer.allocUnsafe(total);
+        for (let i = 0; i < total; i++) {
+          buf[i] = (i * 31 + 17) & 0xff;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(total),
+        });
+        res.end(buf);
+        return;
+      }
+
       if (url.pathname === '/upload-worker.js') {
         const js =
           'self.onmessage = function(ev) {\n' +
@@ -1436,6 +1450,11 @@ test('V7 Suite 4: Adversarial CSRF Matrix, Worker/Back/Reload, top.location Bloc
     assert.equal(reconnectedOk, true);
     const survivedMarker = await tab.evalInChildFrame(isDemoFrame, `window.__FRAME_SURVIVED_RECONNECT__`);
     assert.equal(survivedMarker, 'yes', 'Silent reconnect MUST keep appFrame mounted without reload');
+    const cookieAfterRestart = await tab.evalInChildFrame(isDemoFrame, `document.cookie`);
+    assert.ok(
+      !cookieAfterRestart.includes('theme=dark'),
+      `G23: Agent restart must clear stale visible cookies on silent reconnect, got ${JSON.stringify(cookieAfterRestart)}`
+    );
     const authModalReopened = await tab.eval(`Boolean(document.querySelector('.p2p-modal-form input[type="password"]'))`);
     assert.equal(authModalReopened, false, 'Silent reconnect MUST reuse in-memory SPAKE2+ verifier without re-prompting password');
 
@@ -1723,7 +1742,7 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
     // link navigation (`<a href="/sub.html">`) continues returning 200 (never 403)!
     await staticTab.reload();
     await waitFor(
-      () => staticTab.evalInChildFrame(isStaticApp, `document.getElementById('static-h1')?.textContent === 'STATIC-OK'`),
+      () => staticTab.evalInChildFrame((u) => u === `${staticOrigin}/`, `document.getElementById('static-h1')?.textContent === 'STATIC-OK'`),
       20_000,
       'staticnode index.html after Portal reload'
     );
@@ -1775,6 +1794,208 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
     if (agentProc) await agentProc.stop();
     if (staticAgentProc) await staticAgentProc.stop();
     if (singleFileAgentProc) await singleFileAgentProc.stop();
+    await signalProc.stop();
+    await backend.close();
+  }
+});
+
+// ============================================================================
+// Suite 6: Safari 17–26.x Non-Transferable ReadableStream Fallback Real-Browser E2E
+// Forces MessagePort.prototype.postMessage(..., [ReadableStream]) to throw DataCloneError
+// in BOTH Portal window AND Service Worker to exercise ChunkedPortUploadSender/Writer
+// and ChunkedPortDownloadReceiver end-to-end against real signal + agent + WebRTC.
+// ============================================================================
+test('V8 Suite 6: Safari 17-26.x Chunked ArrayBuffer Stream Fallback (Download, Slow Cancel, XHR Upload Progress)', async () => {
+  const sigPort = await getFreePort();
+  const backend = await startMockAppBackend();
+  const chromeProfile = path.join(workDir, 'suite6-safari-fallback-profile');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-dev',
+    '-signal-secret', 's6-secret-16bytes-ok',
+  ]);
+  let agentProc = null;
+  let chrome = null;
+  const portalOrigin = `http://localhost:${sigPort}`;
+
+  const safariShimSource = `(() => {
+    if (globalThis.__SAFARI_STREAM_SHIM_INSTALLED__) return;
+    globalThis.__SAFARI_STREAM_SHIM_INSTALLED__ = true;
+    globalThis.__SAFARI_STREAM_BLOCK_HITS__ = 0;
+    const orig = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function(message, transfer) {
+      if (Array.isArray(transfer) && transfer.some((t) => typeof ReadableStream === 'function' && t instanceof ReadableStream)) {
+        globalThis.__SAFARI_STREAM_BLOCK_HITS__++;
+        throw new DOMException('Simulated Safari 17-26.x non-transferable ReadableStream', 'DataCloneError');
+      }
+      return orig.apply(this, arguments);
+    };
+  })();`;
+
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      await r.body?.cancel();
+      return r.ok;
+    }, 10_000, 's6 signal /healthz');
+
+    agentProc = spawnLoggedProcess(agentBin, [
+      '-id', 'safarinode',
+      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret', 's6-secret-16bytes-ok',
+      '-allow-public',
+      '-identity-key', path.join(workDir, 's6-safari.key'),
+      '-target', `http://127.0.0.1:${backend.port}`,
+      '-ice-mdns=false',
+    ]);
+    await waitFor(() => agentProc.getLogs().includes('Registered node=safarinode'), 10_000, 's6 agent reg');
+
+    chrome = await launchHeadlessChrome(chromeProfile);
+
+    // Intercept every Service Worker target before sw.js executes and inject the Safari DataCloneError shim.
+    const swSessions = new Set();
+    const offSwAttach = chrome.client.on('Target.attachedToTarget', (params) => {
+      if (params.targetInfo?.type === 'service_worker' && params.sessionId) {
+        const sid = params.sessionId;
+        swSessions.add(sid);
+        void (async () => {
+          try {
+            await chrome.client.send('Runtime.evaluate', { expression: safariShimSource }, sid);
+          } catch {
+            // ignore if target detached
+          } finally {
+            if (params.waitingForDebugger) {
+              await chrome.client.send('Runtime.runIfWaitingForDebugger', {}, sid).catch(() => {});
+            }
+          }
+        })();
+      }
+    });
+    await chrome.client.send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+      filter: [
+        { type: 'service_worker', exclude: false },
+        { type: 'browser', exclude: true },
+        { type: 'page', exclude: true },
+        { type: 'iframe', exclude: true },
+      ],
+    });
+
+    try {
+      const tab = await openPageTab(chrome.client, `${portalOrigin}/#safarinode`, {
+        initScript: safariShimSource,
+      });
+
+      const sbxSrc = await waitFor(
+        () => tab.eval(`document.querySelector('iframe.p2p-app-frame')?.src || null`),
+        20_000,
+        's6 appFrame'
+      );
+      const sbxOrigin = new URL(sbxSrc).origin;
+      const isAppFrame = (u) => u.startsWith(sbxOrigin) && !u.includes('/__p2p_gw__/');
+      await waitFor(
+        () => tab.evalInChildFrame(isAppFrame, `document.getElementById('app-status')?.textContent === 'READY'`),
+        15_000,
+        's6 app READY'
+      );
+
+      const res = await tab.evalInChildFrame(isAppFrame, `(async () => {
+        // 1. 2 MiB binary download over ChunkedPortDownloadReceiver + byte-for-byte check
+        const dlResp = await fetch('/big-blob');
+        const dlBuf = new Uint8Array(await dlResp.arrayBuffer());
+        let dlMismatch = -1;
+        for (let i = 0; i < dlBuf.byteLength; i++) {
+          if (dlBuf[i] !== ((i * 31 + 17) & 0xff)) {
+            dlMismatch = i;
+            break;
+          }
+        }
+
+        // 2. Early stream cancel on 2 MiB download must not stall or leak budget
+        const cancelResp = await fetch('/big-blob');
+        const reader = cancelResp.body.getReader();
+        const firstChunk = await reader.read();
+        await reader.cancel();
+
+        // 3. 1 MiB binary upload over ChunkedPortUploadSender/Writer with XHR progress events
+        const uploadSize = 1024 * 1024;
+        const xhrRes = await new Promise((resolve, reject) => {
+          const progress = [];
+          let uploadLoaded = 0;
+          const xhr = new XMLHttpRequest();
+          const t = setTimeout(() => reject(new Error('s6 xhr upload timeout')), 20000);
+          xhr.upload.onprogress = (e) => {
+            progress.push({ loaded: e.loaded, total: e.total, computable: e.lengthComputable });
+          };
+          xhr.upload.onload = (e) => { uploadLoaded = e.loaded || uploadSize; };
+          xhr.onload = () => {
+            clearTimeout(t);
+            resolve({ status: xhr.status, progress, uploadLoaded, body: JSON.parse(xhr.responseText) });
+          };
+          xhr.onerror = () => { clearTimeout(t); reject(new Error('s6 xhr upload error')); };
+          xhr.open('POST', '/upload-sink');
+          xhr.send(new Uint8Array(uploadSize));
+        });
+
+        // 4. Subsequent request proves tunnel remains completely healthy after cancel + upload
+        const afterWhoami = await fetch('/whoami').then(r => r.status);
+        return {
+          dlStatus: dlResp.status,
+          dlLen: dlBuf.byteLength,
+          dlMismatch,
+          firstChunkBytes: firstChunk.value ? firstChunk.value.byteLength : 0,
+          xhrRes,
+          afterWhoami,
+        };
+      })()`);
+
+      assert.equal(res.dlStatus, 200);
+      assert.equal(res.dlLen, 2 * 1024 * 1024);
+      assert.equal(res.dlMismatch, -1, '2 MiB chunked fallback download must match byte-for-byte');
+      assert.ok(res.firstChunkBytes > 0, 'cancelled download must read initial chunk before cancel');
+      assert.equal(res.xhrRes.status, 200);
+      assert.equal(res.xhrRes.body.receivedBytes, 1024 * 1024);
+      assert.equal(res.xhrRes.body.leakedUploadHeader, false);
+      assert.ok(res.xhrRes.progress.length >= 1, 'Safari chunked upload fallback must still emit xhr.upload.onprogress');
+      assert.equal(res.xhrRes.progress[res.xhrRes.progress.length - 1].loaded, 1024 * 1024);
+      assert.equal(res.xhrRes.uploadLoaded, 1024 * 1024);
+      assert.equal(res.afterWhoami, 200);
+
+      // Verify BOTH Portal and Service Worker actually hit the DataCloneError fallback (never fast-path!).
+      const portalHits = await tab.eval(`globalThis.__SAFARI_STREAM_BLOCK_HITS__ || 0`);
+      assert.ok(portalHits >= 1, `Portal must have triggered Safari fallback shim, got hits=${portalHits}`);
+      assert.ok(swSessions.size >= 1, 'Expected at least one Service Worker target to attach');
+      let swHitsTotal = 0;
+      for (const sid of swSessions) {
+        try {
+          const ev = await chrome.client.send('Runtime.evaluate', {
+            expression: 'globalThis.__SAFARI_STREAM_BLOCK_HITS__ || 0',
+            returnByValue: true,
+          }, sid);
+          swHitsTotal += Number(ev.result?.value || 0);
+        } catch {
+          // ignore closed sw target
+        }
+      }
+      assert.ok(swHitsTotal >= 1, `Service Worker must have triggered Safari fallback shim, got hits=${swHitsTotal}`);
+      assert.deepEqual(tab.getGatewayErrors(), []);
+      assert.deepEqual(tab.getExceptions(), []);
+      await tab.close();
+    } finally {
+      offSwAttach();
+      await chrome.client.send('Target.setAutoAttach', {
+        autoAttach: false,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      }).catch(() => {});
+    }
+  } finally {
+    if (chrome) await chrome.close();
+    if (agentProc) await agentProc.stop();
     await signalProc.stop();
     await backend.close();
   }

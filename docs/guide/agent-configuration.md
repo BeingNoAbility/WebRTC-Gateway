@@ -39,7 +39,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-force-rekey` | `FORCE_REKEY` | `force_rekey` | `false` | 强制刷新信令端绑定的 Ed25519 公钥（需持有准入密钥且信令端允许） |
 | `-state-file` | `STATE_FILE` | `state_file` | `<identity-key>.state.json`（临时身份为空） | 持久化能力令牌与吊销状态 JSON 路径（跨进程锁 + `0600` 原子并集合并，重启不丢失） |
 | `-ephemeral-identity` | `EPHEMERAL_IDENTITY` | `ephemeral_identity` | `false` | 仅在内存生成临时身份密钥（重启后钉扎链接失效；不可与 `-identity-key` 或 `-mint-link` 同用） |
-| `-hide-dotfiles` | `P2P_HIDE_DOTFILES` | `hide_dotfiles` | `true` | 隐藏点文件与点目录 |
+| `-hide-dotfiles` | `HIDE_DOTFILES` | `hide_dotfiles` | `true` | 隐藏点文件与点目录 |
 | `-follow-symlinks` | `FOLLOW_SYMLINKS` | `follow_symlinks` | `false` | 显式允许在根目录与当前能力 `path_prefix` 边界内解析有限跳数符号链接（默认 Fail-Closed `O_NOFOLLOW` 拒绝一切软链） |
 | `-file-inline-active` | `FILE_INLINE_ACTIVE` | `file_inline_active` | `false` | 允许静态文件内联执行脚本（关闭默认全文件 `CSP: sandbox`） |
 | `-upstream-host` | `UPSTREAM_HOST` | `upstream_host` | 空 | 覆写上游虚拟主机 `Host` 头（RFC 9110 `host[:port]`，仅 `-target` 有效，同步作用于 `Origin`/`Location`/CookieJar） |
@@ -85,7 +85,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-node-secrets-file` | `NODE_SECRETS_FILE` | `node_secrets_file` | 空 | 节点级专属密钥映射文件（YAML/JSON `node_id: secret`，每条不少于 16 字节，覆盖全局密钥且不回退） |
 | `-allow-force-rekey` | `ALLOW_FORCE_REKEY` | `allow_force_rekey` | 自动（共享密钥 `false`，逐节点密钥 `true`） | 是否允许已鉴权 Agent 通过 `force_rekey` 轮换已绑定的 Ed25519 公钥 |
 | `-allow-anonymous-agents` | `ALLOW_ANONYMOUS_AGENTS` | `allow_anonymous_agents` | `false` | 显式允许匿名 Agent 注册（仅限本机或隔离测试） |
-| `-allow-all-origins` | `SIGNAL_ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | 放行任意 WebSocket Origin（仅限开发测试） |
+| `-allow-all-origins` | `ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | 放行任意 WebSocket Origin（仅限开发测试） |
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | 生成仅含回环与配置域名的自签证书（不泄露局域网 IP；与 `-tls-cert`/`-tls-key` 互斥） |
 | `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | 每 IP（IPv6 按 `/64` 聚合）并发 WS 上限与每 10 秒消息上限 |
 | `-static` | `STATIC_DIR` | `static_dir` | 空 | 外部前端静态目录（未设时使用编译期内嵌 `web.DistFS`） |

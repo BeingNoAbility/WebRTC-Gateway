@@ -178,6 +178,7 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
             [wsPort]
           );
         } catch {
+          registry.unregisterClientWebSocket(bound, wsId);
           registry.evictDeadPort(bound.tabId, bound.port);
           try {
             wsPort.postMessage({ type: 'WS_ERROR', message: 'Bridge port closed' });

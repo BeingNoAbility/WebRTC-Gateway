@@ -180,7 +180,8 @@ export class TunnelBridge {
     mux: PoolMux,
     sandboxOrigin: string,
     meta: BackendMeta,
-    appFrame: HTMLIFrameElement | null
+    appFrame: HTMLIFrameElement | null,
+    replaceCookies = false
   ): void {
     this.mux = mux;
     this.sandboxOrigin = sandboxOrigin;
@@ -188,7 +189,7 @@ export class TunnelBridge {
     this.appFrame = appFrame;
     if (this.bridgePort) {
       try {
-        this.bridgePort.postMessage({ type: 'BRIDGE_META_UPDATE', meta });
+        this.bridgePort.postMessage({ type: 'BRIDGE_META_UPDATE', meta, replaceCookies });
       } catch {
         // ignore
       }
@@ -663,8 +664,15 @@ export class TunnelBridge {
         closeAckTimer = null;
       }
       this.activeWSStreams.delete(internalKey);
-      if (wsId && this.wsAliasToKey.get(wsId) === internalKey) {
-        this.wsAliasToKey.delete(wsId);
+      if (wsId) {
+        if (this.wsAliasToKey.get(wsId) === internalKey) {
+          this.wsAliasToKey.delete(wsId);
+        }
+        try {
+          this.bridgePort?.postMessage({ type: 'BRIDGE_WS_CLOSED', wsId });
+        } catch {
+          // ignore
+        }
       }
       if (notifyPort) {
         try {

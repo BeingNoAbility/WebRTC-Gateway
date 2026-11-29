@@ -24,7 +24,7 @@ go test -list . ./...
 go test -race -count=1 -tags embedweb ./...
 for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling; do
   for ft in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz'); do
-    go test -run='^$' -fuzz="^${ft}\$" -fuzztime=2s "$pkg"
+    go test -run='^$' -fuzz="^${ft}\$" -fuzztime=20000x "$pkg"
   done
 done
 

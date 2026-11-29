@@ -204,6 +204,19 @@ export class CookieMirror extends CookieMirrorStore {
     this.commitPendingMutations(watermark, keys);
     return mutations;
   }
+
+  /**
+   * Replaces the mirrored cookie table from an authoritative Agent snapshot while re-applying
+   * any still-unsent local JS `document.cookie` mutations so offline writes survive reconnect.
+   */
+  replaceFromAuthoritative(initialCookies: CookieDelta[], now = Date.now()): CookieDelta[] {
+    const base = new CookieMirrorStore();
+    base.applyDeltas(initialCookies, now);
+    for (const { mut } of this.pendingMutations.values()) {
+      base.setOrDelete(mut.op, mut.name, mut.value, mut.path, mut.expires, now, mut.secure);
+    }
+    return this.replaceSnapshot(base.snapshot(now), now);
+  }
 }
 
 export function decodeClientMutationsHeader(rawB64: string): ClientCookieMutation[] {

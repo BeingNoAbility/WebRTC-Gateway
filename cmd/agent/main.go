@@ -94,7 +94,7 @@ func agentStartupHint(err error) string {
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "ACCESS_SECRET is required unless -allow-public"):
-		return "Set ACCESS_SECRET or ACCESS_SECRET_FILE (for example: ACCESS_SECRET=change-me), or pass '-allow-public' if the target is intentionally public."
+		return "Set ACCESS_SECRET or ACCESS_SECRET_FILE (e.g. 'openssl rand -base64 18'), or pass '-allow-public' if the target is intentionally public."
 	case strings.Contains(msg, "specify exactly ONE of -target, -dir, or -file"):
 		return "Choose one backend mode: '-target http://127.0.0.1:8080', '-dir /srv/share', or '-file /path/to/file' (config generator: " + configGeneratorDocURL + ")."
 	case strings.Contains(msg, "refusing to send SIGNAL_SECRET over plaintext"):
@@ -216,7 +216,7 @@ func runAgent(args []string) error {
 	resolveStr("target", "TARGET_URL", fileCfg.TargetURL, "", targetURL)
 	resolveStr("dir", "DIR_PATH", fileCfg.DirPath, "", dirPath)
 	resolveStr("file", "FILE_PATH", fileCfg.FilePath, "", filePath)
-	if err := resolveBool("hide-dotfiles", "P2P_HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, hideDotfiles); err != nil {
+	if err := resolveBool("hide-dotfiles", "HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, hideDotfiles); err != nil {
 		return err
 	}
 	if err := resolveBool("file-inline-active", "FILE_INLINE_ACTIVE", nil, fileCfg.FileInlineActive, false, fileInlineActive); err != nil {
@@ -418,13 +418,9 @@ func runAgent(args []string) error {
 		return err
 	}
 
-	var parsedProxyURL *url.URL
-	if strings.TrimSpace(*proxyURLRaw) != "" {
-		u, perr := url.Parse(strings.TrimSpace(*proxyURLRaw))
-		if perr != nil || u.Scheme == "" || u.Host == "" {
-			return errors.New("invalid -proxy URL (Fail-Closed)")
-		}
-		parsedProxyURL = u
+	parsedProxyURL, err := parseTargetProxyURL(*proxyURLRaw)
+	if err != nil {
+		return err
 	}
 
 	modeCount := 0
@@ -744,6 +740,25 @@ func formatShareLink(portalURL, nodeID, pkHash, tok, pathPrefix string) (link st
 		link += "&path=" + url.QueryEscape(pathPrefix)
 	}
 	return link, usedPlaceholder
+}
+
+// parseTargetProxyURL enforces Fail-Closed outbound proxy URL parsing and supported schemes
+// (http, https, socks5, socks5h) at startup / -check time.
+func parseTargetProxyURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, errors.New("invalid -proxy URL (Fail-Closed)")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return u, nil
+	default:
+		return nil, fmt.Errorf("unsupported -proxy scheme %q (must be http, https, socks5, or socks5h)", u.Scheme)
+	}
 }
 
 // validateTURNConfig enforces Fail-Closed TURN URL and credential completeness at startup (P1-6 / G29),
