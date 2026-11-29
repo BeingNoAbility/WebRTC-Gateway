@@ -6,7 +6,7 @@
  * Zero DOM or Node.js runtime dependencies.
  */
 
-export const DEFAULT_IMAGE_TAG = 'v5.0.0-alpha.4'
+export const DEFAULT_IMAGE_TAG = 'v5.0.0-beta.1'
 export const DEFAULT_SIGNAL_SECRET_PLACEHOLDER = 'replace-with-random-secret-at-least-16-bytes'
 export const DEFAULT_ACCESS_SECRET_PLACEHOLDER = 'replace-with-strong-visitor-password'
 export const DEFAULT_TURN_PASS_PLACEHOLDER = 'replace-with-turn-password'
