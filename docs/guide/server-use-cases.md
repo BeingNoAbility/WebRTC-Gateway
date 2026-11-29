@@ -1,8 +1,9 @@
 # 服务端典型用例与部署模板 (Server Use Cases)
 
-> 适合：按不同运维拓扑（本机、反向代理、Docker 等）部署信令与门户服务的运维者。
+> [!TIP]
+> **不想手动套模板？** 直接在 [交互式配置生成器](./config-generator) 点选你的域名与反代方式，一键导出 `server.yaml`、独立公网端 `docker-compose.yml`、Nginx / Caddy 片段与 `-check` 校验命令（快捷预设：[双域 + Nginx](./config-generator?preset=nas-tier1-nginx) · [单域名同站](./config-generator?preset=truenas-single-domain) · [无泛域 + Caddy](./config-generator?preset=no-wildcard-caddy) · [前置 CDN](./config-generator?preset=cdn-cloudflare)）。
 
-本页按不同运维拓扑给出单一权威 Go 信令与门户服务端（`cmd/signal`）的完整部署模板与安全边界。基础域名规划见 [生产部署指南](./deployment)，完整参数表见 [Agent 与服务端配置](./agent-configuration)。
+本页保留各运维拓扑的完整静态参考模板与安全边界（含逐节点密钥、CDN 回源与 `-static` 覆盖等进阶用法）。基础域名规划见 [生产部署指南](./deployment)，完整参数表见 [Agent 与服务端配置](./agent-configuration)。
 
 ---
 

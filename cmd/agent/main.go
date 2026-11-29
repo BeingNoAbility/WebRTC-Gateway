@@ -28,7 +28,10 @@ import (
 // Version is injected at build time via `-ldflags="-X main.Version=vX.Y.Z"`.
 var Version = "dev"
 
-const defaultSTUNServers = "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302"
+const (
+	defaultSTUNServers    = "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302"
+	configGeneratorDocURL = "https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator"
+)
 
 type agentFileConfig struct {
 	NodeID              string `yaml:"node_id"`
@@ -61,10 +64,53 @@ type agentFileConfig struct {
 	PortalURL           string `yaml:"portal_url"`
 }
 
+var cliLogSanitizer = strings.NewReplacer("\r", " ", "\n", " ")
+
+func formatCLIError(err error) string {
+	s := cliLogSanitizer.Replace(err.Error())
+	if len(s) > 0 && s[0] >= 'a' && s[0] <= 'z' {
+		return string(s[0]-('a'-'A')) + s[1:]
+	}
+	return s
+}
+
 func main() {
-	fs := flag.NewFlagSet("agent", flag.ExitOnError)
+	if err := runAgent(os.Args[1:]); err != nil {
+		if errors.Is(err, errAgentHealthNoEndpoint) {
+			fmt.Fprintf(os.Stderr, "agent health check: %v\n", err)
+			os.Exit(2)
+		}
+		if hint := agentStartupHint(err); hint != "" {
+			log.Printf("[Agent] Hint: %s", hint)
+		}
+		log.Fatalf("[Agent] %s", formatCLIError(err)) // #nosec G706 -- CR/LF stripped by cliLogSanitizer
+	}
+}
+
+func agentStartupHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "ACCESS_SECRET is required unless -allow-public"):
+		return "Set ACCESS_SECRET or ACCESS_SECRET_FILE (for example: ACCESS_SECRET=change-me), or pass '-allow-public' if the target is intentionally public."
+	case strings.Contains(msg, "specify exactly ONE of -target, -dir, or -file"):
+		return "Choose one backend mode: '-target http://127.0.0.1:8080', '-dir /srv/share', or '-file /path/to/file' (config generator: " + configGeneratorDocURL + ")."
+	case strings.Contains(msg, "refusing to send SIGNAL_SECRET over plaintext"):
+		return "Switch '-signal' to 'wss://...' for public signaling servers, or pass '-allow-insecure-signal' for isolated testing only."
+	case strings.Contains(msg, "-turn-url requires non-empty -turn-user and -turn-pass"):
+		return "When setting '-turn-url', also set '-turn-user' and TURN_PASS / TURN_PASS_FILE."
+	default:
+		return ""
+	}
+}
+
+func runAgent(args []string) error {
+	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	showVerShort := fs.Bool("v", false, "Print version and exit")
 	showVerLong := fs.Bool("version", false, "Print version and exit")
+	checkFlag := fs.Bool("check", false, "Validate configuration, credentials, and target/static setup, print resolved summary, and exit")
 	cfgFlag := fs.String("config", "", "Explicit YAML/JSON config path (also CONFIG_FILE; never auto-loaded from CWD)")
 	nodeID := fs.String("id", "", "Node ID (lowercase DNS-safe, default homeserver)")
 	signalURL := fs.String("signal", "", "Signaling server base URL (e.g. wss://portal.example.com/ws)")
@@ -103,14 +149,22 @@ func main() {
 
 	healthFlag := fs.Bool("health", false, "Probe local Agent /healthz endpoint and exit")
 	healthURL := fs.String("health-url", "", "Optional custom URL for -health")
-	_ = fs.Parse(os.Args[1:])
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
 
 	if *showVerShort || *showVerLong {
 		fmt.Printf("webrtc-gateway-agent %s\n", Version)
-		os.Exit(0)
+		return nil
 	}
 	if fs.NArg() > 0 {
-		log.Fatalf("[Agent] Unexpected positional arguments: %v", fs.Args())
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if *checkFlag && (*healthFlag || *mintLink != "" || strings.TrimSpace(*revokeCap) != "") {
+		return errors.New("-check cannot be combined with -health, -mint-link, or -revoke-cap (Fail-Closed)")
 	}
 
 	explicit := map[string]bool{}
@@ -119,51 +173,73 @@ func main() {
 	var fileCfg agentFileConfig
 	if cfgPath := config.ResolveExplicitConfigPath(*cfgFlag); cfgPath != "" {
 		if err := config.LoadYAMLFile(cfgPath, &fileCfg); err != nil {
-			log.Fatalf("[Agent] Failed to load config: %v", err)
+			return fmt.Errorf("failed to load config: %w", err)
 		}
 	}
 
 	resolveStr := func(flagName, envName, fileVal, defaultVal string, ptr *string) {
 		*ptr = config.ResolveString(*ptr, explicit[flagName], envName, fileVal, defaultVal)
 	}
-	resolveBool := func(flagName, envName string, cfgPtr *bool, cfgBool, defaultVal bool, ptr *bool) {
+	resolveBool := func(flagName, envName string, cfgPtr *bool, cfgBool, defaultVal bool, ptr *bool) error {
 		v, _, err := config.ResolveBool(*ptr, explicit[flagName], envName, cfgPtr, cfgBool, defaultVal)
 		if err != nil {
-			log.Fatalf("[Agent] %v", err)
+			return err
 		}
 		*ptr = v
+		return nil
 	}
-	resolveInt := func(flagName, envName string, fileVal, defaultVal, minVal, maxVal int, ptr *int) {
+	resolveInt := func(flagName, envName string, fileVal, defaultVal, minVal, maxVal int, ptr *int) error {
 		v, err := config.ResolveInt(*ptr, explicit[flagName], envName, fileVal, defaultVal, minVal, maxVal)
 		if err != nil {
-			log.Fatalf("[Agent] %v", err)
+			return err
 		}
 		*ptr = v
+		return nil
 	}
 
 	resolveStr("id", "NODE_ID", fileCfg.NodeID, "homeserver", nodeID)
 	resolveStr("signal", "SIGNAL_URL", fileCfg.SignalURL, "ws://127.0.0.1:8888/ws", signalURL)
-	resolveBool("allow-insecure-signal", "ALLOW_INSECURE_SIGNAL", nil, fileCfg.AllowInsecureSignal, false, allowInsecureSignal)
-	resolveBool("force-rekey", "FORCE_REKEY", nil, fileCfg.ForceRekey, false, forceRekey)
-	resolveBool("allow-public", "ALLOW_PUBLIC", nil, fileCfg.AllowPublic, false, allowPublic)
+	if err := resolveBool("allow-insecure-signal", "ALLOW_INSECURE_SIGNAL", nil, fileCfg.AllowInsecureSignal, false, allowInsecureSignal); err != nil {
+		return err
+	}
+	if err := resolveBool("force-rekey", "FORCE_REKEY", nil, fileCfg.ForceRekey, false, forceRekey); err != nil {
+		return err
+	}
+	if err := resolveBool("allow-public", "ALLOW_PUBLIC", nil, fileCfg.AllowPublic, false, allowPublic); err != nil {
+		return err
+	}
 	resolveStr("identity-key", "IDENTITY_KEY", fileCfg.IdentityKey, "", identityKey)
 	resolveStr("state-file", "STATE_FILE", fileCfg.StateFile, "", stateFile)
-	resolveBool("ephemeral-identity", "EPHEMERAL_IDENTITY", nil, fileCfg.EphemeralIdentity, false, ephemeralID)
+	if err := resolveBool("ephemeral-identity", "EPHEMERAL_IDENTITY", nil, fileCfg.EphemeralIdentity, false, ephemeralID); err != nil {
+		return err
+	}
 	resolveStr("target", "TARGET_URL", fileCfg.TargetURL, "", targetURL)
 	resolveStr("dir", "DIR_PATH", fileCfg.DirPath, "", dirPath)
 	resolveStr("file", "FILE_PATH", fileCfg.FilePath, "", filePath)
-	resolveBool("hide-dotfiles", "P2P_HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, hideDotfiles)
-	resolveBool("file-inline-active", "FILE_INLINE_ACTIVE", nil, fileCfg.FileInlineActive, false, fileInlineActive)
-	resolveBool("follow-symlinks", "FOLLOW_SYMLINKS", nil, fileCfg.FollowSymlinks, false, followSymlinks)
+	if err := resolveBool("hide-dotfiles", "P2P_HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, hideDotfiles); err != nil {
+		return err
+	}
+	if err := resolveBool("file-inline-active", "FILE_INLINE_ACTIVE", nil, fileCfg.FileInlineActive, false, fileInlineActive); err != nil {
+		return err
+	}
+	if err := resolveBool("follow-symlinks", "FOLLOW_SYMLINKS", nil, fileCfg.FollowSymlinks, false, followSymlinks); err != nil {
+		return err
+	}
 	resolveStr("upstream-host", "UPSTREAM_HOST", fileCfg.UpstreamHost, "", upstreamHost)
 	resolveStr("proxy", "PROXY_URL", fileCfg.ProxyURL, "", proxyURLRaw)
 	resolveStr("sni", "SNI", fileCfg.SNI, "", sni)
-	resolveBool("insecure-target", "INSECURE_TARGET", nil, fileCfg.InsecureTarget, false, insecureTarget)
-	resolveBool("ice-mdns", "ICE_MDNS", fileCfg.ICEMDNS, false, true, iceMDNS)
+	if err := resolveBool("insecure-target", "INSECURE_TARGET", nil, fileCfg.InsecureTarget, false, insecureTarget); err != nil {
+		return err
+	}
+	if err := resolveBool("ice-mdns", "ICE_MDNS", fileCfg.ICEMDNS, false, true, iceMDNS); err != nil {
+		return err
+	}
 	resolveStr("stun-servers", "STUN_SERVERS", fileCfg.STUNServers, defaultSTUNServers, stunServers)
 	resolveStr("turn-url", "TURN_URL", fileCfg.TURNURL, "", turnURL)
 	resolveStr("turn-user", "TURN_USER", fileCfg.TURNUser, "", turnUser)
-	resolveInt("max-streams", "MAX_STREAMS", fileCfg.MaxStreams, agent.DefaultMaxGlobalStreams, 1, 16384, maxStreams)
+	if err := resolveInt("max-streams", "MAX_STREAMS", fileCfg.MaxStreams, agent.DefaultMaxGlobalStreams, 1, 16384, maxStreams); err != nil {
+		return err
+	}
 	resolveStr("metrics-addr", "METRICS_ADDR", fileCfg.MetricsAddr, "", metricsAddr)
 	resolveStr("portal-url", "PORTAL_URL", fileCfg.PortalURL, "", portalURL)
 
@@ -173,63 +249,82 @@ func main() {
 			*metricsAddr,
 		)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "agent health check: %v\n", err)
-			if errors.Is(err, errAgentHealthNoEndpoint) {
-				os.Exit(2)
-			}
-			os.Exit(1)
+			return err
 		}
 		if err := runAgentHealthCheck(probeURL); err != nil {
-			fmt.Fprintf(os.Stderr, "agent health check failed: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("health check failed: %w", err)
 		}
-		os.Exit(0)
+		return nil
+	}
+
+	if *metricsAddr != "" {
+		if _, _, err := net.SplitHostPort(strings.TrimSpace(*metricsAddr)); err != nil {
+			return fmt.Errorf("invalid -metrics-addr %q: %w", *metricsAddr, err)
+		}
 	}
 
 	normNodeID, ok := signaling.NormalizeAndValidateNodeID(*nodeID)
 	if !ok {
-		log.Fatalf("[Agent] Invalid node ID %q (must be lowercase alphanumeric/hyphen/dot, never sbx-*)", *nodeID)
+		return fmt.Errorf("invalid node ID %q (must be lowercase alphanumeric/hyphen/dot, never sbx-*)", *nodeID)
 	}
 	*nodeID = normNodeID
 
 	if *ephemeralID && strings.TrimSpace(*identityKey) != "" {
-		log.Fatalf("[Agent] -ephemeral-identity and -identity-key are mutually exclusive (Fail-Closed)")
+		return errors.New("-ephemeral-identity and -identity-key are mutually exclusive (Fail-Closed)")
 	}
 	if *ephemeralID && *mintLink != "" {
-		log.Fatalf("[Agent] -mint-link cannot be used with -ephemeral-identity (Fail-Closed)")
+		return errors.New("-mint-link cannot be used with -ephemeral-identity (Fail-Closed)")
 	}
 	if *mintMaxConns < 0 {
-		log.Fatalf("[Agent] -mint-max-conns cannot be negative (%d)", *mintMaxConns)
+		return fmt.Errorf("-mint-max-conns cannot be negative (%d)", *mintMaxConns)
 	}
 
 	var identity *agent.Identity
 	var idErr error
+	identityDesc := ""
 	if *ephemeralID {
 		identity, idErr = agent.GenerateEphemeralIdentity()
-		log.Printf("[Agent] WARNING: running with ephemeral Ed25519 identity; pinned URLs will break on restart")
+		identityDesc = "ephemeral"
+		if !*checkFlag {
+			log.Printf("[Agent] WARNING: running with ephemeral Ed25519 identity; pinned URLs will break on restart")
+		}
 	} else {
 		keyPath := *identityKey
 		if keyPath == "" {
 			cfgDir, err := os.UserConfigDir()
 			if err != nil {
-				log.Fatalf("[Agent] Cannot resolve user config dir for identity key (pass -identity-key or -ephemeral-identity): %v", err)
+				return fmt.Errorf("cannot resolve user config dir for identity key (pass -identity-key or -ephemeral-identity): %w", err)
 			}
 			keyPath = filepath.Join(cfgDir, "webrtc-gateway", normNodeID+".ed25519.key")
 		}
-		identity, idErr = agent.LoadOrCreateIdentity(keyPath)
+		if *checkFlag {
+			loaded, exists, lerr := agent.LoadIdentityIfExists(keyPath)
+			if lerr != nil {
+				return fmt.Errorf("identity key error: %w", lerr)
+			}
+			if exists {
+				identity = loaded
+				identityDesc = "pk:" + identity.PKHash()
+			} else {
+				identity, idErr = agent.GenerateEphemeralIdentity()
+				identityDesc = fmt.Sprintf("will-create(%s)", keyPath)
+			}
+		} else {
+			identity, idErr = agent.LoadOrCreateIdentity(keyPath)
+		}
 	}
 	if idErr != nil {
-		log.Fatalf("[Agent] Identity key error: %v", idErr)
+		return fmt.Errorf("identity key error: %w", idErr)
 	}
 
 	if *mintLink != "" {
 		dur, err := parseFlexDuration(*mintLink)
 		if err != nil {
-			log.Fatalf("[Agent] Invalid -mint-link duration %q: %v", *mintLink, err)
+			return fmt.Errorf("invalid -mint-link duration %q: %w", *mintLink, err)
 		}
 		var jtiBuf [12]byte
 		if _, err := rand.Read(jtiBuf[:]); err != nil {
-			log.Fatalf("[Agent] CSPRNG failure generating capability JTI: %v", err)
+			return fmt.Errorf("CSPRNG failure generating capability JTI: %w", err)
 		}
 		jti := "cap-" + base64.RawURLEncoding.EncodeToString(jtiBuf[:])
 		payload := agent.CapabilityPayload{
@@ -243,7 +338,7 @@ func main() {
 		}
 		tok, err := identity.MintCapability(payload)
 		if err != nil {
-			log.Fatalf("[Agent] Mint capability failed: %v", err)
+			return fmt.Errorf("mint capability failed: %w", err)
 		}
 		statePath := strings.TrimSpace(*stateFile)
 		if statePath == "" && identity.KeyPath != "" {
@@ -252,10 +347,10 @@ func main() {
 		if statePath != "" {
 			capStore, serr := agent.NewCapabilityStoreWithFile(statePath)
 			if serr != nil {
-				log.Fatalf("[Agent] Load capability state %q failed: %v", statePath, serr)
+				return fmt.Errorf("load capability state %q failed: %w", statePath, serr)
 			}
 			if terr := capStore.Track(payload); terr != nil {
-				log.Fatalf("[Agent] Persist minted capability to %q failed: %v", statePath, terr)
+				return fmt.Errorf("persist minted capability to %q failed: %w", statePath, terr)
 			}
 		}
 		shareLink, usedPlaceholder := formatShareLink(*portalURL, normNodeID, identity.PKHash(), tok, payload.PathPrefix)
@@ -263,30 +358,30 @@ func main() {
 			fmt.Fprintln(os.Stderr, "[Agent] WARNING: -portal-url is not set; using placeholder https://portal.example.com (pass -portal-url with your Portal origin)")
 		}
 		fmt.Println(shareLink)
-		os.Exit(0)
+		return nil
 	}
 
 	if strings.TrimSpace(*revokeCap) != "" {
 		if *ephemeralID {
-			log.Fatalf("[Agent] -revoke-cap requires persistent identity/state (cannot combine with -ephemeral-identity)")
+			return errors.New("-revoke-cap requires persistent identity/state (cannot combine with -ephemeral-identity)")
 		}
 		statePath := strings.TrimSpace(*stateFile)
 		if statePath == "" && identity.KeyPath != "" {
 			statePath = identity.KeyPath + ".state.json"
 		}
 		if statePath == "" {
-			log.Fatalf("[Agent] -revoke-cap requires a persistent -state-file or -identity-key")
+			return errors.New("-revoke-cap requires a persistent -state-file or -identity-key")
 		}
 		capStore, serr := agent.NewCapabilityStoreWithFile(statePath)
 		if serr != nil {
-			log.Fatalf("[Agent] Load capability state %q failed: %v", statePath, serr)
+			return fmt.Errorf("load capability state %q failed: %w", statePath, serr)
 		}
 		jti := strings.TrimSpace(*revokeCap)
 		if rerr := capStore.Revoke(jti); rerr != nil {
-			log.Fatalf("[Agent] Revoke capability %q failed: %v", jti, rerr)
+			return fmt.Errorf("revoke capability %q failed: %w", jti, rerr)
 		}
 		fmt.Printf("revoked %s\n", jti)
-		os.Exit(0)
+		return nil
 	}
 
 	resolvedSignalSecret, sigFromCLI, err := config.ResolveSecret(
@@ -294,21 +389,21 @@ func main() {
 		"SIGNAL_SECRET", "SIGNAL_SECRET_FILE", fileCfg.SignalSecret,
 	)
 	if err != nil {
-		log.Fatalf("[Agent] %v", err)
+		return err
 	}
 	resolvedAccessSecret, accFromCLI, err := config.ResolveSecret(
 		*accessSecret, explicit["access-secret"],
 		"ACCESS_SECRET", "ACCESS_SECRET_FILE", fileCfg.AccessSecret,
 	)
 	if err != nil {
-		log.Fatalf("[Agent] %v", err)
+		return err
 	}
 	resolvedTurnPass, turnFromCLI, err := config.ResolveSecret(
 		*turnPass, explicit["turn-pass"],
 		"TURN_PASS", "TURN_PASS_FILE", fileCfg.TURNPass,
 	)
 	if err != nil {
-		log.Fatalf("[Agent] %v", err)
+		return err
 	}
 	if sigFromCLI || accFromCLI || turnFromCLI {
 		log.Printf("[Agent] WARNING: secret passed via CLI flag (visible in process list); prefer *_FILE or environment variables")
@@ -316,18 +411,18 @@ func main() {
 
 	parsedSTUN, err := parseSTUNServers(*stunServers)
 	if err != nil {
-		log.Fatalf("[Agent] Invalid -stun-servers: %v", err)
+		return fmt.Errorf("invalid -stun-servers: %w", err)
 	}
 	trimmedTurnURL := strings.TrimSpace(*turnURL)
 	if err := validateTURNConfig(trimmedTurnURL, *turnUser, resolvedTurnPass); err != nil {
-		log.Fatalf("[Agent] %v", err)
+		return err
 	}
 
 	var parsedProxyURL *url.URL
 	if strings.TrimSpace(*proxyURLRaw) != "" {
 		u, perr := url.Parse(strings.TrimSpace(*proxyURLRaw))
 		if perr != nil || u.Scheme == "" || u.Host == "" {
-			log.Fatalf("[Agent] Invalid -proxy URL (Fail-Closed)")
+			return errors.New("invalid -proxy URL (Fail-Closed)")
 		}
 		parsedProxyURL = u
 	}
@@ -343,7 +438,7 @@ func main() {
 		modeCount++
 	}
 	if modeCount != 1 {
-		log.Fatalf("[Agent] Specify exactly ONE of -target, -dir, or -file")
+		return errors.New("specify exactly ONE of -target, -dir, or -file")
 	}
 
 	var httpProxy *proxy.HTTPProxy
@@ -354,9 +449,9 @@ func main() {
 		pol, err := proxy.NewDestinationPolicy(*targetURL, *upstreamHost)
 		if err != nil {
 			if errors.Is(err, proxy.ErrInvalidUpstreamHost) {
-				log.Fatalf("[Agent] Invalid -upstream-host (must be valid RFC 9110 host[:port] without scheme, path, or userinfo)")
+				return errors.New("invalid -upstream-host (must be valid RFC 9110 host[:port] without scheme, path, or userinfo)")
 			}
-			log.Fatalf("[Agent] Invalid -target URL (check scheme and host)")
+			return errors.New("invalid -target URL (check scheme and host)")
 		}
 		httpProxy, err = proxy.NewHTTPProxy(proxy.HTTPProxyOptions{
 			Policy:             pol,
@@ -365,7 +460,7 @@ func main() {
 			ProxyURL:           parsedProxyURL,
 		})
 		if err != nil {
-			log.Fatalf("[Agent] HTTPProxy init failed: %v", err)
+			return fmt.Errorf("HTTPProxy init failed: %w", err)
 		}
 		wsProxy, err = proxy.NewWSProxy(proxy.WSProxyOptions{
 			Policy:             pol,
@@ -374,14 +469,14 @@ func main() {
 			ProxyURL:           parsedProxyURL,
 		})
 		if err != nil {
-			log.Fatalf("[Agent] WSProxy init failed: %v", err)
+			return fmt.Errorf("WSProxy init failed: %w", err)
 		}
 	} else {
 		if strings.TrimSpace(*upstreamHost) != "" {
-			log.Fatalf("[Agent] -upstream-host is only valid with -target")
+			return errors.New("-upstream-host is only valid with -target")
 		}
 		if parsedProxyURL != nil || strings.TrimSpace(*sni) != "" || *insecureTarget {
-			log.Fatalf("[Agent] -proxy, -sni, and -insecure-target are only valid with -target")
+			return errors.New("-proxy, -sni, and -insecure-target are only valid with -target")
 		}
 		staticHandler, err = proxy.NewStaticFSHandler(proxy.StaticFSOptions{
 			RootDir:        *dirPath,
@@ -391,20 +486,43 @@ func main() {
 			FollowSymlinks: *followSymlinks,
 		})
 		if err != nil {
-			log.Fatalf("[Agent] Static os.Root init failed: %v", err)
+			return fmt.Errorf("static os.Root init failed: %w", err)
 		}
 		defer staticHandler.Close()
 
 		pol, err := proxy.NewDestinationPolicy("http://static.internal", "")
 		if err != nil {
-			log.Fatalf("[Agent] Static policy init failed: %v", err)
+			return fmt.Errorf("static policy init failed: %w", err)
 		}
 		httpProxy, err = proxy.NewHTTPProxy(proxy.HTTPProxyOptions{
 			Policy:          pol,
 			CustomTransport: proxy.NewInProcessTransport(staticHandler),
 		})
 		if err != nil {
-			log.Fatalf("[Agent] Static HTTPProxy init failed: %v", err)
+			return fmt.Errorf("static HTTPProxy init failed: %w", err)
+		}
+	}
+
+	effectiveStateFile := *stateFile
+	if *checkFlag {
+		// Keep -check strictly read-only: validate an existing state file if present,
+		// without creating new files or directories on disk.
+		checkStatePath := strings.TrimSpace(effectiveStateFile)
+		if checkStatePath == "" && identity.KeyPath != "" {
+			checkStatePath = identity.KeyPath + ".state.json"
+		}
+		if checkStatePath != "" {
+			if _, statErr := os.Stat(checkStatePath); statErr != nil {
+				if os.IsNotExist(statErr) {
+					effectiveStateFile = ""
+					// Clear KeyPath on the temporary copy so agent.New does not derive a missing sibling path.
+					identityCopy := *identity
+					identityCopy.KeyPath = ""
+					identity = &identityCopy
+				} else {
+					return fmt.Errorf("state file %q check failed: %w", checkStatePath, statErr)
+				}
+			}
 		}
 	}
 
@@ -417,7 +535,7 @@ func main() {
 		AccessSecret:        resolvedAccessSecret,
 		AllowPublic:         *allowPublic,
 		Identity:            identity,
-		StateFile:           *stateFile,
+		StateFile:           effectiveStateFile,
 		HTTPProxy:           httpProxy,
 		WSProxy:             wsProxy,
 		ICEMDNS:             *iceMDNS,
@@ -428,7 +546,7 @@ func main() {
 		MaxGlobalStream:     *maxStreams,
 	})
 	if err != nil {
-		log.Fatalf("[Agent] Startup rejected: %v", err)
+		return fmt.Errorf("startup rejected: %w", err)
 	}
 	// Clear plaintext secret references from startup config structs after SPAKE2+ verifier derivation.
 	fileCfg.AccessSecret = ""
@@ -436,6 +554,22 @@ func main() {
 	fileCfg.TURNPass = ""
 	resolvedAccessSecret = ""
 	*accessSecret = ""
+
+	targetDisplay := *dirPath
+	if *filePath != "" {
+		targetDisplay = *filePath
+	} else if *targetURL != "" {
+		if tu, perr := url.Parse(*targetURL); perr == nil {
+			targetDisplay = tu.Redacted()
+		}
+	}
+
+	if *checkFlag {
+		ag.Close()
+		log.Printf("[Agent %s] Config check OK | Node=%s | Identity=%s | Target=%s | mDNS=%v | Public=%v",
+			Version, normNodeID, identityDesc, targetDisplay, *iceMDNS, *allowPublic)
+		return nil
+	}
 
 	var msrv *http.Server
 	if *metricsAddr != "" {
@@ -492,14 +626,6 @@ func main() {
 		}()
 	}
 
-	targetDisplay := *dirPath
-	if *filePath != "" {
-		targetDisplay = *filePath
-	} else if *targetURL != "" {
-		if tu, perr := url.Parse(*targetURL); perr == nil {
-			targetDisplay = tu.Redacted()
-		}
-	}
 	log.Printf("[Agent %s] Node=%s | PK=%s | Target=%s | mDNS=%v | Public=%v",
 		Version, normNodeID, identity.PKHash(), targetDisplay, *iceMDNS, *allowPublic)
 
@@ -513,9 +639,10 @@ func main() {
 		scancel()
 	}
 	if loopErr != nil && ctx.Err() == nil {
-		log.Fatalf("[Agent] Fatal signaling error: %v", loopErr)
+		return fmt.Errorf("fatal signaling error: %w", loopErr)
 	}
 	log.Printf("[Agent] Clean shutdown complete.")
+	return nil
 }
 
 func parseFlexDuration(s string) (time.Duration, error) {

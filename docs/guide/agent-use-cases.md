@@ -1,8 +1,9 @@
 # Agent 典型用例与配置模板 (Agent Use Cases)
 
-> 适合：已跑通本机体验，想把 NAS、内网应用、静态文件或分享链接接入网关的 Agent 管理员。
+> [!TIP]
+> **只需配单个内网服务或文件夹？** 可直接在 [交互式配置生成器](./config-generator) 点选目标类型与运行方式，自动生成与公网信令端配对好的 `agent.yaml`、独立 `docker-compose.yml` 与 `-check` 预检命令（快捷预设：[NAS / Web 应用](./config-generator?preset=nas-tier1-nginx) · [TrueNAS / PVE 自签 HTTPS](./config-generator?preset=truenas-single-domain) · [只读目录 + 分享外链](./config-generator?preset=file-share)）。
 
-本页按真实业务场景给出内网 Agent 的完整配置模板、启动命令与安全边界。完整参数字典见 [Agent 与服务端配置](./agent-configuration)，静态适配器原理见 [只读文件与目录适配器](./file-server)，安全模型见 [安全机制与密码学边界](./security)。
+本页按真实业务场景给出内网 Agent 的静态配置模板与进阶运维方案（多 Agent systemd 模板、虚拟主机 `-upstream-host`、能力链接吊销、TURN 代理与密钥轮换）。完整参数字典见 [Agent 与服务端配置](./agent-configuration)，静态适配器原理见 [只读文件与目录适配器](./file-server)，安全模型见 [安全机制与密码学边界](./security)。
 
 ---
 

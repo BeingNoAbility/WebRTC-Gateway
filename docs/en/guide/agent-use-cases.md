@@ -1,8 +1,9 @@
 # Agent Use Cases & Recipes
 
-> Audience: Agent administrators who have run the local setup and want to expose a NAS, intranet app, static files, or share links.
+> [!TIP]
+> **Exposing a single app or folder?** Use the [Interactive Config Generator](./config-generator) to generate a minimal `agent.yaml` paired with your signaling server, standalone `docker-compose.yml`, and `-check` command (presets: [NAS / Web App](./config-generator?preset=nas-tier1-nginx) · [TrueNAS / PVE Self-Signed HTTPS](./config-generator?preset=truenas-single-domain) · [Folder Share + Temp Link](./config-generator?preset=file-share)).
 
-This guide provides ready-to-use Agent configurations, launch commands, and security boundaries organized by real-world scenarios. See [Agent & Server Configuration](./agent-configuration) for the full parameter reference, [Read-Only Static Adapter](./file-server) for `os.Root` details, and [Security & Cryptography](./security) for threat models.
+This page provides static reference recipes and advanced operational patterns (multi-Agent systemd templates, `-upstream-host` virtual hosts, capability revocation, TURN/proxy egress, and key rotation). See [Agent & Server Configuration](./agent-configuration) for the full parameter reference, [Read-Only Static Adapter](./file-server) for `os.Root` details, and [Security & Cryptography](./security) for threat models.
 
 ---
 

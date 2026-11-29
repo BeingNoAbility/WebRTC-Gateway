@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +18,8 @@ import (
 	"webrtc-gateway/pkg/signaling"
 	"webrtc-gateway/web"
 )
+
+const configGeneratorDocURL = "https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator"
 
 // Version is injected at build time via `-ldflags="-X main.Version=vX.Y.Z"`.
 var Version = "dev"
@@ -42,10 +47,51 @@ type serverFileConfig struct {
 	MetricsAddr          string `yaml:"metrics_addr"`
 }
 
+var cliLogSanitizer = strings.NewReplacer("\r", " ", "\n", " ")
+
+func formatCLIError(err error) string {
+	s := cliLogSanitizer.Replace(err.Error())
+	if len(s) > 0 && s[0] >= 'a' && s[0] <= 'z' {
+		return string(s[0]-('a'-'A')) + s[1:]
+	}
+	return s
+}
+
 func main() {
-	fs := flag.NewFlagSet("signal", flag.ExitOnError)
+	if err := runSignal(os.Args[1:]); err != nil {
+		if hint := signalStartupHint(err); hint != "" {
+			log.Printf("[Signal] Hint: %s", hint)
+		}
+		log.Fatalf("[Signal] %s", formatCLIError(err)) // #nosec G706 -- CR/LF stripped by cliLogSanitizer
+	}
+}
+
+func signalStartupHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case errors.Is(err, signaling.ErrPublicRequiresOrigins):
+		return "For local loopback testing, pass '-addr 127.0.0.1:8888 -dev'. For public deployment, set '-portal-origin' and '-sandbox-origin' (config generator: " + configGeneratorDocURL + ")."
+	case errors.Is(err, signaling.ErrSameSiteRequiresOpt):
+		return "Use two distinct registrable domains for full cross-site isolation, or add '-allow-same-site-sandbox' (ALLOW_SAME_SITE_SANDBOX=true) for single-domain Tier 2 mode."
+	case strings.Contains(msg, "SIGNAL_SECRET (or node_secrets_file) is required"):
+		return "Set SIGNAL_SECRET (>=16 bytes) or SIGNAL_SECRET_FILE (e.g. 'openssl rand -hex 24'), or pass '-allow-anonymous-agents' for local testing only."
+	case strings.Contains(msg, "SIGNAL_SECRET must be at least"):
+		return "Use a random secret of at least 16 bytes (e.g. 'openssl rand -hex 24')."
+	case strings.Contains(msg, "both -portal-origin and -sandbox-origin must be configured together"):
+		return "Provide both '-portal-origin' and '-sandbox-origin' (e.g. 'https://portal.example.com' and 'https://*.sandbox.example.net'), or generate a complete config at " + configGeneratorDocURL + "."
+	default:
+		return ""
+	}
+}
+
+func runSignal(args []string) error {
+	fs := flag.NewFlagSet("signal", flag.ContinueOnError)
 	vShort := fs.Bool("v", false, "Print version and exit")
 	vLong := fs.Bool("version", false, "Print version and exit")
+	checkFlag := fs.Bool("check", false, "Validate configuration, origins, and TLS setup, print resolved summary, and exit")
 	cfgFlag := fs.String("config", "", "Explicit YAML/JSON config file path (also CONFIG_FILE; never auto-loaded from CWD)")
 	addrFlag := fs.String("addr", "", "Listen address (default 127.0.0.1:8888; non-loopback requires explicit origins)")
 	staticFlag := fs.String("static", "", "Optional external static directory (overrides embedded web assets)")
@@ -69,14 +115,22 @@ func main() {
 	metricsAddrFlag := fs.String("metrics-addr", "", "Optional Prometheus metrics listen address (prefer loopback)")
 	healthFlag := fs.Bool("health", false, "Run health probe against /healthz and exit")
 	healthURLFlag := fs.String("health-url", "", "Optional custom URL for -health")
-	_ = fs.Parse(os.Args[1:])
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
 
 	if fs.NArg() > 0 {
-		log.Fatalf("[Signal] Unexpected positional arguments: %v (did you forget a leading '-' on a flag?)", fs.Args())
+		return fmt.Errorf("unexpected positional arguments: %v (did you forget a leading '-' on a flag?)", fs.Args())
 	}
 	if *vShort || *vLong {
 		fmt.Printf("webrtc-gateway-signal %s\n", Version)
-		os.Exit(0)
+		return nil
+	}
+	if *checkFlag && *healthFlag {
+		return errors.New("-check and -health are mutually exclusive (Fail-Closed)")
 	}
 
 	explicit := map[string]bool{}
@@ -85,41 +139,50 @@ func main() {
 	var fileCfg serverFileConfig
 	if cfgPath := config.ResolveExplicitConfigPath(*cfgFlag); cfgPath != "" {
 		if err := config.LoadYAMLFile(cfgPath, &fileCfg); err != nil {
-			log.Fatalf("[Signal] Failed to load config: %v", err)
+			return fmt.Errorf("failed to load config: %w", err)
 		}
-	}
-
-	mustBool := func(val, cliSet bool, envName string, cfgPtr *bool, cfgBool, def bool) (bool, bool) {
-		b, set, err := config.ResolveBool(val, cliSet, envName, cfgPtr, cfgBool, def)
-		if err != nil {
-			log.Fatalf("[Signal] %v", err)
-		}
-		return b, set
-	}
-	mustInt := func(val int, cliSet bool, envName string, cfgVal, def, minVal, maxVal int) int {
-		n, err := config.ResolveInt(val, cliSet, envName, cfgVal, def, minVal, maxVal)
-		if err != nil {
-			log.Fatalf("[Signal] %v", err)
-		}
-		return n
 	}
 
 	addr := config.ResolveString(*addrFlag, explicit["addr"], "ADDR", fileCfg.Addr, "127.0.0.1:8888")
 	staticDir := config.ResolveString(*staticFlag, explicit["static"], "STATIC_DIR", fileCfg.StaticDir, "")
-	tlsAuto, _ := mustBool(*tlsAutoFlag, explicit["tls-auto"], "TLS_AUTO", nil, fileCfg.TLSAuto, false)
+	tlsAuto, _, err := config.ResolveBool(*tlsAutoFlag, explicit["tls-auto"], "TLS_AUTO", nil, fileCfg.TLSAuto, false)
+	if err != nil {
+		return err
+	}
 	tlsCert := config.ResolveString(*tlsCertFlag, explicit["tls-cert"], "TLS_CERT", fileCfg.TLSCert, "")
 	tlsKey := config.ResolveString(*tlsKeyFlag, explicit["tls-key"], "TLS_KEY", fileCfg.TLSKey, "")
 	nodeSecretsFile := config.ResolveString(*nodeSecretsFlag, explicit["node-secrets-file"], "NODE_SECRETS_FILE", fileCfg.NodeSecretsFile, "")
-	allowForceRekey, allowForceRekeySet := mustBool(*allowForceRekeyFlag, explicit["allow-force-rekey"], "ALLOW_FORCE_REKEY", fileCfg.AllowForceRekey, false, false)
-	allowAnon, _ := mustBool(*allowAnonFlag, explicit["allow-anonymous-agents"], "ALLOW_ANONYMOUS_AGENTS", nil, fileCfg.AllowAnonymousAgents, false)
+	allowForceRekey, allowForceRekeySet, err := config.ResolveBool(*allowForceRekeyFlag, explicit["allow-force-rekey"], "ALLOW_FORCE_REKEY", fileCfg.AllowForceRekey, false, false)
+	if err != nil {
+		return err
+	}
+	allowAnon, _, err := config.ResolveBool(*allowAnonFlag, explicit["allow-anonymous-agents"], "ALLOW_ANONYMOUS_AGENTS", nil, fileCfg.AllowAnonymousAgents, false)
+	if err != nil {
+		return err
+	}
 	boundKeysFile := config.ResolveString(*boundKeysFlag, explicit["bound-keys-file"], "BOUND_KEYS_FILE", fileCfg.BoundKeysFile, "")
 	portalOrigin := config.ResolveString(*portalOriginFlag, explicit["portal-origin"], "PORTAL_ORIGIN", fileCfg.PortalOrigin, "")
 	sandboxOrigin := config.ResolveString(*sandboxOriginFlag, explicit["sandbox-origin"], "SANDBOX_ORIGIN", fileCfg.SandboxOrigin, "")
-	devMode, _ := mustBool(*devFlag, explicit["dev"], "DEV_MODE", nil, fileCfg.DevMode, false)
-	allowSameSite, _ := mustBool(*allowSameSiteFlag, explicit["allow-same-site-sandbox"], "ALLOW_SAME_SITE_SANDBOX", nil, fileCfg.AllowSameSiteSandbox, false)
-	allowAllOrigins, _ := mustBool(*allowAllOriginsFlag, explicit["allow-all-origins"], "SIGNAL_ALLOW_ALL_ORIGINS", nil, fileCfg.AllowAllOrigins, false)
-	maxIPConns := mustInt(*maxIPConnsFlag, explicit["max-ip-conns"], "MAX_IP_CONNS", fileCfg.MaxIPConns, signaling.DefaultMaxIPConns, 1, 10000)
-	maxIPMsgs := mustInt(*maxIPMsgsFlag, explicit["max-ip-msgs"], "MAX_IP_MSGS", fileCfg.MaxIPMessages, signaling.DefaultMaxIPMessages, 1, 100000)
+	devMode, _, err := config.ResolveBool(*devFlag, explicit["dev"], "DEV_MODE", nil, fileCfg.DevMode, false)
+	if err != nil {
+		return err
+	}
+	allowSameSite, _, err := config.ResolveBool(*allowSameSiteFlag, explicit["allow-same-site-sandbox"], "ALLOW_SAME_SITE_SANDBOX", nil, fileCfg.AllowSameSiteSandbox, false)
+	if err != nil {
+		return err
+	}
+	allowAllOrigins, _, err := config.ResolveBool(*allowAllOriginsFlag, explicit["allow-all-origins"], "SIGNAL_ALLOW_ALL_ORIGINS", nil, fileCfg.AllowAllOrigins, false)
+	if err != nil {
+		return err
+	}
+	maxIPConns, err := config.ResolveInt(*maxIPConnsFlag, explicit["max-ip-conns"], "MAX_IP_CONNS", fileCfg.MaxIPConns, signaling.DefaultMaxIPConns, 1, 10000)
+	if err != nil {
+		return err
+	}
+	maxIPMsgs, err := config.ResolveInt(*maxIPMsgsFlag, explicit["max-ip-msgs"], "MAX_IP_MSGS", fileCfg.MaxIPMessages, signaling.DefaultMaxIPMessages, 1, 100000)
+	if err != nil {
+		return err
+	}
 	trustedProxies := config.ResolveString(*trustedProxiesFlag, explicit["trusted-proxies"], "TRUSTED_PROXIES", fileCfg.TrustedProxies, "")
 	clientIPHeader := config.ResolveString(*clientIPHeaderFlag, explicit["client-ip-header"], "CLIENT_IP_HEADER", fileCfg.ClientIPHeader, "")
 	metricsAddr := config.ResolveString(*metricsAddrFlag, explicit["metrics-addr"], "METRICS_ADDR", fileCfg.MetricsAddr, "")
@@ -128,10 +191,18 @@ func main() {
 		tlsOn := tlsAuto || (tlsCert != "" && tlsKey != "")
 		resolvedHealthURL := config.ResolveString(*healthURLFlag, explicit["health-url"], "HEALTH_URL", "", "")
 		if err := signaling.RunHealthCheck(addr, tlsOn, resolvedHealthURL); err != nil {
-			fmt.Fprintf(os.Stderr, "health check failed: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("health check failed: %w", err)
 		}
-		os.Exit(0)
+		return nil
+	}
+
+	if _, _, err := net.SplitHostPort(strings.TrimSpace(addr)); err != nil {
+		return fmt.Errorf("invalid -addr %q: %w", addr, err)
+	}
+	if metricsAddr != "" {
+		if _, _, err := net.SplitHostPort(strings.TrimSpace(metricsAddr)); err != nil {
+			return fmt.Errorf("invalid -metrics-addr %q: %w", metricsAddr, err)
+		}
 	}
 
 	resolvedSecret, fromCLI, err := config.ResolveSecret(
@@ -139,7 +210,7 @@ func main() {
 		"SIGNAL_SECRET", "SIGNAL_SECRET_FILE", fileCfg.SignalSecret,
 	)
 	if err != nil {
-		log.Fatalf("[Signal] %v", err)
+		return err
 	}
 	if fromCLI {
 		log.Printf("[Signal] WARNING: -signal-secret passed via CLI args (visible in process list); prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env")
@@ -148,10 +219,10 @@ func main() {
 	var nodeSecrets map[string]string
 	if nodeSecretsFile != "" {
 		if err := config.LoadYAMLFile(nodeSecretsFile, &nodeSecrets); err != nil {
-			log.Fatalf("[Signal] Failed to load node-secrets-file: %v", err)
+			return fmt.Errorf("failed to load node-secrets-file: %w", err)
 		}
 		if len(nodeSecrets) == 0 {
-			log.Fatalf("[Signal] node-secrets-file %q is empty (Fail-Closed)", nodeSecretsFile)
+			return fmt.Errorf("node-secrets-file %q is empty (Fail-Closed)", nodeSecretsFile)
 		}
 	}
 
@@ -185,12 +256,20 @@ func main() {
 		Version:              Version,
 	})
 	if err != nil {
-		log.Fatalf("[Signal] Startup rejected: %v", err)
+		return fmt.Errorf("startup rejected: %w", err)
 	}
 
 	httpSrv, err := srv.NewHTTPServer()
 	if err != nil {
-		log.Fatalf("[Signal] TLS init failed: %v", err)
+		srv.Shutdown()
+		return fmt.Errorf("TLS init failed: %w", err)
+	}
+
+	if *checkFlag {
+		srv.PrintStartupSummary()
+		srv.Shutdown()
+		log.Printf("[Signal] Configuration check passed.")
+		return nil
 	}
 
 	var metricsSrv *http.Server
@@ -246,7 +325,13 @@ func main() {
 		log.Printf("[Signal] Received %v, draining listeners and WebSockets...", sig)
 	case serveErr := <-errCh:
 		if serveErr != nil && serveErr != http.ErrServerClosed {
-			log.Fatalf("[Signal] Server error: %v", serveErr)
+			srv.Shutdown()
+			if metricsSrv != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = metricsSrv.Shutdown(shutCtx)
+				shutCancel()
+			}
+			return fmt.Errorf("server error: %w", serveErr)
 		}
 	}
 
@@ -259,4 +344,5 @@ func main() {
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(shutCtx)
 	}
+	return nil
 }

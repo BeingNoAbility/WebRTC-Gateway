@@ -78,6 +78,20 @@ func loadIdentityFromFile(cleanPath, origPath string) (*Identity, error) {
 	return &Identity{PublicKey: pub, PrivateKey: priv, KeyPath: origPath}, nil
 }
 
+// LoadIdentityIfExists reads and validates an existing Ed25519 PKCS#8 PEM private key without
+// creating or modifying any files on disk. Returns (nil, false, nil) when keyPath does not exist.
+func LoadIdentityIfExists(keyPath string) (*Identity, bool, error) {
+	cleanPath := filepath.Clean(keyPath)
+	id, err := loadIdentityFromFile(cleanPath, keyPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return id, true, nil
+}
+
 // LoadOrCreateIdentity loads an Ed25519 PKCS#8 PEM private key from keyPath, or atomically
 // creates and fsyncs a new one under a sibling file lock if the file does not exist.
 func LoadOrCreateIdentity(keyPath string) (*Identity, error) {

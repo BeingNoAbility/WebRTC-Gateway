@@ -1,8 +1,9 @@
 # Server Use Cases & Deployment Recipes
 
-> Audience: operators deploying the signaling and portal service under different topologies (local, reverse proxy, Docker, and others).
+> [!TIP]
+> **Skip manual template editing**: Use the [Interactive Config Generator](./config-generator) to export `server.yaml`, a standalone server `docker-compose.yml`, Nginx / Caddy snippets, and `-check` commands (presets: [2 Domains + Nginx](./config-generator?preset=nas-tier1-nginx) · [Single Domain](./config-generator?preset=truenas-single-domain) · [No Wildcard + Caddy](./config-generator?preset=no-wildcard-caddy) · [CDN Fronting](./config-generator?preset=cdn-cloudflare)).
 
-This guide provides complete deployment templates and security boundaries for the single authoritative Go signaling and Portal server (`cmd/signal`) across common operational topologies. See [Production Deployment](./deployment) for domain planning and [Agent & Server Configuration](./agent-configuration) for the full parameter table.
+This page keeps full static reference templates and security boundaries across topologies, including advanced setups such as per-node secret maps, CDN fronting, and `-static` overrides. See [Production Deployment](./deployment) for domain planning and [Agent & Server Configuration](./agent-configuration) for the full parameter table.
 
 ---
 

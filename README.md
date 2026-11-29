@@ -7,7 +7,7 @@
 ### 浏览器端零客户端依赖的 P2P WebRTC 端到端内网穿透网关
 
 <p align="center">
-  <a href="README.md"><b>简体中文</b></a> · <a href="README_en.md"><b>English</b></a> · <a href="https://beingnoability.github.io/WebRTC-Gateway/"><b>官方文档站 (Documentation)</b></a>
+  <a href="README.md"><b>简体中文</b></a> · <a href="README_en.md"><b>English</b></a> · <a href="https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator"><b>交互式配置生成器 (Config Generator)</b></a> · <a href="https://beingnoability.github.io/WebRTC-Gateway/"><b>官方文档站 (Docs)</b></a>
 </p>
 
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev/)
@@ -45,48 +45,46 @@
 
 ## 快速开始 (Quickstart)
 
-### 方式一：源码本地运行（`localhost` / `*.localhost` 安全上下文）
+### 方式一：正式部署（推荐使用交互式配置生成器）
+
+真实环境通常是**公网 VPS 跑信令端 (`signal`) + 家里 NAS / 内网机器跑 Agent (`agent`)**。不必手动拼接几十个参数，直接打开文档站的 **[交互式配置生成器](https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator)**，按域名、HTTPS 方式（Nginx / Caddy / CDN / 直出证书）与内网目标点选，即可一键导出：
+
+- 最小化的 `server.yaml` 与 `agent.yaml`（自动配对信令地址与随机密钥）；
+- 独立公网端 / 内网端 `docker-compose.yml` 或 `systemd` 服务文件；
+- 配套的 Nginx / Caddy 反代配置与 DNS 解析核对清单。
+
+上线前可先执行 `-check` 只读预检，或离线签发限时只读分享链接：
 
 ```bash
-# 1. 构建前端产物与内嵌 Web 资产的 Go 二进制
-make build
+# 上线前校验配置字段、域名策略与证书路径（不绑定端口、不落盘创建密钥）
+SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
+./bin/signal -config /etc/webrtc-gateway/server.yaml -check
 
-# 2. 启动信令服务器（-dev 显式启用本地回环 *.localhost 跨站沙箱模式；密钥不少于 16 字节）
-./bin/signal -addr 127.0.0.1:8888 -dev -signal-secret dev-cluster-secret-16b
-
-# 3. 启动内网 Agent（必须设置 ACCESS_SECRET，或显式传入 -allow-public）
-ACCESS_SECRET=change-me ./bin/agent \
-  -id homeserver \
-  -signal ws://127.0.0.1:8888/ws \
-  -signal-secret dev-cluster-secret-16b \
-  -target http://127.0.0.1:8080
-```
-
-在浏览器访问 `http://localhost:8888/#homeserver`，按提示在 DTLS 通道内输入访问口令即可直连本地 `8080` 服务。
-
-### 方式二：生产双域部署与 Docker Compose
-
-生产环境要求启动期显式配置跨站源（推荐 Tier 1 跨站通配符 `PORTAL_ORIGIN` + `SANDBOX_ORIGIN=https://*.sandbox.example.net`；或 Tier 2 受限固定单域 `https://app.example.net`）以及不少于 16 字节的 `SIGNAL_SECRET`（除非显式声明 `-allow-anonymous-agents`）：
-
-```bash
-cat <<'EOF' > .env
-PORTAL_ORIGIN=https://portal.example.com
-SANDBOX_ORIGIN=https://*.sandbox.example.net
-SIGNAL_URL=wss://portal.example.com/ws
-SIGNAL_SECRET=replace-with-strong-cluster-secret
-ACCESS_SECRET=replace-with-strong-visitor-secret
-EOF
-
-docker compose up -d --build
-```
-
-离线签发短期只读能力分享链接：
-
-```bash
-./bin/agent -id homeserver -identity-key /path/to/homeserver.ed25519.key \
+# 离线签发 24 小时只读能力分享链接（无需把主口令发给访客）
+./bin/agent -id homeserver -identity-key /var/lib/webrtc-gateway/homeserver.ed25519.key \
   -mint-link 24h -mint-path /public -mint-readonly \
   -portal-url https://portal.example.com
 ```
+
+### 方式二：本机 2 分钟体验（无需域名和服务器）
+
+从 [GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) 下载 `signal` 与 `agent` 二进制（或源码执行 `make build`）：
+
+```bash
+# 1. 启动本机信令服务器（-dev 仅用于本机 *.localhost 回环；密钥不少于 16 字节）
+SIGNAL_SECRET=dev-cluster-secret-16b \
+./bin/signal -addr 127.0.0.1:8888 -dev
+
+# 2. 启动内网 Agent 代理本地 8080 服务（分享目录时把 -target 换成 -dir /srv/share）
+SIGNAL_SECRET=dev-cluster-secret-16b \
+ACCESS_SECRET=change-me \
+./bin/agent \
+  -id homeserver \
+  -signal ws://127.0.0.1:8888/ws \
+  -target http://127.0.0.1:8080
+```
+
+在浏览器访问 `http://localhost:8888/#homeserver`，按提示输入 `change-me` 即可直连本地 `8080` 服务。
 
 ---
 
@@ -121,6 +119,8 @@ sequenceDiagram
 
 ## 文档导航
 
+- [交互式配置生成器（大白话点选生成）](docs/guide/config-generator.md)
+- [五分钟上手指南](docs/guide/quickstart.md)
 - [Agent 典型用例与配置模板](docs/guide/agent-use-cases.md)
 - [本地反代协作与典型适配模式](docs/guide/reverse-proxy-recipes.md)
 - [服务端典型用例与部署模板](docs/guide/server-use-cases.md)

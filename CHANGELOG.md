@@ -9,6 +9,8 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 ## [Unreleased]
 
 ### Added
+- **CLI Pre-Flight Validation (`-check`) & Startup Hints**: Added read-only `-check` flags to both `cmd/signal` and `cmd/agent` (validating YAML `KnownFields`, origin policies, TLS certificates, target/static paths, and existing identity keys without binding sockets or creating files on disk) alongside actionable hints for common Fail-Closed startup rejections.
+- **Interactive VitePress Config Generator & Streamlined Onboarding Docs**: Added a bilingual plain-language VitePress configuration wizard (`docs/guide/config-generator.md`) that generates linked minimal `server.yaml` / `agent.yaml`, standalone server/agent Docker Compose or systemd files, Nginx/Caddy snippets, DNS checklists, and `-check` commands (backed by automated Node-to-Go `-check` parity tests in CI); reorganized homepage, quickstart, configuration reference, and example YAML templates into core vs. advanced tiers.
 - **Safari 17–26.x Stream Bridge Fallback**: Automatically detects Transferable `ReadableStream` support on per-request `MessagePort` channels and falls back to pull-throttled `ArrayBuffer` chunk streaming when unsupported (preserving zero-copy Transferable streams on Chromium, Firefox, and Safari 27+).
 - **Portal HUD & Tier 2 Banner Controls**: Made the Tier 2 restricted-isolation warning banner non-overlapping and dismissible for the current session (retaining the persistent Tier 2 badge in the status drawer), and upgraded the floating SmartPill HUD with viewport-clamped pointer dragging, compact dot minimization, quadrant-aware drawer placement, and session-only hide.
 

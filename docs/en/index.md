@@ -4,38 +4,38 @@ layout: home
 hero:
   name: "WebRTC Gateway"
   text: "Zero-Client Browser P2P Intranet Gateway"
-  tagline: "Reach intranet web apps, NAS consoles, and private clouds directly from a stock browser over end-to-end DTLS without installing clients, extensions, or root certificates."
+  tagline: "Reach your intranet web apps, NAS consoles, and local files directly from a stock browser over end-to-end encrypted WebRTC without installing clients, extensions, or root certificates."
   image:
     src: /logo.svg
     alt: WebRTC Gateway Logo
   actions:
     - theme: brand
-      text: Quickstart
-      link: /en/guide/
+      text: Config Generator
+      link: /en/guide/config-generator
     - theme: alt
-      text: Architecture
-      link: /en/guide/architecture
+      text: Quickstart
+      link: /en/guide/quickstart
     - theme: alt
       text: GitHub
       link: https://github.com/BeingNoAbility/WebRTC-Gateway
 
 features:
   - icon: 🌐
-    title: Zero-Client Browser Access
-    details: Visitors need no native app, browser extension, or custom root CA — open a Portal URL in a standard browser. Chrome and Edge are verified continuously in CI.
+    title: Zero-Client Visitor Access
+    details: Visitors open a link in Chrome, Edge, Safari, or Firefox — no VPN client, mobile app, browser extension, or custom root certificate needed.
   - icon: ⚡
-    title: P2PMux V8 Unified Multiplexed Data Plane
-    details: One PeerConnection pre-negotiates 1 chunked control channel and 12 ordered multiplexed lanes carrying both HTTP and streaming WebSocket by monotonic StreamID over an 8-byte header and payload-byte CREDIT flow control.
+    title: Direct End-to-End P2P Tunnel
+    details: The signaling server only brokers connections; all application traffic flows directly over encrypted WebRTC between browser and intranet, with optional user-run TURN for symmetric NATs.
   - icon: 🔒
-    title: Ed25519 Identity and DTLS SPAKE2+
-    details: Structured descriptors synthesize deterministic SDPs signed by persistent Agent Ed25519 keys with live DTLS cert verification and RFC 9383 SPAKE2+ mutual auth inside DTLS.
+    title: Passwords Never Touch the Server
+    details: Each Agent maintains a persistent identity key to block MITM impersonation, and visitor passwords are verified mutually inside the encrypted tunnel so the server never sees them.
   - icon: 🧩
-    title: Cross-Site Sandbox and CookieMirror
-    details: Portal and proxied apps run on explicit startup origins (local -dev uses *.localhost), bridging streams via native Transferable ReadableStream alongside CookieMirror and Agent HttpOnly ProxyCookieJar.
+    title: Transparent Proxy with Isolated Sandboxes
+    details: Proxies existing HTTP, self-signed HTTPS, media range seeking, and WebSocket apps unmodified while isolating each app's cookies and browser storage inside a cross-site sandbox.
   - icon: 📂
-    title: Read-Only O_NOFOLLOW Static Adapter
-    details: Serve local directories or single files via -dir / -file backed by Go os.Root with default Fail-Closed O_NOFOLLOW rejecting symlinks and dotfiles, CSP sandbox on all files, and revocable Ed25519 share tokens.
+    title: Safe Read-Only File & Folder Sharing
+    details: Share a local directory or single large file with one option, blocking symlinks and dotfiles by default, plus revocable time- and path-scoped read-only share links.
   - icon: 🛡️
-    title: Least-Privilege Go Signaling Server
-    details: Containers run non-root (UID 10001) on read-only root filesystems; the single authoritative Go signal binary embeds web assets with persistent node key bindings and per-node secrets.
+    title: Clean Deployment, Fail-Closed Defaults
+    details: A single Go server binary embeds all frontend assets, runs in hardened containers with -check pre-flight validation, and pairs with an interactive config generator for both ends and reverse proxies.
 ---
