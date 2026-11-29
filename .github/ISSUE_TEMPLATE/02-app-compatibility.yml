@@ -1,0 +1,75 @@
+name: "🧩 应用兼容反馈 / App Compatibility"
+description: "反馈内网 Web 应用无法打开、登录或 WS 异常 / Report compatibility with a self-hosted web app"
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        主仓坚持**应用中立透明管道**（不为单一应用硬编码）：标准 Web/HTTP/WS 共性缺口会修入核心；多源/虚拟主机/路径改写请先看 [本地反代配方](https://beingnoability.github.io/WebRTC-Gateway/guide/reverse-proxy-recipes)（[EN](https://beingnoability.github.io/WebRTC-Gateway/en/guide/reverse-proxy-recipes)）与 [已验证应用清单](https://github.com/BeingNoAbility/WebRTC-Gateway/discussions/categories/show-and-tell)。
+        > **Pure Pipe**: Generic HTTP/WS/SW gaps are fixed in core; app-specific routing belongs in a local reverse proxy. Redact all secrets & private hosts.
+
+  - type: input
+    id: app_info
+    attributes:
+      label: "目标应用与版本 / Target App & Version"
+      placeholder: "e.g. Proxmox VE 8.3 / Gitea 1.23 / Immich 1.125 / OpenWrt"
+    validations:
+      required: true
+
+  - type: input
+    id: gateway_version
+    attributes:
+      label: "Gateway 版本与访客浏览器 / Gateway Version & Browser"
+      placeholder: "e.g. v5.0.0-rc.1; Chrome 137 (Win11) / Safari 18 (iOS)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_mode
+    attributes:
+      label: "接入方式 / Target Setup"
+      options:
+        - "直连 HTTP / Direct HTTP (-target http://...)"
+        - "直连自签 HTTPS / Self-signed HTTPS (-insecure-target)"
+        - "虚拟主机头 / VHost (-upstream-host / -sni)"
+        - "下游串接本机 Nginx / Caddy / Apache"
+        - "其他 / Other"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: symptoms
+    attributes:
+      label: "异常类型（可多选）/ Symptoms"
+      multiple: true
+      options:
+        - "白屏 / 404 / 路径错位 (Blank page / 404 / Path prefix)"
+        - "登录循环 / Cookie / CSRF 失败 (Login / Cookie / CSRF)"
+        - "WebSocket / 终端断开 (WebSocket / Terminal)"
+        - "上传 / 下载 / 音视频流异常 (Upload / Download / Media)"
+        - "跳转硬编码内网地址或跨子域 API (Hardcoded LAN URL / Cross-origin)"
+        - "剪贴板 / 全屏 / iframe 权限受限 (Permissions / iframe)"
+        - "其他 / Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: "现象与 DevTools 脱敏报错 / Behavior & Sanitized DevTools Details"
+      placeholder: |
+        - 复现步骤 / Steps:
+        - 失败请求状态码 / 重定向 Location / WS 关闭码 (Failed status, Location, WS code):
+        - Console 报错或截图 / Console errors or screenshots:
+        - 是否已试过 -upstream-host 或本机反代 / Tried upstream_host or local proxy?:
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "确认 / Checklist"
+      options:
+        - label: "局域网直连该应用正常，且已脱敏全部密钥与私密域名/IP / Works directly on LAN; all secrets & private hosts redacted"
+          required: true
