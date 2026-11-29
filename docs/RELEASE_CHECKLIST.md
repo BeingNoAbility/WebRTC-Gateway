@@ -8,10 +8,9 @@
 
 升级版本时同步更新以下文件（均在 `edge` 分支提交 `release: vX.Y.Z`）：
 
-- `VERSION`（单一事实源，不含前导 `v`）
+- `VERSION`（单一事实源，不含前导 `v`；Go 二进制 `main.Version` 与前端 `__APP_VERSION__` 在构建期由此文件自动注入）
 - `web/package.json`、`web/package-lock.json`、`docs/package.json`、`docs/package-lock.json`
-- `cmd/agent/main.go`、`cmd/signal/main.go` 中的默认 `var Version = "vX.Y.Z"`
-- `docker-compose.yml`、`README.md`、`README_en.md`、`docs/guide/server-use-cases.md` 与 `docs/en/guide/server-use-cases.md` 中的镜像与版本标签
+- `docker-compose.yml`、`docs/.vitepress/theme/config-generator/generator.mjs`（`DEFAULT_IMAGE_TAG`）、`README.md`、`README_en.md`、`docs/guide/server-use-cases.md` 与 `docs/en/guide/server-use-cases.md` 中的镜像与版本标签
 - `CHANGELOG.md`（在顶部追加 `## [vX.Y.Z] - YYYY-MM-DD`，保留历史条目）与 `docs/RELEASE_NOTES.md`（仅保留当前单一版本与 `docker pull` 命令）
 
 ```bash

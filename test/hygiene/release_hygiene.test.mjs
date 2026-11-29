@@ -22,6 +22,7 @@ function createIsolatedFixtureRoot() {
     'docs/RELEASE_NOTES.md',
     'CHANGELOG.md',
     'docker-compose.yml',
+    'docs/.vitepress/theme/config-generator/generator.mjs',
   ];
   for (const rel of relFiles) {
     const src = path.join(rootDir, rel);
@@ -90,6 +91,26 @@ test('Release hygiene gate: flags docker-compose.yml image tag drift', () => {
     assert.throws(
       () => runGate([], { HYGIENE_ROOT_DIR: tmpRoot }),
       (err) => ((err.stdout || '') + (err.stderr || '')).includes('FAIL: docker-compose.yml image tags match')
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Release hygiene gate: flags config-generator DEFAULT_IMAGE_TAG drift', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    const genPath = path.join(tmpRoot, 'docs', '.vitepress', 'theme', 'config-generator', 'generator.mjs');
+    const drifted = fs
+      .readFileSync(genPath, 'utf8')
+      .replace(/DEFAULT_IMAGE_TAG\s*=\s*['"][^'"]+['"]/, "DEFAULT_IMAGE_TAG = 'v0.0.1'");
+    fs.writeFileSync(genPath, drifted);
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpRoot }),
+      (err) =>
+        ((err.stdout || '') + (err.stderr || '')).includes(
+          'FAIL: docs/.vitepress/theme/config-generator/generator.mjs DEFAULT_IMAGE_TAG (v0.0.1) matches'
+        )
     );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

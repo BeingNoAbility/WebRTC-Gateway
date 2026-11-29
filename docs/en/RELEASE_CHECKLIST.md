@@ -8,10 +8,9 @@ Complete every step below in order before tagging a release. The root `VERSION` 
 
 Update all of the following files together in a dedicated `release: vX.Y.Z` commit on `edge`:
 
-- `VERSION` (single source of truth, without leading `v`)
+- `VERSION` (single source of truth, without leading `v`; Go `main.Version` and web `__APP_VERSION__` are injected from it at build time)
 - `web/package.json`, `web/package-lock.json`, `docs/package.json`, `docs/package-lock.json`
-- Default `var Version = "vX.Y.Z"` in `cmd/agent/main.go` and `cmd/signal/main.go`
-- Version and image references in `docker-compose.yml`, `README.md`, `README_en.md`, `docs/guide/server-use-cases.md`, and `docs/en/guide/server-use-cases.md`
+- Version and image references in `docker-compose.yml`, `docs/.vitepress/theme/config-generator/generator.mjs` (`DEFAULT_IMAGE_TAG`), `README.md`, `README_en.md`, `docs/guide/server-use-cases.md`, and `docs/en/guide/server-use-cases.md`
 - `CHANGELOG.md` (add `## [vX.Y.Z] - YYYY-MM-DD` above prior entries) and `docs/RELEASE_NOTES.md` (single current release section plus `docker pull` commands)
 
 ```bash

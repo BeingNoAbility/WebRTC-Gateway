@@ -8,6 +8,10 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 
 ## [Unreleased]
 
+## [v5.0.0-beta.1] - 2026-11-29
+
+> **Beta pre-release (onboarding UX, Safari/XHR/SW-keepalive hardening & P0/P1 fixes).** Moves `:v5.0.0-beta.1`, `:5.0.0-beta.1`, and `:beta`; `:latest` is not moved.
+
 ### Added
 - **CLI Pre-Flight Validation (`-check`) & Startup Hints**: Added read-only `-check` flags to both `cmd/signal` and `cmd/agent` (validating YAML `KnownFields`, origin policies, TLS certificates, target/static paths, and existing identity keys without binding sockets or creating files on disk) alongside actionable hints for common Fail-Closed startup rejections.
 - **Interactive VitePress Config Generator & Streamlined Onboarding Docs**: Added a bilingual plain-language VitePress configuration wizard (`docs/guide/config-generator.md`) that generates linked minimal `server.yaml` / `agent.yaml`, standalone server/agent Docker Compose or systemd files, Nginx/Caddy snippets, DNS checklists, and `-check` commands (backed by automated Node-to-Go `-check` parity tests in CI); reorganized homepage, quickstart, configuration reference, and example YAML templates into core vs. advanced tiers.

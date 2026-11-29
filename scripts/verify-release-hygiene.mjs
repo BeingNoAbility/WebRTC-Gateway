@@ -121,6 +121,16 @@ if (fs.existsSync(composePath)) {
   );
 }
 
+const generatorPath = path.join(rootDir, 'docs', '.vitepress', 'theme', 'config-generator', 'generator.mjs');
+if (fs.existsSync(generatorPath)) {
+  const generatorSrc = fs.readFileSync(generatorPath, 'utf8');
+  const m = generatorSrc.match(/export\s+const\s+DEFAULT_IMAGE_TAG\s*=\s*['"]([^'"]+)['"]/);
+  check(
+    Boolean(m && m[1] === expectedTag),
+    `docs/.vitepress/theme/config-generator/generator.mjs DEFAULT_IMAGE_TAG (${m ? m[1] : 'missing'}) matches ${expectedTag}`
+  );
+}
+
 // 4. Verify web/dist is NOT tracked in Git and no .env file is tracked/unignored
 if (!process.env.HYGIENE_ROOT_DIR) {
   try {
