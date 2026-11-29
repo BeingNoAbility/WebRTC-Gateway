@@ -152,6 +152,16 @@ export class XhrUploadProgressTracker {
         entry.sawNativeLoad = true;
       }
     };
+    const onReadyStateChange = () => {
+      if (entry.ended || entry.sawNativeProgress || entry.sawNativeLoad) return;
+      // BroadcastChannel progress messages from the SW travel on a separate IPC queue from
+      // FetchEvent.respondWith(). On fast uploads, response headers (readyState >= 2) can
+      // overtake the final `{ phase: 'end' }` message; finalize synchronously on 2xx/3xx
+      // responses so `xhr.upload` progress/load/loadend precede `xhr.onload` per W3C XHR.
+      if (xhr.readyState >= 2 && xhr.status >= 200 && xhr.status < 400 && entry.total > 0) {
+        this.finalizeEntry(entry, entry.total, entry.total);
+      }
+    };
     const onTerminal = () => {
       entry.cleanup();
     };
@@ -177,6 +187,7 @@ export class XhrUploadProgressTracker {
           // ignore
         }
         try {
+          xhr.removeEventListener('readystatechange', onReadyStateChange);
           xhr.removeEventListener('loadend', onTerminal);
           xhr.removeEventListener('abort', onTerminal);
           xhr.removeEventListener('error', onTerminal);
@@ -191,6 +202,7 @@ export class XhrUploadProgressTracker {
     try {
       upload.addEventListener('progress', onNativeProgress);
       upload.addEventListener('load', onNativeLoad);
+      xhr.addEventListener('readystatechange', onReadyStateChange);
       xhr.addEventListener('loadend', onTerminal, { once: true });
       xhr.addEventListener('abort', onTerminal, { once: true });
       xhr.addEventListener('error', onTerminal, { once: true });
@@ -214,6 +226,9 @@ export class XhrUploadProgressTracker {
     const entry = this.active.get(msg.id);
     if (!entry || entry.ended || entry.sawNativeProgress) return;
 
+    if (entry.total === 0 && msg.total > 0) {
+      entry.total = msg.total;
+    }
     const effectiveTotal = entry.total > 0 ? entry.total : msg.total > 0 ? msg.total : 0;
     const lengthComputable = effectiveTotal > 0;
 
@@ -236,8 +251,22 @@ export class XhrUploadProgressTracker {
       return;
     }
 
+    this.finalizeEntry(entry, msg.loaded, msg.total);
+  }
+
+  private finalizeEntry(
+    entry: TrackedUpload,
+    rawFinalLoaded: number,
+    reportedTotal: number
+  ): void {
+    if (entry.ended || entry.sawNativeProgress) return;
     entry.ended = true;
-    const rawFinal = Math.max(entry.lastLoaded, msg.loaded);
+    if (entry.total === 0 && reportedTotal > 0) {
+      entry.total = reportedTotal;
+    }
+    const effectiveTotal = entry.total > 0 ? entry.total : reportedTotal > 0 ? reportedTotal : 0;
+    const lengthComputable = effectiveTotal > 0;
+    const rawFinal = Math.max(entry.lastLoaded, rawFinalLoaded);
     const finalLoaded = effectiveTotal > 0 ? Math.min(effectiveTotal, rawFinal) : rawFinal;
     if (finalLoaded > entry.lastLoaded) {
       entry.lastLoaded = finalLoaded;
@@ -250,7 +279,7 @@ export class XhrUploadProgressTracker {
           })
         );
       } catch {
-        // ignore
+        // ignore listener exceptions
       }
     }
     if (!entry.sawNativeLoad) {
@@ -270,7 +299,7 @@ export class XhrUploadProgressTracker {
           })
         );
       } catch {
-        // ignore
+        // ignore listener exceptions
       }
     }
     entry.cleanup();

@@ -37,14 +37,15 @@ govulncheck ./...
 ## 3. 分支合并、打标与发布后核验
 
 ```bash
-# 1. 将已通过门禁的 edge 合并至 dev 与 main，在 main 创建注释标签
+# 1. 记录目标版本，将已通过门禁的 edge 合并至 dev 与 main，并在 main 创建注释标签
+VER="v$(cat VERSION)"
 git checkout dev && git merge --ff-only edge
-git checkout main && git merge --no-ff dev -m "Merge branch 'dev' for v$(cat VERSION)"
-git tag -a "v$(cat VERSION)" -m "Release v$(cat VERSION)"
+git checkout main && git merge --no-ff dev -m "Merge branch 'dev' for ${VER}"
+git tag -a "${VER}" -m "Release ${VER}"
 
 # 2. 推送分支与标签触发 GitHub Release 与多架构容器构建，随后切回 edge
 git push origin edge dev main
-git push origin "v$(cat VERSION)"
+git push origin "${VER}"
 git checkout edge
 ```
 

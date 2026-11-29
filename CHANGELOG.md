@@ -8,6 +8,9 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 
 ## [Unreleased]
 
+### Fixed
+- **XHR Upload Final Progress Ordering (`XhrUploadProgressTracker`)**: Finalize synthetic `xhr.upload` `progress` / `load` / `loadend` events synchronously on 2xx/3xx `HEADERS_RECEIVED` when a fast response overtakes the Service Worker's out-of-band `BroadcastChannel` `{ phase: 'end' }` message (preserving `isTrusted` native suppression and Fail-Closed behavior on 4xx/5xx/aborted uploads).
+
 ## [v5.0.0-rc.1] - 2026-11-29
 
 > **Release Candidate (cross-engine Firefox/Safari/TURN/proxy/soak hardening & SemVer 5.0 CLI/env freeze).** Moves `:v5.0.0-rc.1`, `:5.0.0-rc.1`, and `:rc`; `:latest` is not moved.

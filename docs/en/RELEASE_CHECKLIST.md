@@ -37,14 +37,15 @@ govulncheck ./...
 ## 3. Branch Merge, Tagging, and Post-Release Verification
 
 ```bash
-# 1. Merge verified edge commits into dev and main, then tag main
+# 1. Capture the target version, merge verified edge commits into dev and main, then tag main
+VER="v$(cat VERSION)"
 git checkout dev && git merge --ff-only edge
-git checkout main && git merge --no-ff dev -m "Merge branch 'dev' for v$(cat VERSION)"
-git tag -a "v$(cat VERSION)" -m "Release v$(cat VERSION)"
+git checkout main && git merge --no-ff dev -m "Merge branch 'dev' for ${VER}"
+git tag -a "${VER}" -m "Release ${VER}"
 
 # 2. Push branches and release tag to trigger GitHub Release and Docker workflows, then return to edge
 git push origin edge dev main
-git push origin "v$(cat VERSION)"
+git push origin "${VER}"
 git checkout edge
 ```
 
