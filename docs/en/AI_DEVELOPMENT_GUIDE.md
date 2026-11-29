@@ -53,7 +53,7 @@ First read AGENTS.md, docs/en/CONSTITUTION.md, docs/en/REVIEW_GUIDELINES.md, doc
 <Describe the problem, desired behavior, and boundaries>
 
 [Constraints]
-1. Follow change scope: touch only directly relevant code for routine fixes without unrelated refactoring.
+1. Follow change scope and architectural minimalism: fix low-impact root causes cleanly at the proper abstraction boundary without scattered patches or over-defense; for high-impact architectural changes, apply a minimal localized fix with a searchable TODO(major): for the next MAJOR RFC and avoid unrelated refactoring.
 2. Uphold all three core principles and Fail-Closed invariants; never add app-specific hardcoding.
 3. For boundary, concurrency, resource, or security logic, add deterministic negative tests against real modules and verify they fail before the fix and pass after.
 ```

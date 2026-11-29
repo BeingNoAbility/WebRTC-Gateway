@@ -49,8 +49,14 @@ flowchart TD
 
 | Change Type | Requirements |
 | :--- | :--- |
-| **Routine changes** (bug fixes, security hardening, PATCH / MINOR) | Minimal focused diff by default: touch only code directly tied to the issue without unrelated refactoring; preserve wire and configuration compatibility while upholding Principle 3. |
-| **Architectural evolution and major redesigns** (MAJOR) | Breaking changes to protocols, transports, or core architecture MAY proceed when: (1) an RFC in `docs/rfcs/` is approved; (2) the PR declares the major redesign and links the RFC; (3) all affected runtimes, cross-language golden vectors, conformance suites, and bilingual docs migrate together; (4) obsolete dual-track code is cleanly removed. |
+| **Routine changes** (bug fixes, security hardening, PATCH / MINOR) | Preserve wire and configuration compatibility, uphold Principle 3, and follow the "minimal yet architectural implementation" discipline below without unrelated refactoring or over-defense. |
+| **Architectural evolution and major redesigns** (MAJOR) | Breaking changes to protocols, transports, or core architecture MAY proceed when: (1) existing `TODO(major):` architectural deferrals are swept during planning; (2) an RFC in `docs/rfcs/` is approved; (3) the PR declares the major redesign and links the RFC; (4) all affected runtimes, cross-language golden vectors, conformance suites, and bilingual docs migrate together; (5) obsolete dual-track code is cleanly removed. |
+
+**Minimal yet architectural implementation** (shared standard for routine work and review — minimal does not mean ad-hoc call-site patches, and clean does not mean speculative over-abstraction):
+
+- **Low architectural impact → clean architectural fix**: When the root cause can be resolved cleanly within existing module boundaries and compatibility contracts via a single source of truth or focused abstraction (eliminating duplicated state machines, leaky shims, or hardcoded workarounds), implement it properly rather than scattering minimal-line patches across call sites.
+- **High architectural impact → minimal localized fix + tracked `TODO(major):`**: When the clean root-cause redesign would break wire/config contracts, alter cross-layer invariants, or require wide invasive churn, apply a minimal localized fix and leave a searchable `TODO(major): <temporary compromise and target redesign>` at the compromise site (or link a `docs/rfcs/` draft / Issue) so it is resolved systematically in the next MAJOR RFC rather than forgotten.
+- **No over-defense and complexity restraint**: Every defensive check and abstraction MUST correspond to a real specification gap or concrete threat path; never stack redundant guards for impossible states or introduce speculative extension points.
 
 ---
 
