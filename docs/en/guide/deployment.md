@@ -8,13 +8,13 @@ WebRTC Gateway runs on a single authoritative Go signaling server (`cmd/signal`)
 
 ## 1. 2-Tier Sandbox DNS and TLS Planning
 
-Choose the isolation tier matching your domain and TLS certificate setup (loopback development explicitly passes `-dev` for `*.localhost`):
+Choose the isolation tier matching your domain and TLS certificate setup (loopback binds default to `*.localhost` when both origins are omitted, or accept explicit `-dev`):
 
 | Tier | Flags | Required DNS Records | TLS Certificate | Isolation Properties |
 | :--- | :--- | :--- | :--- | :--- |
 | **Tier 1: Dual-Root Cross-Site Wildcard (Recommended)** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://*.sandbox.example.net` | `portal.example.com` + `*.sandbox.example.net` | `portal.example.com` + wildcard `*.sandbox.example.net` | Full cross-site isolation + per-node device-salted HMAC `sbx-<24hex>` origins (no warning banner) |
 | **Tier 2 Restricted: Fixed Cross-Site Host** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://app.example.net` | Two standard `A`/`AAAA`/`CNAME` records | One multi-SAN HTTP-01 cert (direct `-tls-cert`) or two separate single-host certs behind Nginx/Caddy | Cross-site from Portal, but multiple nodes and capability guests share one sandbox origin (persistent Tier 2 warning banner) |
-| **Tier 2 Restricted: Single-Root Same-Site Wildcard** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://*.sbx.example.com` + `-allow-same-site-sandbox` | `portal.example.com` + `*.sbx.example.com` | Wildcard cert `*.sbx.example.com` | Per-node `sbx-<24hex>` origins + `Origin-Agent-Cluster: ?1`, same-site with Portal (persistent Tier 2 warning banner) |
+| **Tier 2 Restricted: Single-Root Same-Site Wildcard** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://*.sbx.example.com` + `-allow-same-site-sandbox` | `portal.example.com` + `*.sbx.example.com` | One multi-SAN cert covering both `portal.example.com` and `*.sbx.example.com` (direct `-tls-cert`), or two separate certs by SNI behind Nginx/Caddy | Per-node `sbx-<24hex>` origins + `Origin-Agent-Cluster: ?1`, same-site with Portal (persistent Tier 2 warning banner) |
 
 > [!NOTE]
 > Multi-node production deployments and external capability sharing should use **Tier 1 Dual-Root Cross-Site Wildcard**. When wildcard DNS-01 certificates are unavailable and you run single-node or mutually trusted apps, **Tier 2 Fixed Cross-Site Host** provides cross-site Portal isolation with ordinary HTTP-01 certs.

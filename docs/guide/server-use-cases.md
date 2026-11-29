@@ -219,9 +219,10 @@ pve-console: "replace-with-pve-only-secret"
 
 ## 用例 5：Tier 2 单根域同站通配符（仅限互信应用）
 
-**结论**：当暂时只有单个根域名且仅穿透个人互信内网服务时，可显式开启 `-allow-same-site-sandbox`（环境变量 `ALLOW_SAME_SITE_SANDBOX=true`），使用 `https://portal.example.com` 搭配 `https://*.sbx.example.com` 泛域证书（服务端自动下发 `Origin-Agent-Cluster: ?1`）。
+**结论**：当暂时只有单个根域名且仅穿透个人互信内网服务时，可显式开启 `-allow-same-site-sandbox`（环境变量 `ALLOW_SAME_SITE_SANDBOX=true`），使用 `https://portal.example.com` 搭配 `https://*.sbx.example.com`（直连 `-tls-cert` 时须使用同时包含 `portal.example.com` 与 `*.sbx.example.com` 的多 SAN 证书，或由前置 Nginx/Caddy 按 SNI 分别托管两张证书；服务端自动下发 `Origin-Agent-Cluster: ?1`）。
 
 ```bash
+# 证书须同时覆盖 portal.example.com 与 *.sbx.example.com SAN
 SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ./bin/signal \
   -addr 0.0.0.0:443 \
@@ -245,13 +246,14 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ### 6.1 公网 VPS 仅启动信令容器
 
 ```bash
+# 若宿主机反代使用自定义 Docker Compose 网桥子网，请将 172.17.0.0/16 替换为实际网桥 CIDR
 cat <<'EOF' > .env
 PORTAL_ORIGIN=https://portal.example.com
 SANDBOX_ORIGIN=https://*.sandbox.example.net
 SIGNAL_URL=wss://portal.example.com/ws
 SIGNAL_SECRET=replace-with-random-cluster-secret
 ACCESS_SECRET=unused-on-server-only-host
-TRUSTED_PROXIES=127.0.0.0/8,::1/128
+TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16
 EOF
 
 docker compose up -d server

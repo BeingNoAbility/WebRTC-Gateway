@@ -243,10 +243,12 @@ func (wp *WSProxy) HandleStream(
 	closeBackend := func(code websocket.StatusCode, reason string) bool {
 		closeOnce.Do(func() {
 			reason = sanitizeUTF8CloseReason(reason, 120)
-			// Cancel pumpCtx FIRST so Goroutine A releases coder/websocket's internal readMu, then attempt
-			// a strictly bounded 1s RFC 6455 Close handshake. If the backend stalls, force-close the
-			// underlying net.Conn directly (bypassing coder/websocket's casClosing CloseNow stall, H-10b).
-			pumpCancel()
+			// Attempt a strictly bounded 1s RFC 6455 Close handshake BEFORE cancelling pumpCtx:
+			// coder/websocket's Reader(pumpCtx) registers context.AfterFunc -> c.close(), so calling
+			// pumpCancel() first tears down the TCP socket before conn.Close writes the Close frame (P1-1 / G19).
+			// While conn.Close writes the Close frame via writeFrameMu, Goroutine A reads the peer's
+			// Close reply and releases readMu. If the backend stalls, the 1s timer cancels pumpCtx
+			// and force-closes the raw net.Conn (bypassing coder/websocket's casClosing stall, H-10b).
 			done := make(chan error, 1)
 			go func() {
 				done <- conn.Close(code, reason)
@@ -258,13 +260,16 @@ func (wp *WSProxy) HandleStream(
 				if err == nil {
 					backendClosedClean.Store(true)
 				} else {
+					pumpCancel()
 					rawCapture.forceClose()
 					_ = conn.CloseNow()
 				}
 			case <-timer.C:
+				pumpCancel()
 				rawCapture.forceClose()
 				_ = conn.CloseNow()
 			}
+			pumpCancel()
 		})
 		return backendClosedClean.Load()
 	}

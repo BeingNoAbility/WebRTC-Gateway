@@ -54,6 +54,8 @@ export function buildPatchedRequestInit(
   };
   if (typeof ReadableStream !== 'undefined' && reqInit.body instanceof ReadableStream) {
     reqInit.duplex = 'half';
+    // P1-12 (G28): Fetch spec forbids combining a ReadableStream body with keepalive: true.
+    reqInit.keepalive = false;
   }
   return reqInit;
 }

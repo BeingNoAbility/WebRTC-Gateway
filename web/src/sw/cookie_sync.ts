@@ -85,19 +85,40 @@ export class CookieMirror extends CookieMirrorStore {
   }
 
   /**
-   * Non-destructively peeks queued client mutations along with a watermark version so
-   * failed tunnel sends never lose pending mutations.
+   * Non-destructively peeks up to `maxCount` queued client mutations along with their exact keys
+   * and watermark version so failed tunnel sends never lose pending mutations and >32 queues drain
+   * across consecutive requests without silent truncation (P1-9 / G22).
    */
-  peekPendingMutations(): { mutations: ClientCookieMutation[]; watermark: number } {
-    if (this.pendingMutations.size === 0) return { mutations: [], watermark: this.mutVerSeq };
-    const mutations: ClientCookieMutation[] = [];
-    for (const entry of this.pendingMutations.values()) {
-      mutations.push(entry.mut);
+  peekPendingMutations(maxCount = 32): {
+    mutations: ClientCookieMutation[];
+    keys: string[];
+    watermark: number;
+  } {
+    if (this.pendingMutations.size === 0 || maxCount <= 0) {
+      return { mutations: [], keys: [], watermark: this.mutVerSeq };
     }
-    return { mutations, watermark: this.mutVerSeq };
+    const mutations: ClientCookieMutation[] = [];
+    const keys: string[] = [];
+    let maxVer = 0;
+    for (const [k, entry] of this.pendingMutations) {
+      mutations.push(entry.mut);
+      keys.push(k);
+      if (entry.ver > maxVer) maxVer = entry.ver;
+      if (mutations.length >= maxCount) break;
+    }
+    return { mutations, keys, watermark: maxVer };
   }
 
-  commitPendingMutations(watermark: number): void {
+  commitPendingMutations(watermark: number, committedKeys?: Iterable<string>): void {
+    if (committedKeys) {
+      for (const k of committedKeys) {
+        const entry = this.pendingMutations.get(k);
+        if (entry && entry.ver <= watermark) {
+          this.pendingMutations.delete(k);
+        }
+      }
+      return;
+    }
     for (const [k, entry] of this.pendingMutations) {
       if (entry.ver <= watermark) {
         this.pendingMutations.delete(k);
@@ -106,8 +127,8 @@ export class CookieMirror extends CookieMirrorStore {
   }
 
   drainPendingMutations(): ClientCookieMutation[] {
-    const { mutations, watermark } = this.peekPendingMutations();
-    this.commitPendingMutations(watermark);
+    const { mutations, keys, watermark } = this.peekPendingMutations(this.pendingMutations.size);
+    this.commitPendingMutations(watermark, keys);
     return mutations;
   }
 }

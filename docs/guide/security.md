@@ -70,7 +70,7 @@ flowchart LR
 
 ## 4. 两档沙箱隔离、W3C Fetch 抗 CSRF 门禁与统一 Cookie 保护
 
-- **启动期显式源与两档沙箱隔离**：信令启动期要求显式配置 `-portal-origin` 与 `-sandbox-origin`（本地回环显式加 `-dev`，不再从运行时 `X-Forwarded-Proto` 猜测协议）：
+- **启动期显式源与两档沙箱隔离**：信令非回环部署要求启动期显式配置 `-portal-origin` 与 `-sandbox-origin`（本地回环省略双源时默认启用 `*.localhost` 本地开发模式，也可显式加 `-dev`；不再从运行时 `X-Forwarded-Proto` 猜测协议）：
   - **Tier 1 跨站通配符隔离（推荐）**：Portal 与 `-sandbox-origin https://*.sandbox.example.net` 位于不同 eTLD+1，按节点与能力盐派生独立 `sbx-<24hex>` 源，同时隔离 Portal、不同节点与不同能力访客的 Storage / Service Worker；
   - **Tier 2 受限隔离**：固定单域跨站（`-sandbox-origin https://app.example.net`，Portal 与 App 跨站但多节点与能力访客共享单一沙箱源）或单根域同站通配符（`-allow-same-site-sandbox` + `Origin-Agent-Cluster: ?1`）。两种 Tier 2 模式下 Portal 顶部均持续显示受限隔离警示条；
 - **零时间重叠桥接、外置 `boot.js` 与 `appFrame` 沙箱**：引导用 `bridge.html` 仅在挂载 `appFrame` 之前短暂存活并附带 `sandbox="allow-scripts allow-same-origin"`，完成端口移交即从 DOM 移除（零时间重叠）；`/__p2p_gw__/sw.js` 要求 `Service-Worker: script` 或 `Sec-Fetch-Dest: serviceworker` 且带 `Cross-Origin-Resource-Policy: same-origin`；`bridge.js` 与 `patch.js` 拒绝 Service Worker 注册请求；HTML 响应注入外置 `<script src="/__p2p_gw__/boot.js">` + `patch.js`（零内联脚本），SW 通过指令级 CSP 重写保留上游策略并自动传递脚本 `nonce`；`appFrame` 强制设置 `sandbox` 属性阻断 `top.location` 跳转；

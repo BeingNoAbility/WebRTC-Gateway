@@ -83,4 +83,28 @@ func TestAgentCLIHelpers(t *testing.T) {
 	if err := config.LoadYAMLFile(cfgPath, &cfg); err == nil {
 		t.Fatal("expected missing config file to fail")
 	}
+
+	// 6. P1-5 (G11): formatShareLink appends &path= for non-root path prefixes and reports placeholder portal URL.
+	link, placeholder := formatShareLink("https://portal.example.com/", "homeserver", "PKHASH", "TOK", "/public/docs")
+	if placeholder || link != "https://portal.example.com/#homeserver?pk=PKHASH&cap=TOK&path=%2Fpublic%2Fdocs" {
+		t.Fatalf("P1-5 (G11) subpath share link mismatch: link=%q placeholder=%v", link, placeholder)
+	}
+	rootLink, rootPlaceholder := formatShareLink("", "homeserver", "PKHASH", "TOK", "/")
+	if !rootPlaceholder || rootLink != "https://portal.example.com/#homeserver?pk=PKHASH&cap=TOK" {
+		t.Fatalf("P1-5 (G11) root/placeholder share link mismatch: link=%q placeholder=%v", rootLink, rootPlaceholder)
+	}
+
+	// 7. P1-6 (G29): validateTURNConfig enforces username + password when -turn-url is set.
+	if err := validateTURNConfig("", "", ""); err != nil {
+		t.Fatalf("empty TURN config must pass: %v", err)
+	}
+	if err := validateTURNConfig("turn:turn.example.com:3478", "", "pass"); err == nil {
+		t.Fatal("P1-6 (G29): missing -turn-user must fail closed")
+	}
+	if err := validateTURNConfig("turn:turn.example.com:3478", "user", ""); err == nil {
+		t.Fatal("P1-6 (G29): missing -turn-pass must fail closed")
+	}
+	if err := validateTURNConfig("turns:turn.example.com:5349?transport=tcp", "user", "pass"); err != nil {
+		t.Fatalf("valid TURN config must pass: %v", err)
+	}
 }

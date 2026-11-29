@@ -58,7 +58,10 @@ function getGlobalStorage(): StorageLike | null {
 function safeLocalStorageGet(key: string): string | null {
   try {
     const s = getGlobalStorage();
-    if (s) return s.getItem(key);
+    if (s) {
+      const v = s.getItem(key);
+      if (v !== null) return v;
+    }
   } catch {
     // ignore restricted storage
   }

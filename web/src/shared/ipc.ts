@@ -43,6 +43,8 @@ export interface TunnelFetchRequestMsg {
   headers: HeaderField[];
   hasBody: boolean;
   bodyStream?: ReadableStream<Uint8Array>;
+  /** True when the browser cannot transfer ReadableStreams (e.g. Safari 17–26.x) and uploads via reqPort chunks. */
+  chunkedBody?: boolean;
   fetchCtx?: number;
   cookieMutations?: ClientCookieMutation[];
 }
@@ -61,6 +63,7 @@ export interface TunnelWsOpenMsg {
 // Portal -> SW over per-request MessagePort
 export type RequestPortDownMsg =
   | { type: 'REQ_ACK'; reqId: string }
+  | { type: 'REQ_PULL' }
   | {
       type: 'RESP_START';
       status: number;
@@ -69,12 +72,65 @@ export type RequestPortDownMsg =
       cookieDeltas?: CookieDelta[];
       hasBody: boolean;
       bodyStream?: ReadableStream<Uint8Array>;
+      /** True when response body streams as transferred ArrayBuffer chunks over reqPort (Safari 17–26.x fallback). */
+      chunkedBody?: boolean;
     }
+  | { type: 'RESP_CHUNK'; data: ArrayBuffer }
   | { type: 'RESP_DONE' }
   | { type: 'RESP_ERROR'; status: number; message: string };
 
 // SW -> Portal over per-request MessagePort
-export type RequestPortUpMsg = { type: 'RESP_CANCEL' };
+export type RequestPortUpMsg =
+  | { type: 'RESP_CANCEL' }
+  | { type: 'RESP_PULL'; bytes: number; chunks?: number }
+  | { type: 'REQ_CHUNK'; data: ArrayBuffer }
+  | { type: 'REQ_END' }
+  | { type: 'REQ_ERROR'; message: string };
+
+let cachedTransferableStreamSupport: boolean | null = null;
+
+/**
+ * Probes whether this browser supports transferring ReadableStream over MessagePort
+ * (Chromium, Firefox, and Safari 27+ return true; Safari 17–26.x throws DataCloneError -> false).
+ */
+export function supportsTransferableReadableStream(): boolean {
+  if (cachedTransferableStreamSupport !== null) {
+    return cachedTransferableStreamSupport;
+  }
+  if (typeof ReadableStream !== 'function' || typeof MessageChannel !== 'function') {
+    cachedTransferableStreamSupport = false;
+    return false;
+  }
+  let ch: MessageChannel | null = null;
+  try {
+    ch = new MessageChannel();
+    const rs = new ReadableStream<Uint8Array>();
+    ch.port1.postMessage(rs, [rs as unknown as Transferable]);
+    cachedTransferableStreamSupport = true;
+  } catch {
+    cachedTransferableStreamSupport = false;
+  } finally {
+    try {
+      ch?.port1.close();
+    } catch {
+      // ignore
+    }
+    try {
+      ch?.port2.close();
+    } catch {
+      // ignore
+    }
+  }
+  return cachedTransferableStreamSupport;
+}
+
+/**
+ * Overrides cached ReadableStream transfer support detection (for deterministic fallback unit tests
+ * or runtime downgrade if cross-context transfer throws DataCloneError).
+ */
+export function setTransferableReadableStreamSupport(val: boolean | null): void {
+  cachedTransferableStreamSupport = val;
+}
 
 // WebSocket MessagePort messages (App/Worker <-> Portal)
 export type WsPortToPortalMsg =

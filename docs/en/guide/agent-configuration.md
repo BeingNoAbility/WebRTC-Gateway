@@ -38,7 +38,7 @@ See complete templates in [`configs/agent.example.yaml`](https://github.com/Bein
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | Skip TLS verification for self-signed local HTTPS target |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | Obfuscate LAN/Docker/VPN host ICE candidates via mDNS and Fail-Closed outbound scrubbing |
 | `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | Custom comma-separated `stun:`/`stuns:` URIs (set `none`/`off` to disable) |
-| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | empty | User-run TURN relay configuration |
+| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | empty | User-run TURN relay configuration (setting `-turn-url` requires both `-turn-user` and `-turn-pass`, failing closed at startup otherwise) |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | Global concurrent P2PMux V8 stream ceiling |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address |
 | `-portal-url` | `PORTAL_URL` | `portal_url` | empty | Portal base URL for printing pinned and share links |
@@ -46,7 +46,7 @@ See complete templates in [`configs/agent.example.yaml`](https://github.com/Bein
 | `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | empty / `false` / `0` | Path prefix, read-only, and concurrency limits for `-mint-link` |
 | `-revoke-cap` | — | — | empty | Revoke a capability token by JTI in the persistent state file and exit (cross-process lock safe) |
 | `-version` / `-v` | — | — | `false` | Print version and exit |
-| `-health` / `-health-url` | — | — | `false` / empty | Run container health probe and exit |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Run container health probe and exit |
 
 ---
 
@@ -74,4 +74,4 @@ See complete templates in [`configs/agent.example.yaml`](https://github.com/Bein
 | `-static` | `STATIC_DIR` | `static_dir` | empty | External web directory overriding build-time embedded `web.DistFS` |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` listen address |
 | `-version` / `-v` | — | — | `false` | Print version and exit |
-| `-health` / `-health-url` | — | — | `false` / empty | Probe `/healthz` and exit |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Probe `/healthz` and exit |

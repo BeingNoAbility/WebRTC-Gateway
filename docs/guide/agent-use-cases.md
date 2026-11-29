@@ -191,7 +191,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-docs.secret \
 | :--- | :--- | :--- |
 | **适用场景** | 管理员日常在浏览器内临时分享给他人 | SSH 运维、CI 构建完成推送、定时脚本自动出链 |
 | **是否需要常驻 Agent** | 是（当前已建立的 Owner DTLS 会话） | **是**（CLI 仅读私钥签名打印 URL 后退出，须另有常驻 daemon 运行） |
-| **Portal 列表可见与即时吊销** | **即时支持**（在线查看活跃连接并一键吊销；原子持久化至 `-state-file`） | **重启后可见**（CLI 会将记录持久化至 `-state-file`，但常驻 daemon 仅在启动时加载状态文件，在线不自动重载；建议设置短 TTL） |
+| **Portal 列表可见与即时吊销** | **即时支持**（在线查看活跃连接并一键吊销；原子持久化至 `-state-file`） | **在线自动同步**（CLI 通过跨进程锁原子并集合并写入 `-state-file`；常驻 daemon 在列表/鉴权时按文件变更轻量重载，且每 ≤15 秒后台巡检自动踢下线被 `-revoke-cap` 离线吊销的活跃会话） |
 | **密钥一致性要求** | 自动使用常驻 Agent 密钥 | 必须与常驻 daemon 使用同一份持久化 `-identity-key`（不可与 `-ephemeral-identity` 混用） |
 
 ### 5.2 CLI 离线签发短期只读分享链接（配合常驻 daemon）

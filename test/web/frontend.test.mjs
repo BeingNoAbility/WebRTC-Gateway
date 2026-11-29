@@ -2460,3 +2460,518 @@ test('Chief-Architect Audit Regressions: WSStream credit deadlock (P0-4), close 
     assert.equal(reg.markExpectedRootNav('root-frame-1'), true, 'P1-1: real root frame must retain root nav tracking');
   }
 });
+
+test('Release Audit P0-1 (G9 Safari fallback), P0-2 (G15 budget zero-return) & P1-8 (G18 cancel RESP_DONE)', async () => {
+  function makePair() {
+    const mk = () => ({
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      binaryType: 'arraybuffer',
+      peer: null,
+      onmessage: null,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onbufferedamountlow: null,
+      send(data) {
+        if (this.readyState !== 'open') throw new Error('closed');
+        const cp = new Uint8Array(data).slice();
+        const p = this.peer;
+        if (p && p.readyState === 'open') {
+          queueMicrotask(() => p.onmessage?.({ data: cp.buffer }));
+        }
+      },
+      close() {
+        this.readyState = 'closed';
+        this.onclose?.({});
+      },
+    });
+    const a = mk();
+    const b = mk();
+    a.peer = b;
+    b.peer = a;
+    return [a, b];
+  }
+
+  // 1. P0-1 (G9): Simulate Safari 17–26.x where transferring ReadableStream over MessagePort throws DataCloneError.
+  {
+    const origPostMessage = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (message, transfer) {
+      if (Array.isArray(transfer) && transfer.some((t) => typeof ReadableStream !== 'undefined' && t instanceof ReadableStream)) {
+        throw new DOMException('The object can not be cloned.', 'DataCloneError');
+      }
+      return origPostMessage.call(this, message, transfer);
+    };
+    try {
+      // Load fresh bundles so supportsTransferableReadableStream() probes under Safari 17–26.x semantics.
+      const [safariBridgeMod, safariStreamMod] = await Promise.all([
+        loadTsModule('web/src/portal/core/bridge.ts'),
+        loadTsModule('web/src/sw/stream_bridge.ts'),
+      ]);
+
+      const [cCtrl, sCtrl] = makePair();
+      const [cLane, sLane] = makePair();
+      const receivedBodyChunks = [];
+      let receivedTarget = '';
+
+      sLane.onmessage = (ev) => {
+        const f = frameMod.decodeFrame(new Uint8Array(ev.data));
+        if (f.type === frameMod.FrameType.HEADERS) {
+          const req = tlvMod.decodeRequestHeaders(f.payload);
+          receivedTarget = req.target;
+          if ((f.flags & frameMod.FrameFlag.FIN) !== 0) {
+            const resp = tlvMod.encodeResponseHeaders({
+              status: 200,
+              headers: [{ name: 'content-type', value: 'application/octet-stream' }],
+            });
+            sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp));
+            sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.DATA, frameMod.FrameFlag.NONE, new Uint8Array(32 * 1024).fill(0xaa)));
+            sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.DATA, frameMod.FrameFlag.FIN, new Uint8Array(16 * 1024).fill(0xbb)));
+          }
+        } else if (f.type === frameMod.FrameType.DATA) {
+          if (f.payload.byteLength > 0) receivedBodyChunks.push(f.payload);
+          if ((f.flags & frameMod.FrameFlag.FIN) !== 0) {
+            const totalLen = receivedBodyChunks.reduce((a, b) => a + b.byteLength, 0);
+            const echoed = new Uint8Array(totalLen);
+            let off = 0;
+            for (const c of receivedBodyChunks) {
+              echoed.set(c, off);
+              off += c.byteLength;
+            }
+            const resp = tlvMod.encodeResponseHeaders({
+              status: 200,
+              headers: [{ name: 'content-type', value: 'application/octet-stream' }],
+            });
+            sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp));
+            for (let pos = 0; pos < echoed.byteLength; pos += 32760) {
+              const end = Math.min(pos + 32760, echoed.byteLength);
+              const fl = end >= echoed.byteLength ? frameMod.FrameFlag.FIN : frameMod.FrameFlag.NONE;
+              sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.DATA, fl, echoed.subarray(pos, end)));
+            }
+          }
+        }
+      };
+
+      const clientMux = new muxMod.PoolMux(1, {});
+      clientMux.attachControlDC(cCtrl);
+      clientMux.attachLaneDC(0, cLane);
+
+      const bridge = new safariBridgeMod.TunnelBridge();
+      bridge.setContext(
+        clientMux,
+        'https://sbx-safari.sandbox.example',
+        { nodeId: 'safari', backendOrigin: 'http://app.local', sameSiteMode: false },
+        null
+      );
+      const bCh = new MessageChannel();
+      bridge.attachBridgePort(bCh.port1);
+      const reg = new sessionRegMod.SessionRegistry(new Set(['https://portal.example']));
+      reg.attachPort('tab-safari', 'https://portal.example', { nodeId: 'safari', backendOrigin: 'http://app.local', sameSiteMode: false }, bCh.port2);
+      const sess = reg.getSessionByTabId('tab-safari');
+      try {
+        // 1a. Multi-chunk POST upload + echo response under Safari fallback
+        const uploadPayload = new Uint8Array(96 * 1024);
+        for (let i = 0; i < uploadPayload.length; i++) uploadPayload[i] = i & 0xff;
+        const uploadReq = new Request('https://sbx-safari.sandbox.example/upload', {
+          method: 'POST',
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(uploadPayload.subarray(0, 48 * 1024));
+              c.enqueue(uploadPayload.subarray(48 * 1024));
+              c.close();
+            },
+          }),
+          duplex: 'half',
+        });
+        const upRes = await safariStreamMod.executeTunnelRequest({}, reg, sess, uploadReq, '/upload', [], 0, []);
+        assert.equal(receivedTarget, '/upload');
+        assert.equal(upRes.response.status, 200);
+        assert.ok(upRes.response.bodyStream, 'Safari fallback must yield readable bodyStream');
+        const echoedBuf = new Uint8Array(await new Response(upRes.response.bodyStream).arrayBuffer());
+        assert.equal(echoedBuf.byteLength, uploadPayload.byteLength);
+        assert.deepEqual(echoedBuf, uploadPayload);
+        await upRes.response.done;
+        assert.equal(clientMux.sessionMemUsed, 0, 'Safari fallback POST must return sessionMemUsed to 0');
+
+        // 1b. GET multi-chunk download under Safari fallback
+        const getReq = new Request('https://sbx-safari.sandbox.example/download', { method: 'GET' });
+        const dlRes = await safariStreamMod.executeTunnelRequest({}, reg, sess, getReq, '/download', [], 0, []);
+        const dlBuf = new Uint8Array(await new Response(dlRes.response.bodyStream).arrayBuffer());
+        assert.equal(dlBuf.byteLength, 48 * 1024);
+        assert.equal(dlBuf[0], 0xaa);
+        assert.equal(dlBuf[32 * 1024], 0xbb);
+        await dlRes.response.done;
+        assert.equal(clientMux.sessionMemUsed, 0, 'Safari fallback GET must return sessionMemUsed to 0');
+      } finally {
+        bridge.destroy();
+        clientMux.close();
+        bCh.port2.close();
+      }
+    } finally {
+      MessagePort.prototype.postMessage = origPostMessage;
+    }
+  }
+
+  // 2. P0-2 (G15): Slow download fills ReadableStream queue (desiredSize <= 0) before FIN ->
+  //    PoolMux sessionMemUsed MUST return to 0 after completion (never leak 32 MiB budget!).
+  {
+    const [cCtrl, sCtrl] = makePair();
+    const [cLane, sLane] = makePair();
+    sLane.onmessage = (ev) => {
+      const f = frameMod.decodeFrame(new Uint8Array(ev.data));
+      if (f.type === frameMod.FrameType.HEADERS) {
+        const resp = tlvMod.encodeResponseHeaders({
+          status: 200,
+          headers: [{ name: 'content-type', value: 'application/octet-stream' }],
+        });
+        sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp));
+        // Burst 640 KiB (> 512 KiB DOWNLOAD_STREAM_HWM_BYTES) + FIN before consumer reads anything!
+        const chunk = new Uint8Array(32 * 1024).fill(0x5a);
+        for (let i = 0; i < 19; i++) {
+          sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.DATA, frameMod.FrameFlag.NONE, chunk));
+        }
+        sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.DATA, frameMod.FrameFlag.FIN, chunk));
+      }
+    };
+
+    const clientMux = new muxMod.PoolMux(1, {});
+    clientMux.attachControlDC(cCtrl);
+    clientMux.attachLaneDC(0, cLane);
+
+    const bridge = new portalBridgeMod.TunnelBridge();
+    bridge.setContext(
+      clientMux,
+      'https://sbx-slow.sandbox.example',
+      { nodeId: 'slow', backendOrigin: 'http://app.local', sameSiteMode: false },
+      null
+    );
+    const bCh = new MessageChannel();
+    bridge.attachBridgePort(bCh.port1);
+    const reg = new sessionRegMod.SessionRegistry(new Set(['https://portal.example']));
+    reg.attachPort('tab-slow', 'https://portal.example', { nodeId: 'slow', backendOrigin: 'http://app.local', sameSiteMode: false }, bCh.port2);
+    const sess = reg.getSessionByTabId('tab-slow');
+
+    try {
+      for (let round = 0; round < 3; round++) {
+        const req = new Request(`https://sbx-slow.sandbox.example/file-${round}`, { method: 'GET' });
+        const res = await streamBridgeMod.executeTunnelRequest({}, reg, sess, req, `/file-${round}`, [], 0, []);
+        // Deliberately pause so all 640 KiB + FIN arrive while ReadableStream queue is full (desiredSize <= 0).
+        await new Promise((r) => setTimeout(r, 25));
+        const got = new Uint8Array(await new Response(res.response.bodyStream).arrayBuffer());
+        assert.equal(got.byteLength, 20 * 32 * 1024);
+        await res.response.done;
+        assert.equal(clientMux.sessionMemUsed, 0, `P0-2 (G15) round ${round}: sessionMemUsed leaked (${clientMux.sessionMemUsed})`);
+      }
+    } finally {
+      bridge.destroy();
+      clientMux.close();
+      bCh.port2.close();
+    }
+  }
+
+  // 3. P1-8 (G18): Page cancels response bodyStream directly (without aborting Request.signal) ->
+  //    Portal MUST send RESP_DONE so tunnelResp.done resolves promptly and never hangs waitUntil().
+  {
+    const [cCtrl, sCtrl] = makePair();
+    const [cLane, sLane] = makePair();
+    let gotReset = false;
+    sLane.onmessage = (ev) => {
+      const f = frameMod.decodeFrame(new Uint8Array(ev.data));
+      if (f.type === frameMod.FrameType.HEADERS) {
+        const resp = tlvMod.encodeResponseHeaders({
+          status: 200,
+          headers: [{ name: 'content-type', value: 'text/event-stream' }],
+        });
+        sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp));
+        sLane.send(frameMod.encodeFrame(f.streamId, frameMod.FrameType.DATA, frameMod.FrameFlag.NONE, new TextEncoder().encode('data: 1\n\n')));
+      } else if (f.type === frameMod.FrameType.RESET) {
+        gotReset = true;
+      }
+    };
+
+    const clientMux = new muxMod.PoolMux(1, {});
+    clientMux.attachControlDC(cCtrl);
+    clientMux.attachLaneDC(0, cLane);
+
+    const bridge = new portalBridgeMod.TunnelBridge();
+    bridge.setContext(
+      clientMux,
+      'https://sbx-cancel.sandbox.example',
+      { nodeId: 'cancel', backendOrigin: 'http://app.local', sameSiteMode: false },
+      null
+    );
+    const bCh = new MessageChannel();
+    bridge.attachBridgePort(bCh.port1);
+    const reg = new sessionRegMod.SessionRegistry(new Set(['https://portal.example']));
+    reg.attachPort('tab-cancel', 'https://portal.example', { nodeId: 'cancel', backendOrigin: 'http://app.local', sameSiteMode: false }, bCh.port2);
+    const sess = reg.getSessionByTabId('tab-cancel');
+
+    try {
+      const req = new Request('https://sbx-cancel.sandbox.example/events', { method: 'GET' });
+      const res = await streamBridgeMod.executeTunnelRequest({}, reg, sess, req, '/events', [], 0, []);
+      const reader = res.response.bodyStream.getReader();
+      const first = await reader.read();
+      assert.equal(first.done, false);
+      await reader.cancel('page stopped reading');
+
+      const settled = await Promise.race([
+        res.response.done.then(() => 'done'),
+        new Promise((r) => setTimeout(() => r('timeout'), 1500)),
+      ]);
+      assert.equal(settled, 'done', 'P1-8 (G18): cancelling response bodyStream must resolve tunnelResp.done via RESP_DONE');
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(gotReset, true, 'P1-8 (G18): cancelling response bodyStream must reset upstream P2PMux stream');
+      assert.equal(clientMux.sessionMemUsed, 0);
+    } finally {
+      bridge.destroy();
+      clientMux.close();
+      bCh.port2.close();
+    }
+  }
+});
+
+test('Release Audit Stage 3 Web/SW/Portal P1 Regressions (G4, G11, G14, G16, G22, G26, G27, G28, G29, i18n)', async () => {
+  // 1. P1-2 (G4): Same-origin leading // pathname must stay anchored to curUrl.origin, never //host/...
+  {
+    const ctx = {
+      currentOrigin: 'https://sbx-1.sandbox.example',
+      portalOrigin: 'https://portal.example',
+      nodeId: 'nas',
+      targetOrigin: 'http://127.0.0.1:8080',
+      baseHref: 'https://sbx-1.sandbox.example/app/',
+    };
+    const got1 = urlMod.rewriteBackendUrl('https://sbx-1.sandbox.example//evil.example/steal?x=1', ctx);
+    assert.equal(got1, 'https://sbx-1.sandbox.example//evil.example/steal?x=1');
+    assert.equal(new URL(got1, ctx.baseHref).origin, 'https://sbx-1.sandbox.example');
+
+    const got2 = urlMod.rewriteBackendUrl('http://127.0.0.1:8080//evil.example/post', ctx);
+    assert.equal(got2, 'https://sbx-1.sandbox.example//evil.example/post');
+    assert.equal(new URL(got2, ctx.baseHref).origin, 'https://sbx-1.sandbox.example');
+  }
+
+  // 2. P1-5b (G11): Portal share link appends &path= for non-root path prefixes.
+  {
+    const modalsMod = await loadTsModule('web/src/portal/ui/modals.ts');
+    assert.equal(
+      modalsMod.formatPortalShareLink('https://portal.example.com/', 'nas', 'PK', 'CAP', '/public/files'),
+      'https://portal.example.com/#nas?pk=PK&cap=CAP&path=%2Fpublic%2Ffiles'
+    );
+    assert.equal(
+      modalsMod.formatPortalShareLink('https://portal.example.com', 'nas', 'PK', 'CAP', '/'),
+      'https://portal.example.com/#nas?pk=PK&cap=CAP'
+    );
+  }
+
+  // 3. P1-6b (G29): buildIceServers omits incomplete TURN entries (e.g. after reload clears turnPass).
+  {
+    const noPass = configMod.buildIceServers({
+      customStun: '',
+      turnUrl: 'turn:turn.example.com:3478?transport=udp',
+      turnUser: 'alice',
+      turnPass: '',
+      relayOnly: false,
+    });
+    assert.equal(noPass.length, 1, 'incomplete TURN entry must be omitted while keeping STUN');
+    assert.ok(Array.isArray(noPass[0].urls), 'remaining entry must be STUN list');
+
+    const noUser = configMod.buildIceServers({
+      customStun: '',
+      turnUrl: 'turn:turn.example.com:3478?transport=udp',
+      turnUser: '',
+      turnPass: 'secret',
+      relayOnly: true,
+    });
+    assert.equal(noUser.length, 0, 'TURN without username must not be emitted');
+  }
+
+  // 4. P1-7 (G26): SessionRegistry.pruneDeadSessions clears pruneInFlight so subsequent prunes execute!
+  {
+    const reg = new sessionRegMod.SessionRegistry(new Set(['https://portal.example']));
+    let pingCount = 0;
+    const mkPort = (alive) => {
+      const ch = new MessageChannel();
+      ch.port2.onmessage = (ev) => {
+        if (ev.data?.type === 'BRIDGE_PING') {
+          pingCount++;
+          if (alive) {
+            ch.port2.postMessage({ type: 'BRIDGE_PONG', pingId: ev.data.pingId });
+          }
+        }
+      };
+      return { local: ch.port1, remote: ch.port2 };
+    };
+    const p1 = mkPort(true);
+    const mockSwScope = { clients: { get: async () => ({ id: 'c1' }) } };
+    try {
+      reg.attachPort('tab-prune', 'https://portal.example', { nodeId: 'n', backendOrigin: 'http://app.local', sameSiteMode: false }, p1.local);
+      await reg.pruneDeadSessions(mockSwScope, '', 40);
+      assert.equal(pingCount, 1);
+
+      // Make bridge stop replying; a second pruneDeadSessions call MUST actually run and evict it!
+      p1.remote.onmessage = null;
+      await reg.pruneDeadSessions(mockSwScope, '', 40);
+      assert.equal(reg.getSessionByTabId('tab-prune'), null, 'P1-7 (G26): second pruneDeadSessions must not be stuck on cached promise');
+    } finally {
+      p1.local.close();
+      p1.remote.close();
+    }
+  }
+
+  // 5. P1-9 (G22): (a) >32 cookie mutations drain in 32-item batches without silent loss;
+  //    (b) synthetic 503 RESP_ERROR before REQ_ACK does NOT wipe pending cookie mutations!
+  {
+    const cm = new cookieSyncMod.CookieMirror();
+    const batch = [];
+    for (let i = 0; i < 40; i++) {
+      batch.push({ op: 'set', name: `c${i}`, value: `v${i}`, path: '/' });
+    }
+    cm.applyClientMutations(batch);
+    const first = cm.peekPendingMutations(32);
+    assert.equal(first.mutations.length, 32);
+    assert.equal(first.keys.length, 32);
+    cm.commitPendingMutations(first.watermark, first.keys);
+    const rest = cm.peekPendingMutations(32);
+    assert.equal(rest.mutations.length, 8, 'P1-9 (G22): remaining 8 mutations beyond 32 must stay queued');
+    cm.commitPendingMutations(rest.watermark, rest.keys);
+    assert.equal(cm.peekPendingMutations(32).mutations.length, 0);
+
+    // 5b: fetch_router with Portal returning 503 RESP_ERROR (no REQ_ACK) preserves pending cookie mutations.
+    const reg = new sessionRegMod.SessionRegistry(new Set(['https://portal.example']));
+    const bCh = new MessageChannel();
+    bCh.port2.onmessage = (ev) => {
+      if (ev.data?.type === 'TUNNEL_FETCH_REQUEST' && ev.ports[0]) {
+        const reqPort = ev.ports[0];
+        reqPort.postMessage({ type: 'RESP_ERROR', status: 503, message: 'P2P tunnel not connected' });
+        reqPort.close();
+      }
+    };
+    try {
+      reg.attachPort('tab-503', 'https://portal.example', { nodeId: 'n', backendOrigin: 'http://app.local', sameSiteMode: false }, bCh.port1);
+      reg.bindClient('c-503', 'tab-503');
+      const sess = reg.getSessionByTabId('tab-503');
+      sess.cookieMirror.applyClientMutations([{ op: 'set', name: 'csrf', value: 'keepme', path: '/' }]);
+
+      const mockSw = {
+        location: { origin: 'https://sbx-1.sandbox.example' },
+        clients: { get: async () => ({ id: 'c-503', type: 'window', url: 'https://sbx-1.sandbox.example/' }) },
+      };
+      const waitPromises = [];
+      const resp = await fetchMod.handleFetchEvent(
+        mockSw,
+        reg,
+        {
+          request: new Request('https://sbx-1.sandbox.example/api', { method: 'GET' }),
+          clientId: 'c-503',
+          resultingClientId: '',
+          waitUntil(p) { waitPromises.push(p); },
+        }
+      );
+      await Promise.all(waitPromises);
+      assert.equal(resp.status, 503);
+      const stillPending = sess.cookieMirror.peekPendingMutations(32);
+      assert.equal(stillPending.mutations.length, 1, 'P1-9 (G22): synthetic 503 before REQ_ACK must NOT discard pending cookie mutations');
+      assert.equal(stillPending.mutations[0].name, 'csrf');
+    } finally {
+      bCh.port1.close();
+      bCh.port2.close();
+    }
+  }
+
+  // 6. P1-10 (G16): createTransferableRequestBody invokes progressRef.touch() on upload chunks & EOF.
+  {
+    let touches = 0;
+    const req = new Request('https://sbx-1.sandbox.example/big-upload', {
+      method: 'POST',
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new Uint8Array([1, 2, 3]));
+          c.enqueue(new Uint8Array([4, 5, 6]));
+          c.close();
+        },
+      }),
+      duplex: 'half',
+    });
+    const { hasBody, bodyStream } = await streamBridgeMod.createTransferableRequestBody(req, {
+      touch() { touches++; },
+    });
+    assert.equal(hasBody, true);
+    const reader = bodyStream.getReader();
+    while (!(await reader.read()).done) { /* drain */ }
+    assert.ok(touches >= 3, `P1-10 (G16): expected progress touch on each chunk + EOF, got ${touches}`);
+  }
+
+  // 7. P1-11 (G27): ES Module Worker where importScripts exists AND throws TypeError still installs ESM fetch rewrite!
+  {
+    const injected = htmlMod.injectWorkerBootstrap('export const x = 1;', 'https://sbx-1.sandbox.example', {
+      backendOrigin: 'http://127.0.0.1:8080',
+    });
+    const preambleOnly = injected.slice(0, injected.indexOf('export const x = 1;'));
+    const fetchedUrls = [];
+    const fakeGlobal = {
+      fetch: async (u) => {
+        fetchedUrls.push(String(u));
+        return { ok: true };
+      },
+    };
+    const fakeLocation = { href: 'https://sbx-1.sandbox.example/worker.js', origin: 'https://sbx-1.sandbox.example' };
+    const fakeImportScripts = () => {
+      throw new TypeError("Module scripts don't support importScripts()");
+    };
+    const fn = new Function('globalThis', 'location', 'importScripts', preambleOnly);
+    fn(fakeGlobal, fakeLocation, fakeImportScripts);
+    await fakeGlobal.fetch('http://127.0.0.1:8080/api/data');
+    await fakeGlobal.fetch('http://127.0.0.1:8080//evil.example/leak');
+    assert.deepEqual(fetchedUrls, ['/api/data', 'https://sbx-1.sandbox.example//evil.example/leak']);
+  }
+
+  // 8. P1-12 (G28): buildPatchedRequestInit clears keepalive when rebuilding a Request with ReadableStream body.
+  {
+    const fetchPatchMod = await loadTsModule('web/src/patch/fetch_xhr_patch.ts');
+    const origReq = new Request('http://127.0.0.1:8080/beacon', {
+      method: 'POST',
+      body: 'payload',
+      keepalive: true,
+    });
+    const patchedInit = fetchPatchMod.buildPatchedRequestInit(origReq, undefined);
+    assert.equal(patchedInit.duplex, 'half');
+    assert.equal(patchedInit.keepalive, false, 'P1-12 (G28): keepalive must be false when body is ReadableStream');
+    // Constructing new Request must NOT throw TypeError!
+    const rebuilt = new Request('https://sbx-1.sandbox.example/beacon', patchedInit);
+    assert.equal(rebuilt.method, 'POST');
+  }
+
+  // 9. P1-13 (G14): When localStorage.setItem throws QuotaExceededError and getItem returns null,
+  //    getOrCreateSandboxSalt falls back to memorySalts and stays stable across reconnects.
+  {
+    const origLS = globalThis.localStorage;
+    try {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem() { return null; },
+          setItem() { throw new DOMException('QuotaExceededError', 'QuotaExceededError'); },
+        },
+      });
+      const freshSandboxMod = await loadTsModule('web/src/shared/sandbox_origin.ts');
+      const s1 = freshSandboxMod.getOrCreateSandboxSalt('quota-node');
+      const s2 = freshSandboxMod.getOrCreateSandboxSalt('quota-node');
+      assert.equal(s1, s2, 'P1-13 (G14): sandbox salt must stay stable via memorySalts when localStorage is full');
+    } finally {
+      if (origLS === undefined) {
+        delete globalThis.localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: origLS });
+      }
+    }
+  }
+
+  // 10. P1-14 (R1-P1-2): i18n exposes 'common.error' in both zh and en (never falls back to raw key).
+  {
+    const i18nMod = await loadTsModule('web/src/portal/i18n.ts');
+    i18nMod.setLang('zh');
+    assert.notEqual(i18nMod.t('common.error'), 'common.error');
+    i18nMod.setLang('en');
+    assert.notEqual(i18nMod.t('common.error'), 'common.error');
+  }
+});

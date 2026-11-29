@@ -433,8 +433,14 @@ export class PeerSession {
       this.callbacks.onStatus('connecting', 'Negotiating P2P WebRTC tunnel...');
     }
 
+    const iceServers = buildIceServers(this.icePrefs);
+    if (this.icePrefs.relayOnly && iceServers.length === 0) {
+      this.callbacks.onLog(
+        '[Tunnel] TURN relay-only mode has no active TURN credentials (re-enter TURN password in ICE Settings)'
+      );
+    }
     const rtcConfig: RTCConfiguration = {
-      iceServers: buildIceServers(this.icePrefs),
+      iceServers,
       iceTransportPolicy: this.icePrefs.relayOnly ? 'relay' : 'all',
     };
     const pc = new RTCPeerConnection(rtcConfig);

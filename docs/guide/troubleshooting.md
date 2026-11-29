@@ -30,7 +30,7 @@ ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
 | 报错关键词 | 原因 | 解决方法 |
 | :--- | :--- | :--- |
 | `SIGNAL_SECRET is required` / `at least 16 bytes` | 信令端未配置准入密钥或长度不足 16 字节 | 设置不少于 16 字节的 `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE`，或仅限开发期显式加 `-allow-anonymous-agents` |
-| `both -portal-origin and -sandbox-origin are required` | 未配置显式源且未开启本地 `-dev` | 生产环境配置 `-portal-origin` + `-sandbox-origin`（单根域同站需加 `-allow-same-site-sandbox`）；本地回环开发显式传入 `-dev` |
+| `non-loopback bind requires explicit -portal-origin and -sandbox-origin` / `must be configured together` | 非回环 `-addr` 省略了显式源，或仅配置了 `-portal-origin` / `-sandbox-origin` 其中之一 | 生产环境同时配置 `-portal-origin` + `-sandbox-origin`（单根域同站需加 `-allow-same-site-sandbox`）；本地开发请绑定回环地址（默认启用 `*.localhost`，或显式传入 `-dev`） |
 | `ACCESS_SECRET is required` | Agent 未配置访客密钥 | 设置 `ACCESS_SECRET` / `ACCESS_SECRET_FILE`，或确需公开时显式加 `-allow-public` |
 | `Specify exactly ONE of -target, -dir, or -file` | 未指定或同时指定了多个工作模式 | 启动时明确传入 `-target`、`-dir`、`-file` 三者之一 |
 | `unknown field ...` | YAML 配置文件存在拼写错误或非法字段 | 对照 `configs/*.example.yaml` 修正字段名（配置加载启用了 `KnownFields(true)`） |
@@ -75,7 +75,7 @@ ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
 不会。信令服务器只交换少量 JSON 握手消息；建立直连后全部数据在访客浏览器与内网 Agent 之间点对点传输。仅当双方均处于对称 NAT 且配置了自建 TURN 时，才消耗用户自建 TURN 的流量。
 
 ### Q: 如何安全地临时分享某个子目录或只读页面给外部访客？
-在已认证的 Portal 面板中打开“分享链接”弹窗（或使用命令行 `./bin/agent -mint-link 2h -mint-path /public -mint-readonly`），生成带 `?pk=...&cap=...` 的 Ed25519 能力链接。访客无需密码即可在限定路径与只读权限内访问，Owner 可随时在面板中一键吊销该令牌。
+在已认证的 Portal 面板中打开“分享链接”弹窗（或使用命令行 `./bin/agent -portal-url https://portal.example.com -mint-link 2h -mint-path /public -mint-readonly`），生成带 `?pk=...&cap=...&path=%2Fpublic` 的 Ed25519 能力链接。访客无需密码即可在限定路径与只读权限内访问，Owner 可随时在面板中一键吊销该令牌（也可用 `./bin/agent -revoke-cap <jti>` 离线吊销）。
 
 ### Q: 手机在 Wi-Fi 与蜂窝网络之间切换会丢失当前页面吗？
 Portal 的统一静默重连会在底层连接断开后自动新建 `RTCPeerConnection`，复用当前 Tab 内存派生的 SPAKE2+ 验证器完成重认证，整个过程保持 `appFrame` 挂载不刷新且不重弹密码框。

@@ -69,6 +69,7 @@ insecure_target: false
 }
 
 http://127.0.0.1:18080 {
+    bind 127.0.0.1
     handle /api/* {
         reverse_proxy http://192.0.2.20:8000 {
             header_up Host api.internal.example
@@ -183,6 +184,7 @@ server {
 }
 
 http://127.0.0.1:18082 {
+    bind 127.0.0.1
     # Strip /legacy prefix so an app expecting root / receives /foo
     handle_path /legacy/* {
         reverse_proxy http://192.0.2.30:9000
@@ -205,6 +207,11 @@ When `Agent -target` points to plaintext `http://127.0.0.1:...`, Agent sends `X-
 
 ```nginx
 # /etc/nginx/conf.d/p2p-https-proto.conf
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 127.0.0.1:18083;
     server_name _;
@@ -231,6 +238,7 @@ server {
 }
 
 http://127.0.0.1:18084 {
+    bind 127.0.0.1
     reverse_proxy http://127.0.0.1:9090 {
         # Inject from runtime environment; never hardcode plaintext secrets in configs
         header_up X-API-Key {$UPSTREAM_API_KEY}

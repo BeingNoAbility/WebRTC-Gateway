@@ -772,12 +772,15 @@ export function injectWorkerBootstrap(
 
   const preamble =
     `globalThis.__P2P_GW_WORKER_CFG__={currentOrigin:${safeOriginJson},backendOrigin:${backendOriginJson}};\n` +
-    `if(typeof importScripts==='function'){try{importScripts(${patchUrlJson});}catch(_){}}` +
-    `else if(typeof globalThis.fetch==='function'&&!globalThis.__P2P_GW_ESM_PATCH__){` +
+    // P1-11 (G27) & P1-2 (G4): Module Workers inherit WorkerGlobalScope.importScripts (which throws
+    // TypeError when called). Track importScripts success explicitly so ESM Workers still install
+    // the fetch rewrite patch, and guard `//` paths against scheme-relative cross-origin drift.
+    `let __p2pImp=false;if(typeof importScripts==='function'){try{importScripts(${patchUrlJson});__p2pImp=true;}catch(_){}}` +
+    `if(!__p2pImp&&typeof globalThis.fetch==='function'&&!globalThis.__P2P_GW_ESM_PATCH__){` +
     `globalThis.__P2P_GW_ESM_PATCH__=true;` +
     `const __oF=globalThis.fetch.bind(globalThis),__tO=${backendOriginJson};` +
     `globalThis.fetch=function(u,i){try{const r=u instanceof Request?u.url:String(u),p=new URL(r,location.href);` +
-    `if(__tO&&p.origin===__tO){const n=p.pathname+p.search+p.hash;return u instanceof Request?__oF(new Request(n,u),i):__oF(n,i);}}catch(_){}return __oF(u,i);};}\n`;
+    `if(__tO&&p.origin===__tO){const raw=p.pathname+p.search+p.hash,n=raw.startsWith('//')?location.origin+raw:raw;return u instanceof Request?__oF(new Request(n,u),i):__oF(n,i);}}catch(_){}return __oF(u,i);};}\n`;
 
   // Preserve leading UTF-8 BOM, ES2023 `#!` hashbang line, and `'use strict'` directive prologue.
   const prefixRe =

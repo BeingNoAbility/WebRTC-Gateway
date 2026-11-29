@@ -219,9 +219,10 @@ When `-node-secrets-file` is set without a global `SIGNAL_SECRET`, only listed n
 
 ## Case 5: Tier 2 Single-Root Same-Site Wildcard (Trusted Apps Only)
 
-**Summary**: If you currently own only one root domain and expose solely mutually trusted personal intranet services, explicitly opt into `-allow-same-site-sandbox` (`ALLOW_SAME_SITE_SANDBOX=true`) using `https://portal.example.com` and a wildcard `https://*.sbx.example.com` certificate (the server emits `Origin-Agent-Cluster: ?1`).
+**Summary**: If you currently own only one root domain and expose solely mutually trusted personal intranet services, explicitly opt into `-allow-same-site-sandbox` (`ALLOW_SAME_SITE_SANDBOX=true`) using `https://portal.example.com` and `https://*.sbx.example.com` (direct `-tls-cert` requires a multi-SAN certificate covering both `portal.example.com` and `*.sbx.example.com`, or terminate two separate certificates by SNI in Nginx/Caddy; the server emits `Origin-Agent-Cluster: ?1`).
 
 ```bash
+# Certificate must cover both portal.example.com and *.sbx.example.com SANs
 SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ./bin/signal \
   -addr 0.0.0.0:443 \
@@ -245,13 +246,14 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ### 6.1 Public VPS Running the Signaling Container Only
 
 ```bash
+# Replace 172.17.0.0/16 with your actual Docker Compose bridge CIDR if using a custom bridge subnet
 cat <<'EOF' > .env
 PORTAL_ORIGIN=https://portal.example.com
 SANDBOX_ORIGIN=https://*.sandbox.example.net
 SIGNAL_URL=wss://portal.example.com/ws
 SIGNAL_SECRET=replace-with-random-cluster-secret
 ACCESS_SECRET=unused-on-server-only-host
-TRUSTED_PROXIES=127.0.0.0/8,::1/128
+TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16
 EOF
 
 docker compose up -d server

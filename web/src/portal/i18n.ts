@@ -67,6 +67,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'settings.lang': '界面语言',
     'settings.save': '保存并应用',
     'settings.close': '关闭',
+    'common.error': '操作失败',
   },
   en: {
     'app.title': 'WebRTC Gateway',
@@ -126,6 +127,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'settings.lang': 'Language',
     'settings.save': 'Save & Apply',
     'settings.close': 'Close',
+    'common.error': 'Operation failed',
   },
 };
 

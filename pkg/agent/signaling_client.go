@@ -118,7 +118,15 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
+	// Never follow HTTP redirects on signaling WebSocket upgrade: Go net/http forwards Authorization
+	// on same-host https->http downgrade redirects (P1-3 / G1).
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	conn, resp, err := websocket.Dial(dialCtx, dialURL, &websocket.DialOptions{
+		HTTPClient: noRedirectClient,
 		HTTPHeader: hdr,
 	})
 	dialCancel()

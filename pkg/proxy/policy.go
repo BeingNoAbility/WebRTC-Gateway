@@ -95,6 +95,66 @@ func (c *CapabilityScope) AllowsDestination(kind uint8, method string, dest *Res
 	return true
 }
 
+// AllowsDestinationHeader validates RFC 4918 WebDAV Destination headers (e.g. COPY/MOVE)
+// against a capability scope's PathPrefix so writable subpath shares cannot write outside their prefix (P1-4 / G2).
+func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderField, capScope *CapabilityScope) bool {
+	if capScope == nil || capScope.PathPrefix == "" || capScope.PathPrefix == "/" {
+		return true
+	}
+	seen := false
+	for _, f := range headers {
+		if !strings.EqualFold(f.Name, "destination") {
+			continue
+		}
+		if seen {
+			return false
+		}
+		seen = true
+		raw := strings.TrimSpace(f.Value)
+		if raw == "" {
+			return false
+		}
+		var rawPath string
+		if strings.HasPrefix(raw, "/") {
+			if strings.HasPrefix(raw, "//") {
+				return false
+			}
+			rawPath = raw
+		} else {
+			u, err := url.Parse(raw)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return false
+			}
+			ep := u.EscapedPath()
+			if ep == "" {
+				ep = "/"
+			}
+			rawPath = ep
+		}
+		// If TargetSubpath is configured, the literal upstream Destination header is NOT rewritten,
+		// so require the raw path itself to stay inside TargetSubpath instead of relying on Resolve auto-prefixing.
+		if p.TargetSubpath != "" {
+			cleanRaw, rawP, _, perr := parseAndCleanPath(rawPath)
+			if perr != nil {
+				return false
+			}
+			underSub := (cleanRaw == p.TargetSubpath || strings.HasPrefix(cleanRaw, p.TargetSubpath+"/")) &&
+				(rawP == "" || rawP == p.TargetSubpath || strings.HasPrefix(rawP, p.TargetSubpath+"/"))
+			if !underSub {
+				return false
+			}
+		}
+		resolved, err := p.Resolve(rawPath, false)
+		if err != nil {
+			return false
+		}
+		if !capScope.AllowsDestination(protocol.StreamKindHTTP, "MOVE", resolved) {
+			return false
+		}
+	}
+	return true
+}
+
 // DestinationPolicy is the single authoritative routing & header-sanitization policy
 // shared identically by HTTPProxy and WSProxy.
 // Strict 1 Agent = 1 Target Origin (zero external/multi-domain proxying).

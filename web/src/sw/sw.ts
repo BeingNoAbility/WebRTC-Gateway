@@ -160,8 +160,14 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
           return;
         }
 
-        const { mutations: pendingMuts, watermark } = bound.cookieMirror.peekPendingMutations();
-        const cookieMutations = pendingMuts.concat(inlineMutations);
+        const sentInline = inlineMutations.slice(0, 32);
+        const pendingBudget = Math.max(0, 32 - sentInline.length);
+        const {
+          mutations: pendingMuts,
+          keys: pendingKeys,
+          watermark,
+        } = bound.cookieMirror.peekPendingMutations(pendingBudget);
+        const cookieMutations = pendingMuts.concat(sentInline);
         const wsId = `ws_${Date.now().toString(36)}_${(++wsSeq).toString(36)}`;
         registry.registerClientWebSocket(bound, clientId, wsId);
 
@@ -178,12 +184,19 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
             },
             [wsPort]
           );
-          bound.cookieMirror.commitPendingMutations(watermark);
-          if (inlineMutations.length > 0) {
-            bound.cookieMirror.applyClientMutations(inlineMutations, {
+          if (pendingKeys.length > 0) {
+            bound.cookieMirror.commitPendingMutations(watermark, pendingKeys);
+          }
+          if (sentInline.length > 0) {
+            bound.cookieMirror.applyClientMutations(sentInline, {
               clientId,
               seq: inlineSeq,
               queueForUpstream: false,
+            });
+          }
+          if (inlineMutations.length > 32) {
+            bound.cookieMirror.applyClientMutations(inlineMutations.slice(32), {
+              queueForUpstream: true,
             });
           }
         } catch {

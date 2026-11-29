@@ -626,12 +626,13 @@ export class SessionRegistry {
         }
       }
     })();
-    this.pruneInFlight = run.finally(() => {
-      if (this.pruneInFlight === run) {
+    const tracked = run.finally(() => {
+      if (this.pruneInFlight === tracked) {
         this.pruneInFlight = null;
       }
     });
-    return this.pruneInFlight;
+    this.pruneInFlight = tracked;
+    return tracked;
   }
 
   async maybePruneClosedClients(swScope: ServiceWorkerGlobalScope): Promise<void> {

@@ -8,13 +8,13 @@ WebRTC Gateway 以单一权威 Go 信令服务（`cmd/signal`）于启动期预�
 
 ## 1. 两档沙箱 DNS 与 TLS 证书规划
 
-生产环境按域名与证书条件选择对应隔离档位（本机回环显式加 `-dev` 启用 `*.localhost`）：
+生产环境按域名与证书条件选择对应隔离档位（本机回环省略双源时默认启用 `*.localhost`，也可显式加 `-dev`）：
 
 | 档位 | 配置参数 | 必需 DNS 记录 | TLS 证书要求 | 隔离特性 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Tier 1：跨站双域通配符（推荐）** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://*.sandbox.example.net` | `portal.example.com` + `*.sandbox.example.net` | `portal.example.com` + 泛域 `*.sandbox.example.net` | 跨站站点级隔离 + 按节点本机私有盐 HMAC 派生 `sbx-<24hex>` 源（无警示条） |
 | **Tier 2 受限：固定单域跨站** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://app.example.net` | 两条普通 `A`/`AAAA`/`CNAME` | 单张含双域名 SAN 的 HTTP-01 证书（直连 `-tls-cert`），或由前置 Nginx/Caddy 分别托管两张单域证书 | Portal 与应用跨站，但多节点与能力访客共享单一沙箱源（Portal 持续显示 Tier 2 警示条） |
-| **Tier 2 受限：单根域同站通配符** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://*.sbx.example.com` + `-allow-same-site-sandbox` | `portal.example.com` + `*.sbx.example.com` | 泛域证书 `*.sbx.example.com` | 按节点独立 `sbx-<24hex>` 源 + `Origin-Agent-Cluster: ?1`，与 Portal 同站（Portal 持续显示 Tier 2 警示条） |
+| **Tier 2 受限：单根域同站通配符** | `-portal-origin https://portal.example.com` + `-sandbox-origin https://*.sbx.example.com` + `-allow-same-site-sandbox` | `portal.example.com` + `*.sbx.example.com` | 同时覆盖 `portal.example.com` 与 `*.sbx.example.com` 的多 SAN 证书（直连 `-tls-cert`），或由前置 Nginx/Caddy 按 SNI 分别托管两张证书 | 按节点独立 `sbx-<24hex>` 源 + `Origin-Agent-Cluster: ?1`，与 Portal 同站（Portal 持续显示 Tier 2 警示条） |
 
 > [!NOTE]
 > 多节点生产环境与外部能力分享推荐使用 **Tier 1 跨站双域通配符**；暂无泛域名证书能力且仅服务单节点或互信应用时，可选用 **Tier 2 固定单域跨站**（无需 DNS-01 通配符证书）。

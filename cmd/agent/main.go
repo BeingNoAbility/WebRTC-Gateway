@@ -258,11 +258,11 @@ func main() {
 				log.Fatalf("[Agent] Persist minted capability to %q failed: %v", statePath, terr)
 			}
 		}
-		base := strings.TrimRight(*portalURL, "/")
-		if base == "" {
-			base = "https://portal.example.com"
+		shareLink, usedPlaceholder := formatShareLink(*portalURL, normNodeID, identity.PKHash(), tok, payload.PathPrefix)
+		if usedPlaceholder {
+			fmt.Fprintln(os.Stderr, "[Agent] WARNING: -portal-url is not set; using placeholder https://portal.example.com (pass -portal-url with your Portal origin)")
 		}
-		fmt.Printf("%s/#%s?pk=%s&cap=%s\n", base, normNodeID, identity.PKHash(), tok)
+		fmt.Println(shareLink)
 		os.Exit(0)
 	}
 
@@ -319,11 +319,8 @@ func main() {
 		log.Fatalf("[Agent] Invalid -stun-servers: %v", err)
 	}
 	trimmedTurnURL := strings.TrimSpace(*turnURL)
-	if trimmedTurnURL != "" {
-		lt := strings.ToLower(trimmedTurnURL)
-		if !strings.HasPrefix(lt, "turn:") && !strings.HasPrefix(lt, "turns:") {
-			log.Fatalf("[Agent] Invalid -turn-url %q: must start with turn: or turns:", trimmedTurnURL)
-		}
+	if err := validateTURNConfig(trimmedTurnURL, *turnUser, resolvedTurnPass); err != nil {
+		log.Fatalf("[Agent] %v", err)
 	}
 
 	var parsedProxyURL *url.URL
@@ -606,4 +603,35 @@ func normalizeMintPath(raw string) string {
 		p = "/" + p
 	}
 	return p
+}
+
+// formatShareLink constructs a capability share URL, appending &path= for non-root path prefixes (P1-5 / G11).
+func formatShareLink(portalURL, nodeID, pkHash, tok, pathPrefix string) (link string, usedPlaceholder bool) {
+	base := strings.TrimRight(strings.TrimSpace(portalURL), "/")
+	if base == "" {
+		base = "https://portal.example.com"
+		usedPlaceholder = true
+	}
+	link = fmt.Sprintf("%s/#%s?pk=%s&cap=%s", base, url.PathEscape(nodeID), url.QueryEscape(pkHash), url.QueryEscape(tok))
+	if pathPrefix != "" && pathPrefix != "/" {
+		link += "&path=" + url.QueryEscape(pathPrefix)
+	}
+	return link, usedPlaceholder
+}
+
+// validateTURNConfig enforces Fail-Closed TURN URL and credential completeness at startup (P1-6 / G29),
+// matching pion/webrtc's mandatory username + credential requirement.
+func validateTURNConfig(turnURL, turnUser, turnPass string) error {
+	trimmed := strings.TrimSpace(turnURL)
+	if trimmed == "" {
+		return nil
+	}
+	lt := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lt, "turn:") && !strings.HasPrefix(lt, "turns:") {
+		return fmt.Errorf("invalid -turn-url %q (must use turn: or turns: scheme)", trimmed)
+	}
+	if strings.TrimSpace(turnUser) == "" || turnPass == "" {
+		return fmt.Errorf("-turn-url requires non-empty -turn-user and -turn-pass (TURN_PASS / TURN_PASS_FILE)")
+	}
+	return nil
 }

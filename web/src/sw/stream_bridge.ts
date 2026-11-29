@@ -9,14 +9,32 @@
  */
 
 import type { HeaderField } from '../protocol/tlv';
-import type { ClientCookieMutation, CookieDelta, RequestPortDownMsg } from '../shared/ipc';
-import { isRecord } from '../shared/ipc';
+import {
+  isRecord,
+  setTransferableReadableStreamSupport,
+  supportsTransferableReadableStream,
+  type ClientCookieMutation,
+  type CookieDelta,
+  type RequestPortDownMsg,
+} from '../shared/ipc';
 import { BRIDGE_PING_TIMEOUT_MS, type SessionRegistry, type TabSession } from './session_registry';
 
 const IDEMPOTENT_ACK_TIMEOUT_MS = 3_000;
 const MUTATING_ACK_TIMEOUT_MS = 15_000;
 const RESP_HEAD_TIMEOUT_MS = 120_000;
+const DOWNLOAD_STREAM_HWM_BYTES = 512 * 1024;
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function toTransferableArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer;
+}
 
 export interface TunnelResponseHead {
   status: number;
@@ -36,12 +54,15 @@ export class DeadBridgePortError extends Error {
 }
 
 /**
- * Extracts a guaranteed-transferable ReadableStream<Uint8Array> from a Fetch Request.
+ * Extracts a ReadableStream<Uint8Array> from a Fetch Request.
  * Works across Chromium, Safari, and Firefox (including Firefox where FetchEvent.request.body
  * can be `undefined` on body-bearing POST/PUT/PATCH requests).
+ * Optional `progressRef.touch` is invoked on upload progress/EOF so long active uploads do not
+ * trip the 120s response-header timeout prematurely (P1-10 / G16).
  */
 export async function createTransferableRequestBody(
-  request: Request
+  request: Request,
+  progressRef?: { touch: () => void }
 ): Promise<{ hasBody: boolean; bodyStream?: ReadableStream<Uint8Array> }> {
   const method = request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD') {
@@ -58,6 +79,7 @@ export async function createTransferableRequestBody(
             reader = rawBody.getReader();
           }
           const { done, value } = await reader.read();
+          progressRef?.touch();
           if (done) {
             try {
               reader.releaseLock();
@@ -97,6 +119,7 @@ export async function createTransferableRequestBody(
       start(controller) {
         controller.enqueue(bytes);
         controller.close();
+        progressRef?.touch();
       },
     });
     return { hasBody: true, bodyStream };
@@ -131,7 +154,8 @@ export async function executeTunnelRequest(
     throw new DeadBridgePortError();
   }
 
-  const { hasBody, bodyStream } = await createTransferableRequestBody(request);
+  const progressRef = { touch: () => {} };
+  const { hasBody, bodyStream } = await createTransferableRequestBody(request, progressRef);
   const method = request.method.toUpperCase();
   const isIdempotent = !hasBody && IDEMPOTENT_METHODS.has(method);
 
@@ -143,6 +167,7 @@ export async function executeTunnelRequest(
       headers,
       hasBody,
       bodyStream,
+      progressRef,
       isIdempotent,
       fetchCtx,
       cookieMutations,
@@ -167,6 +192,7 @@ function sendSingleAttempt(
   headers: HeaderField[],
   hasBody: boolean,
   bodyStream: ReadableStream<Uint8Array> | undefined,
+  progressRef: { touch: () => void },
   allowAckRetry: boolean,
   fetchCtx: number,
   cookieMutations: ClientCookieMutation[],
@@ -190,6 +216,11 @@ function sendSingleAttempt(
     let closed = false;
     let ackTimer: ReturnType<typeof setTimeout> | undefined;
     let headTimer: ReturnType<typeof setTimeout> | undefined;
+    let bodyTransferred = false;
+    let localUploadReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let fallbackRespCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let unackedRespBytes = 0;
+    let unackedRespChunks = 0;
 
     let resolveDone!: () => void;
     const donePromise = new Promise<void>((r) => {
@@ -206,6 +237,29 @@ function sendSingleAttempt(
       onAck?.();
     };
 
+    const resetHeadTimer = () => {
+      if (headResolved || closed) return;
+      if (headTimer !== undefined) {
+        clearTimeout(headTimer);
+      }
+      headTimer = setTimeout(() => {
+        if (!headResolved && !closed) {
+          failRequest(new Error('Gateway timeout waiting for response headers'));
+        }
+      }, RESP_HEAD_TIMEOUT_MS);
+    };
+    progressRef.touch = resetHeadTimer;
+
+    const cancelLocalUpload = () => {
+      if (localUploadReader) {
+        const r = localUploadReader;
+        localUploadReader = null;
+        void r.cancel().catch(() => {});
+      } else if (!bodyTransferred && bodyStream) {
+        void bodyStream.cancel().catch(() => {});
+      }
+    };
+
     const cleanupPort = () => {
       if (closed) return;
       closed = true;
@@ -220,6 +274,7 @@ function sendSingleAttempt(
       if (request.signal) {
         request.signal.removeEventListener('abort', onRequestAbort);
       }
+      cancelLocalUpload();
       localPort.onmessage = null;
       try {
         localPort.close();
@@ -282,11 +337,78 @@ function sendSingleAttempt(
       }
     }, ackTimeoutMs);
 
-    headTimer = setTimeout(() => {
-      if (!headResolved && !closed) {
-        failRequest(new Error('Gateway timeout waiting for response headers'));
+    resetHeadTimer();
+
+    const flushRespPull = () => {
+      if (closed || unackedRespBytes <= 0) return;
+      const bytes = unackedRespBytes;
+      const chunks = unackedRespChunks;
+      unackedRespBytes = 0;
+      unackedRespChunks = 0;
+      try {
+        localPort.postMessage({ type: 'RESP_PULL', bytes, chunks });
+      } catch {
+        // ignore
       }
-    }, RESP_HEAD_TIMEOUT_MS);
+    };
+
+    const pumpOneUploadChunk = () => {
+      if (closed || !bodyStream || bodyTransferred) return;
+      if (!localUploadReader) {
+        try {
+          localUploadReader = bodyStream.getReader();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Unable to lock upload body';
+          try {
+            localPort.postMessage({ type: 'REQ_ERROR', message });
+          } catch {
+            // ignore
+          }
+          return;
+        }
+      }
+      const reader = localUploadReader;
+      void reader
+        .read()
+        .then(({ done, value }) => {
+          if (closed) return;
+          resetHeadTimer();
+          if (done) {
+            localUploadReader = null;
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+            try {
+              localPort.postMessage({ type: 'REQ_END' });
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (!value || value.byteLength === 0) {
+            pumpOneUploadChunk();
+            return;
+          }
+          const ab = toTransferableArrayBuffer(value);
+          try {
+            localPort.postMessage({ type: 'REQ_CHUNK', data: ab }, [ab]);
+          } catch {
+            // ignore
+          }
+        })
+        .catch((err) => {
+          if (closed) return;
+          localUploadReader = null;
+          const message = err instanceof Error ? err.message : 'Upload body read failed';
+          try {
+            localPort.postMessage({ type: 'REQ_ERROR', message });
+          } catch {
+            // ignore
+          }
+        });
+    };
 
     localPort.onmessage = (ev: MessageEvent) => {
       if (closed) return;
@@ -298,6 +420,10 @@ function sendSingleAttempt(
           fireAck();
           break;
 
+        case 'REQ_PULL':
+          pumpOneUploadChunk();
+          break;
+
         case 'RESP_START': {
           if (headResolved) return;
           fireAck();
@@ -306,7 +432,30 @@ function sendSingleAttempt(
             clearTimeout(headTimer);
             headTimer = undefined;
           }
-          const respStream = msg.hasBody && msg.bodyStream ? msg.bodyStream : null;
+          let respStream: ReadableStream<Uint8Array> | null = null;
+          if (msg.hasBody && msg.bodyStream) {
+            respStream = msg.bodyStream;
+          } else if (msg.hasBody && msg.chunkedBody) {
+            const qs =
+              typeof ByteLengthQueuingStrategy === 'function'
+                ? new ByteLengthQueuingStrategy({ highWaterMark: DOWNLOAD_STREAM_HWM_BYTES })
+                : undefined;
+            respStream = new ReadableStream<Uint8Array>(
+              {
+                start(controller) {
+                  fallbackRespCtrl = controller;
+                },
+                pull() {
+                  flushRespPull();
+                },
+                cancel() {
+                  fallbackRespCtrl = null;
+                  sendCancelAndCleanup();
+                },
+              },
+              qs
+            );
+          }
           if (!respStream) {
             cleanupPort();
           }
@@ -323,9 +472,43 @@ function sendSingleAttempt(
           break;
         }
 
-        case 'RESP_DONE':
+        case 'RESP_CHUNK': {
+          if (!fallbackRespCtrl) return;
+          const raw: unknown = msg.data;
+          const bytes =
+            raw instanceof ArrayBuffer
+              ? new Uint8Array(raw)
+              : ArrayBuffer.isView(raw)
+                ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+                : null;
+          if (!bytes) return;
+          try {
+            fallbackRespCtrl.enqueue(bytes);
+            unackedRespBytes += bytes.byteLength;
+            unackedRespChunks++;
+            if ((fallbackRespCtrl.desiredSize ?? 1) > 0) {
+              flushRespPull();
+            }
+          } catch {
+            fallbackRespCtrl = null;
+            sendCancelAndCleanup();
+          }
+          break;
+        }
+
+        case 'RESP_DONE': {
+          if (fallbackRespCtrl) {
+            const ctrl = fallbackRespCtrl;
+            fallbackRespCtrl = null;
+            try {
+              ctrl.close();
+            } catch {
+              // ignore
+            }
+          }
           cleanupPort();
           break;
+        }
 
         case 'RESP_ERROR': {
           const message = msg.message || `Gateway error (${msg.status || 502})`;
@@ -348,6 +531,15 @@ function sendSingleAttempt(
               cancel: () => {},
             });
           } else {
+            if (fallbackRespCtrl) {
+              const ctrl = fallbackRespCtrl;
+              fallbackRespCtrl = null;
+              try {
+                ctrl.error(new Error(message));
+              } catch {
+                // ignore
+              }
+            }
             cleanupPort();
           }
           break;
@@ -356,29 +548,53 @@ function sendSingleAttempt(
     };
     localPort.start?.();
 
-    const transferList: Transferable[] = [remotePort];
-    if (bodyStream) {
-      transferList.push(bodyStream as unknown as Transferable);
-    }
+    const baseReqPayload = {
+      type: 'TUNNEL_FETCH_REQUEST' as const,
+      reqId,
+      tabId: session.tabId,
+      method: request.method.toUpperCase(),
+      target,
+      headers,
+      hasBody,
+      fetchCtx,
+      cookieMutations,
+    };
 
-    try {
+    const tryPostChunked = () => {
       bridgePort.postMessage(
         {
-          type: 'TUNNEL_FETCH_REQUEST',
-          reqId,
-          tabId: session.tabId,
-          method: request.method.toUpperCase(),
-          target,
-          headers,
-          hasBody,
-          bodyStream,
-          fetchCtx,
-          cookieMutations,
+          ...baseReqPayload,
+          chunkedBody: Boolean(hasBody && bodyStream),
         },
-        transferList
+        [remotePort]
       );
+    };
+
+    try {
+      if (hasBody && bodyStream && supportsTransferableReadableStream()) {
+        try {
+          bridgePort.postMessage(
+            {
+              ...baseReqPayload,
+              bodyStream,
+            },
+            [remotePort, bodyStream as unknown as Transferable]
+          );
+          bodyTransferred = true;
+        } catch (err) {
+          // Runtime downgrade if cross-context ReadableStream transfer fails (e.g. Safari 17–26.x).
+          if (err instanceof DOMException && err.name === 'DataCloneError') {
+            setTransferableReadableStreamSupport(false);
+            tryPostChunked();
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        tryPostChunked();
+      }
     } catch {
-      void bodyStream?.cancel().catch(() => {});
+      cancelLocalUpload();
       try {
         remotePort.close();
       } catch {

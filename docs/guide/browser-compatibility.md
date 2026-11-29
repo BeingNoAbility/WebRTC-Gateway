@@ -14,7 +14,7 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 | **Microsoft Edge** | Chromium / Blink | **Tier 1** | 与 Chrome 共用 CDP 套件 | Edge 87+（137+ 原生 WebCrypto `Ed25519`，更早版本自动纯 JS 回退）；本地可通过 `EDGE_BIN` 或 `BROWSER_BIN` 指定二进制运行 |
 | **Brave / Vivaldi / Opera** | Chromium / Blink | Tier 2 | 社区验证 | Chromium 87+ 内核（自动适配原生或纯 JS Ed25519 回退）；部分隐私扩展若禁用 WebRTC 本地候选，可能需配合 TURN 中继 |
 | **Mozilla Firefox** | Gecko | Tier 2 | 社区验证 | Firefox 103+（129+ 原生 WebCrypto `Ed25519`，更早版本自动纯 JS 回退）；SW 对 `FetchEvent.request.body === undefined` 自动回退 `arrayBuffer()` 读取请求体 |
-| **Apple Safari (macOS / iOS)** | WebKit | Tier 2 | 社区验证 | 需 Safari 17+（原生 WebCrypto `Ed25519` 与 Transferable `ReadableStream`）；受 iOS 后台冻结与 `getRemoteCertificates()` 差异约束，见下文 |
+| **Apple Safari (macOS / iOS)** | WebKit | Tier 2 | 社区验证 | 需 Safari 17+（原生 WebCrypto `Ed25519`；Safari 27+ 走原生 Transferable `ReadableStream`，Safari 17–26.x 自动回退同端口 `ArrayBuffer` 拉取分块流控桥接）；受 iOS 后台冻结与 `getRemoteCertificates()` 差异约束，见下文 |
 | **Android Chromium 浏览器** | Chromium / Blink | Tier 2 | 社区验证 | Chrome Android、Edge Mobile 等现代版本 |
 
 > [!NOTE]
@@ -37,7 +37,7 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 
 - **跨站 Cookie 与会话保持**：目标应用的 `HttpOnly` Cookie 完全由 Agent 内存中的 `ProxyCookieJar` 维护，不依赖浏览器第三方 Cookie，因此不受 Safari ITP 拦截；
 - **纯内存 `CookieMirror`**：非 `HttpOnly` Cookie 不会写入真实浏览器 `document.cookie`（杜绝跨节点污染与残留），而是由 `patch.js` 在沙箱内存中维护镜像并经 P2PMux V8 行内请求/响应 TLV 双向同步；
-- **原生 Transferable `ReadableStream` 与流式解压**：Service Worker 与 Portal 间直接通过可转移 `ReadableStream` 传递请求/响应体（在 Firefox `FetchEvent.request.body === undefined` 场景自动回退 `arrayBuffer()`），并使用浏览器原生 `DecompressionStream('gzip')` 解压 Agent 下发的可压缩响应，零第三方 JS 压缩库依赖；
+- **原生 Transferable `ReadableStream`、Safari 分块回退与流式解压**：Service Worker 与 Portal 间优先通过可转移 `ReadableStream` 零拷贝传递请求/响应体；在不支持转移 `ReadableStream` 的浏览器（如 Safari 17–26.x）上自动经同一单请求 `MessagePort` 透明回退为拉取流控的 `ArrayBuffer` 分块传输（在 Firefox `FetchEvent.request.body === undefined` 场景自动回退 `arrayBuffer()`），并使用浏览器原生 `DecompressionStream('gzip')` 解压 Agent 下发的可压缩响应，零第三方 JS 压缩库依赖；
 - **WebKit / Safari 与 Dedicated Worker 已知边界**：
   - WebKit/Safari 若未暴露 `RTCDtlsTransport.getRemoteCertificates()`，浏览器侧依赖底层 DTLS 栈对已签名 SDP 指纹行的绑定校验（Agent 侧始终直接校验远端真实 DTLS 证书）；
   - `patch.js` 仅注入窗口文档上下文，Web 页面内的 `DedicatedWorker` 可经 Service Worker 正常发起 `fetch` / XHR 请求，但不具备 `window` 级 `WebSocket` 隧道补丁（`new WebSocket()` 需由主窗口或经主窗口中转）。

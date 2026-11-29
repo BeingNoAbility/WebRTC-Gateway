@@ -191,7 +191,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-docs.secret \
 | :--- | :--- | :--- |
 | **Best fit** | Interactive ad-hoc sharing by an operator | SSH workflows, CI notifications, scheduled scripts |
 | **Requires running Agent daemon** | Yes (uses active Owner DTLS session) | **Yes** (CLI signs, prints URL, and exits; a daemon must serve the node) |
-| **Visible in Portal & instant revoke** | **Immediate** (lists active connections, disconnects on revoke, and persists atomically to `-state-file`) | **After daemon restart** (CLI persists records to `-state-file`, but a running daemon only loads state on startup; use short TTLs) |
+| **Visible in Portal & instant revoke** | **Immediate** (lists active connections, disconnects on revoke, and persists atomically to `-state-file`) | **Live auto-sync** (CLI atomically union-merges into `-state-file` under a cross-process lock; the running daemon reloads on list/auth via file-change checks and sweeps offline `-revoke-cap` revocations every ≤15 s to drop active sessions) |
 | **Identity key requirement** | Uses live daemon key automatically | Must point to the same persistent `-identity-key` as the daemon (never pair with `-ephemeral-identity`) |
 
 ### 5.2 Offline Short-Lived Read-Only Share Link (With Running Daemon)

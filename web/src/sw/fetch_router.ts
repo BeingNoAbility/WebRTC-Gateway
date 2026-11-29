@@ -9,7 +9,7 @@
  *   pending cookie mutations immediately on `REQ_ACK`.
  */
 
-import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
+import { FetchCtxFlag, MAX_REQUEST_COOKIE_MUTATIONS, RespFlag, type HeaderField } from '../protocol/tlv';
 import type { ClientCookieMutation } from '../shared/ipc';
 import {
   broadcastClientCookieDeltas,
@@ -810,19 +810,31 @@ export async function handleFetchEvent(
 
   const session = auth.session;
   const target = `${reqUrl.pathname}${reqUrl.search}`;
-  const isOmit = req.credentials === 'omit';
-  const peeked =
-    auth.sameOriginClient && !isOmit
-      ? session.cookieMirror.peekPendingMutations()
-      : { mutations: [] as ClientCookieMutation[], watermark: 0 };
   const {
     headers: reqHeaders,
     inlineMutations,
     inlineMutationSeq,
-    combinedMutations,
     fetchCtx,
     credentialsOmit,
-  } = collectRequestHeaders(req, swScope.location.origin, peeked.mutations, auth.sameOriginClient);
+  } = collectRequestHeaders(req, swScope.location.origin, [], auth.sameOriginClient);
+
+  // P1-9 (G22): Cap outbound cookie mutations per request to MAX_REQUEST_COOKIE_MUTATIONS (32)
+  // so TunnelBridge never truncates unsent entries while SW commits the entire batch.
+  const sentInline =
+    auth.sameOriginClient && !credentialsOmit
+      ? inlineMutations.slice(0, MAX_REQUEST_COOKIE_MUTATIONS)
+      : [];
+  const overflowInline =
+    auth.sameOriginClient && !credentialsOmit && inlineMutations.length > MAX_REQUEST_COOKIE_MUTATIONS
+      ? inlineMutations.slice(MAX_REQUEST_COOKIE_MUTATIONS)
+      : [];
+  const pendingBudget = Math.max(0, MAX_REQUEST_COOKIE_MUTATIONS - sentInline.length);
+  const peeked =
+    auth.sameOriginClient && !credentialsOmit && pendingBudget > 0
+      ? session.cookieMirror.peekPendingMutations(pendingBudget)
+      : { mutations: [] as ClientCookieMutation[], keys: [] as string[], watermark: 0 };
+  const combinedMutations =
+    auth.sameOriginClient && !credentialsOmit ? peeked.mutations.concat(sentInline) : [];
 
   const method = req.method.toUpperCase();
 
@@ -831,15 +843,21 @@ export async function handleFetchEvent(
     if (mutationsCommitted) return;
     mutationsCommitted = true;
     if (auth.sameOriginClient && !credentialsOmit) {
-      if (peeked.mutations.length > 0) {
-        session.cookieMirror.commitPendingMutations(peeked.watermark);
+      if (peeked.keys.length > 0) {
+        session.cookieMirror.commitPendingMutations(peeked.watermark, peeked.keys);
       }
-      if (inlineMutations.length > 0) {
-        const inlineDeltas = session.cookieMirror.applyClientMutations(inlineMutations, {
+      if (sentInline.length > 0) {
+        const inlineDeltas = session.cookieMirror.applyClientMutations(sentInline, {
           clientId: event.clientId,
           seq: inlineMutationSeq,
           queueForUpstream: false,
         });
+        if (overflowInline.length > 0) {
+          const overflowDeltas = session.cookieMirror.applyClientMutations(overflowInline, {
+            queueForUpstream: true,
+          });
+          inlineDeltas.push(...overflowDeltas);
+        }
         if (inlineDeltas.length > 0) {
           event.waitUntil(
             broadcastClientCookieDeltas(swScope, session, event.clientId, inlineDeltas).catch(() => {})
@@ -886,8 +904,8 @@ export async function handleFetchEvent(
     });
   }
 
-  // Fallback commit if RESP_START arrived without a separate REQ_ACK.
-  commitMutationsOnAck();
+  // P1-9 (G22): Do NOT unconditionally commit mutations here — stream_bridge invokes
+  // commitMutationsOnAck() strictly on REQ_ACK or RESP_START, never on synthetic 503 RESP_ERROR.
   event.waitUntil(tunnelResp.done);
 
   try {

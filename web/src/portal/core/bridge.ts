@@ -24,6 +24,8 @@ import {
   isClientCookieMutation,
   isCookieDelta,
   isRecord,
+  setTransferableReadableStreamSupport,
+  supportsTransferableReadableStream,
   type BackendMeta,
   type CookieDelta,
   type RequestPortUpMsg,
@@ -150,6 +152,17 @@ function toUint8Chunk(chunk: unknown): Uint8Array | null {
   }
   if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
   return null;
+}
+
+function toTransferableArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer;
 }
 
 export class TunnelBridge {
@@ -420,10 +433,13 @@ export class TunnelBridge {
     let portClosed = false;
     let activeStream: PoolStream | null = null;
     let uploadReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let onRespPull: ((bytes: number, chunks: number) => void) | null = null;
+    let uploadChain: Promise<void> = Promise.resolve();
 
     const closeBoth = (resetCode?: number, sendDone = false) => {
       if (portClosed) return;
       portClosed = true;
+      onRespPull = null;
       if (uploadReader) {
         const r = uploadReader;
         uploadReader = null;
@@ -444,16 +460,83 @@ export class TunnelBridge {
       }
     };
 
+    const hasChunkedUpload = Boolean(msg.hasBody && !reqBodyStream && msg.chunkedBody);
+    const hasBody = Boolean(msg.hasBody && (reqBodyStream || hasChunkedUpload));
+
     reqPort.onmessage = (ev: MessageEvent) => {
       if (portClosed) return;
       const up = ev.data as RequestPortUpMsg;
-      if (isRecord(up) && up.type === 'RESP_CANCEL') {
-        closeBoth(ErrorCode.CANCEL);
+      if (!isRecord(up) || typeof up.type !== 'string') return;
+      switch (up.type) {
+        case 'RESP_CANCEL':
+          closeBoth(ErrorCode.CANCEL);
+          break;
+        case 'RESP_PULL':
+          if (typeof up.bytes === 'number' && up.bytes > 0 && onRespPull) {
+            const chunks = typeof up.chunks === 'number' && up.chunks > 0 ? Math.trunc(up.chunks) : 1;
+            onRespPull(Math.trunc(up.bytes), chunks);
+          }
+          break;
+        case 'REQ_CHUNK': {
+          if (!hasChunkedUpload || !activeStream) return;
+          const bytes = toUint8Chunk(up.data);
+          if (!bytes) {
+            this.failReqPort(reqPort, 400, 'Invalid request body chunk type');
+            closeBoth(ErrorCode.PROTOCOL_ERROR);
+            return;
+          }
+          const st = activeStream;
+          uploadChain = uploadChain.then(async () => {
+            if (portClosed || st.isClosed) return;
+            try {
+              if (bytes.byteLength > 0) {
+                await st.writeBody(bytes);
+              }
+              if (!portClosed && !st.isClosed) {
+                try {
+                  reqPort.postMessage({ type: 'REQ_PULL' });
+                } catch {
+                  // ignore
+                }
+              }
+            } catch (err) {
+              if (!portClosed && !st.isClosed) {
+                const reason = err instanceof Error ? err.message : 'Upload stream write failed';
+                this.failReqPort(reqPort, 502, reason);
+                closeBoth(ErrorCode.INTERNAL_ERROR);
+              }
+            }
+          });
+          break;
+        }
+        case 'REQ_END': {
+          if (!hasChunkedUpload || !activeStream) return;
+          const st = activeStream;
+          uploadChain = uploadChain.then(async () => {
+            if (portClosed || st.isClosed) return;
+            try {
+              await st.finishWrite();
+            } catch (err) {
+              if (!portClosed && !st.isClosed) {
+                const reason = err instanceof Error ? err.message : 'Upload stream finish failed';
+                this.failReqPort(reqPort, 502, reason);
+                closeBoth(ErrorCode.INTERNAL_ERROR);
+              }
+            }
+          });
+          break;
+        }
+        case 'REQ_ERROR': {
+          if (!hasChunkedUpload) return;
+          const reason = typeof up.message === 'string' && up.message ? up.message : 'Upload stream error';
+          this.failReqPort(reqPort, 502, reason);
+          closeBoth(ErrorCode.INTERNAL_ERROR);
+          break;
+        }
       }
     };
     reqPort.start?.();
 
-    const hasBody = Boolean(msg.hasBody && reqBodyStream);
     let stream: PoolStream;
     try {
       stream = await this.mux.openHTTPStream(reqTLV, hasBody);
@@ -480,8 +563,15 @@ export class TunnelBridge {
       return;
     }
 
-    // Pump request body from transferred ReadableStream directly into P2PMux V8 (native backpressure).
-    if (hasBody && reqBodyStream) {
+    // Pump request body: pull-driven chunked fallback (Safari 17–26.x) OR native Transferable ReadableStream.
+    if (hasChunkedUpload) {
+      try {
+        reqPort.postMessage({ type: 'REQ_PULL' });
+      } catch {
+        closeBoth(ErrorCode.CANCEL);
+        return;
+      }
+    } else if (hasBody && reqBodyStream) {
       void (async () => {
         const reader = reqBodyStream.getReader();
         uploadReader = reader;
@@ -575,7 +665,56 @@ export class TunnelBridge {
       return;
     }
 
-    // Create a native Transferable ReadableStream backed directly by PoolStream with byte-accurate backpressure.
+    const startChunkedDownload = () => {
+      try {
+        reqPort.postMessage({
+          type: 'RESP_START',
+          status: resp.status,
+          respFlags: resp.respFlags ?? 0,
+          headers: resp.headers,
+          cookieDeltas,
+          hasBody: true,
+          chunkedBody: true,
+        });
+      } catch {
+        closeBoth(ErrorCode.CANCEL, false);
+        return;
+      }
+
+      onRespPull = (bytes, chunks) => {
+        if (!portClosed) {
+          stream.ackConsumed(bytes, chunks);
+        }
+      };
+
+      stream.onData((chunk) => {
+        if (portClosed) return;
+        const ab = toTransferableArrayBuffer(chunk);
+        try {
+          reqPort.postMessage({ type: 'RESP_CHUNK', data: ab }, [ab]);
+        } catch {
+          closeBoth(ErrorCode.CANCEL, false);
+        }
+      });
+
+      stream.onEnd(() => {
+        closeBoth(undefined, true);
+      });
+
+      stream.onReset((err) => {
+        if (!portClosed) {
+          this.failReqPort(reqPort, 502, err.message);
+          closeBoth();
+        }
+      });
+    };
+
+    if (!supportsTransferableReadableStream()) {
+      startChunkedDownload();
+      return;
+    }
+
+    // Fast path (Chromium / Firefox / Safari 27+): native Transferable ReadableStream over MessagePort.
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
     let unackedBytes = 0;
     let unackedChunks = 0;
@@ -605,7 +744,8 @@ export class TunnelBridge {
         },
         cancel() {
           streamController = null;
-          closeBoth(ErrorCode.CANCEL, false);
+          // P1-8 (G18): Emit RESP_DONE so SW's event.waitUntil(tunnelResp.done) & localPort never hang.
+          closeBoth(ErrorCode.CANCEL, true);
         },
       },
       queuingStrategy
@@ -627,8 +767,12 @@ export class TunnelBridge {
         [respBodyStream as unknown as Transferable]
       );
     } catch {
+      // Runtime downgrade if cross-context ReadableStream transfer fails (e.g. Safari 17–26.x).
       streamController = null;
-      closeBoth(ErrorCode.CANCEL, false);
+      setTransferableReadableStreamSupport(false);
+      if (!portClosed) {
+        startChunkedDownload();
+      }
       return;
     }
 
@@ -643,11 +787,14 @@ export class TunnelBridge {
         }
       } catch {
         streamController = null;
-        closeBoth(ErrorCode.CANCEL, false);
+        closeBoth(ErrorCode.CANCEL, true);
       }
     });
 
     stream.onEnd(() => {
+      // P0-2 (G15): Flush any unacked tail bytes before closing the stream so PoolMux's 32 MiB
+      // session budget is released promptly (ReadableStream never invokes pull() after close()).
+      flushCredit();
       const ctrl = streamController;
       streamController = null;
       if (ctrl) {

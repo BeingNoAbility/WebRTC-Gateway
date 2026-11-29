@@ -347,4 +347,45 @@ func TestFetchContextFailClosed(t *testing.T) {
 	if sni := pol.DefaultTLSServerName("custom.sni.example"); sni != "custom.sni.example" {
 		t.Fatalf("explicit SNI not honored: got %q", sni)
 	}
+
+	// 8. P1-4 (G2): WebDAV Destination header validation blocks COPY/MOVE escapes outside capability PathPrefix.
+	polRoot, err := NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writableScope := &CapabilityScope{PathPrefix: "/public", Readonly: false}
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://sbx.example.net/public/sub/copy.txt"}}, writableScope) {
+		t.Fatal("valid Destination inside /public must be allowed")
+	}
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/public/moved.txt"}}, writableScope) {
+		t.Fatal("valid relative Destination inside /public must be allowed")
+	}
+	for _, badDest := range []string{
+		"https://sbx.example.net/secret/pwned.txt",
+		"https://sbx.example.net/public/../secret/pwned.txt",
+		"https://sbx.example.net/public%2F..%2Fsecret/pwned.txt",
+		"/secret/pwned.txt",
+		"//evil.example.org/public/x",
+		"ftp://evil.example.org/public/x",
+		"",
+	} {
+		if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badDest}}, writableScope) {
+			t.Fatalf("P1-4 (G2) regression: Destination %q escaped /public capability scope", badDest)
+		}
+	}
+	// Duplicate Destination headers must fail closed.
+	if polRoot.AllowsDestinationHeader([]protocol.HeaderField{
+		{Name: "Destination", Value: "/public/a"},
+		{Name: "Destination", Value: "/public/b"},
+	}, writableScope) {
+		t.Fatal("duplicate Destination headers must fail closed")
+	}
+	// TargetSubpath (/subapp) must also reject Destination outside /subapp.
+	subScope := &CapabilityScope{PathPrefix: "/docs", Readonly: false}
+	if pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/docs/escape.txt"}}, subScope) {
+		t.Fatal("Destination missing TargetSubpath (/subapp) must fail closed")
+	}
+	if !pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://app.internal.example/subapp/docs/ok.txt"}}, subScope) {
+		t.Fatal("Destination inside /subapp/docs must be allowed")
+	}
 }

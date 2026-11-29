@@ -262,3 +262,110 @@ func TestRegression_P1_WSProxyAbruptBackendCloseNeverEmitsTypeDataFin(t *testing
 	}
 	<-done
 }
+
+func TestRegression_P1_1_ClientInitiatedWSCloseDeliversCloseFrameAndBoundsStall(t *testing.T) {
+	backendGotClose := make(chan error, 1)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			backendGotClose <- err
+			return
+		}
+		defer c.CloseNow()
+		_, _, rerr := c.Read(r.Context())
+		backendGotClose <- rerr
+	}))
+	defer wsSrv.Close()
+
+	pol, _ := NewDestinationPolicy(wsSrv.URL, "")
+	wsp, _ := NewWSProxy(WSProxyOptions{Policy: pol})
+
+	for i := 0; i < 6; i++ {
+		cm, sm := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, err := sm.AcceptStream(context.Background())
+			if err != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			wsp.HandleStream(st, rh, "198.51.100.5", NewProxyCookieJar(), nil)
+		}()
+
+		reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, Method: "GET", Target: "/ws",
+		})
+		cs, err := cm.OpenStream(reqTLV, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.ReadResponseHeaders(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+
+		if err := cs.WriteWSClose(3000, "client-bye"); err != nil {
+			t.Fatal(err)
+		}
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ch, rerr := cs.ReadWSChunk(rctx)
+		rcancel()
+		berr := <-backendGotClose
+		if websocket.CloseStatus(berr) != 3000 {
+			t.Fatalf("run %d: P1-1/G19 regression: backend lost RFC 6455 close frame: status=%d err=%v", i, websocket.CloseStatus(berr), berr)
+		}
+		if rerr != nil || ch.Op != protocol.TypeWSClose {
+			t.Fatalf("run %d: expected client WS_CLOSE echo, got op=%d err=%v", i, ch.Op, rerr)
+		}
+		_ = cs.Close()
+		<-done
+	}
+
+	// Backend that stalls and ignores close handshake must still exit cleanly within <=2s.
+	stallBlock := make(chan struct{})
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		<-stallBlock
+	}))
+	defer func() {
+		close(stallBlock)
+		stallSrv.Close()
+	}()
+
+	pol2, _ := NewDestinationPolicy(stallSrv.URL, "")
+	wsp2, _ := NewWSProxy(WSProxyOptions{Policy: pol2})
+	cm, sm := newTestMuxPair(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		st, err := sm.AcceptStream(context.Background())
+		if err != nil {
+			return
+		}
+		rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+		wsp2.HandleStream(st, rh, "198.51.100.5", NewProxyCookieJar(), nil)
+	}()
+	reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind: protocol.StreamKindWS, Method: "GET", Target: "/stall",
+	})
+	cs, err := cm.OpenStream(reqTLV, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.ReadResponseHeaders(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	start := time.Now()
+	_ = cs.WriteWSClose(1000, "bye")
+	<-done
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stalled backend close exceeded 2s bound: %v", elapsed)
+	}
+	_ = cs.Close()
+}

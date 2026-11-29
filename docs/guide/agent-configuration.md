@@ -38,7 +38,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | 跳过本地自签 HTTPS 目标证书校验 |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | 通过 mDNS 与 Fail-Closed 出站候选清洗隐藏内网 LAN/Docker/VPN 宿主 ICE IP |
 | `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | 自定义 STUN 列表（逗号分隔，仅限 `stun:`/`stuns:`；设为 `none`/`off` 禁用） |
-| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置 |
+| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置（设置 `-turn-url` 时须同时提供 `-turn-user` 与 `-turn-pass`，否则启动期 Fail-Closed 拒绝） |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | 全局并发 P2PMux V8 流上限 |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址 |
 | `-portal-url` | `PORTAL_URL` | `portal_url` | 空 | 门户基地址（用于输出钉扎与分享链接） |
@@ -46,7 +46,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | 空 / `false` / `0` | 能力令牌路径前缀、只读与并发连接限制 |
 | `-revoke-cap` | — | — | 空 | 按 JTI 离线吊销持久化状态文件中的能力令牌并退出（支持跨进程锁合并） |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
-| `-health` / `-health-url` | — | — | `false` / 空 | 执行容器健康检查并退出 |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 执行容器健康检查并退出 |
 
 ---
 
@@ -74,4 +74,4 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-static` | `STATIC_DIR` | `static_dir` | 空 | 外部前端静态目录（未设时使用编译期内嵌 `web.DistFS`） |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 监听地址 |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
-| `-health` / `-health-url` | — | — | `false` / 空 | 探测 `/healthz` 健康状态并退出 |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 探测 `/healthz` 健康状态并退出 |
