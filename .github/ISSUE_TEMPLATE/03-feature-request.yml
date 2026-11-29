@@ -1,0 +1,50 @@
+name: "💡 功能建议与改进 / Feature & Feedback"
+description: "提出功能想法、配置生成器/UI 体验建议或文档改进 / Suggest a feature, UX improvement, or docs update"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        开放讨论也欢迎发至 [Discussions Ideas](https://github.com/BeingNoAbility/WebRTC-Gateway/discussions/categories/ideas)。
+        > **项目边界 / Boundaries** ([CONSTITUTION](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/docs/en/CONSTITUTION.md) · [中文](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/docs/CONSTITUTION.md)): 零中心明文中继、零访客客户端、应用中立透明管道 / Zero plaintext relay, zero client, application-agnostic pure pipe.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "分类 / Category"
+      options:
+        - "配置生成器 / 上手部署 (Config Generator & Onboarding)"
+        - "门户 UI / 移动端体验 (Portal UI & Mobile UX)"
+        - "代理 / 协议 / 性能 (Proxy, Protocol & Performance)"
+        - "安全 / 分享链接 / 运维 (Security, Share Links & Ops)"
+        - "静态文件分享 (-file / -dir)"
+        - "文档与反代配方 (Docs & Recipes)"
+        - "架构提案 / RFC"
+        - "其他 / Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "使用场景与痛点 / Use Case & Problem"
+      placeholder: "简述你遇到的问题或场景 / Briefly describe the pain point or workflow"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "期望方案 / Proposed Solution"
+      placeholder: "描述期望的交互、配置项或行为（可选附替代方案）/ Describe the desired behavior (and any alternatives)"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: alignment
+    attributes:
+      label: "定位确认 / Scope Check"
+      options:
+        - label: "了解并符合「零客户端、零明文中继、应用中立」定位（或属于大版本 RFC）/ Aligns with zero-client, zero-relay, app-agnostic principles (or major RFC)"
+          required: true

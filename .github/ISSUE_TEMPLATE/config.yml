@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "💬 使用咨询与排障 / Q&A Discussions"
+    url: https://github.com/BeingNoAbility/WebRTC-Gateway/discussions/categories/q-a
+    about: "部署、域名/反代与 TURN 咨询请前往 Q&A / Ask setup, proxy, or TURN questions in Discussions Q&A."
+  - name: "📖 排障文档与配置生成器 / Troubleshooting & Config Generator"
+    url: https://beingnoability.github.io/WebRTC-Gateway/guide/troubleshooting
+    about: "常见报错速查与一键配置生成 / Common errors, FAQ, and interactive Config Generator."
+  - name: "🔒 安全漏洞私密报告 / Security Vulnerability"
+    url: https://github.com/BeingNoAbility/WebRTC-Gateway/security
+    about: "请勿公开披露可利用漏洞，请走 Security 私密通道 / Do NOT report exploitable vulnerabilities publicly."
