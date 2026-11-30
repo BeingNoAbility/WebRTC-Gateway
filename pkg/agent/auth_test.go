@@ -496,6 +496,14 @@ func TestCapabilityStoreTrackAtomicNoPhantomOnPersistFailure(t *testing.T) {
 		t.Fatalf("chmod read-only: %v", err)
 	}
 	defer func() { _ = os.Chmod(dir, 0o700) }()
+	// Root / CAP_DAC_OVERRIDE (and Windows) bypass 0500 directory permissions; verify the OS
+	// actually enforces read-only directory writes before asserting persist failure.
+	if probe, perr := os.CreateTemp(dir, ".ro-probe-*"); perr == nil {
+		probePath := probe.Name()
+		_ = probe.Close()
+		_ = os.Remove(probePath)
+		t.Skip("skipping read-only directory test: current process bypasses 0500 directory permissions")
+	}
 
 	err = store.Track(CapabilityPayload{V: CapabilityVersion, JTI: "phantom-must-not-commit", Node: "nas", Exp: now.Unix() + 3600})
 	if err == nil {
