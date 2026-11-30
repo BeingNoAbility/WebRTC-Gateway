@@ -12,7 +12,7 @@
 - **大文件 XHR 上传流畅进度与慢链路保活**：在 SW `stream_bridge.ts` 中对 `request.body` 产出的超 256 KiB 单块数据做紧凑 `.slice()` 分片（≤256 KiB 保持零拷贝），既恢复实测大文件上传的平滑 `xhr.upload.onprogress` 进度回传，又在慢速公网上传期间持续刷新 120 s 响应头超时保活。
 - **长会话 SPA 资源清理与 Agent 重启 Cookie 一致性**：Portal 在 WebSocket 关闭时通过 `BRIDGE_WS_CLOSED` 通知 SW `SessionRegistry` 清理 `wsByClient` 映射；Agent 重启静默重连后以权威快照覆盖过期的非 `HttpOnly` `CookieMirror` 状态（同时保留未确认的离线变更）。
 - **配置生成器通用化、内网反代模板与随机密钥安全**：以 5 套正交通用场景取代特定应用命名；新增内网反向代理目标模式，直接生成 Nginx / Caddy / Apache 示例配置（支持自签忽略证书、上游 Host/SNI、WebSocket 透传与路径前缀剥离）；浏览器本地 Web Crypto 自动生成高熵随机口令并 Fail-Closed 拒绝占位值。
-- **5.0 契约冻结前统一环境变量与 CLI 加固**：统一重命名 `P2P_HIDE_DOTFILES` → `HIDE_DOTFILES`（Agent）与 `SIGNAL_ALLOW_ALL_ORIGINS` → `ALLOW_ALL_ORIGINS`（Signal）；为 `-proxy` / `TARGET_PROXY` 增加启动期与 `-check` 协议白名单 Fail-Closed 校验（`http`/`https`/`socks5`/`socks5h`）；`docker-compose.yml` 补齐 `VERSION` 构建参数，移除启动提示中的不安全默认口令示例。
+- **5.0 契约冻结前统一环境变量与 CLI 加固**：统一重命名 `P2P_HIDE_DOTFILES` → `HIDE_DOTFILES`（Agent）与 `SIGNAL_ALLOW_ALL_ORIGINS` → `ALLOW_ALL_ORIGINS`（Signal）；为 `-proxy` / `PROXY_URL` 增加启动期与 `-check` 协议白名单 Fail-Closed 校验（`http`/`https`/`socks5`/`socks5h`）；`docker-compose.yml` 补齐 `VERSION` 构建参数，移除启动提示中的不安全默认口令示例。
 - **CI 确定性修复与回归测试沉淀**：修复 Chrome CDP 跨导航卸载导致的超时抖动（`Target.detachedFromTarget` 立即拒绝在途命令）与 Go Fuzz 时间窗口关闭竞态（切换为确定性 `-fuzztime=20000x`）；新增常驻 Safari 17–26.x 流回退 Chrome E2E（Suite 6）与 Go 大文件背压及内存预算归零回归测试。
 
 ### 发布前自动化验证摘要

@@ -17,7 +17,7 @@ See [Production Deployment](./deployment) for DNS/proxy setup, [Agent & Server C
 ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
   -id myhome \
   -signal wss://portal.example.com/ws \
-  -signal-secret cluster-secret \
+  -signal-secret cluster-secret-16bytes \
   -target http://127.0.0.1:8080 \
   -turn-url turn:turn.example.com:3478?transport=udp \
   -turn-user turn_user
