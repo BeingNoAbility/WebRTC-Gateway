@@ -14,10 +14,12 @@
 - **处理**：配置用户自建的 TURN 服务器（TURN 仅转发端到端 DTLS 密文）：
 
 ```bash
-ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
+SIGNAL_SECRET=replace-with-cluster-secret \
+ACCESS_SECRET=replace-with-visitor-secret \
+TURN_PASS=replace-with-turn-secret \
+./bin/agent \
   -id myhome \
   -signal wss://portal.example.com/ws \
-  -signal-secret cluster-secret-16bytes \
   -target http://127.0.0.1:8080 \
   -turn-url turn:turn.example.com:3478?transport=udp \
   -turn-user turn_user
@@ -29,7 +31,7 @@ ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
 
 | 报错关键词 | 原因 | 解决方法 |
 | :--- | :--- | :--- |
-| `SIGNAL_SECRET is required` / `at least 16 bytes` | 信令端未配置准入密钥或长度不足 16 字节 | 设置不少于 16 字节的 `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE`，或仅限开发期显式加 `-allow-anonymous-agents` |
+| `SIGNAL_SECRET (or node_secrets_file) is required unless -allow-anonymous-agents is explicitly enabled` / `must be at least 16 bytes` | 信令端未配置准入密钥（或密钥少于 16 字节）且未开启匿名模式 | 设置不少于 16 字节的 `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` / `-node-secrets-file`，或仅限开发期显式加 `-allow-anonymous-agents` |
 | `non-loopback bind requires explicit -portal-origin and -sandbox-origin` / `must be configured together` | 非回环 `-addr` 省略了显式源，或仅配置了 `-portal-origin` / `-sandbox-origin` 其中之一 | 生产环境同时配置 `-portal-origin` + `-sandbox-origin`（单根域同站需加 `-allow-same-site-sandbox`）；本地开发请绑定回环地址（默认启用 `*.localhost`，或显式传入 `-dev`） |
 | `ACCESS_SECRET is required` | Agent 未配置访客密钥 | 设置 `ACCESS_SECRET` / `ACCESS_SECRET_FILE`，或确需公开时显式加 `-allow-public` |
 | `Specify exactly ONE of -target, -dir, or -file` | 未指定或同时指定了多个工作模式 | 启动时明确传入 `-target`、`-dir`、`-file` 三者之一 |
@@ -41,7 +43,7 @@ ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
 - **处理**：
   - 若你**未**重装或轮换 Agent 密钥，**立即中止访问**，排查信令服务器或网络链路是否遭劫持；
   - 若你在宿主机主动更换了 `-identity-key`（或使用了 `-ephemeral-identity` 重启了 Agent）：对裸 `#node` 访问可点击红屏弹窗中的重置信任按钮；对带 `?pk=` 的钉扎分享链接须由 Agent 重新签发新链接（钉扎链接绝不允许界面绕过）；
-  - 若信令端返回公钥冲突拒绝 Agent 注册，在确认合法轮换后为 Agent 传入 `-force-rekey`（注意：共享 `SIGNAL_SECRET` 下服务端 `-allow-force-rekey` 默认 `false`，须使用逐节点 `-node-secrets-file` 或在服务端显式开启 `-allow-force-rekey=true`）。
+  - 若信令端返回公钥冲突拒绝 Agent 注册，在确认合法轮换后为 Agent 传入 `-force-rekey`（注意：配置了共享 `SIGNAL_SECRET` 时服务端 `-allow-force-rekey` 默认 `false`；仅在单独使用逐节点 `-node-secrets-file` 且未设 `SIGNAL_SECRET` 时默认开启，否则须在服务端显式开启 `-allow-force-rekey=true`）。
 
 ### 4. 浏览器 WebSocket 握手报 `403 Forbidden` 或 `421 Misdirected Request`
 
@@ -63,6 +65,13 @@ ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
 - 每个 Agent 严格限定为单一 `-target` 精确源（不提供外域跨源代理）；
 - 若目标位于本机 Nginx / Caddy / Ingress 虚拟主机后方，按需配置 `-upstream-host`（配合 HTTPS `-sni`）覆写上游 `Host` 头与对应 `Origin`/`Location`/Cookie 域；
 - 若应用强依赖多子域或分离式 API 聚合、响应体链接改写，在 `-target` 下游部署本机通用反向代理（Nginx / Caddy）统一收口到单一本地入口后再接入 Agent，完整配方见 [本地反代协作与典型适配模式](./reverse-proxy-recipes.md)。
+
+### 8. 通过脱敏连接生命周期日志定位掉线与认证拒绝
+
+服务端与 Agent 均会输出经过控制字符净化的脱敏连接生命周期日志（绝不记录口令、能力令牌正文或内部 URL 查询串）：
+
+- **信令端（`cmd/signal`）**：记录 `[Signal] Agent online ... auth=<true|false>`、`[Signal] Agent rejected ... code=NODE_OWNERSHIP_CONFLICT|REGISTRY_FULL` 与 `[Signal] Agent offline ... reason=disconnected|replaced|shutdown uptime=...`（其中 `replaced` 表示同一 `node_id` 新连接上线顶替旧会话）；
+- **Agent 端（`cmd/agent`）**：记录 `[Agent] Visitor connected ... role=owner|capability|public`（能力分享附带 `jti=...`）、`[Agent] Visitor auth rejected ... code=RATE_LIMITED|AUTH_FAILED|CAP_INVALID|CAP_REVOKED_OR_FULL` 与 `[Agent] Visitor disconnected ... duration=...`，可用于区分网络断连、速率限流与能力令牌失效。
 
 ---
 

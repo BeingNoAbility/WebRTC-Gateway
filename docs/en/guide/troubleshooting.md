@@ -14,10 +14,12 @@ See [Production Deployment](./deployment) for DNS/proxy setup, [Agent & Server C
 - **Fix**: Configure a self-hosted TURN server (TURN forwards end-to-end DTLS ciphertext only):
 
 ```bash
-ACCESS_SECRET=change-me TURN_PASS=your-turn-pass ./bin/agent \
+SIGNAL_SECRET=replace-with-cluster-secret \
+ACCESS_SECRET=replace-with-visitor-secret \
+TURN_PASS=replace-with-turn-secret \
+./bin/agent \
   -id myhome \
   -signal wss://portal.example.com/ws \
-  -signal-secret cluster-secret-16bytes \
   -target http://127.0.0.1:8080 \
   -turn-url turn:turn.example.com:3478?transport=udp \
   -turn-user turn_user
@@ -29,7 +31,7 @@ Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (us
 
 | Error Message | Cause | Fix |
 | :--- | :--- | :--- |
-| `SIGNAL_SECRET is required` / `at least 16 bytes` | Missing or too-short cluster admission secret on Signal | Set a `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` of at least 16 bytes, or pass `-allow-anonymous-agents` for local dev |
+| `SIGNAL_SECRET (or node_secrets_file) is required unless -allow-anonymous-agents is explicitly enabled` / `must be at least 16 bytes` | Missing or too-short cluster/node admission secret on Signal | Set at least 16 bytes via `SIGNAL_SECRET`, `SIGNAL_SECRET_FILE`, or `-node-secrets-file`, or pass `-allow-anonymous-agents` for local dev |
 | `non-loopback bind requires explicit -portal-origin and -sandbox-origin` / `must be configured together` | Signal bound to a non-loopback `-addr` without explicit origins, or configured only one of `-portal-origin` / `-sandbox-origin` | Configure both `-portal-origin` and `-sandbox-origin` (add `-allow-same-site-sandbox` for Tier 2 single-root setups); for local dev bind a loopback `-addr` (defaults to `*.localhost`, or pass `-dev` explicitly) |
 | `ACCESS_SECRET is required` | Missing visitor secret on Agent | Set `ACCESS_SECRET` / `ACCESS_SECRET_FILE`, or pass `-allow-public` explicitly |
 | `Specify exactly ONE of -target, -dir, or -file` | Zero or multiple backend modes set | Specify exactly one of `-target`, `-dir`, or `-file` |
@@ -41,7 +43,7 @@ Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (us
 - **Fix**:
   - If you did **not** rotate the Agent key, **stop immediately** and investigate signaling or network tampering;
   - If you intentionally rotated `-identity-key` (or restarted with `-ephemeral-identity`): for bare `#node` URLs, use the explicit TOFU reset button in the modal; for pinned `?pk=` share links, mint a fresh link from the Agent (pinned links never offer a UI bypass);
-  - If Signal rejects the rotated Agent key, pass `-force-rekey` on the Agent (note: under a shared `SIGNAL_SECRET`, `-allow-force-rekey` defaults to `false`; use per-node `-node-secrets-file` or explicitly enable `-allow-force-rekey=true` on Signal).
+  - If Signal rejects the rotated Agent key, pass `-force-rekey` on the Agent (note: `-allow-force-rekey` defaults to `false` whenever a shared `SIGNAL_SECRET` is configured—defaulting to `true` only when `-node-secrets-file` is used without `SIGNAL_SECRET`—otherwise pass `-allow-force-rekey=true` on Signal).
 
 ### 4. Browser WebSocket Handshake Returns `403 Forbidden` or `421 Misdirected Request`
 
@@ -63,6 +65,13 @@ Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (us
 - Each Agent proxies strictly to one exact `-target` origin (zero cross-origin proxying);
 - When targeting a local Nginx, Caddy, or Ingress virtual host, pass `-upstream-host` (paired with `-sni` for HTTPS) to override upstream `Host`, `Origin`, `Location`, and `ProxyCookieJar` matching;
 - If an application requires multi-subdomain/API aggregation or response-body URL rewriting, place a local reverse proxy (Nginx or Caddy) behind `-target` to consolidate those origins into one single local endpoint; see [Local Reverse-Proxy & Adapter Recipes](./reverse-proxy-recipes.md).
+
+### 8. Tracing Disconnects and Auth Rejections with Lifecycle Logs
+
+Both Signal and Agent emit sanitized connection lifecycle logs (never logging passwords, raw capability tokens, or upstream query strings):
+
+- **Signaling server (`cmd/signal`)**: Logs `[Signal] Agent online ... auth=<true|false>`, `[Signal] Agent rejected ... code=NODE_OWNERSHIP_CONFLICT|REGISTRY_FULL`, and `[Signal] Agent offline ... reason=disconnected|replaced|shutdown uptime=...` (`replaced` means a newer Agent socket for the same `node_id` evicted the prior session);
+- **Intranet Agent (`cmd/agent`)**: Logs `[Agent] Visitor connected ... role=owner|capability|public` (with `jti=...` for capabilities), `[Agent] Visitor auth rejected ... code=RATE_LIMITED|AUTH_FAILED|CAP_INVALID|CAP_REVOKED_OR_FULL`, and `[Agent] Visitor disconnected ... duration=...`, helping distinguish network drops, rate limits, and expired/revoked capabilities.
 
 ---
 

@@ -89,7 +89,7 @@ export const MESSAGES = {
     dirPathLabel: '要分享的本地目录路径',
     filePathLabel: '要分享的本地文件路径',
     fileInlineLabel: '目录内是自己构建的纯前端网页 / 文档站（允许运行 JS，关闭默认 sandbox CSP）',
-    nodeIdLabel: '节点代号（只能用小写字母、数字、连字符，出现在链接 #代号 中）',
+    nodeIdLabel: '节点代号（只能用小写字母、数字、点或连字符，出现在链接 #代号 中）',
     accessModeLabel: '访客访问保护',
     accessModes: [
       { value: 'password', label: '需要输入访问口令（推荐）' },

@@ -236,7 +236,7 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ```
 
 > [!CAUTION]
-> In this mode, the Portal and sandbox subdomains share the same eTLD+1 (same-site), removing browser site-level isolation; the Portal displays a persistent Tier 2 warning banner. Migrate to a distinct eTLD+1 Tier 1 cross-site wildcard `-sandbox-origin 'https://*.sandbox.example.net'` for multi-user or untrusted apps.
+> In this mode, the Portal and sandbox subdomains share the same eTLD+1 (same-site), removing browser site-level isolation; Portal displays a session-dismissible Tier 2 warning banner (with a persistent drawer badge). Migrate to a distinct eTLD+1 Tier 1 cross-site wildcard `-sandbox-origin 'https://*.sandbox.example.net'` for multi-user or untrusted apps.
 
 ---
 
@@ -290,7 +290,7 @@ docker run -d \
 
 ## Case 7: Tier 2 Fixed Cross-Site Host & External `-static` Override
 
-**Summary**: When wildcard certificates are unavailable for a single-node or mutually trusted setup, use a fixed cross-site `-sandbox-origin https://app.example.net` (two ordinary HTTP-01 certs; Portal displays the Tier 2 warning banner); pass `-static` to override embedded web assets without rebuilding Go binaries.
+**Summary**: When wildcard certificates are unavailable for a single-node or mutually trusted setup, use a fixed cross-site `-sandbox-origin https://app.example.net` (two ordinary HTTP-01 certs; Portal displays a session-dismissible Tier 2 warning banner with a persistent drawer badge); pass `-static` to override embedded web assets without rebuilding Go binaries.
 
 ### 7.1 Tier 2 Fixed Cross-Site Host (Zero Wildcard Certs)
 

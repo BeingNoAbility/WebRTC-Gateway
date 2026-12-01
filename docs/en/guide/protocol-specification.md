@@ -40,13 +40,13 @@ flowchart LR
     Lanes <--> GoMux
 ```
 
-### Per-Lane Monotonic `StreamID` Invariant
+### Monotonic `StreamID` and Per-Lane Ordering Invariant
 
-Each data lane maintains its own strictly monotonic unsigned 32-bit stream counter (new streams pick the least-loaded lane by active count and send-buffer backlog):
+Each session maintains a single strictly monotonic unsigned 32-bit stream counter (new streams pick the least-loaded lane by active count and send-buffer backlog across the 12 ordered lanes):
 
 $$\text{StreamID}_{\text{next}} = \text{StreamID}_{\text{prev}} + 1 \quad (1 \le \text{StreamID} \le 2^{32} - 1)$$
 
-All frames for a stream (`HEADERS`, `DATA` / `WS_*`, `CREDIT`, `RESET`) travel in-band on the same ordered lane, eliminating slot-reuse FSMs and dynamic DCEP negotiation. Receivers reject duplicate or non-monotonic opening IDs and drop late frames for closed streams in O(1).
+Because local `StreamID` allocation and initial `HEADERS` emission are serialized per chosen lane, streams arriving on each ordered lane also satisfy $\text{StreamID}_{\text{lane,next}} > \text{StreamID}_{\text{lane,prev}}$. All frames for a stream (`HEADERS`, `DATA` / `WS_*`, `CREDIT`, `RESET`) travel in-band on that same ordered lane, eliminating slot-reuse FSMs and dynamic DCEP negotiation. Receivers reject duplicate or non-monotonic opening IDs per lane and drop late frames for closed streams in O(1).
 
 ---
 
@@ -66,7 +66,7 @@ All multi-byte integers are big-endian (network byte order). Every DataChannel m
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- **StreamID (4 bytes)**: Always `0` on `p2pctrl`; strictly monotonic non-zero stream ID (`>= 1`) per data lane.
+- **StreamID (4 bytes)**: Always `0` on `p2pctrl`; session-wide monotonically allocated non-zero stream ID (`>= 1`, strictly increasing per ordered data lane).
 - **Type (1 byte)**: Frame opcode; unknown opcodes or channel mismatches fail immediately.
 - **Flags (1 byte)**: Only `FlagFin = 0x01` (HTTP half-close), `FlagMsgFin = 0x02` (final chunk of a `WS_TEXT`/`WS_BINARY` message), and `FlagMore = 0x04` (more chunks follow for `HEADERS` or JSON control frames) are defined; all reserved bits must be `0`.
 - **Payload Length (2 bytes)**: Ceiling `MaxPayloadSize = 65535` bytes (`uint16` max); default chunk size `DefaultChunkSize = 32760` bytes, clamped strictly downward against SCTP `maxMessageSize` (floor `MinNegotiatedMaxMsgSize = 4096` bytes, chunk floor `MinChunkSize = 4088` bytes, guaranteeing `17 * 4088 >= 64 KiB` header reassembly and `34 * 4088 >= 128 KiB` control reassembly).

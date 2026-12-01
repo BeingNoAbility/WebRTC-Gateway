@@ -35,7 +35,7 @@ flowchart LR
 - Go 信令在 **HTTP WebSocket Upgrade 阶段**先校验 Origin 与合法 Upgrade 请求头（拒绝携带请求体的升级请求并强制静态读写超时），再执行 `Authorization: Bearer <secret>` 校验与速率限流；
 - 全局 `SIGNAL_SECRET` 与逐节点隔离文件 `-node-secrets-file` 均强制最小 **16 字节**熵长度（命中逐节点密钥时禁止回退至全局密钥，且采用 `(IP, nodeID)` 分片锁定避免单节点误配连坐其他节点）；
 - 非显式开启 `-allow-anonymous-agents` 时，未配置任何注册密钥直接 Fail-Closed 拒绝启动；
-- 节点首次注册通过长度前缀 `p2pgw-v7:register-v2:` Ed25519 挑战绑定归属，支持 `-bound-keys-file` 经 `AtomicFileStore` 跨重启原子持久化；共享 `SIGNAL_SECRET` 下默认关闭 `-allow-force-rekey`（逐节点密钥下默认开启），轮换密钥需服务端允许且 Agent 持合法密钥传入 `-force-rekey`。
+- 节点首次注册通过长度前缀 `p2pgw-v7:register-v2:` Ed25519 挑战绑定归属，支持 `-bound-keys-file` 经 `AtomicFileStore` 跨重启原子持久化；配置了共享 `SIGNAL_SECRET` 时默认关闭 `-allow-force-rekey`（仅在单独使用逐节点密钥且未设全局 `SIGNAL_SECRET` 时默认开启），轮换密钥需服务端允许且 Agent 持合法密钥传入 `-force-rekey`。
 
 ### 2. 数据面：DTLS `p2pctrl` 内 RFC 9383 SPAKE2+ 认证
 

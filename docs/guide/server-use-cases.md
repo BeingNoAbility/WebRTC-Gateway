@@ -236,7 +236,7 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ```
 
 > [!CAUTION]
-> 该模式下 Portal 与沙箱子域共享同一 eTLD+1（同站），无法在浏览器站点级隔离跨节点 Storage；Portal 顶部会持续显示 Tier 2 受限隔离警示条。若托管多用户或含不可信第三方应用，必须迁移至不同 eTLD+1 的 Tier 1 跨站通配符 `-sandbox-origin 'https://*.sandbox.example.net'`。
+> 该模式下 Portal 与沙箱子域共享同一 eTLD+1（同站），无法在浏览器站点级隔离跨节点 Storage；Portal 顶部会显示可按会话关闭的 Tier 2 受限隔离警示条（状态抽屉常驻标识）。若托管多用户或含不可信第三方应用，必须迁移至不同 eTLD+1 的 Tier 1 跨站通配符 `-sandbox-origin 'https://*.sandbox.example.net'`。
 
 ---
 
@@ -290,7 +290,7 @@ docker run -d \
 
 ## 用例 7：Tier 2 固定单域跨站与 `-static` 外置前端覆盖
 
-**结论**：暂无泛域名证书且仅部署单节点或互信应用时，使用固定单域 `-sandbox-origin https://app.example.net`（仅需两张普通 HTTP-01 单域证书，Portal 持续显示 Tier 2 警示条）即可实现 Portal 与应用跨站；如需在不重编 Go 二进制的情况下替换前端资产，使用 `-static` 指定外部构建目录。
+**结论**：暂无泛域名证书且仅部署单节点或互信应用时，使用固定单域 `-sandbox-origin https://app.example.net`（仅需两张普通 HTTP-01 单域证书；Portal 顶部显示可按会话关闭的 Tier 2 警示条，状态抽屉常驻标识）即可实现 Portal 与应用跨站；如需在不重编 Go 二进制的情况下替换前端资产，使用 `-static` 指定外部构建目录。
 
 ### 7.1 Tier 2 固定单域跨站（零通配符证书）
 

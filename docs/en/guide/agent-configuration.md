@@ -83,7 +83,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-trusted-proxies` | `TRUSTED_PROXIES` | `trusted_proxies` | `127.0.0.0/8,::1/128` | Trusted reverse proxy CIDRs for right-to-left XFF peeling (zero implicit `X-Real-IP`; add Docker bridge CIDR when fronted by a host proxy) |
 | `-client-ip-header` | `CLIENT_IP_HEADER` | `client_ip_header` | empty | Optional single-value client IP header (accepts `IP` or `IP:port`, e.g. `CF-Connecting-IP`, `Fastly-Client-IP`, `CloudFront-Viewer-Address`, `X-Real-IP`) |
 | `-node-secrets-file` | `NODE_SECRETS_FILE` | `node_secrets_file` | empty | Per-node secret map file (YAML/JSON `node_id: secret`, minimum 16 bytes each; overrides global secret with no fallback) |
-| `-allow-force-rekey` | `ALLOW_FORCE_REKEY` | `allow_force_rekey` | auto (`false` under shared secret, `true` under per-node secrets) | Allow authenticated Agents to rotate bound Ed25519 keys via `force_rekey` |
+| `-allow-force-rekey` | `ALLOW_FORCE_REKEY` | `allow_force_rekey` | auto (`true` only when `-node-secrets-file` is set without shared `SIGNAL_SECRET`; `false` otherwise) | Allow authenticated Agents to rotate bound Ed25519 keys via `force_rekey` |
 | `-allow-anonymous-agents` | `ALLOW_ANONYMOUS_AGENTS` | `allow_anonymous_agents` | `false` | Explicitly allow anonymous Agent registration (local/isolated testing only) |
 | `-allow-all-origins` | `ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | Permit all WebSocket Origins (dev/testing only) |
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | Self-signed cert limited to loopback and configured domains (no LAN IP leak; mutually exclusive with `-tls-cert`/`-tls-key`) |

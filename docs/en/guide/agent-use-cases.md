@@ -131,7 +131,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-app.secret \
   -identity-key /var/lib/webrtc-gateway/intranet-suite.ed25519.key
 ```
 
-- **Subpath confinement**: Setting `-target` with `/dashboard` confines proxied requests to that subpath and blocks `/../admin` and `/..;/admin` escapes.
+- **Subpath entry alignment & confinement**: When `-target` includes `/dashboard`, the Agent sends `BackendMeta.targetSubpath` so opening `/#<node_id>` aligns the initial sandbox path to `/dashboard/`, composes cleanly with capability `-mint-path` scopes, and confines proxied requests within that prefix (blocking `/../admin` and `/..;/admin` escapes).
 - **`-upstream-host` (`UPSTREAM_HOST`)**: Strictly validated as RFC 9110 `host[:port]` (Fail-Closed at startup, valid with `-target` only). Overrides the upstream HTTP and WebSocket `Host` header, `Origin`/`Referer` rewriting, `Location` header matching, and `ProxyCookieJar` virtual-host domain checks; pair with `-sni` for HTTPS virtual hosts.
 
 > [!TIP]
