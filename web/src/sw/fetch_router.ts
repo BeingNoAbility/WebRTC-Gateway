@@ -10,6 +10,7 @@
  */
 
 import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
+import { buildAcceptLanguageHeader } from '../shared/accept_language';
 import type { ClientCookieMutation } from '../shared/ipc';
 import { UPLOAD_PROGRESS_HEADER, isValidUploadId } from '../shared/upload_progress';
 import {
@@ -489,7 +490,8 @@ export function collectRequestHeaders(
   request: Request,
   swOrigin: string,
   extraMutations: ClientCookieMutation[],
-  sameOriginClient: boolean
+  sameOriginClient: boolean,
+  defaultAcceptLanguage?: string
 ): {
   headers: HeaderField[];
   inlineMutations: ClientCookieMutation[];
@@ -505,6 +507,7 @@ export function collectRequestHeaders(
   let inlineMutations: ClientCookieMutation[] = [];
   let inlineMutationSeq = 0;
   let hasReferer = false;
+  let hasAcceptLanguage = false;
   let uploadProgressId = '';
   let declaredUploadTotal = 0;
 
@@ -538,8 +541,17 @@ export function collectRequestHeaders(
       }
     }
     if (lower === 'referer') hasReferer = true;
+    if (lower === 'accept-language') hasAcceptLanguage = true;
     out.push({ name: lower, value });
   });
+
+  if (!hasAcceptLanguage) {
+    const acceptLang =
+      defaultAcceptLanguage !== undefined ? defaultAcceptLanguage : buildAcceptLanguageHeader();
+    if (acceptLang) {
+      out.push({ name: 'accept-language', value: acceptLang });
+    }
+  }
 
   if (sameOriginClient && !hasReferer && request.referrer && request.referrer !== 'about:client') {
     try {

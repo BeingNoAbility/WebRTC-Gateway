@@ -3583,3 +3583,185 @@ test('Pre-RC Stability Regressions (G25 wsByClient cleanup & G23 Agent-restart c
     assert.equal(completed, 1);
   }
 });
+
+test('Accept-Language synthesis & TargetSubpath initial path alignment (positive + negative)', async () => {
+  const langMod = await loadTsModule('web/src/shared/accept_language.ts');
+  const fetchMod = await loadTsModule('web/src/sw/fetch_router.ts');
+  const cfgMod = await loadTsModule('web/src/portal/core/config.ts');
+  const authMod = await loadTsModule('web/src/portal/core/auth_client.ts');
+  const frameMod = await loadTsModule('web/src/protocol/frame.ts');
+
+  // 1. RFC 9110 Accept-Language synthesis + BCP 47 sanitization + cap at 10.
+  assert.equal(
+    langMod.buildAcceptLanguageHeader(['zh-CN', 'zh', 'en-US', 'en']),
+    'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7'
+  );
+  assert.equal(langMod.buildAcceptLanguageHeader(['zh-CN']), 'zh-CN');
+  assert.equal(langMod.buildAcceptLanguageHeader([], 'zh-CN'), 'zh-CN');
+  assert.equal(
+    langMod.buildAcceptLanguageHeader(['zh-CN', 'zh-cn', 'en-US']),
+    'zh-CN,en-US;q=0.9',
+    'case-insensitive duplicate tags must be deduplicated'
+  );
+
+  // Negative: CRLF/header-injection/malformed tags must be rejected Fail-Closed; >10 capped without q=0.0.
+  assert.equal(
+    langMod.buildAcceptLanguageHeader([
+      'zh-CN\r\nX-Injected: 1',
+      'en;q=0.1,evil',
+      'bad tag',
+      'a'.repeat(70),
+      'ja-JP',
+    ]),
+    'ja-JP'
+  );
+  assert.equal(langMod.buildAcceptLanguageHeader(['\r\n', 'bad;tag'], ''), '');
+  const twelve = Array.from({ length: 12 }, (_, i) => `en-${String(i + 1).padStart(2, '0')}`);
+  const capped = langMod.buildAcceptLanguageHeader(twelve);
+  assert.equal(capped.split(',').length, 10, 'Accept-Language list must be capped at 10 entries');
+  assert.ok(capped.endsWith('en-10;q=0.1'), `10th entry must have q=0.1, got ${capped}`);
+  assert.ok(!capped.includes('q=0.0'), 'must never emit q=0.0');
+
+  // 2. SW collectRequestHeaders synthesizes Accept-Language when absent, NEVER overrides explicit header.
+  const swOrigin = 'https://sbx-1.sandbox.example';
+  const navReq = new Request(`${swOrigin}/`, { method: 'GET' });
+  const collectedDefault = fetchMod.collectRequestHeaders(navReq, swOrigin, [], true, 'zh-CN,zh;q=0.9');
+  assert.deepEqual(
+    collectedDefault.headers.filter((h) => h.name === 'accept-language'),
+    [{ name: 'accept-language', value: 'zh-CN,zh;q=0.9' }]
+  );
+
+  const explicitReq = new Request(`${swOrigin}/api`, {
+    method: 'GET',
+    headers: { 'Accept-Language': 'fr-FR,fr;q=0.9' },
+  });
+  const collectedExplicit = fetchMod.collectRequestHeaders(explicitReq, swOrigin, [], true, 'zh-CN,zh;q=0.9');
+  assert.deepEqual(
+    collectedExplicit.headers.filter((h) => h.name === 'accept-language'),
+    [{ name: 'accept-language', value: 'fr-FR,fr;q=0.9' }],
+    'explicit Accept-Language header set by application must NEVER be overwritten'
+  );
+
+  // 3. TargetSubpath normalization & initial path alignment (positive + negative).
+  assert.equal(cfgMod.normalizeTargetSubpath('/openlist'), '/openlist');
+  assert.equal(cfgMod.normalizeTargetSubpath('/openlist/'), '/openlist');
+  assert.equal(cfgMod.normalizeTargetSubpath('/a/b/'), '/a/b');
+  for (const badSub of [
+    '',
+    '/',
+    'openlist',
+    '//evil.example',
+    '/\\evil.example',
+    '/__p2p_gw__',
+    '/__p2p_gw__/enter',
+    '/openlist?x=1',
+    '/openlist#frag',
+    '/openlist\r\nX:1',
+    '/openlist/..',
+  ]) {
+    assert.equal(
+      cfgMod.normalizeTargetSubpath(badSub),
+      '',
+      `malicious/empty targetSubpath ${JSON.stringify(badSub)} must fail closed`
+    );
+  }
+
+  assert.equal(cfgMod.resolveInitialAppPath('/', '/openlist'), '/openlist/');
+  assert.equal(cfgMod.resolveInitialAppPath('/?tab=1#top', '/openlist'), '/openlist/?tab=1#top');
+  assert.equal(cfgMod.resolveInitialAppPath('/openlist', '/openlist'), '/openlist');
+  assert.equal(cfgMod.resolveInitialAppPath('/openlist/', '/openlist'), '/openlist/');
+  assert.equal(
+    cfgMod.resolveInitialAppPath('/openlist/login?redirect=%2Fopenlist%2F', '/openlist'),
+    '/openlist/login?redirect=%2Fopenlist%2F'
+  );
+  assert.equal(
+    cfgMod.resolveInitialAppPath('/docs', '/openlist'),
+    '/openlist/docs',
+    'capability share link ?path=/docs must compose cleanly under targetSubpath'
+  );
+  assert.equal(
+    cfgMod.resolveInitialAppPath('/openlist2/a', '/openlist'),
+    '/openlist/openlist2/a',
+    'must enforce literal slash segment boundary'
+  );
+  assert.equal(
+    cfgMod.resolveInitialAppPath('/openlist%2Fsecret', '/openlist'),
+    '/openlist/openlist%2Fsecret',
+    'negative: %2F must never satisfy targetSubpath boundary'
+  );
+  assert.equal(
+    cfgMod.resolveInitialAppPath('/../admin', '/openlist'),
+    '/openlist/admin',
+    'negative: dot-segment traversal must stay confined under targetSubpath'
+  );
+  assert.equal(
+    cfgMod.resolveInitialAppPath('/', '//evil.example'),
+    '/',
+    'negative: protocol-relative targetSubpath must fail closed to /'
+  );
+  assert.equal(cfgMod.resolveInitialAppPath('/custom?a=1', ''), '/custom?a=1');
+
+  // 4. AuthClient propagates valid meta.targetSubpath and rejects malicious values Fail-Closed.
+  for (const tc of [
+    { raw: '/openlist', want: '/openlist' },
+    { raw: '//evil.example/steal', want: undefined },
+    { raw: '/__p2p_gw__/bridge.html', want: undefined },
+  ]) {
+    let authedInfo = null;
+    const sent = [];
+    const mockMux = {
+      setMaxMessageSize() {},
+      sendControlFrame(type, payload) {
+        sent.push({ type, payload });
+      },
+    };
+    const ac = new authMod.AuthClient('subnode', 'https://portal.example.com', false, '', '', {
+      onStatus() {},
+      onLog() {},
+      onAuthRequired() {},
+      onAuthFailed(code, msg) {
+        throw new Error(`unexpected auth failure: ${code} ${msg}`);
+      },
+      onFatalSecurityError(reason) {
+        throw new Error(`unexpected fatal security error: ${reason}`);
+      },
+      onAuthenticated(info) {
+        authedInfo = info;
+      },
+    });
+    const gen = ac.beginChannel({
+      mux: mockMux,
+      offerDesc: { fp: 'a'.repeat(64) },
+      answerDesc: { fp: 'b'.repeat(64) },
+      visitorNonce: 'n'.repeat(32),
+      agentPkB64: 'pk',
+      verifiedPkHash: '',
+      verifiedKeyStatus: 'tofu_matched',
+    });
+    const enc = new TextEncoder();
+    await ac.handleControlFrame(gen, {
+      streamId: 0,
+      type: frameMod.FrameType.AUTH_CHALLENGE,
+      flags: 0,
+      payload: enc.encode(JSON.stringify({ agent_nonce: 'anonce-1234', auth_methods: ['public'] })),
+    });
+    await ac.handleControlFrame(gen, {
+      streamId: 0,
+      type: frameMod.FrameType.AUTH_RESULT,
+      flags: 0,
+      payload: enc.encode(
+        JSON.stringify({
+          ok: true,
+          role: 'public',
+          meta: {
+            nodeId: 'subnode',
+            backendOrigin: 'http://subnode.internal',
+            targetSubpath: tc.raw,
+          },
+        })
+      ),
+    });
+    assert.ok(authedInfo, 'expected authentication to succeed');
+    assert.equal(authedInfo.meta.targetSubpath, tc.want);
+  }
+});

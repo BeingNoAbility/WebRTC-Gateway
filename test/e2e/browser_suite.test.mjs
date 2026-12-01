@@ -8,6 +8,8 @@
  *  Suite 3: Split-Pool CookieMirror Injection/Eviction Defense, Chinese/No-Charset <meta charset> & Attachment Non-Injection
  *  Suite 4: Adversarial CSRF Matrix, Worker/Back/Reload, top.location Sandbox Block, PWA Self-Destruct Defense & Silent Reconnect
  *  Suite 5: Capability Live Revocation, Agent Restart Persistence, StaticFS Hardening & Ed25519 TOFU Red-Screen
+ *  Suite 6: Safari 17–26.x Transferable ReadableStream Fallback (Chunked Port Download + Upload + XHR Progress)
+ *  Suite 7: Accept-Language Negotiation, Subpath SPA Entry (-target .../subapp) & Connection Lifecycle Logs
  */
 
 import test from 'node:test';
@@ -1998,5 +2000,166 @@ test('V8 Suite 6: Safari 17-26.x Chunked ArrayBuffer Stream Fallback (Download, 
     if (agentProc) await agentProc.stop();
     await signalProc.stop();
     await backend.close();
+  }
+});
+
+test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subapp) & Connection Lifecycle Logs', async () => {
+  const navAcceptLangs = [];
+  const subpathBackend = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/subapp' || u.pathname === '/subapp/') {
+      navAcceptLangs.push(String(req.headers['accept-language'] || ''));
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Set-Cookie': 'sub_pref=zh; Path=/subapp',
+      });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>SubApp</title></head><body>' +
+          '<div id="spa-root"></div>' +
+          '<script>' +
+          'if (location.pathname === "/subapp" || location.pathname.startsWith("/subapp/")) {' +
+          '  document.getElementById("spa-root").textContent = "SUBAPP_OK:" + location.pathname;' +
+          '}' +
+          '</script></body></html>'
+      );
+      return;
+    }
+    if (u.pathname === '/subapp/echo-lang') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          path: u.pathname,
+          acceptLanguage: String(req.headers['accept-language'] || ''),
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => subpathBackend.listen(0, '127.0.0.1', resolve));
+  const backendPort = subpathBackend.address().port;
+
+  const sigPort = await getFreePort();
+  const sigSecret = 'suite7-signal-secret-16bytes';
+  const portalOrigin = `http://localhost:${sigPort}`;
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr',
+    `127.0.0.1:${sigPort}`,
+    '-dev',
+    '-signal-secret',
+    sigSecret,
+  ]);
+  let agentProc = null;
+  let chrome = null;
+
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      return r.ok;
+    }, 10_000, 'suite7 signal healthz');
+
+    agentProc = spawnLoggedProcess(agentBin, [
+      '-id',
+      'subnode',
+      '-signal',
+      `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret',
+      sigSecret,
+      '-allow-public',
+      '-target',
+      `http://127.0.0.1:${backendPort}/subapp`,
+      '-ice-mdns=false',
+      '-stun-servers',
+      'none',
+      '-ephemeral-identity',
+    ]);
+    await waitFor(() => agentProc.getLogs().includes('Registered node=subnode'), 15_000, 'suite7 agent registered');
+    await waitFor(
+      () => signalProc.getLogs().includes('[Signal] Agent online node=subnode pk='),
+      10_000,
+      'suite7 signal Agent online log'
+    );
+
+    const profileDir = path.join(workDir, 'chrome-suite7');
+    fs.mkdirSync(profileDir, { recursive: true });
+    chrome = await launchHeadlessChrome(profileDir, ['--lang=zh-CN']);
+
+    const tab = await openPageTab(chrome.client, `${portalOrigin}/#subnode`);
+    const sbxSrc = await waitFor(
+      () => tab.eval(`document.querySelector('iframe.p2p-app-frame')?.src || null`),
+      20_000,
+      'suite7 appFrame src'
+    );
+    const sbxUrl = new URL(sbxSrc);
+    assert.equal(sbxUrl.searchParams.get('next'), '/subapp/', 'Portal must align initial enter path to /subapp/');
+    const sbxOrigin = sbxUrl.origin;
+    const isAppFrame = (u) => u.startsWith(sbxOrigin) && !u.includes('/__p2p_gw__/');
+
+    await waitFor(
+      () => tab.evalInChildFrame(isAppFrame, `document.getElementById('spa-root')?.textContent === 'SUBAPP_OK:/subapp/'`),
+      15_000,
+      'suite7 subpath SPA rendered'
+    );
+
+    const appState = await tab.evalInChildFrame(
+      isAppFrame,
+      `(async () => {
+        const defaultEcho = await fetch('/subapp/echo-lang').then((r) => r.json());
+        const explicitEcho = await fetch('/subapp/echo-lang', {
+          headers: { 'Accept-Language': 'fr-FR' },
+        }).then((r) => r.json());
+        return {
+          pathname: location.pathname,
+          cookie: document.cookie,
+          defaultEcho,
+          explicitEcho,
+        };
+      })()`
+    );
+
+    assert.equal(appState.pathname, '/subapp/');
+    assert.ok(appState.cookie.includes('sub_pref=zh'), `expected RFC 6265 Path=/subapp cookie visible, got ${appState.cookie}`);
+    assert.ok(
+      navAcceptLangs.length >= 1 && navAcceptLangs[0].toLowerCase().includes('zh-cn'),
+      `initial navigation must carry browser Accept-Language zh-CN, got ${JSON.stringify(navAcceptLangs)}`
+    );
+    assert.ok(
+      appState.defaultEcho.acceptLanguage.toLowerCase().includes('zh-cn'),
+      `subresource fetch must synthesize Accept-Language zh-CN, got ${JSON.stringify(appState.defaultEcho)}`
+    );
+    assert.equal(
+      appState.explicitEcho.acceptLanguage,
+      'fr-FR',
+      'explicit application Accept-Language header must NOT be overwritten'
+    );
+
+    await waitFor(
+      () => /\[Agent\] Visitor connected session=\S+ remote=127\.0\.0\.1 role=public/.test(agentProc.getLogs()),
+      10_000,
+      'suite7 agent Visitor connected log'
+    );
+    assert.deepEqual(tab.getGatewayErrors(), []);
+    assert.deepEqual(tab.getExceptions(), []);
+
+    await tab.close();
+    await agentProc.stop();
+    const finalAgentLogs = agentProc.getLogs();
+    assert.match(
+      finalAgentLogs,
+      /\[Agent\] Visitor disconnected session=\S+ remote=127\.0\.0\.1 role=public duration=/,
+      `agent must log Visitor disconnected on close; got:\n${finalAgentLogs}`
+    );
+    await waitFor(
+      () => /\[Signal\] Agent offline node=subnode pk=\S+ remote=127\.0\.0\.1 reason=disconnected uptime=/.test(signalProc.getLogs()),
+      10_000,
+      'suite7 signal Agent offline log'
+    );
+    assert.ok(!signalProc.getLogs().includes(sigSecret), 'SIGNAL_SECRET must never appear in signal logs');
+  } finally {
+    if (chrome) await chrome.close();
+    if (agentProc) await agentProc.stop();
+    await signalProc.stop();
+    await new Promise((resolve) => subpathBackend.close(resolve));
   }
 });

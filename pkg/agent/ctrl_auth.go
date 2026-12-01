@@ -48,6 +48,7 @@ type settingsEnvelope struct {
 type BackendMeta struct {
 	NodeID              string              `json:"nodeId"`
 	BackendOrigin       string              `json:"backendOrigin"`
+	TargetSubpath       string              `json:"targetSubpath,omitempty"`
 	CookieSecureContext bool                `json:"cookieSecureContext"`
 	InitialCookies      []proxy.CookieDelta `json:"initialCookies,omitempty"`
 }
@@ -351,12 +352,14 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 	}
 	sess.state = StateAuthenticated
 	sess.role = role
+	sess.authAt = time.Now()
 	sess.capScope = capScope
 	sess.capJTI = capJTI
 	sess.capExp = capExp
 	sess.cookieKey = cookieKey
 	sess.cookieJar = jar
 	sess.authDone.Store(true)
+	sigID := sess.signalSessionID
 	m := sess.mux
 	if m != nil {
 		m.SetAuthenticated(true)
@@ -366,6 +369,13 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 
 	a.metrics.ActiveSessions.Add(1)
 	a.metrics.AuthSuccessTotal.Add(1)
+	if capJTI != "" {
+		log.Printf("[Agent] Visitor connected session=%s remote=%s role=%s jti=%s",
+			sanitizeLogField(sigID), sanitizeLogField(clientIP), role, sanitizeLogField(capJTI)) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+	} else {
+		log.Printf("[Agent] Visitor connected session=%s remote=%s role=%s",
+			sanitizeLogField(sigID), sanitizeLogField(clientIP), role) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+	}
 
 	pol := a.cfg.HTTPProxy.Policy()
 	backendOrigin := pol.EffectiveOrigin()
@@ -376,6 +386,7 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 	meta := BackendMeta{
 		NodeID:              a.cfg.NodeID,
 		BackendOrigin:       backendOrigin,
+		TargetSubpath:       pol.TargetSubpath,
 		CookieSecureContext: proxy.IsSecureCookieOrigin(pol.EffectiveBaseURL()),
 		InitialCookies:      jar.ExportNonHttpOnlySnapshot(pol.EffectiveBaseURL()),
 	}
@@ -391,8 +402,12 @@ func (a *Agent) rejectDTLSAuth(sess *VisitorSession, code, msg string, retryAfte
 		sess.unauthTimer.Stop()
 		sess.unauthTimer = nil
 	}
+	sigID := sess.signalSessionID
+	clientIP := sess.clientIP
 	m := sess.mux
 	sess.mu.Unlock()
+	log.Printf("[Agent] Visitor auth rejected session=%s remote=%s code=%s",
+		sanitizeLogField(sigID), sanitizeLogField(clientIP), sanitizeLogField(code)) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
 	if m != nil {
 		resPayload, _ := json.Marshal(map[string]any{
 			"ok":              false,

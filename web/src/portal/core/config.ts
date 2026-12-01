@@ -153,6 +153,81 @@ export function readPortalMetaConfig(doc: Document = document): PortalMetaConfig
   }
 }
 
+export function normalizeTargetSubpath(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return '';
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return '';
+  }
+  if (trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#')) {
+    return '';
+  }
+  try {
+    const u = new URL(trimmed, 'https://sandbox.invalid');
+    if (u.origin !== 'https://sandbox.invalid') return '';
+    const clean = u.pathname.replace(/\/+$/, '');
+    if (!clean || clean === '/' || clean === '/__p2p_gw__' || clean.startsWith('/__p2p_gw__/')) {
+      return '';
+    }
+    return clean;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Aligns the sandbox iframe's initial entry path with an Agent's configured `-target` subpath
+ * (e.g. `-target https://host/openlist` -> `/openlist/`) so subpath-mounted SPAs, RFC 3986
+ * relative links, and RFC 6265 subpath cookies match the upstream path space from first load.
+ */
+export function resolveInitialAppPath(requestedPath: string, targetSubpath?: string): string {
+  let rawReq =
+    typeof requestedPath === 'string' &&
+    requestedPath.startsWith('/') &&
+    !requestedPath.startsWith('//') &&
+    !requestedPath.startsWith('/\\')
+      ? requestedPath
+      : '/';
+  for (let i = 0; i < rawReq.length; i++) {
+    const c = rawReq.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) {
+      rawReq = '/';
+      break;
+    }
+  }
+  const sub = normalizeTargetSubpath(targetSubpath);
+  if (!sub) return rawReq;
+
+  let splitIdx = rawReq.length;
+  const qIdx = rawReq.indexOf('?');
+  const hIdx = rawReq.indexOf('#');
+  if (qIdx >= 0 && qIdx < splitIdx) splitIdx = qIdx;
+  if (hIdx >= 0 && hIdx < splitIdx) splitIdx = hIdx;
+  const reqPath = rawReq.slice(0, splitIdx) || '/';
+  const suffix = rawReq.slice(splitIdx);
+
+  let canonPath: string;
+  try {
+    const u = new URL(reqPath, 'https://sandbox.invalid');
+    if (u.origin !== 'https://sandbox.invalid') return `${sub}/`;
+    canonPath = u.pathname;
+  } catch {
+    return `${sub}/`;
+  }
+  if (canonPath === sub || canonPath.startsWith(`${sub}/`)) {
+    return `${canonPath}${suffix}`;
+  }
+  if (canonPath === '/') {
+    return `${sub}/${suffix}`;
+  }
+  const rel = canonPath.startsWith('/') ? canonPath : `/${canonPath}`;
+  return `${sub}${rel}${suffix}`;
+}
+
 export function parseRouteHash(rawHash: string): ParsedRouteHash {
   const stripped = rawHash.replace(/^#\/?/, '');
   if (!stripped) {

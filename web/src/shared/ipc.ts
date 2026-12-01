@@ -27,6 +27,7 @@ export interface ClientCookieMutation {
 export interface BackendMeta {
   nodeId: string;
   backendOrigin: string;
+  targetSubpath?: string;
   sameSiteMode: boolean;
   cookieSecureContext?: boolean;
   pinnedPk?: string;
