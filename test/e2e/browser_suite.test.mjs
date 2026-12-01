@@ -2082,8 +2082,15 @@ test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subap
     );
 
     const profileDir = path.join(workDir, 'chrome-suite7');
-    fs.mkdirSync(profileDir, { recursive: true });
-    chrome = await launchHeadlessChrome(profileDir, ['--lang=zh-CN']);
+    fs.mkdirSync(path.join(profileDir, 'Default'), { recursive: true });
+    // On Linux, Chromium ignores --lang for navigator.languages / Accept-Language and falls back to
+    // the host LANG (e.g. C.UTF-8 on CI). Configure both --accept-lang and profile Preferences with
+    // a multi-tag list ("zh-CN,ja") so host locales (zh_CN or en_US/C.UTF-8) can never mask drift.
+    fs.writeFileSync(
+      path.join(profileDir, 'Default', 'Preferences'),
+      JSON.stringify({ intl: { accept_languages: 'zh-CN,ja' } })
+    );
+    chrome = await launchHeadlessChrome(profileDir, ['--accept-lang=zh-CN,ja', '--lang=zh-CN']);
 
     const tab = await openPageTab(chrome.client, `${portalOrigin}/#subnode`);
     const sbxSrc = await waitFor(
@@ -2121,12 +2128,15 @@ test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subap
     assert.equal(appState.pathname, '/subapp/');
     assert.ok(appState.cookie.includes('sub_pref=zh'), `expected RFC 6265 Path=/subapp cookie visible, got ${appState.cookie}`);
     assert.ok(
-      navAcceptLangs.length >= 1 && navAcceptLangs[0].toLowerCase().includes('zh-cn'),
-      `initial navigation must carry browser Accept-Language zh-CN, got ${JSON.stringify(navAcceptLangs)}`
+      navAcceptLangs.length >= 1 &&
+        navAcceptLangs[0].toLowerCase().includes('zh-cn') &&
+        navAcceptLangs[0].toLowerCase().includes('ja'),
+      `initial navigation must carry browser Accept-Language zh-CN,ja, got ${JSON.stringify(navAcceptLangs)}`
     );
     assert.ok(
-      appState.defaultEcho.acceptLanguage.toLowerCase().includes('zh-cn'),
-      `subresource fetch must synthesize Accept-Language zh-CN, got ${JSON.stringify(appState.defaultEcho)}`
+      appState.defaultEcho.acceptLanguage.toLowerCase().includes('zh-cn') &&
+        appState.defaultEcho.acceptLanguage.toLowerCase().includes('ja'),
+      `subresource fetch must synthesize Accept-Language zh-CN,ja, got ${JSON.stringify(appState.defaultEcho)}`
     );
     assert.equal(
       appState.explicitEcho.acceptLanguage,
