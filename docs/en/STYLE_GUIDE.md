@@ -33,6 +33,7 @@ flowchart LR
 
 - **No decorative Emoji in headings or Mermaid labels**: Keep headings plain text for stable URL slugs; denote status using text tags such as `[Draft]`.
 - **Anchor stability**: Search the entire repository before renaming existing headings and update every anchor reference. VitePress prefixes numeric English headings (`## 1. ...`) with a leading underscore (`#_1-...`); internal links and anchors are enforced automatically by `docs/scripts/lint-docs.cjs` (`E8`).
+- **Single-source top nav and sidebar**: Top-bar dropdowns and sidebar sections for both locales are derived from `docs/.vitepress/nav-sections.json`. Every new documentation page MUST be registered there; `docs/scripts/lint-docs.cjs` (`E10`) fails on orphan pages, broken/duplicate routes, or `config.mts` divergence.
 
 ---
 

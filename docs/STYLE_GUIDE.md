@@ -33,6 +33,7 @@ flowchart LR
 
 - **标题与 Mermaid 节点不得包含装饰性 Emoji**：保持纯文本与稳定 URL 锚点（Slug）；状态标注使用纯文字标签（如 `[Draft]`）。
 - **锚点稳定性**：修改已有标题前须在全仓搜索该锚点引用并同步更新；VitePress 对数字开头的英文标题（如 `## 1. ...`）生成的锚点带有前导下划线（`#_1-...`），站内链接与锚点由 `docs/scripts/lint-docs.cjs`（`E8`）自动校验。
+- **顶栏与侧边栏同源同步**：文档站顶栏下拉菜单与侧边栏分组由 `docs/.vitepress/nav-sections.json` 单点定义并双向派生中英文配置；新增页面必须登记到该文件，由 `docs/scripts/lint-docs.cjs`（`E10`）校验无孤儿文档且中英文导航严格对称。
 
 ---
 
