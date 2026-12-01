@@ -11,18 +11,20 @@
 `-target`、`-dir`、`-file` 三个模式参数互斥，启动时必须且只能指定其一：
 
 ```bash
-# 托管静态目录（只读目录列表或自动服务 index.html）
-ACCESS_SECRET=change-me ./bin/agent \
+# 托管静态目录（只读目录列表或自动服务 index.html；生产建议改用 *_FILE 密钥文件）
+SIGNAL_SECRET=replace-with-cluster-secret \
+ACCESS_SECRET=replace-with-visitor-secret \
+./bin/agent \
   -id my-files \
   -signal wss://portal.example.com/ws \
-  -signal-secret cluster-secret-16bytes \
   -dir /srv/share
 
 # 分享单个文件（直接挂载于根路径 /）
-ACCESS_SECRET=change-me ./bin/agent \
+SIGNAL_SECRET=replace-with-cluster-secret \
+ACCESS_SECRET=replace-with-visitor-secret \
+./bin/agent \
   -id release-pkg \
   -signal wss://portal.example.com/ws \
-  -signal-secret cluster-secret-16bytes \
   -file /srv/share/archive.tar.gz
 ```
 

@@ -83,7 +83,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-trusted-proxies` | `TRUSTED_PROXIES` | `trusted_proxies` | `127.0.0.0/8,::1/128` | 受信反代 IP/CIDR（从右向左剥离 XFF，不隐式信任 `X-Real-IP`；宿主机反代经 Docker 网桥访问容器时需加入网桥 CIDR） |
 | `-client-ip-header` | `CLIENT_IP_HEADER` | `client_ip_header` | 空 | 可选单值客户端 IP 头（仅允许单个头名，兼容 `IP` 与 `IP:port`，如 `CF-Connecting-IP`、`Fastly-Client-IP`、`CloudFront-Viewer-Address`、`X-Real-IP`） |
 | `-node-secrets-file` | `NODE_SECRETS_FILE` | `node_secrets_file` | 空 | 节点级专属密钥映射文件（YAML/JSON `node_id: secret`，每条不少于 16 字节，覆盖全局密钥且不回退） |
-| `-allow-force-rekey` | `ALLOW_FORCE_REKEY` | `allow_force_rekey` | 自动（共享密钥 `false`，逐节点密钥 `true`） | 是否允许已鉴权 Agent 通过 `force_rekey` 轮换已绑定的 Ed25519 公钥 |
+| `-allow-force-rekey` | `ALLOW_FORCE_REKEY` | `allow_force_rekey` | 自动（仅在配置 `-node-secrets-file` 且未设全局 `SIGNAL_SECRET` 时为 `true`，其余为 `false`） | 是否允许已鉴权 Agent 通过 `force_rekey` 轮换已绑定的 Ed25519 公钥 |
 | `-allow-anonymous-agents` | `ALLOW_ANONYMOUS_AGENTS` | `allow_anonymous_agents` | `false` | 显式允许匿名 Agent 注册（仅限本机或隔离测试） |
 | `-allow-all-origins` | `ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | 放行任意 WebSocket Origin（仅限开发测试） |
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | 生成仅含回环与配置域名的自签证书（不泄露局域网 IP；与 `-tls-cert`/`-tls-key` 互斥） |

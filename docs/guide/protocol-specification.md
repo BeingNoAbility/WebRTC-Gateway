@@ -40,13 +40,13 @@ flowchart LR
     Lanes <--> GoMux
 ```
 
-### 每通道单调 `StreamID` 不变量
+### 单调 `StreamID` 与每通道有序不变量
 
-每条数据通道独立维护单调递增的无符号 32 位流编号（按最少活跃流与写缓冲水位择优调度至 12 条通道之一）：
+每个会话统一维护单调递增的无符号 32 位流编号计数器（新建流按最少活跃流与写缓冲水位择优调度至 12 条有序通道之一）：
 
 $$\text{StreamID}_{\text{next}} = \text{StreamID}_{\text{prev}} + 1 \quad (1 \le \text{StreamID} \le 2^{32} - 1)$$
 
-同一流的 `HEADERS`、`DATA` / `WS_*`、`CREDIT` 与 `RESET` 始终绑定在同一有序通道内传输，无需槽位复用 FSM 或动态 DCEP 通道；接收端拒绝重复或非单调的新流 ID，对已终结流的迟到帧按 O(1) 丢弃。
+由于同一通道上串行完成编号分配与首帧 `HEADERS` 发送，到达每条有序通道的新流同样满足 $\text{StreamID}_{\text{lane,next}} > \text{StreamID}_{\text{lane,prev}}$；同一流的 `HEADERS`、`DATA` / `WS_*`、`CREDIT` 与 `RESET` 始终绑定在同一有序通道内传输，无需槽位复用 FSM 或动态 DCEP 通道；接收端拒绝同通道内的重复或非单调新流 ID，对已终结流的迟到帧按 O(1) 丢弃。
 
 ---
 
@@ -66,7 +66,7 @@ $$\text{StreamID}_{\text{next}} = \text{StreamID}_{\text{prev}} + 1 \quad (1 \le
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- **StreamID（4 字节）**：控制通道固定为 `0`；数据通道为该通道内严格单调递增的非零流编号（`>= 1`）。
+- **StreamID（4 字节）**：控制通道固定为 `0`；数据通道为会话内单调递增分配的非零流编号（`>= 1`，在所属有序通道内严格递增）。
 - **Type（1 字节）**：帧类型码；未知类型或错放通道立即拒绝。
 - **Flags（1 字节）**：仅定义 `FlagFin = 0x01`（HTTP 方向半关闭）、`FlagMsgFin = 0x02`（标记 `WS_TEXT`/`WS_BINARY` 完整消息结束）与 `FlagMore = 0x04`（标记 `HEADERS` 或 JSON 控制帧还有后续分片），其余保留位必须为 `0`。
 - **Payload Length（2 字节）**：上限 `MaxPayloadSize = 65535` 字节（`uint16` 最大值）；默认分块为 `DefaultChunkSize = 32760` 字节，并随 SCTP `maxMessageSize` 仅允许单调向下收窄（下限 `MinNegotiatedMaxMsgSize = 4096` 字节，分块下限 `MinChunkSize = 4088` 字节，确保 `17 * 4088 >= 64 KiB` 头块与 `34 * 4088 >= 128 KiB` 控制消息完整传输）。

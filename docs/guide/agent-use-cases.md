@@ -131,7 +131,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-app.secret \
   -identity-key /var/lib/webrtc-gateway/intranet-suite.ed25519.key
 ```
 
-- **子路径禁锢**：当 `-target` 包含 `/dashboard` 时，代理会将所有请求限定在该前缀之下，拦截 `/../admin` 与 `/..;/admin` 类越权路径。
+- **子路径入口对齐与禁锢**：当 `-target` 包含 `/dashboard` 时，Agent 会通过 `BackendMeta.targetSubpath` 将打开 `/#<node_id>` 时的首次沙箱入口自动对齐至 `/dashboard/`，与能力令牌 `-mint-path` 范围自动组合，并将所有代理请求限定在该前缀之下（拦截 `/../admin` 与 `/..;/admin` 类越权路径）。
 - **`-upstream-host`（`UPSTREAM_HOST`）**：按 RFC 9110 `host[:port]` 严格校验（启动期 Fail-Closed，仅 `-target` 模式有效），同步覆写 HTTP 与 WebSocket 上游 `Host` 头、`Origin`/`Referer` 改写、`Location` 重定向匹配与 `ProxyCookieJar` 虚拟主机域校验；连接 HTTPS 虚拟主机时配合 `-sni` 一并使用。
 
 > [!TIP]

@@ -31,7 +31,7 @@ bound_keys_file: "/var/lib/webrtc-gateway/bound-keys.json"
 # --- Agent Admission & Key Rotation ---
 # signal_secret: ""                         # Prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env (>= 16 bytes)
 # node_secrets_file: "/etc/webrtc-gateway/node-secrets.yaml"
-# allow_force_rekey: false                  # Auto: false under shared secret, true under per-node secrets
+# allow_force_rekey: false                  # Auto: true only with node_secrets_file and no shared SIGNAL_SECRET
 # allow_anonymous_agents: false             # Local/isolated testing only
 
 # --- Reverse Proxy / CDN Real IP & Rate Limits ---

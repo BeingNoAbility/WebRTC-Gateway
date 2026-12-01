@@ -2,9 +2,7 @@
 
 ## [v5.0.0-rc.1] - 2026-11-29
 
-> 候选发布版本（Release Candidate / pre-release）：`v5.0.0` Stable 契约冻结前的候选里程碑，完成真实 Firefox / Safari 回退 / `coturn` UDP·TLS TURN / 真实 Nginx·Caddy·Apache 反代 / 128 MiB 大文件压测 / `beta.1` 原地升级全矩阵验证，并修复实测暴露的 Firefox 首载 SW 会话误驱逐与大文件 XHR 上传分块进度问题。预发布标签不移动 `:latest`（可通过 `:v5.0.0-rc.1` 或 `:rc` 拉取）。
->
-> **English readers**: see [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md) for the full English release notes.
+> 候选发布版本（Release Candidate / pre-release）：`v5.0.0` Stable 契约冻结前的候选里程碑，完成真实 Firefox / Safari 回退 / `coturn` UDP·TLS TURN / 真实 Nginx·Caddy·Apache 反代 / 128 MiB 大文件压测 / `beta.1` 原地升级全矩阵验证，并修复实测暴露的 Firefox 首载 SW 会话误驱逐与大文件 XHR 上传分块进度问题。预发布标签不移动 `:latest`（可通过 `:v5.0.0-rc.1` 或 `:rc` 拉取）；英文说明见 [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md)。
 
 ### 本次 RC 关键加固与变更
 
@@ -19,13 +17,11 @@
 
 - **跨浏览器与回退路径**：通过真实 Mozilla Firefox 155（Gecko）全链路 E2E、Chromium CDP 5 大套件（含 Portal + SW 双侧模拟 Safari 17–26.x `DataCloneError` 回退）。
 - **TURN 与真实反代矩阵**：通过真实 `coturn` 容器 UDP `turn:` 与 TLS `turns:` 强制纯中继校验；通过公网前端 Nginx/Caddy、内网自签 HTTPS 反代 Nginx/Caddy/Apache 共 5 套真实容器验证及直出 TLS 证书原子热重载验证。
-- **压测与原地升级**：通过真实 Chrome 128 MiB 流式下载 + 64 MiB XHR 上传 + 40 路并发 HTTP/SSE/Range/Gzip + 60 轮 WS 抖动 + 两次 Agent 重启压测（`webrtc_agent_mux_inbound_bytes` 与 `webrtc_agent_active_streams` 严格归零）；通过官方 `v5.0.0-beta.1` 产物无缝原地升级演练（Ed25519 密钥、TOFU、活跃与已吊销能力令牌完全兼容）。
-- **门禁与供应链**：`scripts/gate.sh --full`、`go test -race -tags embedweb ./...`、`govulncheck`、`npm audit`（生产及文档依赖均为 0 漏洞）与 6 平台 12 个 `CGO_ENABLED=0` 静态二进制交叉编译全部通过。
+- **门禁、压测与原地升级**：通过 Chrome 128 MiB 流式下载 + 64 MiB XHR 上传 + 40 路并发 HTTP/SSE/Range/Gzip + 60 轮 WS 抖动 + 两次 Agent 重启压测（`webrtc_agent_mux_inbound_bytes` 与 `webrtc_agent_active_streams` 严格归零）、`v5.0.0-beta.1` 无缝原地升级演练，`scripts/gate.sh --full`、`go test -race -tags embedweb ./...`、`govulncheck`、`npm audit`（0 漏洞）与 6 平台 12 个 `CGO_ENABLED=0` 静态二进制交叉编译全部通过。
 
 ### 从 `v5.0.0-beta.1` 升级说明
 
-- **状态与密钥完全兼容**：`bound-keys.json`、`agent.ed25519.key`、`.state.json`（含活跃及已吊销能力令牌）及访客浏览器端 IndexedDB TOFU 均支持无缝原地升级。
-- **环境变量重命名（如显式配置过）**：若曾设置 `P2P_HIDE_DOTFILES` 请改为 `HIDE_DOTFILES`；若曾设置 `SIGNAL_ALLOW_ALL_ORIGINS` 请改为 `ALLOW_ALL_ORIGINS`。
+- **状态兼容与环境变量更名**：`bound-keys.json`、`agent.ed25519.key`、`.state.json`（含活跃及已吊销能力令牌）及浏览器 IndexedDB TOFU 支持无缝原地升级；若曾显式设置旧环境变量，需将 `P2P_HIDE_DOTFILES` 改为 `HIDE_DOTFILES`、将 `SIGNAL_ALLOW_ALL_ORIGINS` 改为 `ALLOW_ALL_ORIGINS`。
 
 ### 容器镜像拉取
 

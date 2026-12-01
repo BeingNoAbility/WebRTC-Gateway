@@ -13,12 +13,12 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 | **Google Chrome** | Chromium / Blink | **Tier 1** | CI 自动化 CDP E2E | Linux CI 持续运行基于内嵌 `web.DistFS` 的跨站 OOPIF 端到端测试（Chrome 137+ 使用原生 WebCrypto `Ed25519`，Chrome 87–136 自动无缝回退至内置零依赖纯 JS RFC 8032 Ed25519 验签） |
 | **Microsoft Edge** | Chromium / Blink | **Tier 1** | 与 Chrome 共用 CDP 套件 | Edge 87+（137+ 原生 WebCrypto `Ed25519`，更早版本自动纯 JS 回退）；本地可通过 `EDGE_BIN` 或 `BROWSER_BIN` 指定二进制运行 |
 | **Brave / Vivaldi / Opera** | Chromium / Blink | Tier 2 | 社区验证 | Chromium 87+ 内核（自动适配原生或纯 JS Ed25519 回退）；部分隐私扩展若禁用 WebRTC 本地候选，可能需配合 TURN 中继 |
-| **Mozilla Firefox** | Gecko | Tier 2 | 社区验证 | Firefox 103+（129+ 原生 WebCrypto `Ed25519`，更早版本自动纯 JS 回退）；SW 对 `FetchEvent.request.body === undefined` 自动回退 `arrayBuffer()` 读取请求体 |
+| **Mozilla Firefox** | Gecko | Tier 2 | 社区验证 | Firefox 103+（129+ 原生 WebCrypto `Ed25519`，更早版本自动纯 JS 回退）；SW 对未提交导航客户端提供 15 秒清理宽限窗口，并在 `FetchEvent.request.body === undefined` 时自动回退 `arrayBuffer()` 读取请求体 |
 | **Apple Safari (macOS / iOS)** | WebKit | Tier 2 | 社区验证 | 需 Safari 17+（原生 WebCrypto `Ed25519`；Safari 27+ 走原生 Transferable `ReadableStream`，Safari 17–26.x 自动回退同端口 `ArrayBuffer` 拉取分块流控桥接）；受 iOS 后台冻结与 `getRemoteCertificates()` 差异约束，见下文 |
 | **Android Chromium 浏览器** | Chromium / Blink | Tier 2 | 社区验证 | Chrome Android、Edge Mobile 等现代版本 |
 
 > [!NOTE]
-> **Tier 1** 表示每次 CI 均通过 `test/e2e/browser_suite.test.mjs` 自动化实测验证；**Tier 2** 表示基于标准 Web API 预期可用但不在 CI 中自动执行。
+> **Tier 1** 表示每次 CI 均通过 `test/e2e/browser_suite.test.mjs` 自动化实测验证（包含 Safari 17–26.x `Transferable ReadableStream` 分块回退、XHR 上传进度时序、`Accept-Language` 合成与子路径入口专项回归）；**Tier 2** 表示基于标准 Web API 预期可用但独立引擎不直接纳入 Linux CI 自动执行。
 
 ---
 
@@ -38,7 +38,8 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 
 - **跨站 Cookie 与会话保持**：目标应用的 `HttpOnly` Cookie 完全由 Agent 内存中的 `ProxyCookieJar` 维护，不依赖浏览器第三方 Cookie，因此不受 Safari ITP 拦截；
 - **纯内存 `CookieMirror`**：非 `HttpOnly` Cookie 不会写入真实浏览器 `document.cookie`（杜绝跨节点污染与残留），而是由 `patch.js` 在沙箱内存中维护镜像并经 P2PMux V8 行内请求/响应 TLV 双向同步；
-- **原生 Transferable `ReadableStream`、Safari 分块回退、XHR 上传进度恢复与流式解压**：Service Worker 与 Portal 间优先通过可转移 `ReadableStream` 零拷贝传递请求/响应体；在不支持转移 `ReadableStream` 的浏览器（如 Safari 17–26.x）上自动经同一单请求 `MessagePort` 透明回退为拉取流控的 `ArrayBuffer` 分块传输（在 Firefox `FetchEvent.request.body === undefined` 场景自动分块流式回退）；针对 Chromium 在 SW 拦截下抑制 `xhr.upload.onprogress` 的平台限制，`patch.js` 与 SW 为 Window 及常规 `DedicatedWorker` 中的同源异步 XHR 恢复受背压驱动的 W3C `xhr.upload` 进度事件（若引擎已原生派发 `isTrusted` 进度事件则自动让位，且内部关联头严格在 SW 与代理层剥离）；同时使用浏览器原生 `DecompressionStream('gzip')` 解压 Agent 下发的可压缩响应，零第三方 JS 压缩库依赖；
+- **原生 Transferable `ReadableStream`、Safari 分块回退、XHR 上传进度恢复与流式解压**：Service Worker 与 Portal 间优先通过可转移 `ReadableStream` 零拷贝传递请求/响应体；在不支持转移 `ReadableStream` 的浏览器（如 Safari 17–26.x）上自动经同一单请求 `MessagePort` 透明回退为拉取流控的 `ArrayBuffer` 分块传输（在 Firefox `FetchEvent.request.body === undefined` 场景自动分块流式回退）；针对 Chromium 在 SW 拦截下抑制 `xhr.upload.onprogress` 的平台限制，`patch.js` 与 SW 为 Window 及常规 `DedicatedWorker` 中的同源异步 XHR 恢复受背压驱动的 W3C `xhr.upload` 进度事件，并通过 `XhrUploadProgressTracker` 在快速 `2xx`/`3xx` 上传时保证 `xhr.upload` 终态事件先于 `xhr.onload` 触发（若引擎已原生派发 `isTrusted` 进度事件则自动让位，且内部关联头严格在 SW 与代理层剥离）；同时使用浏览器原生 `DecompressionStream('gzip')` 解压 Agent 下发的可压缩响应，零第三方 JS 压缩库依赖；
+- **`Accept-Language` 内容协商自动合成**：因浏览器依据 WHATWG Fetch §4.5 在 Service Worker `fetch` 拦截之后才附加 `Accept-Language`，当 SW 拦截请求或 `VirtualWebSocket` 握手缺少该头部时，SW 与 Portal `TunnelBridge` 会读取标准 `navigator.languages` / `navigator.language` 清洗并合成符合 RFC 9110 §12.5.4 的 `Accept-Language` 请求头（显式设置时优先透传）；
 - **WebKit / Safari 与 Dedicated Worker 已知边界**：
   - WebKit/Safari 若未暴露 `RTCDtlsTransport.getRemoteCertificates()`，浏览器侧依赖底层 DTLS 栈对已签名 SDP 指纹行的绑定校验（Agent 侧始终直接校验远端真实 DTLS 证书）；
   - `patch.js` 仅注入窗口文档上下文，Web 页面内的 `DedicatedWorker` 可经 Service Worker 正常发起 `fetch` / XHR 请求，但不具备 `window` 级 `WebSocket` 隧道补丁（`new WebSocket()` 需由主窗口或经主窗口中转）。

@@ -11,18 +11,20 @@
 `-target`, `-dir`, and `-file` are mutually exclusive; specify exactly one at startup:
 
 ```bash
-# Serve a local directory read-only (auto-serves index.html or bounded directory listing)
-ACCESS_SECRET=change-me ./bin/agent \
+# Serve a local directory read-only (auto-serves index.html or bounded directory listing; prefer *_FILE in production)
+SIGNAL_SECRET=replace-with-cluster-secret \
+ACCESS_SECRET=replace-with-visitor-secret \
+./bin/agent \
   -id my-files \
   -signal wss://portal.example.com/ws \
-  -signal-secret cluster-secret-16bytes \
   -dir /srv/share
 
 # Share a single local file mounted at /
-ACCESS_SECRET=change-me ./bin/agent \
+SIGNAL_SECRET=replace-with-cluster-secret \
+ACCESS_SECRET=replace-with-visitor-secret \
+./bin/agent \
   -id release-pkg \
   -signal wss://portal.example.com/ws \
-  -signal-secret cluster-secret-16bytes \
   -file /srv/share/archive.tar.gz
 ```
 
