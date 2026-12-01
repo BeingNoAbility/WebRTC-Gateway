@@ -19,8 +19,8 @@ build-signal: build-web
 
 build: build-agent build-signal
 
-test-go:
-	go test -race -short ./...
+test-go: build-web
+	go test -race -short -tags embedweb ./...
 
 test-web: build-web
 	npm --prefix web test

@@ -78,6 +78,7 @@ export default withMermaid(
               items: [
                 { text: 'Agent 与服务端配置', link: '/guide/agent-configuration' },
                 { text: 'P2PMux V8 协议规范', link: '/guide/protocol-specification' },
+                { text: 'RFC 索引与提案流程', link: '/rfcs/' },
                 { text: '架构决策记录 (RFC V7)', link: '/rfcs/v7.0-architecture' },
               ],
             },
@@ -164,6 +165,7 @@ export default withMermaid(
               items: [
                 { text: 'Agent & Server Configuration', link: '/en/guide/agent-configuration' },
                 { text: 'P2PMux V8 Wire Protocol', link: '/en/guide/protocol-specification' },
+                { text: 'RFC Index & Process', link: '/en/rfcs/' },
                 { text: 'Architecture Decisions (RFC V7)', link: '/en/rfcs/v7.0-architecture' },
               ],
             },

@@ -1,10 +1,10 @@
 # AGENTS.md
 
-Entry point for AI coding agents working in this repository (human contributors: see [CONTRIBUTING.md](CONTRIBUTING.md)). Keep this file short and timeless; normative invariants and current implementation specs live in the linked documents.
+Entry point for AI coding agents working in this repository (human contributors: see [CONTRIBUTING.md](CONTRIBUTING.md)). Keep this file concise, strictly enforced, and timeless; normative principles and current specs live in the linked single-source-of-truth documents.
 
 **WebRTC Gateway** is a zero-client P2P intranet gateway: visitors use a standard browser to reach intranet HTTP / WebSocket services through end-to-end encrypted WebRTC DataChannels and a cross-site Service Worker sandbox, while the signaling server only brokers connections.
 
-> 中文要点：先读 `docs/CONSTITUTION.md`、`docs/REVIEW_GUIDELINES.md` 与 `docs/DESIGN_TRADEOFFS.md`；提交前运行 `scripts/gate.sh`；严守零数据中继与诚实端到端边界、零客户端、应用中立与全部 Fail-Closed 不变量；不得提交私密数据或 `web/dist`；改动中文文档必须同步更新英文镜像。
+> 中文要点：始终遵守 `docs/CONSTITUTION.md`；按下方路由表按需阅读对应专题规范并同步全部关联触点；核心改动须经独立对抗审查（见 `docs/AI_DEVELOPMENT_GUIDE.md`）并运行 `scripts/gate.sh`（核心改动含 `--full`）；严守零数据中继、零客户端、应用中立、Fail-Closed 与双语文档对称，不得提交私密数据或 `web/dist`。
 
 ## Repository map
 
@@ -16,39 +16,39 @@ Entry point for AI coding agents working in this repository (human contributors:
 | `pkg/protocol`, `pkg/mux` | Binary wire framing/TLV codec, unified ordered multiplexed lanes (P2PMux V8) carrying HTTP and streaming WebSocket, and bounded flow control |
 | `pkg/agent`, `pkg/proxy`, `pkg/signaling` | Endpoint identity, in-DTLS mutual auth, structured SDP synthesis, single-target HTTP/WS/static proxy & cookie isolation, and signaling broker |
 | `web/src` | Browser Portal, hidden sandbox bridge, Service Worker fetch/HTML/decompression pipeline, compatibility patch, and TS protocol/crypto modules (built into gitignored `web/dist`, embedded via `-tags embedweb`) |
-| `test/` | Go E2E/benchmarks, `node --test` web & hygiene suites, black-box signaling conformance, and Chrome CDP browser E2E |
+| `test/` | Go E2E/benchmarks, `node --test` web & hygiene suites, black-box signaling conformance, docs config-generator parity, and Chrome CDP browser E2E |
 | `docs/` (+ `docs/en/`) | Bilingual VitePress documentation site (Chinese with strict English mirror) |
-| `scripts/` | Local machine gate (`gate.sh`), release hygiene verifier, and git hooks |
+| `scripts/` | Local machine gate (`gate.sh`), version bumper (`bump-version.mjs`), release hygiene verifier, and git hooks |
 
-## Document layering and precedence
+## Governance precedence & task-routed reading
 
-`docs/CONSTITUTION.md` (core principles & Fail-Closed invariants) > `docs/REVIEW_GUIDELINES.md` (first-principles review framework) > `docs/DESIGN_TRADEOFFS.md` (permanent non-goals, revisitable architectural trade-offs & canonical failure modes). Current wire constants, crypto parameters, and exact defaults live in `docs/guide/`.
+Precedence: [Constitution](docs/CONSTITUTION.md) > [Review Guidelines](docs/REVIEW_GUIDELINES.md) > [Design Boundaries & Trade-offs](docs/DESIGN_TRADEOFFS.md). Exact wire constants, crypto parameters, and defaults live only in `docs/guide/`.
 
-## Read before changing code
+Always uphold `docs/CONSTITUTION.md`. For targeted changes, read only the documents matching your touchpoint and keep every listed artifact in sync:
 
-- [Constitution](docs/CONSTITUTION.md): positioning, three core principles, change scope, Fail-Closed security invariants
-- [Review Guidelines](docs/REVIEW_GUIDELINES.md): six first-principles review dimensions and sign-off matrix
-- [Design Boundaries & Trade-offs](docs/DESIGN_TRADEOFFS.md): permanent non-goals, revisitable current trade-offs (with RFC criteria), and canonical cross-layer failure modes
-- [Current Implementation Specs](docs/guide/index.md): authoritative `protocol-specification.md`, `security.md`, `architecture.md`, and `agent-configuration.md`
-- [Style Guide](docs/STYLE_GUIDE.md): required reading before any documentation change
+| Area Touched | Read First | Must Keep in Sync & Verify |
+| :--- | :--- | :--- |
+| **Wire protocol / mux** (`pkg/protocol`, `pkg/mux`, `web/src/protocol`) | `docs/guide/protocol-specification.md`, `docs/guide/architecture.md` (lock order), `docs/REVIEW_GUIDELINES.md` | Go + TypeScript + `test/fixtures/` golden vectors; run `scripts/gate.sh --full` |
+| **CLI flags / YAML config** (`pkg/config`, `cmd/*`) | `docs/guide/agent-configuration.md`, `docs/CONSTITUTION.md` §3 | `configs/*.example.yaml`, `docs/guide/agent-configuration.md` (+ `docs/en/`), and `docs/.vitepress/theme/config-generator/` (`test/docs/config_generator.test.mjs`) |
+| **Agent auth / proxy / state** (`pkg/agent`, `pkg/proxy`, `pkg/state`) | `docs/guide/security.md`, `docs/guide/architecture.md` (lock order), `docs/DESIGN_TRADEOFFS.md` | Obey documented Go lock ordering; add deterministic negative tests; run `scripts/gate.sh --full` for auth/cookie/HTTP/WS changes |
+| **Signaling server** (`pkg/signaling`, `cmd/signal`) | `docs/guide/security.md`, `docs/guide/deployment.md`, `docs/REVIEW_GUIDELINES.md` | Pass `test/conformance/signaling_conformance.test.mjs` and `scripts/gate.sh --full` |
+| **Browser runtime** (`web/src/portal`, `bridge`, `sw`, `patch`) | `docs/guide/architecture.md`, `docs/guide/security.md`, `docs/guide/browser-compatibility.md` | Never track `web/dist/`; run `npm --prefix web run build && npm --prefix web test` and `scripts/gate.sh --full` |
+| **Docs / Governance / RFCs** (`docs/`, `README*.md`) | `docs/STYLE_GUIDE.md` (and `docs/rfcs/index.md` for RFCs) | Bilingual CN ↔ EN mirror parity (`npm --prefix docs run docs:lint && npm --prefix docs run docs:build`) |
+| **Release / Version bump** | `docs/RELEASE_CHECKLIST.md` | Use `node scripts/bump-version.mjs <X.Y.Z>`, update `CHANGELOG.md` & `docs/RELEASE_NOTES.md`, run `scripts/gate.sh --full` |
 
-## Machine gate
+## Machine gate & AI accountability
 
-Run `scripts/gate.sh` before opening a PR (mirrors `.github/workflows/ci.yml`: release hygiene, web build & `node --test`, signaling conformance, bilingual doc lint & VitePress build, Go static checks & `go test -race -short`, fuzz smoke, and `make build`). Run `scripts/gate.sh --full` for protocol, signaling, or sandbox changes to include headless Chrome CDP E2E against embedded binaries. Enable git hooks via `git config core.hooksPath scripts/git-hooks`.
+Run `scripts/gate.sh` before every commit/PR (mirrors `.github/workflows/ci.yml`: release hygiene, web build & `node --test`, signaling conformance, bilingual doc lint & VitePress build, Go static checks & `go test -race -short -tags embedweb`, fuzz smoke, `make build`, and config-generator parity). Run `scripts/gate.sh --full` for protocol, signaling, auth, proxy, or browser sandbox changes to include headless Chrome CDP E2E against embedded binaries. Enable git hooks via `git config core.hooksPath scripts/git-hooks`.
+
+For core transport, crypto/auth, concurrency, signaling, or sandbox changes, also meet the substantive standards in [AI Development Guide](docs/AI_DEVELOPMENT_GUIDE.md) (independent adversarial review + deterministic negative tests + line-by-line human review).
 
 ## Hard rules (MUST / MUST NOT)
 
 1. **Zero data relay & honest E2E**: signaling MUST NOT relay, buffer, or inspect application data, and MUST NOT carry offline-crackable password verifiers or data-plane session handles. User-run TURN forwarding opaque encrypted ciphertext is the only allowed relay fallback.
 2. **Zero client**: visitors MUST NOT need native clients, browser extensions, custom root CAs, or experimental flags; use standard Web Platform APIs only.
 3. **Pure pipe & application-agnostic**: MUST NOT hardcode behavior for specific applications, paths, or proprietary headers, and MUST NOT bundle business application UIs or in-process app plugins. Fix gaps at the RFC / W3C layer or compose downstream via standard HTTP/WS boundaries.
-4. **Fail-Closed security invariants**: MUST NOT relax any Fail-Closed invariant in `docs/CONSTITUTION.md` §3 (exact current defaults live in `docs/guide/agent-configuration.md` and `docs/guide/security.md`). Any downgrade or compatibility flag MUST default to off and document its boundary.
-5. **Change scope & architectural minimalism**: minimal does not mean ad-hoc patches, nor over-defense. When impact stays within existing module boundaries and compatibility contracts, implement clean architectural root-cause fixes without speculative abstractions or redundant guards; when a clean redesign would break contracts or require wide cross-layer churn, apply a minimal localized fix and record a searchable `TODO(major):` (compromise + target redesign) for the next MAJOR RFC. Breaking architectural redesigns require an approved RFC in `docs/rfcs/` and coordinated cross-runtime migration.
-6. **No private data or build outputs**: MUST NOT commit real domains, private IPs, node IDs, `.env`, private keys, `file://` links, or `web/dist/`. Use `example.com`, `*.example`, `192.0.2.x`, `198.51.100.x`.
-7. **Deterministic negative tests**: fixes for boundary, concurrency, resource, or security issues MUST include deterministic negative tests against real modules that fail on unfixed code.
-8. **Cross-runtime & conformance parity**: wire protocol changes MUST update Go, TypeScript, and golden vectors together; signaling changes MUST pass the black-box conformance suite.
-
-## Documentation rules
-
-- Chinese and English MUST stay in sync: editing `docs/X.md` requires the matching edit in `docs/en/X.md` (`README.md` ↔ `README_en.md`) with identical heading, code-block, and Mermaid counts (enforced fatally by `docs:lint`).
-- Keep governance docs timeless and free of duplicated implementation trivia; put exact constants and flags only in their single source of truth under `docs/guide/`.
-- Follow `docs/STYLE_GUIDE.md` and run `npm --prefix docs run docs:lint && npm --prefix docs run docs:build` after doc changes.
+4. **Fail-Closed security invariants**: MUST NOT relax any Fail-Closed invariant in `docs/CONSTITUTION.md` §3. Any downgrade or compatibility flag MUST default to off and document its boundary.
+5. **Change scope & architectural minimalism**: minimal does not mean ad-hoc call-site patches, nor speculative over-defense. Fix low-impact root causes cleanly within existing module boundaries; for contract-breaking or wide cross-layer redesigns, apply a minimal localized fix with a searchable `TODO(major):` (compromise + target redesign) and require an approved RFC in `docs/rfcs/` before breaking changes.
+6. **No private data or build outputs**: MUST NOT commit real domains, private IPs (RFC 1918), node IDs, `.env`, private keys, `file://` links, or `web/dist/`. Use `example.com`, `*.example`, `192.0.2.x`, `198.51.100.x`.
+7. **Deterministic negative tests**: fixes for boundary, concurrency, resource, or security issues MUST include deterministic negative tests against real modules (no duplicated logic stubs or unconstrained `sleep`) that fail on unfixed code.
+8. **Cross-runtime, conformance & bilingual parity**: wire protocol changes MUST update Go, TypeScript, and golden vectors together; signaling changes MUST pass the black-box conformance suite; editing `docs/X.md` MUST update `docs/en/X.md` (`README.md` ↔ `README_en.md`) in the same PR with identical heading, code-block, and Mermaid counts (`docs:lint` `E7` is fatal).

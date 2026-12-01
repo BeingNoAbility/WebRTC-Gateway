@@ -10,6 +10,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..', '..');
 const gateScript = path.join(rootDir, 'scripts', 'verify-release-hygiene.mjs');
+const bumpScript = path.join(rootDir, 'scripts', 'bump-version.mjs');
 
 function createIsolatedFixtureRoot() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webrtc-hygiene-'));
@@ -23,6 +24,12 @@ function createIsolatedFixtureRoot() {
     'CHANGELOG.md',
     'docker-compose.yml',
     'docs/.vitepress/theme/config-generator/generator.mjs',
+    'README.md',
+    'README_en.md',
+    'docs/guide/server-use-cases.md',
+    'docs/en/guide/server-use-cases.md',
+    '.github/ISSUE_TEMPLATE/01-bug-report.yml',
+    '.github/ISSUE_TEMPLATE/02-app-compatibility.yml',
   ];
   for (const rel of relFiles) {
     const src = path.join(rootDir, rel);
@@ -202,6 +209,90 @@ test('Release hygiene gate: enforces gitignored .hygiene-private-patterns.local 
         const combined = (err.stdout || '') + (err.stderr || '');
         return combined.includes('local denylist entry #1 matched') && !combined.includes(syntheticPrivate);
       }
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+function runBump(args = [], envExtra = {}) {
+  return execFileSync('node', [bumpScript, ...args], {
+    cwd: rootDir,
+    env: { ...process.env, ...envExtra },
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+}
+
+test('bump-version: rejects invalid semver (including leading v) without mutating files', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    const before = fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8');
+    for (const bad of ['v5.1.0', '5.1', '5.1.0-foo.1', '']) {
+      assert.throws(() => runBump(bad ? [bad] : [], { BUMP_ROOT_DIR: tmpRoot }));
+    }
+    assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), before);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('bump-version: --dry-run does not modify workspace files', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    const beforeVer = fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8');
+    const beforeCompose = fs.readFileSync(path.join(tmpRoot, 'docker-compose.yml'), 'utf8');
+    const out = runBump(['5.2.0', '--dry-run'], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(out.includes('[DRY-RUN]'));
+    assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
+    assert.equal(fs.readFileSync(path.join(tmpRoot, 'docker-compose.yml'), 'utf8'), beforeCompose);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('bump-version: fails closed with zero partial writes when an expected marker is missing', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    const beforeVer = fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8');
+    const genPath = path.join(tmpRoot, 'docs', '.vitepress', 'theme', 'config-generator', 'generator.mjs');
+    fs.writeFileSync(genPath, '// corrupted file without DEFAULT_IMAGE_TAG\n');
+    assert.throws(
+      () => runBump(['5.3.0'], { BUMP_ROOT_DIR: tmpRoot }),
+      (err) => ((err.stdout || '') + (err.stderr || '')).includes('0 files modified')
+    );
+    assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('bump-version: updates all version-tracked files in parity with verify-release-hygiene', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    const targetVer = '5.1.0';
+    const targetTag = `v${targetVer}`;
+    const out = runBump([targetVer], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(out.includes(`-> ${targetVer} (${targetTag})`));
+
+    // Simulate the two manual release prose files, then run the real hygiene gate.
+    fs.writeFileSync(
+      path.join(tmpRoot, 'CHANGELOG.md'),
+      `# Changelog\n\n## [Unreleased]\n\n## [${targetTag}] - 2026-12-01\n- Release.\n`
+    );
+    fs.writeFileSync(
+      path.join(tmpRoot, 'docs', 'RELEASE_NOTES.md'),
+      `## [${targetTag}]\n\ndocker pull ghcr.io/beingnoability/webrtc-p2p-server:${targetTag}\ndocker pull ghcr.io/beingnoability/webrtc-p2p-agent:${targetTag}\n`
+    );
+
+    const gateOut = runGate(['--check-tag', targetTag], { HYGIENE_ROOT_DIR: tmpRoot });
+    assert.ok(gateOut.includes('All release hygiene and version parity checks PASSED'));
+    assert.ok(fs.readFileSync(path.join(tmpRoot, 'README.md'), 'utf8').includes(`**${targetTag}**`));
+    assert.ok(fs.readFileSync(path.join(tmpRoot, 'README_en.md'), 'utf8').includes(`**${targetTag}**`));
+    assert.ok(
+      fs
+        .readFileSync(path.join(tmpRoot, 'docs', 'guide', 'server-use-cases.md'), 'utf8')
+        .includes(`webrtc-p2p-agent:${targetTag}`)
     );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

@@ -60,7 +60,7 @@ flowchart LR
 
 ### Dimension 4: Concurrency Safety, Lock-Free Cancellation, and Lifecycle Convergence
 
-- [ ] **4.1 Lock Hierarchy and No Locks Across Blocking I/O**: Maintain a single global lock order; never hold synchronization locks across blocking network, disk, or channel I/O; cancellation and reset paths MUST unblock waiting I/O without acquiring I/O locks.
+- [ ] **4.1 Lock Hierarchy and No Locks Across Blocking I/O**: Strictly uphold the documented lock order in [Architecture Lock-Ordering Invariants](./guide/architecture.md#_5-go-backend-package-layering-and-lock-ordering-invariants); never hold synchronization locks across blocking network, disk, or channel I/O; cancellation and reset paths MUST unblock waiting I/O without acquiring I/O locks.
 - [ ] **4.2 Causal Ordering and Generation Guards**: Rely on transport ordering guarantees or explicit monotonic generation tokens instead of fragile cross-channel orphan queues; guard all async callbacks, timers, and reconnect transitions with session/generation tokens so stale events cannot corrupt new sessions.
 - [ ] **4.3 Complete Lifecycle Convergence**: Every goroutine, timer, event listener, and child connection MUST be bound to explicit cancellation or close signals so silent peer disappearance, graceful shutdown, browser tab suspension (`bfcache`), or page unload converges in bounded time.
 - [ ] **4.4 Transient Recovery and Idempotency Boundaries**: Reconnection and channel recovery MUST avoid disrupting active application views and MUST NOT blindly retry non-idempotent or body-bearing requests (`POST` / `PUT` / `PATCH` / `DELETE`) when outcome is uncertain; evaluate clock-skew impact on expirations and rate-limit windows.

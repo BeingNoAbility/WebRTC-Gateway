@@ -52,7 +52,7 @@ sequenceDiagram
 
 ### 1. 启动期显式源、一次性引导桥接 (`/__p2p_gw__/bridge.html`) 与一次性 `enterNonce`
 
-- **启动期显式源与两档沙箱隔离**：信令非回环部署要求启动期显式配置 `-portal-origin` 与 `-sandbox-origin`（本地回环省略双源时默认启用 `*.localhost` 本地开发模式，也可显式使用 `-dev`），不再依赖运行时 `X-Forwarded-Proto` 猜测；**Tier 1 跨站通配符隔离**（不同 eTLD+1 派生本机私有盐 HMAC `sbx-<24hex>` 源，能力分享访客按 Tab 分配 128 位随机 `sbx-<32hex>` 源）提供完整站点与节点隔离；**Tier 2 受限隔离**包含固定单域跨站与 `-allow-same-site-sandbox` 同站通配符（下发 `Origin-Agent-Cluster: ?1`），两种 Tier 2 模式下 Portal 顶部均持续显示受限警示条；
+- **启动期显式源与两档沙箱隔离**：信令非回环部署要求启动期显式配置 `-portal-origin` 与 `-sandbox-origin`（本地回环省略双源时默认启用 `*.localhost` 本地开发模式，也可显式使用 `-dev`），不依赖运行时 `X-Forwarded-Proto` 猜测；**Tier 1 跨站通配符隔离**（不同 eTLD+1 派生本机私有盐 HMAC `sbx-<24hex>` 源，能力分享访客按 Tab 分配 128 位随机 `sbx-<32hex>` 源）提供完整站点与节点隔离；**Tier 2 受限隔离**包含固定单域跨站与 `-allow-same-site-sandbox` 同站通配符（下发 `Origin-Agent-Cluster: ?1`），两种 Tier 2 模式下 Portal 顶部均持续显示受限警示条；
 - **零时间重叠引导、Transferable 流桥接与 W3C Fetch 抗 CSRF 门禁**：Portal 源拒绝服务 `/__p2p_gw__/sw.js` 与 `/__p2p_gw__/bridge.html`（返回 `404`），CSP 严格锁定 `style-src 'self'`、`connect-src 'self'`、`form-action 'self'` 与 `frame-ancestors 'none'`；沙箱侧 `/__p2p_gw__/sw.js` 要求 `Service-Worker: script` 或 `Sec-Fetch-Dest: serviceworker` 并带 `Cross-Origin-Resource-Policy: same-origin`；`bridge.js` 与 `patch.js` 拒绝 Service Worker 注册请求；Portal 仅在未挂载 `appFrame` 时短暂挂载带 `sandbox="allow-scripts allow-same-origin"` 的 `/__p2p_gw__/bridge.html?tab=<tabId>` 完成 SW 注册与 `bridgePort` 移交，收到 `P2P_BRIDGE_READY` 后**立即从 DOM 移除 `bridgeFrame`** 再创建 `appFrame`；SW 与 Portal 间优先通过原生 Transferable `ReadableStream` 零拷贝桥接 HTTP 请求/响应体（在不支持流转移的 Safari 17–26.x 自动回退同端口 `ArrayBuffer` 拉取分块流控，并在 Firefox `request.body === undefined` 时自动回退 `arrayBuffer()`）；挂载 `appFrame` 前经 `bridgePort` 向 SW 注册绑定 `(tabId, nextPath)` 的一次性 128 位 `enterNonce`，SW 无条件阻断一切 `destination === 'document'` 逃逸（即使 `clientId` 已绑定）、拦截未绑定子资源与跨站 POST、通过 W3C `replacesClientId` 或已绑定根 `appFrame` 发出的单次短时 `P2P_EXPECT_NAV` 令牌放行合法刷新与历史导航、按单标签页独立隔离 `clientToTab` 配额并下发 `frame-ancestors 'self' <portalOrigin>`；
 - **不可信租户防御**：Portal `TunnelBridge` 与 Go Agent 将整个沙箱源视为不可信租户——请求头在边界处剥离伪造转发头，下载补窗 `ackConsumed` 严格受限于已投递载荷字节，WebSocket 与 HTTP 待写队列强制字节与并发上限（16 MiB 单消息上限），且 `HttpOnly` / `Secure` Cookie 由 Agent 内存中的 RFC 6265bis `ProxyCookieJar`（按 `httpOnly` / `visible` 池分别限额）集中保护。
 
@@ -64,10 +64,10 @@ sequenceDiagram
 
 ### 3. 前端模块分层 (`web/src/`)
 
-- `web/src/protocol/`：P2PMux V8 帧编解码（`frame.ts`）、二进制 TLV 编解码（`tlv.ts`）与 12 通道统一多路复用器（`mux.ts`）；
-- `web/src/shared/`：严格类型 Transferable 流 IPC 契约（`ipc.ts`）、WebCrypto 与 HKDF 原语（`crypto.ts`）、RFC 9383 SPAKE2+（`spake2p.ts`）、Fail-Closed Ed25519 TOFU 存储（`identity.ts`）、结构化 SDP 抽取与合成（`sdp.ts`）、两档沙箱推导（`sandbox_origin.ts`）及严格 URL 重写（`url_rewrite.ts`）；
-- `web/src/portal/`：配置与 RFC 7065 ICE 校验（`core/config.ts`，自动清洗 `cap=`）、信令客户端（`core/signaling_client.ts`）、单 PC 传输与静默重连（`core/peer_session.ts`）、3 态 SPAKE2+/能力认证状态机（`core/auth_client.ts`）、遥测采集（`core/stats_collector.ts`）、跨站 Transferable 桥接（`core/bridge.ts`）、外置样式（`portal.css`）以及轻量 UI（`ui/modals.ts`、`ui/smart_pill.ts`、`i18n.ts`、`app.ts`）；
-- `web/src/bridge/` & `web/src/sw/` & `web/src/patch/`：极简引导桥接页、模块化 SW 抗 CSRF 路由/Transferable 流桥接/原生 Gzip 解压/HTML5 外置注入/内存 CookieMirror，以及拆分后的 6 模块兼容层（`cookie_patch.ts`、`fetch_xhr_patch.ts`、`ws_client_patch.ts`、`nav_patch.ts`、`types.ts`、`ws_patch.ts`）。
+- `web/src/protocol/`：P2PMux V8 线协议帧编解码、二进制 TLV 编解码与 12 通道统一多路复用器；
+- `web/src/shared/`：严格类型 Transferable 流 IPC 契约、WebCrypto / HKDF、RFC 9383 SPAKE2+、Fail-Closed Ed25519 TOFU 存储、结构化 SDP 抽取/合成、两档沙箱源推导、严格 URL 重写与 `Accept-Language` 合成；
+- `web/src/portal/`：配置与 RFC 7065 ICE 校验、信令客户端、单 PC 传输与静默重连、3 态认证状态机、遥测采集、跨站 Transferable 桥接、外置样式与轻量 UI；
+- `web/src/bridge/`、`web/src/sw/` 与 `web/src/patch/`：一次性引导桥接页、模块化 SW（抗 CSRF 路由、Transferable 流桥接、原生 Gzip 解压、字节级 HTML5 外置注入、内存 `CookieMirror`）以及仅作兼容层的 DOM / Fetch / XHR / WebSocket / Navigation 补丁。
 
 ---
 
@@ -79,3 +79,27 @@ sequenceDiagram
 | **关键参数** | `-portal-origin` + `-sandbox-origin https://*.sandbox.example.net` | `-portal-origin` + `-sandbox-origin https://app.example.net` | `-portal-origin` + `-sandbox-origin https://*.sbx.example.com` + `-allow-same-site-sandbox` |
 | **隔离特性** | Portal、多节点与能力访客全跨站独立源隔离（无警示条） | Portal 与应用跨站，但多节点/能力访客共享单一沙箱源（显示 Tier 2 警示条） | 节点独立源 + `Origin-Agent-Cluster: ?1`，与 Portal 同站（显示 Tier 2 警示条） |
 | **适用场景** | 多节点生产环境与企业内网（推荐默认） | 暂无通配符证书、单节点或互信自用场景 | 仅有单域名且仅穿透互信自用应用 |
+
+---
+
+## 5. Go 后端包分层与并发锁序不变量
+
+### 1. 无环包依赖分层 (`cmd/` & `pkg/`)
+
+| 层级 | 包路径 | 职责与允许依赖方向 |
+| :--- | :--- | :--- |
+| **基础原语层** | `pkg/protocol`、`pkg/config`、`pkg/state` | 零业务依赖：`pkg/protocol`（仅标准库，帧与 TLV 编解码）、`pkg/config`（严格 YAML/环境配置）、`pkg/state`（单写者原子持久化与跨平台文件锁）。 |
+| **传输与代理层** | `pkg/mux`、`pkg/proxy` | 仅依赖基础层：`pkg/mux` 依赖 `pkg/protocol` 实现 P2PMux V8 多路复用与多层内存预算；`pkg/proxy` 依赖 `pkg/mux` 与 `pkg/protocol` 实现单目标 HTTP / 流式 WS / `os.Root` 静态代理与双池 `ProxyCookieJar`。 |
+| **控制与编排层** | `pkg/signaling`、`pkg/agent` | `pkg/signaling` 仅依赖 `pkg/state` 承担信令撮合、Origin/CSP/限流与内嵌资产分发；`pkg/agent` 组合 `pkg/mux`、`pkg/protocol`、`pkg/proxy`、`pkg/signaling` 与 `pkg/state` 完成 Ed25519 身份、WebRTC 握手、DTLS 通道认证与流路由。 |
+| **二进制入口层** | `cmd/signal`、`cmd/agent` | 仅负责 CLI/配置装配、预检 (`-check`)、优雅停机与内嵌 `web.DistFS` 注入（`cmd/signal`）。 |
+
+### 2. 并发锁层级与无锁取消不变量
+
+改动 Go 并发状态机时必须严格遵守以下锁获取顺序，禁止反转或跨阻塞 I/O 持锁：
+
+| 模块 | 强制锁获取顺序 | 无锁取消与 I/O 边界 |
+| :--- | :--- | :--- |
+| **`pkg/agent`** | `Agent.sessMu` → `VisitorSession.mu`（严禁持 `sess.mu` 回取 `a.sessMu`） | 信令发送（`sigMu.RLock`）、`PeerConnection`/`Mux` 关闭与日志输出均在释放 `sessMu`/`sess.mu` 后执行。 |
+| **`pkg/mux`** | `dataLane.openMu` → `dataLane.mu`；本地开流发头顺序 `dataLane.openMu` → `Stream.writeMu` → `dataLane.sendMu` | `Stream.Reset()` / `abortLocal()` 必须先调用 `s.cancel()` 再获取 `s.writeMu`，无锁唤醒阻塞中的 `Write()` 与 SCTP 背压等待；`hdrMu`、`inMu`、`winMu` 与 `dataLane.mu` 为叶锁，绝不跨 `dc.Send()` 持有。 |
+| **`pkg/signaling`** | `SignalBroker.mu` → `Session.stateMu`；TLS 热重载遵循 `reloadMu` → `mu` | `Session.Close()`、WebSocket 写操作与 `boundKeysStore.Save()` 必须在释放 `SignalBroker.mu` 后执行。 |
+| **`pkg/state`** | `LatestFileWriter.writeMu` → `LatestFileWriter.mu` | 磁盘写入、`fsync` 与原子重命名仅在 `writeMu` 下执行，绝不持有 `mu`。 |
