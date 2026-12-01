@@ -132,7 +132,7 @@ func runAgent(args []string) error {
 	proxyURLRaw := fs.String("proxy", "", "Optional outbound HTTP/SOCKS proxy URL for -target (use standard HTTPS_PROXY/HTTP_PROXY env vars for signaling egress)")
 	sni := fs.String("sni", "", "Optional TLS SNI override for HTTPS -target")
 	insecureTarget := fs.Bool("insecure-target", false, "Skip TLS verification for self-signed HTTPS -target ONLY")
-	iceMDNS := fs.Bool("ice-mdns", true, "Obfuscate local LAN/Docker/VPN host ICE candidates via mDNS (default true)")
+	iceMDNS := fs.Bool("ice-mdns", true, "Obfuscate local LAN/Docker/VPN host ICE candidates via mDNS")
 	stunServers := fs.String("stun-servers", "", "Comma-separated STUN server URLs (default built-in STUN; set 'none' to disable)")
 	turnURL := fs.String("turn-url", "", "Optional TURN server URL (turn: or turns:)")
 	turnUser := fs.String("turn-user", "", "Optional TURN username")
