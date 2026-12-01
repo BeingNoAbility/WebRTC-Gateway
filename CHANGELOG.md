@@ -8,7 +8,12 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 
 ## [Unreleased]
 
+### Added
+- **Sanitized Connection Lifecycle Logging**: `signal` now logs authenticated Agent online/offline (`disconnected`, `replaced`, `shutdown`) and registration-rejection (`code`) events with matching 22-char `pk` fingerprints; `agent` now logs visitor authenticated connections (`role`, `jti`), auth rejections (`code`), and authenticated session disconnects (`duration`), with control-character stripping and zero secret leakage.
+
 ### Fixed
+- **Browser `Accept-Language` Content Negotiation**: Synthesize an RFC 9110 §12.5.4 `Accept-Language` header from standard W3C `navigator.languages` / `navigator.language` in Service Worker HTTP requests and Portal WebSocket upgrades when absent (recovering the header omitted by WHATWG Fetch §4.5 prior to SW interception without ever overwriting explicit application headers).
+- **Subpath Target (`-target .../subpath`) Initial Sandbox Entry Alignment**: Propagate optional `targetSubpath` in in-DTLS `AUTH_RESULT` `BackendMeta` and align the Portal sandbox iframe's initial `/__p2p_gw__/enter` path to `/<subpath>/` (with Fail-Closed validation and capability `path_prefix` composition), fixing blank renders on subpath-mounted SPAs and RFC 6265 subpath cookie visibility.
 - **XHR Upload Final Progress Ordering (`XhrUploadProgressTracker`)**: Finalize synthetic `xhr.upload` `progress` / `load` / `loadend` events synchronously on 2xx/3xx `HEADERS_RECEIVED` when a fast response overtakes the Service Worker's out-of-band `BroadcastChannel` `{ phase: 'end' }` message (preserving `isTrusted` native suppression and Fail-Closed behavior on 4xx/5xx/aborted uploads).
 
 ## [v5.0.0-rc.1] - 2026-11-29

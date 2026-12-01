@@ -20,6 +20,7 @@ import {
   type CookieTLVEntry,
   type HeaderField,
 } from '../../protocol/tlv';
+import { buildAcceptLanguageHeader } from '../../shared/accept_language';
 import {
   isClientCookieMutation,
   isCookieDelta,
@@ -622,6 +623,10 @@ export class TunnelBridge {
       : [];
     if (protocols.length > 0) {
       headers.push({ name: 'sec-websocket-protocol', value: protocols.join(', ') });
+    }
+    const acceptLang = buildAcceptLanguageHeader();
+    if (acceptLang) {
+      headers.push({ name: 'accept-language', value: acceptLang });
     }
     const cookieMutations = toCookieTLVEntries(msg.cookieMutations);
     const fetchCtx =

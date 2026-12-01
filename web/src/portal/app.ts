@@ -24,6 +24,7 @@ import {
   loadIcePreferences,
   parseRouteHash,
   readPortalMetaConfig,
+  resolveInitialAppPath,
   sanitizeHashForLog,
   scrubSensitiveHashParams,
   type IcePreferences,
@@ -444,7 +445,8 @@ async function mountSandboxAndApp(
   }
   if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
 
-  const safePath = currentAppPath.startsWith('/') ? currentAppPath : '/';
+  const safePath = resolveInitialAppPath(currentAppPath, activeMeta.targetSubpath);
+  currentAppPath = safePath;
   const enterNonce = randomHex(16);
   try {
     await activeBridge.registerEnterNonce(enterNonce, safePath);

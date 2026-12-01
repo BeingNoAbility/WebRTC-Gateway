@@ -1,16 +1,19 @@
 package signaling
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -446,5 +449,113 @@ func TestSharedSecretDisablesForceRekeyByDefault(t *testing.T) {
 	_, respRaw, _ := conn2.Read(ctx)
 	if !strings.Contains(string(respRaw), "NODE_OWNERSHIP_CONFLICT") {
 		t.Fatalf("expected force_rekey under shared SIGNAL_SECRET to fail closed by default, got %s", string(respRaw))
+	}
+}
+
+type syncSignalLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncSignalLogBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncSignalLogBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestSignal_AgentLifecycleLogsAndSanitization(t *testing.T) {
+	// Negative: sanitizeLogField strips CR/LF, control chars, and whitespace.
+	if got := sanitizeLogField("node\r\nFAKE\t "); got != "nodeFAKE" {
+		t.Fatalf("sanitizeLogField failed: got %q", got)
+	}
+	if got := sanitizeLogField(""); got != "unknown" {
+		t.Fatalf("sanitizeLogField empty fallback mismatch: got %q", got)
+	}
+
+	var logBuf syncSignalLogBuf
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	const secret = "signal-log-secret-never-print"
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:         "127.0.0.1:0",
+		SignalSecret: secret,
+		StaticFS:     testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// 1. Agent #1 registers -> Agent online.
+	pub1, priv1, _ := ed25519.GenerateKey(rand.Reader)
+	wantPK := agentPKHash(pub1)
+	if len(wantPK) != 22 {
+		t.Fatalf("expected 22-char pkHash matching agent PKHash, got %d (%q)", len(wantPK), wantPK)
+	}
+	ag1 := registerTestAgent(t, wsBase+"/ws/agent/lognode", secret, pub1, priv1, "lognode", true)
+
+	// 2. Agent #2 with same key replaces Agent #1 -> old logs reason=replaced, new logs online.
+	ag2 := registerTestAgent(t, wsBase+"/ws/agent/lognode", secret, pub1, priv1, "lognode", true)
+	_ = ag1.CloseNow()
+
+	// 3. Agent #3 with different key is rejected -> Agent rejected code=NODE_OWNERSHIP_CONFLICT.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pub3, priv3, _ := ed25519.GenerateKey(rand.Reader)
+	conn3, _, err := websocket.Dial(ctx, wsBase+"/ws/agent/lognode", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + secret}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn3.CloseNow()
+	_, chRaw, _ := conn3.Read(ctx)
+	var ch ChallengeDTO
+	_ = json.Unmarshal(chRaw, &ch)
+	reg3, _ := json.Marshal(map[string]any{
+		"type": TypeRegister,
+		"pk":   base64.RawURLEncoding.EncodeToString(pub3),
+		"sig":  base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv3, RegisterSignPayload("lognode", ch.Nonce))),
+	})
+	_ = conn3.Write(ctx, websocket.MessageText, reg3)
+	_, _, _ = conn3.Read(ctx)
+
+	// 4. Close Agent #2 -> Agent offline reason=disconnected.
+	_ = ag2.Close(websocket.StatusNormalClosure, "bye")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		logs := logBuf.String()
+		if strings.Contains(logs, "reason=replaced") && strings.Contains(logs, "reason=disconnected") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	logs := logBuf.String()
+	for _, want := range []string{
+		"[Signal] Agent online node=lognode pk=" + wantPK + " remote=127.0.0.1 auth=true",
+		"[Signal] Agent rejected node=lognode pk=" + agentPKHash(pub3) + " remote=127.0.0.1 code=NODE_OWNERSHIP_CONFLICT",
+		"[Signal] Agent offline node=lognode pk=" + wantPK + " remote=127.0.0.1 reason=replaced uptime=",
+		"[Signal] Agent offline node=lognode pk=" + wantPK + " remote=127.0.0.1 reason=disconnected uptime=",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("missing expected signal log %q in:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, secret) {
+		t.Fatalf("SIGNAL_SECRET leaked into signaling logs!")
 	}
 }

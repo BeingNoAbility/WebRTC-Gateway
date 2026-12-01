@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -901,4 +903,152 @@ func mustParseTestURL(raw string) *url.URL {
 		panic(err)
 	}
 	return u
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncLogBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncLogBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestAgent_TargetSubpathMetaAndVisitorLifecycleLogs(t *testing.T) {
+	// Negative: sanitizeLogField must strip CR/LF/control/whitespace and cap length.
+	if got := sanitizeLogField("sess-1\r\n[Agent] FAKE LOG\t "); got != "sess-1[Agent]FAKELOG" {
+		t.Fatalf("sanitizeLogField failed to strip control/whitespace: got %q", got)
+	}
+	if got := sanitizeLogField("   \r\n\t"); got != "unknown" {
+		t.Fatalf("sanitizeLogField empty fallback mismatch: got %q", got)
+	}
+
+	// Verify marshalBoundedAuthResult preserves TargetSubpath even under heavy cookie truncation.
+	rawBounded, err := marshalBoundedAuthResult("owner", "rtok", "", BackendMeta{
+		NodeID:        "sub",
+		BackendOrigin: "https://app.example.com",
+		TargetSubpath: "/subapp",
+	})
+	if err != nil {
+		t.Fatalf("marshalBoundedAuthResult: %v", err)
+	}
+	var boundedDec struct {
+		Meta BackendMeta `json:"meta"`
+	}
+	if err := json.Unmarshal(rawBounded, &boundedDec); err != nil || boundedDec.Meta.TargetSubpath != "/subapp" {
+		t.Fatalf("TargetSubpath lost in AUTH_RESULT: %q (%v)", string(rawBounded), err)
+	}
+
+	// Real Pion DTLS + SPAKE2+ handshake with subpath target + log capture.
+	var logBuf syncLogBuffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok:"+r.URL.Path)
+	}))
+	defer backend.Close()
+
+	const accessSecret = "secret-subpath-never-log"
+	h := startPionTestHandshake(t, backend.URL+"/subapp", accessSecret, "sess-sub-1", 4)
+	defer h.cleanup()
+
+	type authResDTO struct {
+		OK   bool        `json:"ok"`
+		Role string      `json:"role"`
+		Meta BackendMeta `json:"meta"`
+	}
+	authResultCh := make(chan authResDTO, 1)
+
+	var clientMux *mux.Mux
+	clientMux = mux.New(mux.Config{
+		PoolSize: 4,
+		OnControlFrame: func(frame *protocol.Frame) {
+			switch frame.Type {
+			case protocol.TypeAuthChallenge:
+				var chal struct {
+					AgentNonce string `json:"agent_nonce"`
+					ShareV     string `json:"share_v"`
+				}
+				_ = json.Unmarshal(frame.Payload, &chal)
+				shareV, _ := base64.RawURLEncoding.DecodeString(chal.ShareV)
+				creds, err := DeriveSPAKE2PProverCreds(accessSecret, "nas", h.answer.PK)
+				if err != nil {
+					t.Errorf("DeriveSPAKE2PProverCreds: %v", err)
+					return
+				}
+				ctxBytes, _ := BuildSPAKE2PContext("nas", h.offerDesc.FP, h.answer.Desc.FP, h.answer.PK, h.visitorNonce, chal.AgentNonce)
+				shareP, confirmP, _, _, _ := SPAKE2PProverCompute(creds, ctxBytes, shareV)
+				respRaw, _ := json.Marshal(authResponseEnvelope{
+					Method:   "spake2p",
+					ShareP:   base64.RawURLEncoding.EncodeToString(shareP),
+					ConfirmP: base64.RawURLEncoding.EncodeToString(confirmP),
+				})
+				_ = clientMux.SendControlFrame(protocol.TypeAuthResponse, respRaw)
+			case protocol.TypeAuthResult:
+				var res authResDTO
+				_ = json.Unmarshal(frame.Payload, &res)
+				authResultCh <- res
+			}
+		},
+	})
+	defer clientMux.Close()
+
+	clientMux.AttachControlDC(h.ctrlDC)
+	h.ctrlDC.OnMessage(func(msg webrtc.DataChannelMessage) { clientMux.HandleControlMessage(msg.Data) })
+
+	var authRes authResDTO
+	select {
+	case authRes = <-authResultCh:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for AUTH_RESULT")
+	}
+	if !authRes.OK || authRes.Role != "owner" {
+		t.Fatalf("unexpected AUTH_RESULT: %+v", authRes)
+	}
+	if authRes.Meta.TargetSubpath != "/subapp" {
+		t.Fatalf("expected AUTH_RESULT meta.targetSubpath=/subapp, got %q", authRes.Meta.TargetSubpath)
+	}
+
+	// Exercise rejected auth logging via a second synthetic session.
+	badSess := &VisitorSession{
+		signalSessionID: "sess-bad\r\ninject",
+		clientIP:        "198.51.100.7",
+		state:           StateHandshaking,
+		challengeReady:  true,
+		mux:             mux.New(mux.Config{PoolSize: 1}),
+	}
+	defer badSess.mux.Close()
+	h.ag.rejectDTLSAuth(badSess, "AUTH_FAILED", "invalid access password", 0)
+
+	// Close agent -> triggers Visitor disconnected log for authenticated session.
+	h.ag.Close()
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "[Agent] Visitor connected session=sess-sub-1 remote=198.51.100.50 role=owner") {
+		t.Fatalf("missing Visitor connected log; got:\n%s", logs)
+	}
+	if !strings.Contains(logs, "[Agent] Visitor auth rejected session=sess-badinject remote=198.51.100.7 code=AUTH_FAILED") {
+		t.Fatalf("missing sanitized Visitor auth rejected log; got:\n%s", logs)
+	}
+	if !strings.Contains(logs, "[Agent] Visitor disconnected session=sess-sub-1 remote=198.51.100.50 role=owner duration=") {
+		t.Fatalf("missing Visitor disconnected log; got:\n%s", logs)
+	}
+	if strings.Contains(logs, accessSecret) {
+		t.Fatalf("access secret leaked into agent logs!")
+	}
+	// Ensure no unescaped fake injected line appeared.
+	if strings.Contains(logs, "\ninject ") {
+		t.Fatalf("CRLF log injection not neutralized:\n%s", logs)
+	}
+	_ = os.Stderr
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -19,6 +20,21 @@ import (
 	"webrtc-gateway/pkg/proxy"
 	"webrtc-gateway/pkg/signaling"
 )
+
+// sanitizeLogField strips control/whitespace bytes and bounds length to prevent CRLF log injection.
+func sanitizeLogField(raw string) string {
+	var b strings.Builder
+	for i := 0; i < len(raw) && b.Len() < 64; i++ {
+		c := raw[i]
+		if c > 0x20 && c < 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
 
 const (
 	DefaultMaxGlobalStreams   = 512
@@ -75,6 +91,7 @@ type VisitorSession struct {
 	state           SessionState
 	authDone        atomic.Bool // Fast atomic gate blocking pre-auth Pool & WS DC frames!
 	role            string      // "owner", "capability", or "public"
+	authAt          time.Time
 
 	visitorFP      string
 	agentFP        string
@@ -365,6 +382,9 @@ func (a *Agent) closeSession(sess *VisitorSession) {
 	sess.state = StateClosed
 	sess.authDone.Store(false)
 	sigID := sess.signalSessionID
+	clientIP := sess.clientIP
+	role := sess.role
+	authAt := sess.authAt
 	capJTI := sess.capJTI
 	cookieKey := sess.cookieKey
 	if sess.unauthTimer != nil {
@@ -397,6 +417,17 @@ func (a *Agent) closeSession(sess *VisitorSession) {
 
 	if wasAuth {
 		a.metrics.ActiveSessions.Add(-1)
+		var dur time.Duration
+		if !authAt.IsZero() {
+			dur = time.Since(authAt).Round(time.Millisecond)
+		}
+		if capJTI != "" {
+			log.Printf("[Agent] Visitor disconnected session=%s remote=%s role=%s jti=%s duration=%s",
+				sanitizeLogField(sigID), sanitizeLogField(clientIP), role, sanitizeLogField(capJTI), dur) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		} else {
+			log.Printf("[Agent] Visitor disconnected session=%s remote=%s role=%s duration=%s",
+				sanitizeLogField(sigID), sanitizeLogField(clientIP), role, dur) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		}
 	}
 	if capJTI != "" {
 		a.capStore.ReleaseConn(capJTI)

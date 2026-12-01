@@ -21,6 +21,7 @@ import {
   spake2pProverCompute,
   type SPAKE2PProverCreds,
 } from '../../shared/spake2p';
+import { normalizeTargetSubpath } from './config';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -339,9 +340,11 @@ export class AuthClient {
         const initialCookies = Array.isArray(rawMeta.initialCookies)
           ? rawMeta.initialCookies.filter(isCookieDelta)
           : [];
+        const targetSubpath = normalizeTargetSubpath(rawMeta.targetSubpath);
         const meta: BackendMeta = {
           nodeId: this.nodeId,
           backendOrigin: typeof rawMeta.backendOrigin === 'string' ? rawMeta.backendOrigin : '',
+          targetSubpath: targetSubpath || undefined,
           sameSiteMode: this.sameSiteMode,
           cookieSecureContext:
             typeof rawMeta.cookieSecureContext === 'boolean'

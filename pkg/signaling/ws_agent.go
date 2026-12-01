@@ -3,16 +3,40 @@ package signaling
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 )
+
+const agentPKHashChars = 22
+
+func agentPKHash(pk []byte) string {
+	sum := sha256.Sum256(pk)
+	return base64.RawURLEncoding.EncodeToString(sum[:])[:agentPKHashChars]
+}
+
+// sanitizeLogField strips control/whitespace bytes and bounds length to prevent CRLF log injection.
+func sanitizeLogField(raw string) string {
+	var b strings.Builder
+	for i := 0; i < len(raw) && b.Len() < 64; i++ {
+		c := raw[i]
+		if c > 0x20 && c < 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
 
 func (s *SignalServer) verifyAgentUpgradeSecret(nodeID, authHdr string) (required bool, verified bool) {
 	nodeSecret, hasNodeSecret := s.nodeSecrets[nodeID]
@@ -93,10 +117,24 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	defer s.wsWG.Done()
 
 	sess := NewSession(s.rootCtx, conn, RoleAgent, nodeID, newSessionID(), clientIP)
+	var registered bool
+	var registeredAt time.Time
+	var pkHash string
 	defer func() {
+		wasEvicted := sess.IsEvicted()
 		s.Broker.CleanupSession(sess)
 		sess.Close(websocket.StatusNormalClosure, "")
 		s.Limiter.ReleaseAgentConn(clientIP)
+		if registered {
+			reason := "disconnected"
+			if s.rootCtx.Err() != nil {
+				reason = "shutdown"
+			} else if wasEvicted {
+				reason = "replaced"
+			}
+			log.Printf("[Signal] Agent offline node=%s pk=%s remote=%s reason=%s uptime=%s",
+				sanitizeLogField(nodeID), pkHash, sanitizeLogField(clientIP), reason, time.Since(registeredAt).Round(time.Millisecond)) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		}
 	}()
 
 	// Step 1: Send Ed25519 ownership challenge and enforce 10s handshake timeout.
@@ -131,6 +169,7 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	allowRekey := secretVerified && s.allowForceRekey && regEnv.ForceRekey
 	// RegisterAgent atomically enqueues RegisteredDTO inside b.mu before exposing the agent or
 	// notifying waiting clients so OfferRelayDTO can never overtake RegisteredDTO.
+	pkHash = agentPKHash(pk)
 	if err := s.Broker.RegisterAgent(sess, pk, regEnv.RequireVisitorAuth, allowRekey); err != nil {
 		code := "REGISTER_FAILED"
 		if errors.Is(err, ErrNodeOwnershipConflict) {
@@ -138,9 +177,15 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		} else if errors.Is(err, ErrBoundKeyCapacityFull) {
 			code = "REGISTRY_FULL"
 		}
+		log.Printf("[Signal] Agent rejected node=%s pk=%s remote=%s code=%s",
+			sanitizeLogField(nodeID), pkHash, sanitizeLogField(clientIP), code) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
 		sess.SendErrorAndClose(code, err.Error(), websocket.StatusCode(4003))
 		return
 	}
+	registered = true
+	registeredAt = time.Now()
+	log.Printf("[Signal] Agent online node=%s pk=%s remote=%s auth=%v",
+		sanitizeLogField(nodeID), pkHash, sanitizeLogField(clientIP), regEnv.RequireVisitorAuth) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
 
 	// Authenticated Agent gets its own high-throughput per-session message limiter (decoupled from visitor IP buckets).
 	agentMsgLim := NewSessionMessageLimiter(DefaultMaxAgentSessionMsgs)
