@@ -1,0 +1,208 @@
+[
+  {
+    "text": {
+      "zh": "快速上手",
+      "en": "Get Started"
+    },
+    "collapsed": false,
+    "items": [
+      {
+        "text": {
+          "zh": "文档概览",
+          "en": "Overview"
+        },
+        "link": "/guide/"
+      },
+      {
+        "text": {
+          "zh": "五分钟上手",
+          "en": "Quickstart"
+        },
+        "link": "/guide/quickstart"
+      },
+      {
+        "text": {
+          "zh": "交互式配置生成器",
+          "en": "Interactive Config Generator"
+        },
+        "link": "/guide/config-generator"
+      }
+    ]
+  },
+  {
+    "text": {
+      "zh": "部署与用例",
+      "en": "Deploy & Guides"
+    },
+    "collapsed": false,
+    "items": [
+      {
+        "text": {
+          "zh": "生产部署与域名规划",
+          "en": "Production Deployment"
+        },
+        "link": "/guide/deployment"
+      },
+      {
+        "text": {
+          "zh": "服务端部署用例",
+          "en": "Server Use Cases"
+        },
+        "link": "/guide/server-use-cases"
+      },
+      {
+        "text": {
+          "zh": "Agent 典型用例",
+          "en": "Agent Use Cases"
+        },
+        "link": "/guide/agent-use-cases"
+      },
+      {
+        "text": {
+          "zh": "本地反代协作模式",
+          "en": "Local Reverse-Proxy Recipes"
+        },
+        "link": "/guide/reverse-proxy-recipes"
+      },
+      {
+        "text": {
+          "zh": "只读文件与目录适配器",
+          "en": "Read-Only Static Adapter"
+        },
+        "link": "/guide/file-server"
+      }
+    ]
+  },
+  {
+    "text": {
+      "zh": "配置与排障",
+      "en": "Config & FAQ"
+    },
+    "collapsed": false,
+    "items": [
+      {
+        "text": {
+          "zh": "Agent 与服务端配置",
+          "en": "Agent & Server Configuration"
+        },
+        "link": "/guide/agent-configuration"
+      },
+      {
+        "text": {
+          "zh": "浏览器兼容性矩阵",
+          "en": "Browser Compatibility"
+        },
+        "link": "/guide/browser-compatibility"
+      },
+      {
+        "text": {
+          "zh": "故障排查与常见问题",
+          "en": "Troubleshooting & FAQ"
+        },
+        "link": "/guide/troubleshooting"
+      }
+    ]
+  },
+  {
+    "text": {
+      "zh": "架构与协议",
+      "en": "Architecture"
+    },
+    "collapsed": false,
+    "items": [
+      {
+        "text": {
+          "zh": "系统架构与核心设计",
+          "en": "Architecture & Design"
+        },
+        "link": "/guide/architecture"
+      },
+      {
+        "text": {
+          "zh": "安全机制与密码学边界",
+          "en": "Security & Cryptography"
+        },
+        "link": "/guide/security"
+      },
+      {
+        "text": {
+          "zh": "P2PMux V8 协议规范",
+          "en": "P2PMux V8 Wire Protocol"
+        },
+        "link": "/guide/protocol-specification"
+      },
+      {
+        "text": {
+          "zh": "RFC 索引与提案流程",
+          "en": "RFC Index & Process"
+        },
+        "link": "/rfcs/"
+      },
+      {
+        "text": {
+          "zh": "架构决策记录 (RFC V7)",
+          "en": "Architecture Decisions (RFC V7)"
+        },
+        "link": "/rfcs/v7.0-architecture"
+      }
+    ]
+  },
+  {
+    "text": {
+      "zh": "贡献与治理",
+      "en": "Governance"
+    },
+    "collapsed": true,
+    "items": [
+      {
+        "text": {
+          "zh": "项目核心原则",
+          "en": "Project Constitution"
+        },
+        "link": "/CONSTITUTION"
+      },
+      {
+        "text": {
+          "zh": "设计边界与架构权衡",
+          "en": "Design Boundaries & Trade-offs"
+        },
+        "link": "/DESIGN_TRADEOFFS"
+      },
+      {
+        "text": {
+          "zh": "审查清单",
+          "en": "Review Guidelines"
+        },
+        "link": "/REVIEW_GUIDELINES"
+      },
+      {
+        "text": {
+          "zh": "AI 辅助开发指南",
+          "en": "AI-Assisted Development Guide"
+        },
+        "link": "/AI_DEVELOPMENT_GUIDE"
+      },
+      {
+        "text": {
+          "zh": "文档与文案规范",
+          "en": "Documentation Style Guide"
+        },
+        "link": "/STYLE_GUIDE"
+      },
+      {
+        "text": {
+          "zh": "测试策略与验证清单",
+          "en": "Testing Strategy & Checklist"
+        },
+        "link": "/TESTING_CHECKLIST"
+      },
+      {
+        "text": {
+          "zh": "正式发版核对清单",
+          "en": "Release Checklist"
+        },
+        "link": "/RELEASE_CHECKLIST"
+      }
+    ]
+  }
+]

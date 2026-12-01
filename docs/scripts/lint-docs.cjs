@@ -1,8 +1,8 @@
 // Documentation engineering lint. Enforces the machine-checkable rules of docs/STYLE_GUIDE.md.
 //
 // Errors (exit 1):
-//   E1 heading contains emoji
-//   E2 banned marketing phrase (STYLE_GUIDE section 3); config.mts text is scanned too
+//   E1 heading or nav label contains emoji
+//   E2 banned marketing phrase (STYLE_GUIDE section 3); config.mts & nav-sections.json text is scanned too
 //   E3 fenced code block without a language tag
 //   E4 shell prompt ("$ ") inside a bash/sh/shell code block
 //   E5 `TestXxx` referenced in docs but no `func TestXxx(` exists in the Go sources
@@ -10,6 +10,7 @@
 //   E7 zh/en mirror missing (bidirectional) or structure drift (heading / code block / Mermaid counts differ)
 //   E8 broken internal relative Markdown target or #anchor link (matches VitePress slugify)
 //   E9 retired architecture / configuration term in live docs
+//   E10 VitePress nav/sidebar SSOT drift (nav-sections.json schema, duplicate/broken links, orphan docs, or config.mts bypass)
 // Warnings (reported, non-fatal):
 //   W1 page length over the soft cap (500 lines / 40 KB)
 //
@@ -230,11 +231,21 @@ for (const file of files) {
   }
 }
 
-// ---- config.mts user-visible text (nav, sidebar, meta) ----
+// ---- config.mts & nav-sections.json user-visible text (nav, sidebar, meta) ----
 const configPath = path.join(docsRoot, '.vitepress', 'config.mts');
+let configContent = '';
 if (fs.existsSync(configPath)) {
   const rel = 'docs/.vitepress/config.mts';
-  fs.readFileSync(configPath, 'utf-8').split('\n').forEach((line, i) => checkBanned(rel, i + 1, line));
+  configContent = fs.readFileSync(configPath, 'utf-8');
+  configContent.split('\n').forEach((line, i) => checkBanned(rel, i + 1, line));
+}
+
+const navSectionsPath = path.join(docsRoot, '.vitepress', 'nav-sections.json');
+let navSectionsContent = '';
+if (fs.existsSync(navSectionsPath)) {
+  const rel = 'docs/.vitepress/nav-sections.json';
+  navSectionsContent = fs.readFileSync(navSectionsPath, 'utf-8');
+  navSectionsContent.split('\n').forEach((line, i) => checkBanned(rel, i + 1, line));
 }
 
 // ---- zh/en mirror structure (E7: fatal bidirectional parity gate) ----
@@ -287,8 +298,10 @@ function resolveInternalTarget(link) {
     candidates.push(path.join(baseAbs, 'index.md'));
   } else {
     candidates.push(baseAbs);
-    if (!path.extname(baseAbs)) {
+    if (!baseAbs.endsWith('.md')) {
       candidates.push(`${baseAbs}.md`);
+    }
+    if (!path.extname(baseAbs)) {
       candidates.push(path.join(baseAbs, 'index.md'));
     }
   }
@@ -329,7 +342,108 @@ for (const link of internalLinks) {
   }
 }
 
-console.log(`[Docs Linter] Scanned ${files.length} Markdown files + config.mts; indexed ${goTests.size} Go tests.`);
+// ---- E10: VitePress top-nav & sidebar SSOT, bilingual parity & orphan-doc check ----
+const navRel = 'docs/.vitepress/nav-sections.json';
+if (!fs.existsSync(navSectionsPath)) {
+  err('E10', navRel, 1, 'missing navigation SSOT file');
+} else {
+  let sections = null;
+  try {
+    sections = JSON.parse(navSectionsContent);
+  } catch (e) {
+    err('E10', navRel, 1, `invalid JSON: ${e.message}`);
+  }
+  if (sections !== null) {
+    if (!Array.isArray(sections) || sections.length === 0) {
+      err('E10', navRel, 1, 'must export a non-empty JSON array of sections');
+    } else {
+      const seenLinks = new Set();
+      const registeredZhDocs = new Set();
+      sections.forEach((sec, si) => {
+        const label = `section[${si}]`;
+        if (!sec || typeof sec !== 'object') {
+          err('E10', navRel, 1, `${label} must be an object`);
+          return;
+        }
+        for (const lang of ['zh', 'en']) {
+          const t = sec.text && sec.text[lang];
+          if (typeof t !== 'string' || !t.trim()) {
+            err('E10', navRel, 1, `${label}.text.${lang} must be a non-empty string`);
+          } else if (emojiRegex.test(t)) {
+            err('E1', navRel, 1, `${label}.text.${lang} contains emoji: "${t}"`);
+          }
+        }
+        if (typeof sec.collapsed !== 'boolean') {
+          err('E10', navRel, 1, `${label}.collapsed must be a boolean`);
+        }
+        if (!Array.isArray(sec.items) || sec.items.length === 0) {
+          err('E10', navRel, 1, `${label}.items must be a non-empty array`);
+          return;
+        }
+        sec.items.forEach((item, ii) => {
+          const itemLabel = `${label}.items[${ii}]`;
+          if (!item || typeof item !== 'object') {
+            err('E10', navRel, 1, `${itemLabel} must be an object`);
+            return;
+          }
+          for (const lang of ['zh', 'en']) {
+            const t = item.text && item.text[lang];
+            if (typeof t !== 'string' || !t.trim()) {
+              err('E10', navRel, 1, `${itemLabel}.text.${lang} must be a non-empty string`);
+            } else if (emojiRegex.test(t)) {
+              err('E1', navRel, 1, `${itemLabel}.text.${lang} contains emoji: "${t}"`);
+            }
+          }
+          const link = item.link;
+          if (typeof link !== 'string' || !link.startsWith('/') || link.startsWith('/en/') || link.endsWith('.md')) {
+            err('E10', navRel, 1, `${itemLabel}.link ("${link}") must be a canonical root route without /en/ prefix or .md suffix`);
+            return;
+          }
+          if (seenLinks.has(link)) {
+            err('E10', navRel, 1, `duplicate navigation link "${link}"`);
+            return;
+          }
+          seenLinks.add(link);
+          const zhRel = link.endsWith('/') ? `docs${link}index.md` : `docs${link}.md`;
+          const enRel = zhRel.replace(/^docs\//, 'docs/en/');
+          if (!structure.has(zhRel)) {
+            err('E10', navRel, 1, `navigation link "${link}" target missing (${zhRel})`);
+          } else {
+            registeredZhDocs.add(zhRel);
+          }
+          if (!structure.has(enRel)) {
+            err('E10', navRel, 1, `navigation link "${link}" English mirror missing (${enRel})`);
+          }
+        });
+      });
+
+      const HOME_DOCS = new Set(['docs/index.md']);
+      for (const zhRel of seenZh) {
+        if (!zhRel.startsWith('docs/') || HOME_DOCS.has(zhRel)) continue;
+        if (!registeredZhDocs.has(zhRel)) {
+          err('E10', zhRel, 1, `orphan doc not registered in ${navRel}`);
+        }
+      }
+    }
+  }
+}
+
+if (configContent) {
+  const requiredTokens = [
+    './nav-sections.json',
+    "nav: buildNav('zh')",
+    "sidebar: buildSidebar('zh')",
+    "nav: buildNav('en')",
+    "sidebar: buildSidebar('en')",
+  ];
+  for (const tok of requiredTokens) {
+    if (!configContent.includes(tok)) {
+      err('E10', 'docs/.vitepress/config.mts', 1, `must derive nav and sidebar from nav-sections.json (missing "${tok}")`);
+    }
+  }
+}
+
+console.log(`[Docs Linter] Scanned ${files.length} Markdown files + config.mts + nav-sections.json; indexed ${goTests.size} Go tests.`);
 if (warnings.length) {
   console.log(`\n${warnings.length} warning(s):`);
   for (const w of warnings) console.log(w);
