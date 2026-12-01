@@ -20,11 +20,11 @@ flowchart LR
 1. **Sycophancy and local overfitting**: Within one context window, models tend to defend earlier assumptions even when they weaken resource budgets, lock ordering, or trust isolation.
 2. **Shortcut temptations**: Under protocol or browser constraints, models often propose shortcuts that violate core principles:
 
-| Core Principle | Common AI Shortcut Temptation | Required Boundary |
+| Core Principle | Common AI Shortcut Temptation | Authoritative Reference |
 | :--- | :--- | :--- |
-| Principle 1: Zero Data Relay & Honest E2E | Relay payloads through signaling, or send password hashes over signaling to save a round-trip. | Signaling only brokers setup; identity verification and visitor auth stay inside end-to-end encrypted transport; symmetric NAT fallback uses self-hosted TURN forwarding ciphertext only. |
-| Principle 2: Zero Client | Recommend browser extensions, custom root CAs, or experimental flags to work around engine gaps. | Use standard Web Platform APIs only, with predictable fallbacks across browser engines. |
-| Principle 3: Pure Pipe & Application-Agnostic | Bundle business UIs, hardcode app-specific paths/headers, or relax Fail-Closed defaults. | Follow the [Three Core Principles](./CONSTITUTION.md#_1-positioning-and-three-core-principles): solve spec gaps in core or compose downstream via standard HTTP/WS boundaries. |
+| Principle 1: Zero Data Relay & Honest E2E | Relay payloads through signaling, or send password hashes over signaling to save a round-trip. | See [Principle 1](./CONSTITUTION.md#principle-1-zero-data-relay-and-honest-e2e-boundary) (broker only, in-DTLS auth, self-hosted ciphertext-only TURN). |
+| Principle 2: Zero Client | Recommend browser extensions, custom root CAs, or experimental flags to work around engine gaps. | See [Principle 2](./CONSTITUTION.md#principle-2-zero-client) (standard Web Platform APIs with predictable degradation). |
+| Principle 3: Pure Pipe & Application-Agnostic | Bundle business UIs, hardcode app-specific paths/headers, or relax Fail-Closed defaults. | See [Principle 3](./CONSTITUTION.md#principle-3-pure-pipe-and-application-agnostic) (three-step triage: spec gaps in core, default-off generic flags, app quirks via local reverse proxy). |
 
 3. **Scope creep and weak tests**: Mixing unrelated refactors into small fixes, hiding races behind unconstrained `sleep` calls, or duplicating production logic in tests instead of exercising real modules.
 
@@ -47,15 +47,15 @@ Prompts should reference the repository's single-source-of-truth documents rathe
 ### Template 1: Implementation
 
 ```text
-First read AGENTS.md, docs/en/CONSTITUTION.md, docs/en/REVIEW_GUIDELINES.md, docs/en/DESIGN_TRADEOFFS.md, and the relevant specification under docs/en/guide/.
+First read AGENTS.md (using its task-routed table for touched docs/guide/ specs and sync touchpoints) and docs/en/CONSTITUTION.md; for concurrency, security, transport, or sandbox work, also read docs/en/REVIEW_GUIDELINES.md and docs/en/DESIGN_TRADEOFFS.md.
 
 [Goal]
 <Describe the problem, desired behavior, and boundaries>
 
 [Constraints]
 1. Follow change scope and architectural minimalism: fix low-impact root causes cleanly at the proper abstraction boundary without scattered patches or over-defense; for high-impact architectural changes, apply a minimal localized fix with a searchable TODO(major): for the next MAJOR RFC and avoid unrelated refactoring.
-2. Uphold all three core principles and Fail-Closed invariants; never add app-specific hardcoding.
-3. For boundary, concurrency, resource, or security logic, add deterministic negative tests against real modules and verify they fail before the fix and pass after.
+2. Uphold all three core principles, Fail-Closed invariants, and Go lock ordering; never add app-specific hardcoding.
+3. Sync all touchpoints listed in AGENTS.md (including bilingual docs), add deterministic negative tests against real modules for boundary/concurrency/resource/security logic, and run scripts/gate.sh (--full for core changes).
 ```
 
 ### Template 2: Independent Adversarial Review
@@ -64,9 +64,9 @@ First read AGENTS.md, docs/en/CONSTITUTION.md, docs/en/REVIEW_GUIDELINES.md, doc
 You are a distributed-systems and security adversarial reviewer. First read AGENTS.md, docs/en/CONSTITUTION.md, docs/en/REVIEW_GUIDELINES.md, docs/en/DESIGN_TRADEOFFS.md, and the relevant docs/en/guide/ specs.
 
 Do not summarize strengths. Search strictly for counterexamples in the diff below:
-1. Does it violate any core principle, Fail-Closed invariant, or permanent non-goal?
+1. Does it violate any core principle, Fail-Closed invariant, Go lock order, or permanent non-goal?
 2. Are there trust-boundary confusions, cryptographic/canonicalization flaws, asymmetric resource exhaustion (memory/CPU/FD/cardinality), locks across blocking I/O, lifecycle leaks, or synthetic browser-execution bugs?
-3. For each valid risk, provide a concrete trigger path and minimal negative test idea.
+3. Are any cross-runtime, config, test, or bilingual touchpoints from AGENTS.md missing? Provide a concrete trigger path and minimal negative test idea for each valid risk.
 
 [Candidate Diff & Context]
 <Paste git diff and summary>

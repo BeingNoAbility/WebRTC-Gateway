@@ -4,14 +4,21 @@ Complete every step below in order before tagging a release. The root `VERSION` 
 
 ---
 
-## 1. Version Bump File List
+## 1. Version Bump and Release Notes
 
-Update all of the following files together in a dedicated `release: vX.Y.Z` commit on `edge`:
+Run the automated version bumper on `edge`, then finalize the release notes in a dedicated `release: vX.Y.Z` commit:
 
-- `VERSION` (single source of truth, without leading `v`; Go `main.Version` and web `__APP_VERSION__` are injected from it at build time)
-- `web/package.json`, `web/package-lock.json`, `docs/package.json`, `docs/package-lock.json`
-- Version and image references in `docker-compose.yml`, `docs/.vitepress/theme/config-generator/generator.mjs` (`DEFAULT_IMAGE_TAG`), `README.md`, `README_en.md`, `docs/guide/server-use-cases.md`, and `docs/en/guide/server-use-cases.md`
-- `CHANGELOG.md` (add `## [vX.Y.Z] - YYYY-MM-DD` above prior entries) and `docs/RELEASE_NOTES.md` (single current release section plus `docker pull` commands)
+```bash
+# 1. Dry-run then apply: syncs VERSION, web/docs manifests & lockfiles, docker-compose, config generator, READMEs, guides, and issue templates
+node scripts/bump-version.mjs X.Y.Z --dry-run
+node scripts/bump-version.mjs X.Y.Z
+```
+
+Then update the human-authored release notes and verify full parity:
+
+- `CHANGELOG.md`: fold `[Unreleased]` into `## [vX.Y.Z] - YYYY-MM-DD` above prior entries;
+- `docs/RELEASE_NOTES.md`: keep only the current single-version summary and `vX.Y.Z` `docker pull` commands;
+- When transitioning between pre-release and stable, verify the release-status banner wording in `README.md` and `README_en.md`.
 
 ```bash
 # Verify VERSION, manifests, changelog, and requested tag align with zero tracked web/dist or secrets

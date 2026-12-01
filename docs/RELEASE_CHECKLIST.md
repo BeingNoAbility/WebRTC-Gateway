@@ -4,14 +4,21 @@
 
 ---
 
-## 1. 版本号同步清单
+## 1. 版本号同步与发布说明
 
-升级版本时同步更新以下文件（均在 `edge` 分支提交 `release: vX.Y.Z`）：
+在 `edge` 分支执行自动化版本同步脚本，并补充人工发布说明（提交为 `release: vX.Y.Z`）：
 
-- `VERSION`（单一事实源，不含前导 `v`；Go 二进制 `main.Version` 与前端 `__APP_VERSION__` 在构建期由此文件自动注入）
-- `web/package.json`、`web/package-lock.json`、`docs/package.json`、`docs/package-lock.json`
-- `docker-compose.yml`、`docs/.vitepress/theme/config-generator/generator.mjs`（`DEFAULT_IMAGE_TAG`）、`README.md`、`README_en.md`、`docs/guide/server-use-cases.md` 与 `docs/en/guide/server-use-cases.md` 中的镜像与版本标签
-- `CHANGELOG.md`（在顶部追加 `## [vX.Y.Z] - YYYY-MM-DD`，保留历史条目）与 `docs/RELEASE_NOTES.md`（仅保留当前单一版本与 `docker pull` 命令）
+```bash
+# 1. 先预演再执行：同步 VERSION、web/docs 包清单与锁文件、docker-compose、配置生成器、README、用例文档与 Issue 模板
+node scripts/bump-version.mjs X.Y.Z --dry-run
+node scripts/bump-version.mjs X.Y.Z
+```
+
+随后人工更新两处发布正文，并核验全部版本一致性：
+
+- `CHANGELOG.md`：将 `[Unreleased]` 折叠为 `## [vX.Y.Z] - YYYY-MM-DD`（保留历史条目）；
+- `docs/RELEASE_NOTES.md`：仅保留当前单一版本摘要与对应 `vX.Y.Z` 的 `docker pull` 命令；
+- 若在预发布与正式版之间切换，同步核对 `README.md` 与 `README_en.md` 顶部的版本状态描述。
 
 ```bash
 # 确认 VERSION、包清单、日志与目标 tag 完全一致，且零追踪 web/dist 或私密凭据

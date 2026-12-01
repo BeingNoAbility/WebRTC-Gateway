@@ -64,10 +64,10 @@ sequenceDiagram
 
 ### 3. Frontend Module Structure (`web/src/`)
 
-- `web/src/protocol/`: P2PMux V8 frame codec (`frame.ts`), binary TLV codec (`tlv.ts`), and 12-lane unified multiplexer (`mux.ts`);
-- `web/src/shared/`: Strict Transferable stream IPC schemas (`ipc.ts`), WebCrypto and HKDF helpers (`crypto.ts`), RFC 9383 SPAKE2+ (`spake2p.ts`), Fail-Closed Ed25519 TOFU store (`identity.ts`), structured SDP extractor/synthesizer (`sdp.ts`), 2-tier sandbox derivation (`sandbox_origin.ts`), and strict URL rewriting (`url_rewrite.ts`);
-- `web/src/portal/`: Config and RFC 7065 ICE validation (`core/config.ts`, automatic `cap=` scrubbing), signaling client (`core/signaling_client.ts`), single-PC transport and unified silent reconnect (`core/peer_session.ts`), 3-state SPAKE2+/capability auth FSM (`core/auth_client.ts`), stats (`core/stats_collector.ts`), cross-site Transferable bridge (`core/bridge.ts`), external stylesheet (`portal.css`), and lightweight UI (`ui/modals.ts`, `ui/smart_pill.ts`, `i18n.ts`, `app.ts`);
-- `web/src/bridge/`, `web/src/sw/`, and `web/src/patch/`: Minimal bootstrap bridge page, modular SW anti-CSRF router/Transferable stream bridge/native gzip/HTML5 external injector/in-memory CookieMirror, and modularized 6-file compatibility patch (`cookie_patch.ts`, `fetch_xhr_patch.ts`, `ws_client_patch.ts`, `nav_patch.ts`, `types.ts`, `ws_patch.ts`).
+- `web/src/protocol/`: P2PMux V8 wire frame codec, binary TLV codec, and 12-lane unified multiplexer;
+- `web/src/shared/`: Strict Transferable stream IPC contracts, WebCrypto / HKDF helpers, RFC 9383 SPAKE2+, Fail-Closed Ed25519 TOFU storage, structured SDP extraction/synthesis, 2-tier sandbox origin derivation, strict URL rewriting, and `Accept-Language` synthesis;
+- `web/src/portal/`: Config and RFC 7065 ICE validation, signaling client, single-PC transport and unified silent reconnect, 3-state auth FSM, stats collection, cross-site Transferable bridge, external stylesheet, and lightweight UI;
+- `web/src/bridge/`, `web/src/sw/`, and `web/src/patch/`: Ephemeral bootstrap bridge page, modular Service Worker (anti-CSRF routing, Transferable stream bridge, native gzip decompression, byte-level external HTML5 injection, in-memory `CookieMirror`), and pure-compatibility DOM / Fetch / XHR / WebSocket / Navigation patches.
 
 ---
 
@@ -79,3 +79,27 @@ sequenceDiagram
 | **Key Flags** | `-portal-origin` + `-sandbox-origin https://*.sandbox.example.net` | `-portal-origin` + `-sandbox-origin https://app.example.net` | `-portal-origin` + `-sandbox-origin https://*.sbx.example.com` + `-allow-same-site-sandbox` |
 | **Isolation Properties** | Full cross-site isolation across Portal, nodes, and capability guests (no warning banner) | Cross-site from Portal, but nodes/guests share one sandbox origin (Tier 2 warning banner) | Per-node origins + `Origin-Agent-Cluster: ?1`, same-site with Portal (Tier 2 warning banner) |
 | **Best Fit** | Multi-node production and enterprise intranets (recommended default) | Hosts without wildcard cert automation, single-node or mutually trusted apps | Single-domain trusted-app personal setups |
+
+---
+
+## 5. Go Backend Package Layering and Lock-Ordering Invariants
+
+### 1. Acyclic Package Layering (`cmd/` & `pkg/`)
+
+| Layer | Packages | Responsibilities and Allowed Dependencies |
+| :--- | :--- | :--- |
+| **Foundation Primitives** | `pkg/protocol`, `pkg/config`, `pkg/state` | Zero business dependencies: `pkg/protocol` (stdlib only, frame/TLV codecs), `pkg/config` (strict YAML/env config), and `pkg/state` (single-writer atomic persistence and cross-platform file locks). |
+| **Transport & Proxy** | `pkg/mux`, `pkg/proxy` | Depend only on Foundation: `pkg/mux` imports `pkg/protocol` for P2PMux V8 multiplexing and tiered memory budgets; `pkg/proxy` imports `pkg/mux` and `pkg/protocol` for single-target HTTP / streaming WS / `os.Root` static serving and split-pool `ProxyCookieJar`. |
+| **Control & Orchestration** | `pkg/signaling`, `pkg/agent` | `pkg/signaling` imports only `pkg/state` for signaling brokering, Origin/CSP/rate limiting, and embedded asset serving; `pkg/agent` composes `pkg/mux`, `pkg/protocol`, `pkg/proxy`, `pkg/signaling`, and `pkg/state` for Ed25519 identity, WebRTC handshakes, in-DTLS auth, and stream routing. |
+| **Binary Entry Points** | `cmd/signal`, `cmd/agent` | CLI/config wiring, read-only `-check` preflight, graceful shutdown, and embedded `web.DistFS` injection (`cmd/signal`). |
+
+### 2. Concurrency Lock Hierarchy and Lock-Free Cancellation
+
+Changes touching Go concurrency MUST preserve these lock acquisition orders and never hold locks across blocking I/O:
+
+| Package | Required Lock Order | Lock-Free Cancellation & I/O Boundary |
+| :--- | :--- | :--- |
+| **`pkg/agent`** | `Agent.sessMu` → `VisitorSession.mu` (NEVER acquire `a.sessMu` while holding `sess.mu`) | Signaling sends (`sigMu.RLock`), `PeerConnection`/`Mux` close, and lifecycle logging run only after releasing `sessMu`/`sess.mu`. |
+| **`pkg/mux`** | `dataLane.openMu` → `dataLane.mu`; local stream open sends headers under `dataLane.openMu` → `Stream.writeMu` → `dataLane.sendMu` | `Stream.Reset()` / `abortLocal()` MUST call `s.cancel()` before acquiring `s.writeMu` so blocked `Write()` and SCTP backpressure waiters unblock lock-free; `hdrMu`, `inMu`, `winMu`, and `dataLane.mu` are leaf locks never held across `dc.Send()`. |
+| **`pkg/signaling`** | `SignalBroker.mu` → `Session.stateMu`; TLS hot-reload obeys `reloadMu` → `mu` | `Session.Close()`, WebSocket writes, and `boundKeysStore.Save()` MUST run outside `SignalBroker.mu`. |
+| **`pkg/state`** | `LatestFileWriter.writeMu` → `LatestFileWriter.mu` | Disk writes, `fsync`, and atomic renames execute under `writeMu` only, never holding `mu`. |
