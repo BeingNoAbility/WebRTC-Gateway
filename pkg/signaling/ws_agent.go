@@ -121,8 +121,11 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	var registeredAt time.Time
 	var pkHash string
 	defer func() {
-		wasEvicted := sess.IsEvicted()
+		// CleanupSession acquires and releases Broker.mu; reading IsEvicted() strictly AFTER
+		// CleanupSession establishes a happens-before edge with RegisterAgent's MarkEvicted()
+		// under Broker.mu so a replaced agent never races to log reason=disconnected.
 		s.Broker.CleanupSession(sess)
+		wasEvicted := sess.IsEvicted()
 		sess.Close(websocket.StatusNormalClosure, "")
 		s.Limiter.ReleaseAgentConn(clientIP)
 		if registered {

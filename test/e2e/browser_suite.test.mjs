@@ -2173,6 +2173,7 @@ test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subap
     if (chrome) await chrome.close();
     if (agentProc) await agentProc.stop();
     await signalProc.stop();
+    subpathBackend.closeAllConnections?.();
     await new Promise((resolve) => subpathBackend.close(resolve));
   }
 });
@@ -2521,6 +2522,7 @@ test('V7 Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes,
     if (agentProc) await agentProc.stop();
     if (signalProc) await signalProc.stop();
     await connectProxy.close();
+    labBackend.closeAllConnections?.();
     await new Promise((resolve) => labBackend.close(resolve));
   }
 });
