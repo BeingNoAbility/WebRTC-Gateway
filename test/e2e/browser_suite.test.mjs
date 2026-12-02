@@ -2687,6 +2687,70 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       res.end(JSON.stringify({ cookie: req.headers.cookie || '' }));
       return;
     }
+    if (rawUrl === '/r4-strict-cl' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        if (!req.headers['content-length']) {
+          res.writeHead(411, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ err: 'missing-cl', te: req.headers['transfer-encoding'] || null }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          cl: req.headers['content-length'],
+          te: req.headers['transfer-encoding'] || null,
+          bytes: body.length,
+          leakedHint: req.headers['x-p2p-body-length'] || null,
+        }));
+      });
+      return;
+    }
+    if (rawUrl === '/r4-sec-fetch') {
+      const site = req.headers['sec-fetch-site'] || '';
+      if (!site) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('missing Sec-Fetch-Site');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        site,
+        mode: req.headers['sec-fetch-mode'] || '',
+        dest: req.headers['sec-fetch-dest'] || '',
+      }));
+      return;
+    }
+    if (rawUrl === '/r4-set-cookies') {
+      res.writeHead(200, [
+        ['Content-Type', 'text/plain'],
+        ['Set-Cookie', 'ord1=v1; Path=/r4-cookie-order'],
+        ['Set-Cookie', 'ord2=v2; Path=/r4-cookie-order'],
+        ['Set-Cookie', 'ord3=v3; Path=/r4-cookie-order'],
+      ]);
+      res.end('ok');
+      return;
+    }
+    if (rawUrl === '/r4-cookie-order') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(req.headers.cookie || '');
+      return;
+    }
+    if (rawUrl === '/r4-redir-vis') {
+      res.writeHead(302, {
+        Location: '/r4-dash',
+        'Set-Cookie': 'r4_vis=1; Path=/',
+      });
+      res.end();
+      return;
+    }
+    if (rawUrl === '/r4-dash') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>r4-dash</title></head><body><h1 id="r4-dash-h1">R4 DASH OK</h1></body></html>');
+      return;
+    }
     if (rawUrl === '/realchild') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<!DOCTYPE html><html><head><title>realchild</title></head><body><h1 id="rc-h1">REALCHILD OK</h1></body></html>');
@@ -2753,6 +2817,48 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
         }
         setTimeout(() => socket.destroy(), 150);
       }, 100);
+    } else if (req.url === '/ws/close1009-custom') {
+      setTimeout(() => {
+        try {
+          const reasonBuf = Buffer.from('中文reason', 'utf8');
+          const payload = Buffer.concat([Buffer.from([0x03, 0xf1]), reasonBuf]);
+          socket.write(Buffer.concat([Buffer.from([0x88, payload.length]), payload]));
+        } catch {
+          // ignore
+        }
+        setTimeout(() => socket.destroy(), 150);
+      }, 60);
+    } else if (req.url === '/ws/r4-capture') {
+      let wsBuf = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        wsBuf = Buffer.concat([wsBuf, chunk]);
+        while (wsBuf.length >= 2) {
+          const fin = (wsBuf[0] & 0x80) !== 0;
+          const op = wsBuf[0] & 0x0f;
+          const masked = (wsBuf[1] & 0x80) !== 0;
+          const len = wsBuf[1] & 0x7f;
+          if (len >= 126) return;
+          const hdrLen = 2 + (masked ? 4 : 0);
+          if (wsBuf.length < hdrLen + len) return;
+          const pl = Buffer.alloc(len);
+          if (masked) {
+            const m = wsBuf.subarray(2, 6);
+            for (let i = 0; i < len; i++) pl[i] = wsBuf[6 + i] ^ m[i & 3];
+          } else {
+            wsBuf.copy(pl, 0, 2, 2 + len);
+          }
+          wsBuf = wsBuf.subarray(hdrLen + len);
+          if (op === 0x1) {
+            const reply = Buffer.from(JSON.stringify({ fin, op, text: pl.toString('utf8') }), 'utf8');
+            socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));
+          } else if (op === 0x8) {
+            const echo = pl.length >= 2 ? pl.subarray(0, 2) : Buffer.alloc(0);
+            socket.write(Buffer.concat([Buffer.from([0x88, echo.length]), echo]));
+            socket.end();
+            return;
+          }
+        }
+      });
     } else if (req.url === '/ws/blank-echo') {
       let wsBuf = Buffer.alloc(0);
       socket.on('data', (chunk) => {
@@ -3233,6 +3339,125 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       assert.ok(r.errText.length > 0, `invalid TURN case (${r.label}) error text must be non-empty`);
       assert.equal(r.saved, null, `invalid TURN case (${r.label}) must NOT persist to localStorage`);
     }
+
+    // Round 4 black-box regressions (Bugs 1, 3, 5, 7, 8, 9-FormData, 11, 12, 14):
+    const r4 = await tab.evalInChildFrame(isS9Frame, `(async () => {
+      const wsOrigin = location.origin.replace(/^http/, 'ws');
+      // Bug 1: strict Content-Length POST (string + FormData)
+      const clStr = await fetch('/r4-strict-cl', { method: 'POST', body: '12345678' }).then(async r => ({ status: r.status, body: await r.json() }));
+      const fd = new FormData();
+      fd.append('file', new Blob([new Uint8Array(8192)], { type: 'application/octet-stream' }), 'a.bin');
+      const fdXhr = await new Promise((resolve) => {
+        const x = new XMLHttpRequest();
+        const prog = [];
+        x.open('POST', '/r4-strict-cl');
+        x.upload.onprogress = (e) => prog.push({ loaded: e.loaded, total: e.total, lc: e.lengthComputable });
+        x.onload = () => resolve({ status: x.status, body: JSON.parse(x.responseText), prog });
+        x.onerror = () => resolve({ err: true, prog });
+        x.send(fd);
+      });
+
+      // Bug 12: Sec-Fetch-Site/Mode/Dest synthesis
+      const sf = await fetch('/r4-sec-fetch').then(async r => ({ status: r.status, body: await r.json() }));
+
+      // Bug 11: deterministic Cookie serialization order
+      await fetch('/r4-set-cookies');
+      const ordReads = [];
+      for (let i = 0; i < 6; i++) {
+        ordReads.push(await fetch('/r4-cookie-order').then(r => r.text()));
+      }
+
+      // Bug 3: upstream WS close(1009, '中文reason') preserves custom reason
+      const ws1009 = await new Promise((resolve) => {
+        const ws = new WebSocket(wsOrigin + '/ws/close1009-custom');
+        ws.onclose = (e) => resolve({ code: e.code, reason: e.reason, clean: e.wasClean });
+        ws.onerror = () => {};
+        setTimeout(() => resolve({ timeout: true }), 5000);
+      });
+
+      // Bug 7 + Bug 8: single-frame FIN=1 client message + ws.close() empty Close -> 1005
+      const wsCapture = await new Promise((resolve) => {
+        const ws = new WebSocket(wsOrigin + '/ws/r4-capture');
+        let frameInfo = null;
+        ws.onopen = () => ws.send('{"MessageType":"KeepAlive"}');
+        ws.onmessage = (e) => { frameInfo = JSON.parse(e.data); ws.close(); };
+        ws.onclose = (e) => resolve({ frameInfo, code: e.code, reason: e.reason, clean: e.wasClean });
+        setTimeout(() => resolve({ timeout: true }), 5000);
+      });
+
+      // Bug 5: immediate script injection into srcdoc iframe before load keeps WS & SSE alive!
+      const srcdocImmediate = await new Promise((resolve) => {
+        const f = document.createElement('iframe');
+        f.srcdoc = '<!doctype html><body><h1>imm</h1></body>';
+        document.body.appendChild(f);
+        const w = f.contentWindow;
+        const d = f.contentDocument;
+        const s = d.createElement('script');
+        s.textContent =
+          'window.__r4Imm = { wsMsg: null, wsClosedEarly: false, sseData: null };' +
+          'const ws = new WebSocket("/ws/blank-echo");' +
+          'ws.onopen = () => ws.send("imm-ok");' +
+          'ws.onmessage = (e) => { window.__r4Imm.wsMsg = e.data; ws.close(); };' +
+          'ws.onclose = (e) => { if (!window.__r4Imm.wsMsg) window.__r4Imm.wsClosedEarly = e.code + ":" + e.reason; };' +
+          'const es = new EventSource("/sse-blank");' +
+          'es.onmessage = (e) => { window.__r4Imm.sseData = e.data; es.close(); };';
+        d.body.appendChild(s);
+        const deadline = Date.now() + 5000;
+        const poll = () => {
+          const st = w.__r4Imm;
+          if (st && st.wsMsg && st.sseData) { resolve(st); return; }
+          if (Date.now() > deadline) { resolve(st || { timeout: true }); return; }
+          setTimeout(poll, 40);
+        };
+        poll();
+      });
+
+      return { clStr, fdXhr, sf, ordReads, ws1009, wsCapture, srcdocImmediate };
+    })()`, 25_000);
+
+    assert.equal(r4.clStr.status, 200, `Round 4 Bug 1 strict CL POST failed: ${JSON.stringify(r4.clStr)}`);
+    assert.equal(r4.clStr.body.cl, '8');
+    assert.equal(r4.clStr.body.te, null);
+    assert.equal(r4.clStr.body.leakedHint, null, 'x-p2p-body-length must never reach upstream');
+    assert.equal(r4.fdXhr.status, 200, `Round 4 Bug 1/9 FormData strict CL failed: ${JSON.stringify(r4.fdXhr)}`);
+    assert.ok(Number(r4.fdXhr.body.cl) > 8192, `FormData must send exact Content-Length, got ${JSON.stringify(r4.fdXhr.body)}`);
+    assert.equal(r4.fdXhr.body.te, null);
+    assert.ok(
+      r4.fdXhr.prog.some((p) => p.lc === true && p.total > 8192 && p.loaded === p.total),
+      `Round 4 Bug 9 FormData XHR must emit lengthComputable progress: ${JSON.stringify(r4.fdXhr.prog)}`
+    );
+    assert.deepEqual(r4.sf, { status: 200, body: { site: 'same-origin', mode: 'cors', dest: 'empty' } });
+    for (const c of r4.ordReads) {
+      assert.ok(
+        c.indexOf('ord1=v1') < c.indexOf('ord2=v2') && c.indexOf('ord2=v2') < c.indexOf('ord3=v3'),
+        `Round 4 Bug 11 unstable Cookie order: ${JSON.stringify(r4.ordReads)}`
+      );
+    }
+    assert.deepEqual(r4.ws1009, { code: 1009, reason: '中文reason', clean: true });
+    assert.deepEqual(r4.wsCapture, {
+      frameInfo: { fin: true, op: 1, text: '{"MessageType":"KeepAlive"}' },
+      code: 1005,
+      reason: '',
+      clean: true,
+    });
+    assert.deepEqual(r4.srcdocImmediate, { wsMsg: 'echo:imm-ok', wsClosedEarly: false, sseData: 'blank-sse-ok' });
+
+    // Round 4 Bug 14 (P0): navigating appFrame to a 302 with visible non-HttpOnly Set-Cookie MUST NOT deadlock!
+    await tab.evalInChildFrame(
+      (u) => isS9Frame(u) && !u.includes('/realchild'),
+      `location.href = '/r4-redir-vis'`
+    );
+    await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(
+            (u) => isS9Frame(u) && u.includes('/r4-dash'),
+            `document.getElementById('r4-dash-h1')?.textContent === 'R4 DASH OK' && document.cookie.includes('r4_vis=1')`
+          )
+          .catch(() => false),
+      10_000,
+      'Round 4 Bug 14: 302 with visible Set-Cookie must redirect cleanly to /r4-dash without deadlocking'
+    );
 
     assert.deepEqual(tab.getGatewayErrors(), []);
     assert.deepEqual(tab.getExceptions(), []);

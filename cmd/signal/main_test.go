@@ -1,10 +1,15 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"webrtc-gateway/pkg/config"
 )
@@ -105,5 +110,97 @@ func TestSignalCheckAndStartupHints(t *testing.T) {
 	t.Setenv("ALLOW_ALL_ORIGINS", "true")
 	if err := runSignal([]string{"-addr", "127.0.0.1:8888", "-dev", "-check"}); err != nil {
 		t.Fatalf("expected valid ALLOW_ALL_ORIGINS=true to pass -check, got: %v", err)
+	}
+}
+
+func TestSignalCheckBoundKeysStrictlyReadOnly(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "test-cluster-secret-16b")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("PORTAL_ORIGIN", "")
+	t.Setenv("SANDBOX_ORIGIN", "")
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("ALLOW_ALL_ORIGINS", "")
+
+	dir := t.TempDir()
+
+	// 1. Absent bound_keys_file in non-existent subdir: -check passes and creates neither dir nor file.
+	absentDir := filepath.Join(dir, "never-created")
+	absentPath := filepath.Join(absentDir, "bk.json")
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check", "-bound-keys-file", absentPath}); err != nil {
+		t.Fatalf("absent bound_keys_file -check failed: %v", err)
+	}
+	if _, err := os.Stat(absentPath); !os.IsNotExist(err) {
+		t.Fatalf("Bug 4 regression: -check created absent bound_keys_file %q", absentPath)
+	}
+	if _, err := os.Stat(absentDir); !os.IsNotExist(err) {
+		t.Fatalf("Bug 4 regression: -check created parent directory %q", absentDir)
+	}
+
+	// 2. Existing valid 32B Ed25519 entry without last_offline: content and mtime MUST remain untouched.
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validPK := base64.RawURLEncoding.EncodeToString(pub)
+	validRaw, _ := json.Marshal(map[string]any{"node": map[string]any{"pk": validPK}})
+	validPath := filepath.Join(dir, "valid.json")
+	if err := os.WriteFile(validPath, validRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	_ = os.Chtimes(validPath, past, past)
+	beforeStat, _ := os.Stat(validPath)
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check", "-bound-keys-file", validPath}); err != nil {
+		t.Fatalf("valid bound_keys_file -check failed: %v", err)
+	}
+	afterRaw, _ := os.ReadFile(validPath)
+	afterStat, _ := os.Stat(validPath)
+	if string(afterRaw) != string(validRaw) {
+		t.Fatalf("Bug 4 regression: -check mutated valid bound_keys_file: before=%s after=%s", validRaw, afterRaw)
+	}
+	if !afterStat.ModTime().Equal(beforeStat.ModTime()) {
+		t.Fatalf("Bug 4 regression: -check changed mtime of valid bound_keys_file")
+	}
+
+	// 3. Mixed valid + invalid PK entries: -check MUST NOT drop invalid entry or rewrite file.
+	mixedRaw := `{"good":{"pk":"` + validPK + `"},"bad":{"pk":"AAAA"}}`
+	mixedPath := filepath.Join(dir, "mixed.json")
+	if err := os.WriteFile(mixedPath, []byte(mixedRaw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check", "-bound-keys-file", mixedPath}); err != nil {
+		t.Fatalf("mixed bound_keys_file -check failed: %v", err)
+	}
+	afterMixed, _ := os.ReadFile(mixedPath)
+	if string(afterMixed) != mixedRaw {
+		t.Fatalf("Bug 4 regression: -check rewrote mixed bound_keys_file: got=%s want=%s", afterMixed, mixedRaw)
+	}
+
+	// 4. Negative: corrupt JSON MUST fail -check and leave file untouched.
+	corruptRaw := `{"broken":`
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte(corruptRaw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check", "-bound-keys-file", corruptPath}); err == nil {
+		t.Fatal("expected corrupt bound_keys_file JSON to fail -check")
+	}
+	afterCorrupt, _ := os.ReadFile(corruptPath)
+	if string(afterCorrupt) != corruptRaw {
+		t.Fatalf("corrupt bound_keys_file mutated on failed -check: %s", afterCorrupt)
+	}
+
+	// 5. Negative: bound_keys_file pointing to an existing directory MUST fail -check.
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check", "-bound-keys-file", dir}); err == nil {
+		t.Fatal("expected directory bound_keys_file to fail -check")
+	}
+
+	// 6. Negative (P2-9): non-existent path ending with trailing slash MUST fail -check without creating anything.
+	trailingDir := filepath.Join(dir, "nonexistent-dir")
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check", "-bound-keys-file", trailingDir + "/"}); err == nil {
+		t.Fatal("expected trailing-slash bound_keys_file to fail -check")
+	}
+	if _, err := os.Stat(trailingDir); !os.IsNotExist(err) {
+		t.Fatalf("trailing-slash failed -check must not create directory %q", trailingDir)
 	}
 }

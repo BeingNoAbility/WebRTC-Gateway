@@ -791,6 +791,7 @@ var forbiddenRequestHeaders = map[string]bool{
 	"x-p2p-dest-host":         true,
 	"x-p2p-dest-scheme":       true,
 	"x-p2p-upload-id":         true,
+	"x-p2p-body-length":       true,
 }
 
 var methodOverrideHeaders = map[string]bool{

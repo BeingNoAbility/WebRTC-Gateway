@@ -231,6 +231,8 @@ server {
 
 ### 4.2 Injecting Static Upstream Credentials
 
+For intranet panels that rely solely on native browser HTTP Basic Auth dialogs (`401` + `WWW-Authenticate`), neither W3C Service Worker synthetic responses nor cross-origin iframes trigger native browser Basic Auth prompts. Prefer enabling the application's built-in login form, or inject a static `Authorization: Basic ...` / `X-API-Key` header in a loopback reverse proxy while relying on Agent's `ACCESS_SECRET` or capability tokens for visitor authentication:
+
 ```text
 # /etc/caddy/Caddyfile.p2p-apikey
 {

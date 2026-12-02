@@ -9,9 +9,19 @@
 import { isRecord } from './ipc';
 
 export const UPLOAD_PROGRESS_HEADER = 'x-p2p-upload-id';
+export const BODY_LENGTH_HEADER = 'x-p2p-body-length';
 export const UPLOAD_PROGRESS_CHANNEL = '__p2p_gw_xhr_up__';
 
 const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const BODY_LENGTH_RE = /^\d{1,16}$/;
+
+export function parseBodyLengthHeader(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!BODY_LENGTH_RE.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
 
 export interface UploadProgressMsg {
   type: 'P2P_UPLOAD_PROGRESS';

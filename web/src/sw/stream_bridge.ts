@@ -28,7 +28,22 @@ const RESP_HEAD_TIMEOUT_MS = 120_000;
 const UPLOAD_STREAM_HWM_CHUNKS = 2;
 const MAX_UPLOAD_STREAM_CHUNK_BYTES = 256 * 1024;
 const FALLBACK_UPLOAD_CHUNK_BYTES = 64 * 1024;
+const MAX_PREBUFFER_CL_BYTES = 2 * 1024 * 1024; // 2 MiB per-request Content-Length pre-buffer cap
+const MAX_GLOBAL_PREBUFFER_CL_BYTES = 8 * 1024 * 1024; // 8 MiB SW-wide concurrent pre-buffer cap
+const PREBUFFER_CL_DEADLINE_MS = 50; // Never stall interactive ReadableStream request bodies
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+let activePrebufferBytes = 0;
+
+export function getActivePrebufferBytes(): number {
+  return activePrebufferBytes;
+}
+
+export interface CreateRequestBodyOptions {
+  prebufferForContentLength?: boolean;
+  maxPrebufferBytes?: number;
+  prebufferTimeoutMs?: number;
+}
 
 export interface UploadStreamHooks {
   /** Invoked on every read/EOF to extend the 120 s response-header timeout during long uploads. */
@@ -63,8 +78,14 @@ export class DeadBridgePortError extends Error {
  */
 export async function createTransferableRequestBody(
   request: Request,
-  hooks?: UploadStreamHooks
-): Promise<{ hasBody: boolean; bodyStream?: ReadableStream<Uint8Array> }> {
+  hooks?: UploadStreamHooks,
+  opts?: CreateRequestBodyOptions
+): Promise<{
+  hasBody: boolean;
+  bodyStream?: ReadableStream<Uint8Array>;
+  knownContentLength?: number;
+  releasePrebuffer?: () => void;
+}> {
   const method = request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD') {
     return { hasBody: false };
@@ -91,11 +112,153 @@ export async function createTransferableRequestBody(
   const rawBody = request.body;
   if (rawBody !== null && rawBody !== undefined) {
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const preChunks: Uint8Array[] = [];
+    let preChunkIdx = 0;
+    let preOff = 0;
+    let preReservedBytes = 0;
+    let preReachedEof = false;
+    let preReleased = false;
+    let knownContentLength: number | undefined;
+    let inflightRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+
+    const releaseReserved = (bytes: number) => {
+      if (bytes <= 0 || preReservedBytes <= 0) return;
+      const n = Math.min(bytes, preReservedBytes);
+      preReservedBytes -= n;
+      activePrebufferBytes = Math.max(0, activePrebufferBytes - n);
+    };
+    const releaseAllReserved = () => {
+      if (preReservedBytes > 0) {
+        activePrebufferBytes = Math.max(0, activePrebufferBytes - preReservedBytes);
+        preReservedBytes = 0;
+      }
+    };
+    const releasePrebuffer = () => {
+      if (preReleased) return;
+      preReleased = true;
+      preChunks.length = 0;
+      preChunkIdx = 0;
+      preOff = 0;
+      releaseAllReserved();
+    };
+
+    const perReqCap = Math.max(0, opts?.maxPrebufferBytes ?? MAX_PREBUFFER_CL_BYTES);
+    if (
+      opts?.prebufferForContentLength &&
+      perReqCap > 0 &&
+      activePrebufferBytes < MAX_GLOBAL_PREBUFFER_CL_BYTES
+    ) {
+      const timeoutMs = Math.max(1, opts.prebufferTimeoutMs ?? PREBUFFER_CL_DEADLINE_MS);
+      const deadlineAt = Date.now() + timeoutMs;
+      reader = rawBody.getReader();
+      try {
+        while (true) {
+          if (request.signal?.aborted) {
+            throw new DOMException('Request aborted', 'AbortError');
+          }
+          const remainingMs = deadlineAt - Date.now();
+          if (remainingMs <= 0) {
+            break;
+          }
+          const readPromise = reader.read();
+          let timerId: ReturnType<typeof setTimeout> | undefined;
+          const sig = request.signal;
+          let onAbort: (() => void) | undefined;
+          type RaceOutcome =
+            | { kind: 'read'; res: ReadableStreamReadResult<Uint8Array> }
+            | { kind: 'timeout' }
+            | { kind: 'abort' };
+          let raceRes: RaceOutcome;
+          try {
+            if (sig?.aborted) {
+              raceRes = { kind: 'abort' };
+            } else {
+              const racers: Array<Promise<RaceOutcome>> = [
+                readPromise.then((res) => ({ kind: 'read' as const, res })),
+                new Promise<{ kind: 'timeout' }>((resolve) => {
+                  timerId = setTimeout(() => resolve({ kind: 'timeout' }), remainingMs);
+                }),
+              ];
+              if (sig) {
+                racers.push(
+                  new Promise<{ kind: 'abort' }>((resolve) => {
+                    onAbort = () => resolve({ kind: 'abort' });
+                    sig.addEventListener('abort', onAbort, { once: true });
+                  })
+                );
+              }
+              raceRes = await Promise.race(racers);
+            }
+          } finally {
+            if (timerId !== undefined) {
+              clearTimeout(timerId);
+            }
+            if (sig && onAbort) {
+              sig.removeEventListener('abort', onAbort);
+            }
+          }
+          if (raceRes.kind === 'abort') {
+            void readPromise.catch(() => {});
+            throw new DOMException('Request aborted', 'AbortError');
+          }
+          if (raceRes.kind === 'timeout') {
+            // Preserve the still-pending readPromise so transferable.pull() awaits it first
+            // without losing the next chunk or triggering unhandled rejections on cancel.
+            inflightRead = readPromise;
+            void readPromise.catch(() => {});
+            break;
+          }
+          const { done, value } = raceRes.res;
+          hooks?.onActivity?.();
+          if (done) {
+            preReachedEof = true;
+            knownContentLength = preReservedBytes;
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+            reader = null;
+            break;
+          }
+          if (!value || value.byteLength === 0) {
+            continue;
+          }
+          const copy = value.slice();
+          const nextReqBytes = preReservedBytes + copy.byteLength;
+          const nextGlobalBytes = activePrebufferBytes + copy.byteLength;
+          preChunks.push(copy);
+          preReservedBytes = nextReqBytes;
+          activePrebufferBytes = nextGlobalBytes;
+          if (nextReqBytes > perReqCap || nextGlobalBytes >= MAX_GLOBAL_PREBUFFER_CL_BYTES) {
+            // Exceeded bounded pre-buffer cap: seamlessly fall back to streaming chunked upload.
+            break;
+          }
+        }
+      } catch (err) {
+        releasePrebuffer();
+        if (reader) {
+          void reader.cancel(err).catch(() => {});
+          reader = null;
+        }
+        throw err;
+      }
+
+      if (preReachedEof && knownContentLength === 0) {
+        releasePrebuffer();
+        return { hasBody: false, knownContentLength: 0 };
+      }
+    }
+
     let pendingBuf: Uint8Array | null = null;
     let pendingOff = 0;
     const transferable = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
+          if (preReleased) {
+            controller.close();
+            return;
+          }
           flushConsumed(controller, false);
           if (pendingBuf) {
             const end = Math.min(pendingOff + MAX_UPLOAD_STREAM_CHUNK_BYTES, pendingBuf.byteLength);
@@ -111,11 +274,52 @@ export async function createTransferableRequestBody(
             controller.enqueue(slice);
             return;
           }
+          while (preChunkIdx < preChunks.length) {
+            const cur = preChunks[preChunkIdx];
+            const remaining = cur.byteLength - preOff;
+            if (remaining <= 0) {
+              preChunks[preChunkIdx] = new Uint8Array(0);
+              preChunkIdx++;
+              preOff = 0;
+              continue;
+            }
+            const take = Math.min(MAX_UPLOAD_STREAM_CHUNK_BYTES, remaining);
+            const slice =
+              preOff === 0 && take === cur.byteLength
+                ? cur
+                : cur.slice(preOff, preOff + take);
+            preOff += take;
+            releaseReserved(take);
+            if (preOff >= cur.byteLength) {
+              preChunks[preChunkIdx] = new Uint8Array(0);
+              preChunkIdx++;
+              preOff = 0;
+            }
+            hooks?.onActivity?.();
+            queuedSizes.push(slice.byteLength);
+            controller.enqueue(slice);
+            return;
+          }
+          if (preReachedEof) {
+            releaseAllReserved();
+            flushConsumed(controller, true);
+            hooks?.onComplete?.();
+            controller.close();
+            return;
+          }
           if (!reader) {
             reader = rawBody.getReader();
           }
           while (true) {
-            const { done, value } = await reader.read();
+            let next: ReadableStreamReadResult<Uint8Array>;
+            if (inflightRead) {
+              const p = inflightRead;
+              inflightRead = null;
+              next = await p;
+            } else {
+              next = await reader.read();
+            }
+            const { done, value } = next;
             hooks?.onActivity?.();
             if (done) {
               try {
@@ -146,25 +350,30 @@ export async function createTransferableRequestBody(
         },
         cancel(reason) {
           queuedSizes.length = 0;
+          releasePrebuffer();
           pendingBuf = null;
           pendingOff = 0;
+          inflightRead = null;
           const r = reader;
           reader = null;
           if (r) {
             return r.cancel(reason).catch(() => {});
           }
-          return rawBody.cancel(reason).catch(() => {});
+          if (!preReachedEof) {
+            return rawBody.cancel(reason).catch(() => {});
+          }
+          return Promise.resolve();
         },
       },
       new CountQueuingStrategy({ highWaterMark: UPLOAD_STREAM_HWM_CHUNKS })
     );
-    return { hasBody: true, bodyStream: transferable };
+    return { hasBody: true, bodyStream: transferable, knownContentLength, releasePrebuffer };
   }
 
   if (rawBody === undefined) {
     const ab = await request.arrayBuffer();
     if (ab.byteLength === 0) {
-      return { hasBody: false };
+      return { hasBody: false, knownContentLength: 0 };
     }
     const bytes = new Uint8Array(ab);
     let offset = 0;
@@ -191,7 +400,7 @@ export async function createTransferableRequestBody(
       },
       new CountQueuingStrategy({ highWaterMark: UPLOAD_STREAM_HWM_CHUNKS })
     );
-    return { hasBody: true, bodyStream };
+    return { hasBody: true, bodyStream, knownContentLength: ab.byteLength };
   }
 
   return { hasBody: false };
@@ -278,11 +487,46 @@ async function sendSingleAttempt(
     }, RESP_HEAD_TIMEOUT_MS);
   };
 
-  const { hasBody, bodyStream } = await createTransferableRequestBody(request, {
-    onActivity: resetHeadTimer,
-    onBytes: uploadProgress?.onBytes,
-    onComplete: uploadProgress?.onComplete,
-  });
+  let declaredContentLength: number | null = null;
+  for (const h of headers) {
+    if (h.name.toLowerCase() === 'content-length') {
+      const n = Number(h.value.trim());
+      if (Number.isSafeInteger(n) && n >= 0) {
+        declaredContentLength = n;
+      }
+    }
+  }
+  const hasDeclaredContentLength = declaredContentLength !== null;
+  let hasBody = false;
+  let bodyStream: ReadableStream<Uint8Array> | undefined;
+  let knownContentLength: number | undefined;
+  let releasePrebuffer: (() => void) | undefined;
+  if (declaredContentLength === 0) {
+    if (request.body) {
+      void request.body.cancel().catch(() => {});
+    }
+  } else {
+    const created = await createTransferableRequestBody(
+      request,
+      {
+        onActivity: resetHeadTimer,
+        onBytes: uploadProgress?.onBytes,
+        onComplete: uploadProgress?.onComplete,
+      },
+      { prebufferForContentLength: !hasDeclaredContentLength }
+    );
+    hasBody = created.hasBody;
+    bodyStream = created.bodyStream;
+    knownContentLength = created.knownContentLength;
+    releasePrebuffer = created.releasePrebuffer;
+  }
+  if (knownContentLength !== undefined && knownContentLength > 0) {
+    uploadProgress?.setTotal?.(knownContentLength);
+  }
+  const outboundHeaders =
+    knownContentLength !== undefined && !hasDeclaredContentLength
+      ? [...headers, { name: 'content-length', value: String(knownContentLength) }]
+      : headers;
   const method = request.method.toUpperCase();
   const allowAckRetry = !hasBody && IDEMPOTENT_METHODS.has(method);
 
@@ -314,6 +558,7 @@ async function sendSingleAttempt(
     };
 
     const cancelLocalUpload = () => {
+      releasePrebuffer?.();
       if (chunkedUploader) {
         const up = chunkedUploader;
         chunkedUploader = null;
@@ -501,7 +746,7 @@ async function sendSingleAttempt(
       tabId: session.tabId,
       method,
       target,
-      headers,
+      headers: outboundHeaders,
       hasBody,
       fetchCtx,
       cookieMutations,

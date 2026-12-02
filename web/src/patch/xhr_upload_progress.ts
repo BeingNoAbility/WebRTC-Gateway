@@ -25,23 +25,59 @@ export interface BroadcastChannelLike {
 
 export interface BodySizeResult {
   hasBody: boolean;
+  /** Exact wire byte length when synchronously known (string, ArrayBuffer/View, Blob/File, URLSearchParams); null for FormData/Document/streams. */
+  exactTotal: number | null;
+  /** Exact or display-only estimated byte total for ProgressEvent.total (`lengthComputable`). */
   total: number;
 }
 
+const MAX_FORMDATA_ESTIMATE_ENTRIES = 10_000;
+
+function utf8ByteLen(s: string): number {
+  if (s.length === 0) return 0;
+  return typeof Blob === 'function' ? new Blob([s]).size : textEncoder.encode(s).byteLength;
+}
+
+function estimateFormDataByteLength(fd: unknown): number {
+  if (!fd || typeof fd !== 'object') return 0;
+  const forEach = (fd as { forEach?: unknown }).forEach;
+  if (typeof forEach !== 'function') return 0;
+  let total = 44; // closing boundary `--<boundary>--\r\n`
+  let entries = 0;
+  try {
+    (forEach as (cb: (val: unknown, key: string) => void) => void).call(fd, (val, key) => {
+      entries++;
+      if (entries > MAX_FORMDATA_ESTIMATE_ENTRIES) return;
+      const keyBytes = utf8ByteLen(String(key));
+      if (typeof val === 'string') {
+        total += 96 + keyBytes + utf8ByteLen(val);
+      } else if (val && typeof val === 'object' && typeof (val as { size?: unknown }).size === 'number') {
+        const size = (val as { size: number }).size;
+        const name = typeof (val as { name?: unknown }).name === 'string' ? (val as { name: string }).name : '';
+        total += 140 + keyBytes + utf8ByteLen(name) + Math.max(0, Math.trunc(size));
+      } else {
+        total += 96 + keyBytes;
+      }
+    });
+  } catch {
+    return 0;
+  }
+  return total;
+}
+
 export function computeXhrBodyByteLength(
-  body: Document | XMLHttpRequestBodyInit | null | undefined
+  body: Document | BodyInit | XMLHttpRequestBodyInit | null | undefined
 ): BodySizeResult {
   if (body === null || body === undefined) {
-    return { hasBody: false, total: 0 };
+    return { hasBody: false, exactTotal: null, total: 0 };
   }
   if (typeof body === 'string') {
-    if (body.length === 0) return { hasBody: false, total: 0 };
-    const total =
-      typeof Blob === 'function' ? new Blob([body]).size : textEncoder.encode(body).byteLength;
-    return { hasBody: total > 0, total };
+    if (body.length === 0) return { hasBody: false, exactTotal: 0, total: 0 };
+    const total = utf8ByteLen(body);
+    return { hasBody: total > 0, exactTotal: total, total };
   }
   if (ArrayBuffer.isView(body)) {
-    return { hasBody: body.byteLength > 0, total: body.byteLength };
+    return { hasBody: body.byteLength > 0, exactTotal: body.byteLength, total: body.byteLength };
   }
   // Use Object.prototype.toString alongside instanceof so cross-realm objects from same-origin
   // about:blank / about:srcdoc child iframes still report accurate upload byte lengths.
@@ -52,7 +88,7 @@ export function computeXhrBodyByteLength(
       typeof (body as { size?: unknown }).size === 'number')
   ) {
     const size = (body as { size: number }).size;
-    return { hasBody: size > 0, total: size };
+    return { hasBody: size > 0, exactTotal: size, total: size };
   }
   if (
     body instanceof ArrayBuffer ||
@@ -60,7 +96,7 @@ export function computeXhrBodyByteLength(
       typeof (body as { byteLength?: unknown }).byteLength === 'number')
   ) {
     const byteLength = (body as { byteLength: number }).byteLength;
-    return { hasBody: byteLength > 0, total: byteLength };
+    return { hasBody: byteLength > 0, exactTotal: byteLength, total: byteLength };
   }
   if (
     (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) ||
@@ -68,19 +104,22 @@ export function computeXhrBodyByteLength(
       typeof (body as { toString?: unknown }).toString === 'function')
   ) {
     const s = (body as URLSearchParams).toString();
-    if (s.length === 0) return { hasBody: false, total: 0 };
-    const total = typeof Blob === 'function' ? new Blob([s]).size : textEncoder.encode(s).byteLength;
-    return { hasBody: total > 0, total };
+    if (s.length === 0) return { hasBody: false, exactTotal: 0, total: 0 };
+    const total = utf8ByteLen(s);
+    return { hasBody: total > 0, exactTotal: total, total };
   }
   if (
     (typeof FormData !== 'undefined' && body instanceof FormData) ||
     tag === '[object FormData]'
   ) {
-    // Exact multipart serialized byte length is provided by SW via request Content-Length.
-    return { hasBody: true, total: 0 };
+    // Exact multipart serialized byte length is backfilled by SW when pre-buffered (<= 2 MiB);
+    // for larger streamed FormData bodies, estimate from part sizes for UI progress display only
+    // (NEVER sent as HTTP Content-Length).
+    const estimated = estimateFormDataByteLength(body);
+    return { hasBody: true, exactTotal: null, total: estimated };
   }
-  // Document or other host body object.
-  return { hasBody: true, total: 0 };
+  // ReadableStream, Document, or other host body object.
+  return { hasBody: true, exactTotal: null, total: 0 };
 }
 
 function createProgressEvent(
@@ -108,6 +147,7 @@ interface TrackedUpload {
   xhr: XMLHttpRequest;
   upload: XMLHttpRequestUpload;
   total: number;
+  hasExactTotal: boolean;
   lastLoaded: number;
   sawNativeProgress: boolean;
   sawNativeLoad: boolean;
@@ -155,7 +195,7 @@ export class XhrUploadProgressTracker {
     const upload = xhr.upload;
     if (!upload || typeof upload.dispatchEvent !== 'function') return null;
 
-    const { hasBody, total } = computeXhrBodyByteLength(body);
+    const { hasBody, exactTotal, total } = computeXhrBodyByteLength(body);
     if (!hasBody) return null;
 
     const ch = this.ensureChannel();
@@ -175,11 +215,14 @@ export class XhrUploadProgressTracker {
     const onReadyStateChange = () => {
       if (entry.ended || entry.sawNativeProgress || entry.sawNativeLoad) return;
       // BroadcastChannel progress messages from the SW travel on a separate IPC queue from
-      // FetchEvent.respondWith(). On fast uploads, response headers (readyState >= 2) can
-      // overtake the final `{ phase: 'end' }` message; finalize synchronously on 2xx/3xx
+      // FetchEvent.respondWith(). On fast uploads (including FormData), response headers
+      // (readyState >= 2) can overtake `{ phase: 'end' }`; finalize synchronously on 2xx/3xx
       // responses so `xhr.upload` progress/load/loadend precede `xhr.onload` per W3C XHR.
-      if (xhr.readyState >= 2 && xhr.status >= 200 && xhr.status < 400 && entry.total > 0) {
-        this.finalizeEntry(entry, entry.total, entry.total);
+      if (xhr.readyState >= 2 && xhr.status >= 200 && xhr.status < 400) {
+        const finalBytes = Math.max(entry.total, entry.lastLoaded);
+        if (finalBytes > 0) {
+          this.finalizeEntry(entry, finalBytes, finalBytes);
+        }
       }
     };
     const onTerminal = () => {
@@ -191,6 +234,7 @@ export class XhrUploadProgressTracker {
       xhr,
       upload,
       total,
+      hasExactTotal: exactTotal !== null,
       lastLoaded: 0,
       sawNativeProgress: false,
       sawNativeLoad: false,
@@ -246,8 +290,11 @@ export class XhrUploadProgressTracker {
     const entry = this.active.get(msg.id);
     if (!entry || entry.ended || entry.sawNativeProgress) return;
 
-    if (entry.total === 0 && msg.total > 0) {
+    if (msg.total > 0 && (!entry.hasExactTotal || entry.total === 0)) {
       entry.total = msg.total;
+      entry.hasExactTotal = true;
+    } else if (!entry.hasExactTotal && entry.total > 0 && msg.loaded > entry.total) {
+      entry.total = msg.loaded;
     }
     const effectiveTotal = entry.total > 0 ? entry.total : msg.total > 0 ? msg.total : 0;
     const lengthComputable = effectiveTotal > 0;
@@ -281,8 +328,13 @@ export class XhrUploadProgressTracker {
   ): void {
     if (entry.ended || entry.sawNativeProgress) return;
     entry.ended = true;
-    if (entry.total === 0 && reportedTotal > 0) {
+    if (reportedTotal > 0 && (!entry.hasExactTotal || entry.total === 0)) {
       entry.total = reportedTotal;
+      entry.hasExactTotal = true;
+    } else if (!entry.hasExactTotal && rawFinalLoaded > 0) {
+      // Exact streamed byte count is now known upon EOF: snap estimated FormData total to actual bytes.
+      entry.total = rawFinalLoaded;
+      entry.hasExactTotal = true;
     }
     const effectiveTotal = entry.total > 0 ? entry.total : reportedTotal > 0 ? reportedTotal : 0;
     const lengthComputable = effectiveTotal > 0;

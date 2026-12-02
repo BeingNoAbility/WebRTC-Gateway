@@ -17,6 +17,7 @@ export const UPLOAD_PROGRESS_THROTTLE_MS = 50;
 export interface UploadProgressSink {
   onBytes: (deltaBytes: number) => void;
   onComplete: () => void;
+  setTotal?: (totalBytes: number) => void;
 }
 
 let sharedChannel: BroadcastChannel | null = null;
@@ -55,7 +56,7 @@ export function createUploadProgressSink(
   const post = opts.post ?? postProgressDefault;
   const nowFn = opts.now ?? (() => Date.now());
   const throttleMs = opts.throttleMs ?? UPLOAD_PROGRESS_THROTTLE_MS;
-  const total = Number.isFinite(totalBytes) && totalBytes > 0 ? Math.trunc(totalBytes) : 0;
+  let total = Number.isFinite(totalBytes) && totalBytes > 0 ? Math.trunc(totalBytes) : 0;
 
   let loaded = 0;
   let lastSentLoaded = 0;
@@ -63,6 +64,11 @@ export function createUploadProgressSink(
   let completed = false;
 
   return {
+    setTotal(nextTotal: number) {
+      if (Number.isFinite(nextTotal) && nextTotal > 0) {
+        total = Math.trunc(nextTotal);
+      }
+    },
     onBytes(deltaBytes: number) {
       if (completed || !Number.isFinite(deltaBytes) || deltaBytes <= 0) return;
       loaded += Math.trunc(deltaBytes);

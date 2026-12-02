@@ -234,25 +234,54 @@ export function decodeClientMutationsHeader(rawB64: string): ClientCookieMutatio
 
 /**
  * Delivers non-HttpOnly CookieDelta updates to the requesting Window client (with 50ms ACK wait)
- * and broadcasts to sibling app Window clients belonging to the same tab session.
+ * and broadcasts to execution-ready sibling app Window clients belonging to the same tab session.
+ *
+ * CRITICAL (W3C Service Workers §4.2.2): Sibling enumeration uses `clients.matchAll()` instead of
+ * per-ID `clients.get(cid)` so an uncommitted/reserved navigation `resultingClientId` sitting in
+ * `session.clientIds` can NEVER circularly deadlock `FetchEvent.respondWith()`.
  */
 export async function syncCookieDeltasToClients(
   swScope: ServiceWorkerGlobalScope,
   primaryClientId: string,
   siblingClientIds: Iterable<string>,
-  deltas: CookieDelta[]
+  deltas: CookieDelta[],
+  excludeClientId = ''
 ): Promise<void> {
   if (deltas.length === 0) return;
 
-  const targetClient = primaryClientId
-    ? await swScope.clients.get(primaryClientId).catch(() => undefined)
-    : undefined;
+  const targetClient =
+    primaryClientId && primaryClientId !== excludeClientId
+      ? await swScope.clients.get(primaryClientId).catch(() => undefined)
+      : undefined;
   if (targetClient && targetClient.type === 'window') {
     await postDeltasWithAck(targetClient, deltas);
   }
 
+  const siblingSet = new Set<string>();
   for (const cid of siblingClientIds) {
-    if (!cid || (targetClient && cid === targetClient.id)) continue;
+    if (!cid || cid === excludeClientId || (targetClient && cid === targetClient.id)) continue;
+    siblingSet.add(cid);
+  }
+  if (siblingSet.size === 0) return;
+
+  if (typeof swScope.clients?.matchAll === 'function') {
+    const liveClients = await swScope.clients
+      .matchAll({ type: 'window', includeUncontrolled: false })
+      .catch(() => [] as readonly Client[]);
+    for (const c of liveClients) {
+      if (!siblingSet.has(c.id)) continue;
+      if (c.url.includes('/__p2p_gw__/bridge.html')) continue;
+      try {
+        c.postMessage({ type: 'P2P_COOKIE_MIRROR_UPDATE', deltas });
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  // Fallback strictly for minimal unit-test mocks lacking `clients.matchAll`.
+  for (const cid of siblingSet) {
     const c = await swScope.clients.get(cid).catch(() => undefined);
     if (!c || c.url.includes('/__p2p_gw__/bridge.html')) continue;
     try {

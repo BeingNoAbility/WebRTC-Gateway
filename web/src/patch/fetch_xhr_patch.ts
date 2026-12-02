@@ -1,8 +1,8 @@
 import { rewriteBackendUrl } from '../shared/url_rewrite';
-import { UPLOAD_PROGRESS_HEADER } from '../shared/upload_progress';
+import { BODY_LENGTH_HEADER, UPLOAD_PROGRESS_HEADER } from '../shared/upload_progress';
 import type { CookieBridgeState } from './cookie_patch';
 import { makeRewriteCtx, type RuntimePatchConfig } from './types';
-import { XhrUploadProgressTracker } from './xhr_upload_progress';
+import { XhrUploadProgressTracker, computeXhrBodyByteLength } from './xhr_upload_progress';
 
 /**
  * Compares a potentially relative rewritten URL against an existing Request's canonical absolute URL
@@ -39,6 +39,8 @@ export function buildPatchedRequestInit(
 ): RequestInit & { duplex?: 'half' } {
   const method = (init?.method ?? input.method).toUpperCase();
   const headers = init?.headers !== undefined ? new Headers(init.headers) : new Headers(input.headers);
+  // Never forward caller-supplied internal body-length hint on unknown-size bodies.
+  headers.delete(BODY_LENGTH_HEADER);
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) {
       headers.set(k, v);
@@ -88,8 +90,18 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
   const xhrProto = XMLHttpRequest.prototype;
   const origOpen = xhrProto.open;
   const origSend = xhrProto.send;
+  const origSetRequestHeader = xhrProto.setRequestHeader;
   const uploadTracker = opts.uploadTracker ?? new XhrUploadProgressTracker();
-  const xhrMeta = new WeakMap<XMLHttpRequest, { sameOrigin: boolean; async: boolean }>();
+  const xhrMeta = new WeakMap<XMLHttpRequest, { sameOrigin: boolean; async: boolean; method: string }>();
+
+  if (typeof origSetRequestHeader === 'function') {
+    xhrProto.setRequestHeader = function (this: XMLHttpRequest, name: string, value: string): void {
+      if (typeof name === 'string' && name.toLowerCase() === BODY_LENGTH_HEADER) {
+        return;
+      }
+      return origSetRequestHeader.call(this, name, value);
+    };
+  }
 
   xhrProto.open = function (
     this: XMLHttpRequest,
@@ -110,7 +122,7 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
       sameOrigin = false;
     }
     const isAsync = async ?? true;
-    xhrMeta.set(this, { sameOrigin, async: isAsync });
+    xhrMeta.set(this, { sameOrigin, async: isAsync, method: String(method || 'GET').toUpperCase() });
     return origOpen.call(this, method, rewritten, isAsync, username ?? null, password ?? null);
   };
 
@@ -130,6 +142,21 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
           try {
             this.setRequestHeader('X-P2P-Cookie-Mutations', pending.b64);
             this.setRequestHeader('X-P2P-Cookie-Seq', String(pending.maxSeq));
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (meta.method !== 'GET' && meta.method !== 'HEAD') {
+        const { exactTotal } = computeXhrBodyByteLength(body);
+        if (exactTotal !== null) {
+          try {
+            if (typeof origSetRequestHeader === 'function') {
+              origSetRequestHeader.call(this, BODY_LENGTH_HEADER, String(exactTotal));
+            } else {
+              this.setRequestHeader(BODY_LENGTH_HEADER, String(exactTotal));
+            }
           } catch {
             // ignore
           }
@@ -166,19 +193,78 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
   };
 }
 
+function computeExactFetchBodyLength(
+  method: string,
+  init: RequestInit | undefined
+): number | null {
+  const upper = method.toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD') return null;
+  if (!init || init.body === undefined || init.body === null) return null;
+  if (isReadableStreamLike(init.body)) return null;
+  return computeXhrBodyByteLength(init.body).exactTotal;
+}
+
+function headersInitHasBodyLength(headersInit: HeadersInit | undefined): boolean {
+  if (!headersInit) return false;
+  if (headersInit instanceof Headers) return headersInit.has(BODY_LENGTH_HEADER);
+  if (Array.isArray(headersInit)) {
+    return headersInit.some(
+      (pair) => Array.isArray(pair) && String(pair[0]).toLowerCase() === BODY_LENGTH_HEADER
+    );
+  }
+  for (const k of Object.keys(headersInit)) {
+    if (k.toLowerCase() === BODY_LENGTH_HEADER) return true;
+  }
+  return false;
+}
+
 export function installWorkerFetchPatch(cfg: RuntimePatchConfig): void {
   const origFetch = globalThis.fetch.bind(globalThis);
   globalThis.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const ctx = makeRewriteCtx(cfg);
-    if (typeof input === 'string' || input instanceof URL) {
-      const nextUrl = rewriteBackendUrl(String(input), ctx);
-      return origFetch(nextUrl, init);
+    const isReq = input instanceof Request;
+    const rawUrl = isReq ? input.url : String(input);
+    const nextUrl = rewriteBackendUrl(rawUrl, ctx);
+    let isSameOrigin = false;
+    try {
+      isSameOrigin = new URL(nextUrl, ctx.baseHref || location.href).origin === location.origin;
+    } catch {
+      isSameOrigin = false;
     }
-    const nextUrl = rewriteBackendUrl(input.url, ctx);
+    const method = init?.method ?? (isReq ? input.method : 'GET');
+    const exactBodyLen = isSameOrigin ? computeExactFetchBodyLength(method, init) : null;
+    const extraHeaders =
+      exactBodyLen !== null ? { [BODY_LENGTH_HEADER]: String(exactBodyLen) } : undefined;
+    const stripCallerBodyLen =
+      exactBodyLen === null &&
+      (headersInitHasBodyLength(init?.headers) ||
+        (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
+
+    if (!isReq) {
+      if (!extraHeaders && !stripCallerBodyLen) {
+        return origFetch(nextUrl, init);
+      }
+      const headers = new Headers(init?.headers);
+      if (extraHeaders) {
+        headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
+      } else {
+        headers.delete(BODY_LENGTH_HEADER);
+      }
+      return origFetch(nextUrl, { ...init, headers });
+    }
     if (isSameCanonicalRequestUrl(nextUrl, input.url, ctx.baseHref || location.href)) {
-      return origFetch(input, init);
+      if (!extraHeaders && !stripCallerBodyLen) {
+        return origFetch(input, init);
+      }
+      const headers = new Headers(init?.headers ?? input.headers);
+      if (extraHeaders) {
+        headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
+      } else {
+        headers.delete(BODY_LENGTH_HEADER);
+      }
+      return origFetch(input, { ...init, headers });
     }
-    return origFetch(new Request(nextUrl, buildPatchedRequestInit(input, init)));
+    return origFetch(new Request(nextUrl, buildPatchedRequestInit(input, init, extraHeaders)));
   };
 }
 
@@ -213,35 +299,55 @@ export function installFetchAndXhrPatch(
         : { b64: '', maxSeq: 0, list: [] };
     const attachMuts = Boolean(pending.b64);
 
+    const method = init?.method ?? (isReq ? input.method : 'GET');
+    const exactBodyLen = isSameOrigin ? computeExactFetchBodyLength(method, init) : null;
+    const extra: Record<string, string> = {};
+    if (attachMuts) {
+      extra['x-p2p-cookie-mutations'] = pending.b64;
+      extra['x-p2p-cookie-seq'] = String(pending.maxSeq);
+    }
+    if (exactBodyLen !== null) {
+      extra[BODY_LENGTH_HEADER] = String(exactBodyLen);
+    }
+    const hasExtra = attachMuts || exactBodyLen !== null;
+    const stripCallerBodyLen =
+      exactBodyLen === null &&
+      (headersInitHasBodyLength(init?.headers) ||
+        (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
+
     let promise: Promise<Response>;
     if (!isReq) {
-      if (!attachMuts) {
+      if (!hasExtra && !stripCallerBodyLen) {
         promise = origFetch(rewrittenUrl, init);
       } else {
         const headers = new Headers(init?.headers);
-        headers.set('x-p2p-cookie-mutations', pending.b64);
-        headers.set('x-p2p-cookie-seq', String(pending.maxSeq));
+        if (exactBodyLen === null) {
+          headers.delete(BODY_LENGTH_HEADER);
+        }
+        for (const [k, v] of Object.entries(extra)) {
+          headers.set(k, v);
+        }
         promise = origFetch(rewrittenUrl, { ...init, headers });
       }
     } else if (isSameCanonicalRequestUrl(rewrittenUrl, input.url, document.baseURI)) {
-      if (!attachMuts) {
+      if (!hasExtra && !stripCallerBodyLen) {
         promise = origFetch(input, init);
       } else {
         // Pass existing Request directly with merged headers (no body/ReadableStream rebuild)
         // so Firefox (no ReadableStream request bodies) and Chrome `keepalive: true` work seamlessly.
         const headers = new Headers(init?.headers ?? input.headers);
-        headers.set('x-p2p-cookie-mutations', pending.b64);
-        headers.set('x-p2p-cookie-seq', String(pending.maxSeq));
+        if (exactBodyLen === null) {
+          headers.delete(BODY_LENGTH_HEADER);
+        }
+        for (const [k, v] of Object.entries(extra)) {
+          headers.set(k, v);
+        }
         promise = origFetch(input, { ...init, headers });
       }
     } else {
-      const extra = attachMuts
-        ? {
-            'x-p2p-cookie-mutations': pending.b64,
-            'x-p2p-cookie-seq': String(pending.maxSeq),
-          }
-        : undefined;
-      promise = origFetch(new Request(rewrittenUrl, buildPatchedRequestInit(input, init, extra)));
+      promise = origFetch(
+        new Request(rewrittenUrl, buildPatchedRequestInit(input, init, hasExtra ? extra : undefined))
+      );
     }
 
     if (!isSameOrigin) return promise;

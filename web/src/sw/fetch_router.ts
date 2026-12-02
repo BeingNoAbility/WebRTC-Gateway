@@ -12,7 +12,12 @@
 import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
 import { buildAcceptLanguageHeader } from '../shared/accept_language';
 import type { ClientCookieMutation } from '../shared/ipc';
-import { UPLOAD_PROGRESS_HEADER, isValidUploadId } from '../shared/upload_progress';
+import {
+  BODY_LENGTH_HEADER,
+  UPLOAD_PROGRESS_HEADER,
+  isValidUploadId,
+  parseBodyLengthHeader,
+} from '../shared/upload_progress';
 import { extractRawSearch } from '../shared/url_rewrite';
 import {
   broadcastClientCookieDeltas,
@@ -228,7 +233,7 @@ export function sanitizeContentDisposition(raw: string): string {
         .replace(/[^\x20-\x7e]/g, '_')
         .replace(/["\\;]/g, '_')
         .replace(/_+/g, '_')
-        .replace(/^_+|_+$/g, '');
+        .replace(/^[\s_]+|[\s_]+$/g, '');
       const fallback = `${asciiStem || 'download'}${rawExt}`;
       return `${prefix}"${fallback}"`;
     }
@@ -250,7 +255,7 @@ export function sanitizeResponseHeaderValue(name: string, value: string): string
   let out = '';
   for (const ch of value) {
     const cp = ch.codePointAt(0)!;
-    if (cp === 0x09 || (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)) {
+    if (cp === 0x09 || (cp >= 0x20 && cp <= 0x7e) || (cp >= 0x80 && cp <= 0xff)) {
       out += ch;
     } else if (cp > 0xff) {
       try {
@@ -422,6 +427,7 @@ export function buildSafeResponseHeaders(
     stripContentLength: boolean;
     stripContentEncoding?: boolean;
     stripEtag?: boolean;
+    rewriteCsp?: boolean;
     frameAncestorsOrigin?: string;
     originAgentCluster?: boolean;
     swOrigin?: string;
@@ -445,6 +451,7 @@ export function buildSafeResponseHeaders(
 
   const stripCE = opts.stripContentEncoding ?? opts.stripContentLength;
   const stripEtag = opts.stripEtag ?? opts.stripContentLength;
+  const shouldRewriteCsp = opts.rewriteCsp !== false;
   for (const f of fields) {
     const k = f.name.toLowerCase();
     if (STRIPPED_FOR_APP_HEADERS.has(k)) continue;
@@ -453,7 +460,7 @@ export function buildSafeResponseHeaders(
     if (stripEtag && k === 'etag') continue;
 
     if (k === 'content-security-policy') {
-      if (hasSandboxCspDirective(f.value)) {
+      if (!shouldRewriteCsp || hasSandboxCspDirective(f.value)) {
         headers.append(k, sanitizeResponseHeaderValue(k, f.value));
       } else {
         const rewritten = rewriteUpstreamCsp(f.value, {
@@ -588,12 +595,45 @@ export function authorizeFetchRequest(
   };
 }
 
+const VALID_SEC_FETCH_MODES = new Set([
+  'cors',
+  'navigate',
+  'no-cors',
+  'same-origin',
+  'websocket',
+]);
+
+const VALID_SEC_FETCH_DESTS = new Set([
+  'audio',
+  'audioworklet',
+  'document',
+  'embed',
+  'empty',
+  'font',
+  'frame',
+  'iframe',
+  'image',
+  'manifest',
+  'object',
+  'paintworklet',
+  'report',
+  'script',
+  'serviceworker',
+  'sharedworker',
+  'style',
+  'track',
+  'video',
+  'worker',
+  'xslt',
+]);
+
 export function collectRequestHeaders(
   request: Request,
   swOrigin: string,
   extraMutations: ClientCookieMutation[],
   sameOriginClient: boolean,
-  defaultAcceptLanguage?: string
+  defaultAcceptLanguage?: string,
+  isRootNavigation = false
 ): {
   headers: HeaderField[];
   inlineMutations: ClientCookieMutation[];
@@ -605,13 +645,20 @@ export function collectRequestHeaders(
   declaredUploadTotal: number;
 } {
   const credentialsOmit = request.credentials === 'omit';
+  const method = (request.method || 'GET').toUpperCase();
+  const isBodylessMethod = method === 'GET' || method === 'HEAD';
   const out: HeaderField[] = [];
   let inlineMutations: ClientCookieMutation[] = [];
   let inlineMutationSeq = 0;
   let hasReferer = false;
   let hasAcceptLanguage = false;
+  let hasContentLength = false;
+  let hasSecFetchSite = false;
+  let hasSecFetchMode = false;
+  let hasSecFetchDest = false;
   let uploadProgressId = '';
   let declaredUploadTotal = 0;
+  let hintedBodyLength: number | null = null;
 
   request.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
@@ -619,6 +666,12 @@ export function collectRequestHeaders(
     if (lower === UPLOAD_PROGRESS_HEADER) {
       if (sameOriginClient && isValidUploadId(value.trim())) {
         uploadProgressId = value.trim();
+      }
+      return;
+    }
+    if (lower === BODY_LENGTH_HEADER) {
+      if (sameOriginClient && !isBodylessMethod) {
+        hintedBodyLength = parseBodyLengthHeader(value);
       }
       return;
     }
@@ -634,21 +687,53 @@ export function collectRequestHeaders(
       return;
     }
     if (lower === 'content-length') {
-      const trimmed = value.trim();
-      if (/^\d+$/.test(trimmed)) {
-        const parsed = Number.parseInt(trimmed, 10);
-        if (Number.isSafeInteger(parsed) && parsed > 0) {
-          declaredUploadTotal = parsed;
-        }
+      hasContentLength = true;
+      const parsed = parseBodyLengthHeader(value);
+      if (parsed !== null && parsed > 0) {
+        declaredUploadTotal = parsed;
       }
     }
     if (lower === 'referer') hasReferer = true;
     if (lower === 'accept-language') hasAcceptLanguage = true;
+    if (lower === 'sec-fetch-site') hasSecFetchSite = true;
+    if (lower === 'sec-fetch-mode') hasSecFetchMode = true;
+    if (lower === 'sec-fetch-dest') hasSecFetchDest = true;
     // Fetch Headers stores UTF-8 Last-Event-ID bytes as Latin-1 ByteString code units;
     // restore UTF-8 string once before TLV UTF-8 encoding so non-ASCII event IDs never double-encode.
     const normalizedValue = lower === 'last-event-id' ? decodeUtf8ByteString(value) : value;
     out.push({ name: lower, value: normalizedValue });
   });
+
+  if (
+    !hasContentLength &&
+    !isBodylessMethod &&
+    hintedBodyLength !== null &&
+    (hintedBodyLength === 0 || request.body !== null)
+  ) {
+    out.push({ name: 'content-length', value: String(hintedBodyLength) });
+    if (hintedBodyLength > 0 && declaredUploadTotal === 0) {
+      declaredUploadTotal = hintedBodyLength;
+    }
+  }
+
+  // Synthesize W3C Fetch Metadata headers (omitted from FetchEvent.request.headers per Fetch §4.5
+  // because browsers attach them at the post-SW HTTP network layer). Never spoof `same-origin`
+  // when `sameOriginClient` is false (Fail-Closed).
+  if (!hasSecFetchSite) {
+    out.push({ name: 'sec-fetch-site', value: sameOriginClient ? 'same-origin' : 'cross-site' });
+  }
+  const reqMode = (request.mode || '').toLowerCase();
+  if (!hasSecFetchMode && VALID_SEC_FETCH_MODES.has(reqMode)) {
+    out.push({ name: 'sec-fetch-mode', value: reqMode });
+  }
+  if (!hasSecFetchDest) {
+    const rawDest = (request.destination || '').toLowerCase();
+    const mappedDest =
+      rawDest === '' ? 'empty' : isRootNavigation && rawDest === 'iframe' ? 'document' : rawDest;
+    if (VALID_SEC_FETCH_DESTS.has(mappedDest)) {
+      out.push({ name: 'sec-fetch-dest', value: mappedDest });
+    }
+  }
 
   if (!hasAcceptLanguage) {
     const acceptLang =
@@ -969,7 +1054,7 @@ export async function handleDownloadRequest(
     inlineMutationSeq,
     fetchCtx,
     credentialsOmit,
-  } = collectRequestHeaders(req, swScope.location.origin, [], true);
+  } = collectRequestHeaders(req, swScope.location.origin, [], true, undefined, true);
 
   const cookieBatch = !credentialsOmit
     ? session.cookieMirror.prepareOutboundBatch(inlineMutations)
@@ -1052,7 +1137,13 @@ export async function handleDownloadRequest(
     const deltas = credentialsOmit ? [] : tunnelResp.cookieDeltas;
     if (deltas.length > 0) {
       activeSession.cookieMirror.applyDeltas(deltas);
-      await syncCookieDeltasToClients(swScope, '', activeSession.clientIds, deltas);
+      await syncCookieDeltasToClients(
+        swScope,
+        '',
+        activeSession.clientIds,
+        deltas,
+        event.resultingClientId
+      );
     }
 
     // Follow bounded same-origin 3xx redirects while keeping the download route & filename hint.
@@ -1309,6 +1400,13 @@ export async function handleFetchEvent(
 
   const session = auth.session;
   const target = `${reqUrl.pathname}${extractRawSearch(reqUrl)}`;
+  const isRootNavigation =
+    req.mode === 'navigate' &&
+    req.destination === 'iframe' &&
+    session.rootClientId !== '' &&
+    (event.resultingClientId
+      ? event.resultingClientId === session.rootClientId
+      : replacesClientId !== '' && replacesClientId === session.rootClientId);
   const {
     headers: reqHeaders,
     inlineMutations,
@@ -1317,7 +1415,14 @@ export async function handleFetchEvent(
     credentialsOmit,
     uploadProgressId,
     declaredUploadTotal,
-  } = collectRequestHeaders(req, swScope.location.origin, [], auth.sameOriginClient);
+  } = collectRequestHeaders(
+    req,
+    swScope.location.origin,
+    [],
+    auth.sameOriginClient,
+    undefined,
+    isRootNavigation
+  );
 
   const cookieBatch =
     auth.sameOriginClient && !credentialsOmit
@@ -1345,170 +1450,195 @@ export async function handleFetchEvent(
 
   let activeSession = session;
   let tunnelResp;
-  try {
-    const res = await executeTunnelRequest(
-      swScope,
-      registry,
-      session,
-      req,
-      target,
-      reqHeaders,
-      fetchCtx,
-      combinedMutations,
-      commitMutationsOnAck,
-      uploadProgressSink
-    );
-    activeSession = res.session;
-    tunnelResp = res.response;
-  } catch (err) {
-    if (err instanceof DeadBridgePortError) {
-      const liveCaller = event.clientId
-        ? await registry.isLiveNestedAppClient(swScope, event.clientId)
-        : null;
-      if (liveCaller) {
-        try {
-          liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
-        } catch {
-          // ignore
-        }
-        return buildSwEvictedResponse(req.mode === 'navigate');
-      }
-    }
-    const msg = err instanceof Error ? err.message : 'Tunnel fetch failed';
-    return new Response(msg, {
-      status: 502,
-      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-    });
+  const inFlightNavClientId =
+    req.mode === 'navigate' && event.resultingClientId ? event.resultingClientId : '';
+  if (inFlightNavClientId) {
+    registry.beginInFlightNavClient(inFlightNavClientId);
   }
-
-  // P1-9 (G22): Do NOT unconditionally commit mutations here — stream_bridge invokes
-  // commitMutationsOnAck() strictly on REQ_ACK or RESP_START, never on synthetic 503 RESP_ERROR.
-  event.waitUntil(tunnelResp.done);
-
   try {
-    const status = tunnelResp.status;
-    if (status < 200 || status > 599) {
-      tunnelResp.cancel();
-      return new Response(`Invalid upstream HTTP status: ${status}`, {
+    try {
+      const res = await executeTunnelRequest(
+        swScope,
+        registry,
+        session,
+        req,
+        target,
+        reqHeaders,
+        fetchCtx,
+        combinedMutations,
+        commitMutationsOnAck,
+        uploadProgressSink
+      );
+      activeSession = res.session;
+      tunnelResp = res.response;
+    } catch (err) {
+      if (err instanceof DeadBridgePortError) {
+        const liveCaller = event.clientId
+          ? await registry.isLiveNestedAppClient(swScope, event.clientId)
+          : null;
+        if (liveCaller) {
+          try {
+            liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
+          } catch {
+            // ignore
+          }
+          return buildSwEvictedResponse(req.mode === 'navigate');
+        }
+      }
+      const msg = err instanceof Error ? err.message : 'Tunnel fetch failed';
+      return new Response(msg, {
         status: 502,
         headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
       });
     }
 
-    const isNullBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
+    // P1-9 (G22): Do NOT unconditionally commit mutations here — stream_bridge invokes
+    // commitMutationsOnAck() strictly on REQ_ACK or RESP_START, never on synthetic 503 RESP_ERROR.
+    event.waitUntil(tunnelResp.done);
 
-    let contentType = '';
-    let contentDisposition = '';
-    const contentEncodingValues: string[] = [];
-    const decompressGzip = (tunnelResp.respFlags & RespFlag.DECOMPRESS_GZIP) !== 0;
-    let preserveSandbox = false;
-    for (const f of tunnelResp.headers) {
-      const k = f.name.toLowerCase();
-      if (k === 'content-type') contentType = f.value;
-      else if (k === 'content-disposition') contentDisposition = f.value;
-      else if (k === 'content-encoding') contentEncodingValues.push(f.value);
-      else if (k === 'content-security-policy' && hasSandboxCspDirective(f.value)) {
-        preserveSandbox = true;
+    try {
+      const status = tunnelResp.status;
+      if (status < 200 || status > 599) {
+        tunnelResp.cancel();
+        return new Response(`Invalid upstream HTTP status: ${status}`, {
+          status: 502,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+        });
       }
-    }
 
-    const hasUndecodedEncoding = hasUndecodedContentEncoding(contentEncodingValues, decompressGzip);
-    const isAttachment = isAttachmentContentDisposition(contentDisposition);
-    const isHtmlDoc =
-      !isNullBody &&
-      !preserveSandbox &&
-      !isAttachment &&
-      !hasUndecodedEncoding &&
-      (status === 200 || (status >= 400 && status <= 599)) &&
-      isInjectableHtmlContentType(contentType);
+      const isNullBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
 
-    const isNavigateHtml =
-      isHtmlDoc &&
-      (req.mode === 'navigate' || req.destination === 'document' || req.destination === 'iframe');
+      let contentType = '';
+      let contentDisposition = '';
+      const contentEncodingValues: string[] = [];
+      const decompressGzip = (tunnelResp.respFlags & RespFlag.DECOMPRESS_GZIP) !== 0;
+      let preserveSandbox = false;
+      for (const f of tunnelResp.headers) {
+        const k = f.name.toLowerCase();
+        if (k === 'content-type') contentType = f.value;
+        else if (k === 'content-disposition') contentDisposition = f.value;
+        else if (k === 'content-encoding') contentEncodingValues.push(f.value);
+        else if (k === 'content-security-policy' && hasSandboxCspDirective(f.value)) {
+          preserveSandbox = true;
+        }
+      }
 
-    const isWorkerScript =
-      status === 200 &&
-      !isNullBody &&
-      !preserveSandbox &&
-      !hasUndecodedEncoding &&
-      (req.destination === 'worker' || req.destination === 'sharedworker') &&
-      isJavaScriptContentType(contentType);
+      const hasUndecodedEncoding = hasUndecodedContentEncoding(contentEncodingValues, decompressGzip);
+      const isAttachment = isAttachmentContentDisposition(contentDisposition);
+      const isHtmlDoc =
+        !isNullBody &&
+        !preserveSandbox &&
+        !isAttachment &&
+        !hasUndecodedEncoding &&
+        (status === 200 || (status >= 400 && status <= 599)) &&
+        isInjectableHtmlContentType(contentType);
 
-    const isAnyHtmlResponse = contentType.split(';', 1)[0].trim().toLowerCase() === 'text/html';
-    const willMutateBody = isNavigateHtml || isWorkerScript;
-    const willTransformBody = decompressGzip || willMutateBody;
-    const { headers, scriptNonce } = buildSafeResponseHeaders(tunnelResp.headers, {
-      stripContentLength: willTransformBody,
-      stripContentEncoding: decompressGzip,
-      // Preserve ETag on transparent hop-by-hop gzip decompression (matches Go http_proxy.go);
-      // strip ETag ONLY when HTML or Worker JS response bodies are actually rewritten!
-      stripEtag: willMutateBody,
-      frameAncestorsOrigin:
-        req.mode === 'navigate' || isAnyHtmlResponse ? activeSession.portalOrigin : undefined,
-      originAgentCluster: Boolean(activeSession.meta.sameSiteMode),
-      swOrigin: swScope.location.origin,
-      backendOrigin: activeSession.meta.backendOrigin,
-    });
+      const isNavigateHtml =
+        isHtmlDoc &&
+        (req.mode === 'navigate' || req.destination === 'document' || req.destination === 'iframe');
 
-    const deltas = credentialsOmit ? [] : tunnelResp.cookieDeltas;
-    if (deltas.length > 0) {
-      activeSession.cookieMirror.applyDeltas(deltas);
-      if (isNavigateHtml) {
-        // Still sync sibling clients (e.g. parent frame when a child iframe navigation sets cookies!).
+      const isWorkerScript =
+        status === 200 &&
+        !isNullBody &&
+        !preserveSandbox &&
+        !hasUndecodedEncoding &&
+        (req.destination === 'worker' || req.destination === 'sharedworker') &&
+        isJavaScriptContentType(contentType);
+
+      const isAnyHtmlResponse = contentType.split(';', 1)[0].trim().toLowerCase() === 'text/html';
+      const willMutateBody = isNavigateHtml || isWorkerScript;
+      const willTransformBody = decompressGzip || willMutateBody;
+      const { headers, scriptNonce } = buildSafeResponseHeaders(tunnelResp.headers, {
+        stripContentLength: willTransformBody,
+        stripContentEncoding: decompressGzip,
+        // Preserve ETag on transparent hop-by-hop gzip decompression (matches Go http_proxy.go);
+        // strip ETag ONLY when HTML or Worker JS response bodies are actually rewritten!
+        stripEtag: willMutateBody,
+        rewriteCsp: req.mode === 'navigate' || isAnyHtmlResponse || isWorkerScript,
+        frameAncestorsOrigin:
+          req.mode === 'navigate' || isAnyHtmlResponse ? activeSession.portalOrigin : undefined,
+        originAgentCluster: Boolean(activeSession.meta.sameSiteMode),
+        swOrigin: swScope.location.origin,
+        backendOrigin: activeSession.meta.backendOrigin,
+      });
+
+      const deltas = credentialsOmit ? [] : tunnelResp.cookieDeltas;
+      if (deltas.length > 0) {
+        activeSession.cookieMirror.applyDeltas(deltas);
+        const isNavigateRedirect =
+          req.mode === 'navigate' &&
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308);
         const siblings = Array.from(activeSession.clientIds).filter(
           (id) => id !== event.resultingClientId
         );
-        if (siblings.length > 0) {
-          await syncCookieDeltasToClients(swScope, '', siblings, deltas);
+        if (isNavigateHtml || isNavigateRedirect) {
+          // Sync execution-ready sibling clients non-blockingly so navigation & 3xx redirects
+          // NEVER deadlock waiting on the uncommitted `event.resultingClientId` or departing client.
+          if (siblings.length > 0) {
+            event.waitUntil(
+              syncCookieDeltasToClients(
+                swScope,
+                '',
+                siblings,
+                deltas,
+                event.resultingClientId
+              ).catch(() => {})
+            );
+          }
+        } else {
+          await syncCookieDeltasToClients(
+            swScope,
+            event.clientId,
+            siblings,
+            deltas,
+            event.resultingClientId
+          );
         }
-      } else {
-        await syncCookieDeltasToClients(
-          swScope,
-          event.clientId,
-          activeSession.clientIds,
-          deltas
+      }
+
+      const statusText = standardStatusText(status);
+      if (isNullBody || !tunnelResp.bodyStream) {
+        if (isNullBody && tunnelResp.bodyStream) {
+          tunnelResp.cancel();
+        }
+        return new Response(null, { status, statusText, headers });
+      }
+
+      let body: ReadableStream<Uint8Array> | string = tunnelResp.bodyStream;
+      if (decompressGzip) {
+        body = pipeThroughBoundedDecompression(body, 'gzip');
+      }
+
+      if (isNavigateHtml) {
+        body = body.pipeThrough(
+          createHtmlInjectorTransform(swScope.location.origin, {
+            hasHttpCharset: hasExplicitHttpCharset(contentType),
+            scriptNonce,
+          })
         );
+      } else if (isWorkerScript) {
+        const bounded = await readBoundedWorkerBody(body);
+        if (bounded.kind === 'text') {
+          body = injectWorkerBootstrap(bounded.text, swScope.location.origin, {
+            backendOrigin: activeSession.meta.backendOrigin,
+          });
+        } else {
+          body = bounded.stream;
+        }
       }
-    }
 
-    const statusText = standardStatusText(status);
-    if (isNullBody || !tunnelResp.bodyStream) {
-      if (isNullBody && tunnelResp.bodyStream) {
-        tunnelResp.cancel();
-      }
-      return new Response(null, { status, statusText, headers });
+      return new Response(body, { status, statusText, headers });
+    } catch (err) {
+      tunnelResp.cancel();
+      const msg = err instanceof Error ? err.message : 'Failed to build gateway response';
+      return new Response(`Gateway response error: ${msg}`, {
+        status: 502,
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+      });
     }
-
-    let body: ReadableStream<Uint8Array> | string = tunnelResp.bodyStream;
-    if (decompressGzip) {
-      body = pipeThroughBoundedDecompression(body, 'gzip');
+  } finally {
+    if (inFlightNavClientId) {
+      registry.endInFlightNavClient(inFlightNavClientId);
     }
-
-    if (isNavigateHtml) {
-      body = body.pipeThrough(
-        createHtmlInjectorTransform(swScope.location.origin, {
-          hasHttpCharset: hasExplicitHttpCharset(contentType),
-          scriptNonce,
-        })
-      );
-    } else if (isWorkerScript) {
-      const bounded = await readBoundedWorkerBody(body);
-      if (bounded.kind === 'text') {
-        body = injectWorkerBootstrap(bounded.text, swScope.location.origin, {
-          backendOrigin: activeSession.meta.backendOrigin,
-        });
-      } else {
-        body = bounded.stream;
-      }
-    }
-
-    return new Response(body, { status, statusText, headers });
-  } catch (err) {
-    tunnelResp.cancel();
-    const msg = err instanceof Error ? err.message : 'Failed to build gateway response';
-    return new Response(`Gateway response error: ${msg}`, {
-      status: 502,
-      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-    });
   }
 }

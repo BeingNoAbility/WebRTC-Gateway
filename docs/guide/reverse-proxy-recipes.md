@@ -231,6 +231,8 @@ server {
 
 ### 4.2 注入静态上游鉴权头
 
+对于仅支持浏览器原生 HTTP Basic Auth 弹窗（`401` + `WWW-Authenticate`）的内网管理面板，因 W3C Service Worker 合成响应与跨站 iframe 规范均不触发原生浏览器 Basic Auth 认证弹窗，建议优先切换应用自带表单登录，或在本机回环反代层注入固定 `Authorization: Basic ...` / `X-API-Key` 头（由 Agent 自身的 `ACCESS_SECRET` / 能力令牌承担外网准入控制）：
+
 ```text
 # /etc/caddy/Caddyfile.p2p-apikey
 {

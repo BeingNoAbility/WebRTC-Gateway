@@ -7,8 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,13 +77,24 @@ func NewSignalBroker() *SignalBroker {
 }
 
 func NewSignalBrokerWithFile(boundKeysFile string) (*SignalBroker, error) {
+	return newSignalBroker(boundKeysFile, false)
+}
+
+func newSignalBroker(boundKeysFile string, readOnly bool) (*SignalBroker, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var store *state.LatestFileWriter
 	if boundKeysFile != "" {
-		store = state.NewLatestFileWriter(boundKeysFile)
-		if err := store.CheckWritable(); err != nil {
-			cancel()
-			return nil, err
+		if readOnly {
+			if err := validateBoundKeysPathReadOnly(boundKeysFile); err != nil {
+				cancel()
+				return nil, err
+			}
+		} else {
+			store = state.NewLatestFileWriter(boundKeysFile)
+			if err := store.CheckWritable(); err != nil {
+				cancel()
+				return nil, err
+			}
 		}
 	}
 	b := &SignalBroker{
@@ -98,20 +112,60 @@ func NewSignalBrokerWithFile(boundKeysFile string) (*SignalBroker, error) {
 		cancel:               cancel,
 	}
 	if boundKeysFile != "" {
-		if err := b.loadBoundKeysLocked(); err != nil {
+		if err := b.loadBoundKeysFromPathLocked(boundKeysFile); err != nil {
 			cancel()
 			return nil, err
 		}
 	}
-	go b.reaperLoop()
+	if !readOnly {
+		go b.reaperLoop()
+	}
 	return b, nil
 }
 
-func (b *SignalBroker) loadBoundKeysLocked() error {
-	if b.boundKeysStore == nil || b.boundKeysStore.Path() == "" {
+// validateBoundKeysPathReadOnly validates bound_keys_file path shape strictly without creating
+// directories, probe temp files, or mutating any existing file on disk (used by `signal -check`).
+func validateBoundKeysPathReadOnly(targetPath string) error {
+	if strings.HasSuffix(targetPath, "/") || strings.HasSuffix(targetPath, string(os.PathSeparator)) {
+		return fmt.Errorf("bound keys path %q must be a file path, not a directory", targetPath)
+	}
+	info, err := os.Stat(targetPath)
+	if err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("bound keys path %q is a directory", targetPath)
+		}
 		return nil
 	}
-	raw, err := os.ReadFile(b.boundKeysStore.Path())
+	if !os.IsNotExist(err) {
+		return err
+	}
+	// Walk up to the nearest existing ancestor and ensure it is a directory (never call MkdirAll).
+	dir := filepath.Dir(targetPath)
+	for dir != "" && dir != "." {
+		di, derr := os.Stat(dir)
+		if derr == nil {
+			if !di.IsDir() {
+				return fmt.Errorf("bound keys parent path %q is not a directory", dir)
+			}
+			return nil
+		}
+		if !os.IsNotExist(derr) {
+			return derr
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return nil
+}
+
+func (b *SignalBroker) loadBoundKeysFromPathLocked(filePath string) error {
+	if filePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Clean(filePath)) // #nosec G304 -- operator-configured bound_keys_file path
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil

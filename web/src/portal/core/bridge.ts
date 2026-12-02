@@ -78,6 +78,7 @@ const FORBIDDEN_SANDBOX_REQ_HEADERS = new Set([
   'x-p2p-dest-host',
   'x-p2p-dest-scheme',
   'x-p2p-upload-id',
+  'x-p2p-body-length',
 ]);
 
 const textEncoder = new TextEncoder();
@@ -145,7 +146,7 @@ function fromCookieTLVEntries(entries: CookieTLVEntry[] | undefined): CookieDelt
 
 function sanitizeClientWSCloseCode(code: unknown): number {
   if (typeof code === 'number' && Number.isInteger(code)) {
-    if (code === 1000 || (code >= 3000 && code <= 4999)) {
+    if (code === 1000 || code === 1001 || code === 1005 || (code >= 3000 && code <= 4999)) {
       return code;
     }
   }
@@ -750,7 +751,8 @@ export class TunnelBridge {
         }
         case 'WS_CLOSE': {
           const safeCode = sanitizeClientWSCloseCode(m.code);
-          const safeReason = typeof m.reason === 'string' ? m.reason.slice(0, 256) : '';
+          const safeReason =
+            safeCode === 1005 ? '' : typeof m.reason === 'string' ? m.reason.slice(0, 256) : '';
           writeChain = writeChain.then(() => {
             if (closed) return;
             if (!activeWS.isClosed) {
@@ -774,7 +776,8 @@ export class TunnelBridge {
       if (!wsStream || !opened) {
         if (m.type === 'WS_CLOSE') {
           const safeCode = sanitizeClientWSCloseCode(m.code);
-          const safeReason = typeof m.reason === 'string' ? m.reason.slice(0, 256) : '';
+          const safeReason =
+            safeCode === 1005 ? '' : typeof m.reason === 'string' ? m.reason.slice(0, 256) : '';
           finishWs(safeCode, safeReason, false, Boolean(wsStream));
         } else {
           const est = estimateWsMsgBytes(m);

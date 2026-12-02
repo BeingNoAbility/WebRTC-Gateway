@@ -368,8 +368,11 @@ export function installVirtualWebSocket(
           );
         }
       }
-      const safeCode = code ?? 1000;
+      // Per WHATWG WebSocket / RFC 6455, omitting both `code` and `reason` (or passing empty reason
+      // with omitted `code`) sends an empty 0-byte Close frame (represented internally as 1005
+      // StatusNoStatusRcvd with empty reason); `ws.close(undefined, 'non-empty')` sends `(1000, reason)`.
       const reasonStr = String(reason);
+      const safeCode = code !== undefined ? code : reasonStr.length > 0 ? 1000 : 1005;
       if (textEncoder.encode(reasonStr).byteLength > 123) {
         throw new DOMExceptionCtor(
           "Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes.",
@@ -383,7 +386,7 @@ export function installVirtualWebSocket(
       const wasConnecting = this.readyState === VirtualWebSocket.CONNECTING;
       this.closeQueued = true;
       this.readyState = VirtualWebSocket.CLOSING;
-      const safeReason = truncateUtf8Bytes(reasonStr, 123);
+      const safeReason = safeCode === 1005 ? '' : truncateUtf8Bytes(reasonStr, 123);
 
       // Per WHATWG WebSocket spec, closing while CONNECTING immediately aborts the handshake
       // without waiting 2s for a peer close echo!
