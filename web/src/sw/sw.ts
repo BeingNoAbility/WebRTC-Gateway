@@ -15,8 +15,10 @@ import { isBackendMeta, isClientCookieMutation, isRecord } from '../shared/ipc';
 import { broadcastClientCookieDeltas, syncCookieDeltasToClients } from './cookie_sync';
 import {
   GATEWAY_BOOT_SCRIPT_PATH,
+  GATEWAY_DOWNLOAD_PATH,
   GATEWAY_ENTER_PATH,
   handleBootScriptRequest,
+  handleDownloadRequest,
   handleFetchEvent,
   shouldBypassGatewayRequest,
 } from './fetch_router';
@@ -217,6 +219,72 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
     return;
   }
 
+  if (data.type === 'SW_PREPARE_DOWNLOAD') {
+    const replyPort = event.ports?.[0];
+    const target = typeof data.target === 'string' ? data.target : '';
+    const filename = typeof data.filename === 'string' ? data.filename : '';
+    const session = clientId ? registry.getBoundSession(clientId, '') : null;
+    if (session) {
+      const token = registry.registerDownloadToken(session.tabId, target, filename);
+      if (replyPort) {
+        try {
+          replyPort.postMessage(token ? { ok: true, token } : { ok: false });
+          replyPort.close();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    event.waitUntil(
+      (async () => {
+        let evicted = false;
+        if (clientId && registry.getActiveSessionCount() === 0) {
+          const liveCaller = await registry.isLiveNestedAppClient(sw, clientId);
+          if (liveCaller) {
+            evicted = true;
+            try {
+              liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (replyPort) {
+          try {
+            replyPort.postMessage({ ok: false, evicted });
+            replyPort.close();
+          } catch {
+            // ignore
+          }
+        }
+      })()
+    );
+    return;
+  }
+
+  if (data.type === 'SW_EXPECT_CHILD_NAV') {
+    const replyPort = event.ports?.[0];
+    const target = typeof data.target === 'string' ? data.target : '';
+    const method = typeof data.method === 'string' ? data.method : 'GET';
+    const ok = registry.registerChildNavExpectation(clientId, target, method);
+    if (replyPort) {
+      try {
+        replyPort.postMessage({ ok });
+        replyPort.close();
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  if (data.type === 'SW_REGISTER_BLOB_WORKER') {
+    const blobUrl = typeof data.blobUrl === 'string' ? data.blobUrl : '';
+    registry.registerBlobWorker(clientId, blobUrl, sw.location.origin);
+    return;
+  }
+
   if (data.type === 'SW_COOKIE_MUTATE') {
     const rawMuts = Array.isArray(data.mutations) ? data.mutations.filter(isClientCookieMutation) : [];
     const seq = typeof data.seq === 'number' ? data.seq : undefined;
@@ -277,6 +345,10 @@ sw.addEventListener('fetch', (event: FetchEvent) => {
   }
   if (reqUrl.origin === sw.location.origin && reqUrl.pathname === GATEWAY_BOOT_SCRIPT_PATH) {
     event.respondWith(handleBootScriptRequest(sw, registry, event));
+    return;
+  }
+  if (reqUrl.origin === sw.location.origin && reqUrl.pathname === GATEWAY_DOWNLOAD_PATH) {
+    event.respondWith(handleDownloadRequest(sw, registry, event));
     return;
   }
   if (shouldBypassGatewayRequest(reqUrl, sw.location.origin)) {

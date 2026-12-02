@@ -58,6 +58,36 @@ function resolveEffectiveBase(ctx: UrlRewriteContext): { curUrl: URL; baseHref: 
 }
 
 /**
+ * Matches a parsed URL against `targetOrigin` strictly by exact origin equality, while also
+ * supporting RFC 3986 protocol-relative references (`//host[:port]/path`) when an HTTPS sandbox
+ * wraps an HTTP backend target (aligned with Go `DestinationPolicy.RewriteLocationHeader`).
+ * Explicit wrong-scheme URLs (e.g. `https://backend` for an `http://backend` target) NEVER match.
+ */
+function matchTargetOrigin(trimmed: string, parsed: URL, targetOrigin?: string): URL | null {
+  if (!targetOrigin) return null;
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(targetOrigin);
+  } catch {
+    return null;
+  }
+  if (parsed.origin === targetUrl.origin) {
+    return parsed;
+  }
+  if (trimmed.startsWith('//') && !trimmed.startsWith('///') && !trimmed.startsWith('//\\')) {
+    try {
+      const relTarget = new URL(trimmed, targetUrl.origin);
+      if (relTarget.origin === targetUrl.origin) {
+        return relTarget;
+      }
+    } catch {
+      // ignore invalid protocol-relative URL
+    }
+  }
+  return null;
+}
+
+/**
  * Rewrites an HTTP/HTTPS URL targeting the exact sandbox origin or exact backend target origin.
  * Returns a root-relative path when `<base href>` is same-origin, or an absolute sandbox origin URL
  * when `<base href>` is cross-origin (so browser resolution never drifts to the foreign base!).
@@ -89,15 +119,11 @@ export function rewriteBackendUrl(rawUrl: string, ctx: UrlRewriteContext): strin
     return `${prefix}${rel}`;
   }
 
-  if (ctx.targetOrigin) {
-    try {
-      const targetUrl = new URL(ctx.targetOrigin);
-      if (parsed.origin === targetUrl.origin) {
-        return `${prefix}${rel}`;
-      }
-    } catch {
-      // ignore invalid targetOrigin
-    }
+  const targetMatch = matchTargetOrigin(trimmed, parsed, ctx.targetOrigin);
+  if (targetMatch) {
+    const targetRel = `${targetMatch.pathname}${targetMatch.search}${targetMatch.hash}`;
+    const targetPrefix = eff.crossOriginBase || targetRel.startsWith('//') ? eff.curUrl.origin : '';
+    return `${targetPrefix}${targetRel}`;
   }
 
   return rawUrl;
@@ -112,9 +138,10 @@ export function rewriteWebSocketTarget(rawUrl: string, ctx: UrlRewriteContext): 
   const eff = resolveEffectiveBase(ctx);
   if (!eff) return null;
 
+  const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim(), eff.baseHref);
+    parsed = new URL(trimmed, eff.baseHref);
   } catch {
     return null;
   }
@@ -135,6 +162,12 @@ export function rewriteWebSocketTarget(rawUrl: string, ctx: UrlRewriteContext): 
       if (hostPort === t.host.toLowerCase() && httpScheme === t.protocol.slice(0, -1)) {
         return `${parsed.pathname}${parsed.search}`;
       }
+      if (trimmed.startsWith('//') && !trimmed.startsWith('///') && !trimmed.startsWith('//\\')) {
+        const relTarget = new URL(trimmed, t.origin);
+        if (relTarget.origin === t.origin) {
+          return `${relTarget.pathname}${relTarget.search}`;
+        }
+      }
     } catch {
       // ignore
     }
@@ -153,9 +186,10 @@ export function resolvePortalPopupUrl(rawUrl: string, ctx: UrlRewriteContext): s
   const eff = resolveEffectiveBase(ctx);
   if (!eff) return null;
 
+  const trimmed = rawUrl.trim();
   let resolved: URL;
   try {
-    resolved = new URL(rawUrl.trim(), eff.baseHref);
+    resolved = new URL(trimmed, eff.baseHref);
   } catch {
     return null;
   }
@@ -170,14 +204,10 @@ export function resolvePortalPopupUrl(rawUrl: string, ctx: UrlRewriteContext): s
   let subPath: string | null = null;
   if (resolved.origin === eff.curUrl.origin) {
     subPath = `${resolved.pathname}${resolved.search}${resolved.hash}`;
-  } else if (ctx.targetOrigin) {
-    try {
-      const targetUrl = new URL(ctx.targetOrigin);
-      if (resolved.origin === targetUrl.origin) {
-        subPath = `${resolved.pathname}${resolved.search}${resolved.hash}`;
-      }
-    } catch {
-      // ignore
+  } else {
+    const targetMatch = matchTargetOrigin(trimmed, resolved, ctx.targetOrigin);
+    if (targetMatch) {
+      subPath = `${targetMatch.pathname}${targetMatch.search}${targetMatch.hash}`;
     }
   }
   if (!subPath) return null;

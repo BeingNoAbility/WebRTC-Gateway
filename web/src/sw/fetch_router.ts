@@ -25,12 +25,17 @@ import {
   createHtmlInjectorTransform,
   injectWorkerBootstrap,
 } from './html_injector';
-import type { SessionRegistry, TabSession } from './session_registry';
+import {
+  sanitizeGatewaySubTarget,
+  type SessionRegistry,
+  type TabSession,
+} from './session_registry';
 import { DeadBridgePortError, executeTunnelRequest } from './stream_bridge';
 import { createUploadProgressSink } from './upload_progress';
 
 export const GATEWAY_ASSET_PREFIX = '/__p2p_gw__/';
 export const GATEWAY_ENTER_PATH = '/__p2p_gw__/enter';
+export const GATEWAY_DOWNLOAD_PATH = '/__p2p_gw__/download';
 export { GATEWAY_BOOT_SCRIPT_PATH };
 
 const MAX_WORKER_INJECT_BYTES = 4 * 1024 * 1024;
@@ -102,7 +107,7 @@ function encodeRFC5987(str: string): string {
 }
 
 export function sanitizeContentDisposition(raw: string): string {
-  const cleaned = raw.replace(/[\r\n\0]/g, '');
+  const cleaned = raw.replace(/[\x00-\x08\x0a-\x1f\x7f]/g, '');
   let hasNonAscii = false;
   for (let i = 0; i < cleaned.length; i++) {
     if (cleaned.charCodeAt(i) > 0x7e) {
@@ -612,6 +617,43 @@ export function isAttachmentContentDisposition(cd: string): boolean {
   return /^\s*attachment(?:\s*;|$)/i.test(cd);
 }
 
+function deriveDownloadBasename(targetPath: string): string {
+  const pathOnly = targetPath.split('?', 1)[0];
+  const seg = pathOnly.slice(pathOnly.lastIndexOf('/') + 1);
+  if (!seg) return 'download';
+  try {
+    const decoded = decodeURIComponent(seg).replace(/[\x00-\x1f\x7f/\\";]/g, '_').trim();
+    return decoded || 'download';
+  } catch {
+    return seg.replace(/[\x00-\x1f\x7f/\\";]/g, '_').trim() || 'download';
+  }
+}
+
+/**
+ * Computes a safe `Content-Disposition: attachment` header for `/__p2p_gw__/download` 2xx responses:
+ * - Preserves upstream `attachment` headers that already specify `filename` / `filename*` (RFC 6266).
+ * - Uses explicit `<a download="name">` hint or upstream inline `filename*` / URL basename otherwise.
+ */
+export function buildDownloadContentDisposition(
+  upstreamCD: string,
+  explicitFilename: string,
+  targetPath: string
+): string {
+  const safeHint = explicitFilename.replace(/[\x00-\x1f\x7f/\\";]/g, '_').trim();
+  const hasFilenameParam = /(?:^|;)\s*filename\*?\s*=/i.test(upstreamCD);
+  if (upstreamCD && isAttachmentContentDisposition(upstreamCD) && hasFilenameParam) {
+    return sanitizeContentDisposition(upstreamCD);
+  }
+  if (!safeHint && upstreamCD && hasFilenameParam) {
+    const asAttachment = upstreamCD.replace(/^\s*inline\b/i, 'attachment');
+    if (isAttachmentContentDisposition(asAttachment)) {
+      return sanitizeContentDisposition(asAttachment);
+    }
+  }
+  const chosen = safeHint || deriveDownloadBasename(targetPath);
+  return sanitizeContentDisposition(`attachment; filename="${chosen}"`);
+}
+
 function isJavaScriptContentType(ct: string): boolean {
   const lower = ct.toLowerCase();
   return (
@@ -782,6 +824,246 @@ export async function handleBootScriptRequest(
   });
 }
 
+/**
+ * Serves streaming `<a download>` downloads via `/__p2p_gw__/download?token=<128-bit-nonce>`.
+ * Prevents Chromium's `<a download>` SW-bypass from leaking download paths to the signaling
+ * server, enforces strictly single-use tokens bound to `(tabId, target)`, streams O(1) memory
+ * straight into the browser download manager, and follows bounded same-origin 3xx redirects.
+ */
+export async function handleDownloadRequest(
+  swScope: ServiceWorkerGlobalScope,
+  registry: SessionRegistry,
+  event: FetchEvent
+): Promise<Response> {
+  const req = event.request;
+  const reqUrl = new URL(req.url);
+  if (
+    req.method.toUpperCase() !== 'GET' ||
+    req.mode !== 'navigate' ||
+    req.destination !== 'iframe'
+  ) {
+    return new Response('Forbidden: download requires iframe GET navigation', {
+      status: 403,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+
+  const token = reqUrl.searchParams.get('token') || '';
+  const consumed = registry.consumeDownloadToken(token);
+  if (!consumed) {
+    return new Response('Forbidden: invalid or expired download token', {
+      status: 403,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+
+  const { session, target, filename, redirectsLeft } = consumed;
+  // Snapshot this tab's bound clients before executeTunnelRequest may evict a dead bridgePort,
+  // preventing Tier 2 cross-tab eviction signals from ever hitting healthy sibling tabs (P2-3).
+  const sessionClientIds = Array.from(
+    new Set([session.rootClientId, ...session.clientIds].filter(Boolean))
+  );
+  const {
+    headers: reqHeaders,
+    inlineMutations,
+    inlineMutationSeq,
+    fetchCtx,
+    credentialsOmit,
+  } = collectRequestHeaders(req, swScope.location.origin, [], true);
+
+  const cookieBatch = !credentialsOmit
+    ? session.cookieMirror.prepareOutboundBatch(inlineMutations)
+    : null;
+  const combinedMutations = cookieBatch ? cookieBatch.mutations : [];
+  const commitMutationsOnAck = () => {
+    if (!cookieBatch) return;
+    const inlineDeltas = cookieBatch.commit({
+      clientId: event.clientId,
+      seq: inlineMutationSeq,
+    });
+    if (inlineDeltas.length > 0) {
+      event.waitUntil(
+        broadcastClientCookieDeltas(swScope, session, event.clientId, inlineDeltas).catch(() => {})
+      );
+    }
+  };
+
+  let activeSession = session;
+  let tunnelResp;
+  try {
+    const res = await executeTunnelRequest(
+      swScope,
+      registry,
+      session,
+      req,
+      target,
+      reqHeaders,
+      fetchCtx,
+      combinedMutations,
+      commitMutationsOnAck
+    );
+    activeSession = res.session;
+    tunnelResp = res.response;
+  } catch (err) {
+    if (err instanceof DeadBridgePortError) {
+      let notified = false;
+      for (const cid of sessionClientIds) {
+        const c = await registry.isLiveNestedAppClient(swScope, cid);
+        if (c && c.type === 'window') {
+          try {
+            c.postMessage({ type: 'P2P_SW_EVICTED' });
+            notified = true;
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (!notified && registry.getActiveSessionCount() === 0) {
+        const liveWin = await registry.findAnyLiveNestedAppClient(swScope);
+        if (liveWin) {
+          try {
+            liveWin.postMessage({ type: 'P2P_SW_EVICTED' });
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return buildSwEvictedResponse(false);
+    }
+    const msg = err instanceof Error ? err.message : 'Tunnel download failed';
+    return new Response(msg, {
+      status: 502,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+
+  event.waitUntil(tunnelResp.done);
+
+  try {
+    const status = tunnelResp.status;
+    if (status < 200 || status > 599) {
+      tunnelResp.cancel();
+      return new Response(`Invalid upstream HTTP status: ${status}`, {
+        status: 502,
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+      });
+    }
+
+    const deltas = credentialsOmit ? [] : tunnelResp.cookieDeltas;
+    if (deltas.length > 0) {
+      activeSession.cookieMirror.applyDeltas(deltas);
+      await syncCookieDeltasToClients(swScope, '', activeSession.clientIds, deltas);
+    }
+
+    // Follow bounded same-origin 3xx redirects while keeping the download route & filename hint.
+    if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
+      const locField = tunnelResp.headers.find((h) => h.name.toLowerCase() === 'location');
+      tunnelResp.cancel();
+      if (!locField) {
+        return new Response('Upstream redirect missing Location header', {
+          status: 502,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+      const nextTarget = sanitizeGatewaySubTarget(locField.value);
+      if (!nextTarget) {
+        return new Response('Forbidden: cross-origin download redirect blocked', {
+          status: 403,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+      if (redirectsLeft <= 0) {
+        return new Response('Too many download redirects', {
+          status: 502,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+      const nextToken = registry.registerDownloadToken(
+        activeSession.tabId,
+        nextTarget,
+        filename,
+        redirectsLeft - 1
+      );
+      if (!nextToken) {
+        return new Response('Forbidden: download session unavailable', {
+          status: 403,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: `${GATEWAY_DOWNLOAD_PATH}?token=${encodeURIComponent(nextToken)}`,
+          'cache-control': 'no-store',
+        },
+      });
+    }
+
+    // P1-2: Never render unpatched upstream active HTML inside `/__p2p_gw__/download` on non-2xx!
+    // Doing so would expose raw `navigator.serviceWorker` & real browser cookies in the hidden iframe,
+    // or strand `appFrame` under `frame-src 'none'` fallback (`location.assign`).
+    if (status < 200 || status >= 300) {
+      tunnelResp.cancel();
+      if (event.clientId && registry.isBoundClient(event.clientId)) {
+        // Same-frame fallback under upstream `frame-src 'none'`: 204 preserves current appFrame document intact.
+        return new Response(null, {
+          status: 204,
+          headers: { 'cache-control': 'no-store' },
+        });
+      }
+      return new Response(`Download failed (HTTP ${status})`, {
+        status,
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'no-store',
+          'content-security-policy': `sandbox; frame-ancestors 'self' ${activeSession.portalOrigin}`,
+        },
+      });
+    }
+
+    const isNullBody = status === 204 || status === 205 || status === 304;
+    const decompressGzip = (tunnelResp.respFlags & RespFlag.DECOMPRESS_GZIP) !== 0;
+    let upstreamCD = '';
+    for (const f of tunnelResp.headers) {
+      if (f.name.toLowerCase() === 'content-disposition') {
+        upstreamCD = f.value;
+      }
+    }
+
+    const { headers } = buildSafeResponseHeaders(tunnelResp.headers, {
+      stripContentLength: decompressGzip,
+      stripContentEncoding: decompressGzip,
+      stripEtag: false,
+      frameAncestorsOrigin: activeSession.portalOrigin,
+      originAgentCluster: Boolean(activeSession.meta.sameSiteMode),
+      swOrigin: swScope.location.origin,
+      backendOrigin: activeSession.meta.backendOrigin,
+    });
+
+    headers.set('content-disposition', buildDownloadContentDisposition(upstreamCD, filename, target));
+
+    if (isNullBody || !tunnelResp.bodyStream) {
+      if (isNullBody && tunnelResp.bodyStream) {
+        tunnelResp.cancel();
+      }
+      return new Response(null, { status, headers });
+    }
+
+    let body: ReadableStream<Uint8Array> = tunnelResp.bodyStream;
+    if (decompressGzip) {
+      body = pipeThroughBoundedDecompression(body, 'gzip');
+    }
+    return new Response(body, { status, headers });
+  } catch (err) {
+    tunnelResp.cancel();
+    const msg = err instanceof Error ? err.message : 'Failed to build gateway download response';
+    return new Response(`Gateway download error: ${msg}`, {
+      status: 502,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+}
+
 export async function handleFetchEvent(
   swScope: ServiceWorkerGlobalScope,
   registry: SessionRegistry,
@@ -814,6 +1096,51 @@ export async function handleFetchEvent(
     await registry.pruneDeadSessions(swScope);
     auth = authorizeFetchRequest(registry, authInput);
   }
+  if (auth.allowed && req.mode === 'navigate' && req.destination === 'iframe') {
+    // P1-1: Immediately clear any matching child-nav expectation when an already-bound child
+    // iframe succeeds via clientId / replacesClientId so no 3s dangling token remains open.
+    registry.clearChildNavExpectation(
+      auth.session.tabId,
+      `${reqUrl.pathname}${reqUrl.search}`,
+      req.method
+    );
+  }
+  if (!auth.allowed && req.destination !== 'document') {
+    // Same-origin child iframe navigation (initial HTML, <a/form target>, dynamic iframe.src):
+    // Chromium omits both clientId and replacesClientId on initial child iframe navigations.
+    if (req.mode === 'navigate' && req.destination === 'iframe') {
+      const childTarget = `${reqUrl.pathname}${reqUrl.search}`;
+      let childSess = registry.consumeChildNavExpectation(
+        childTarget,
+        req.method,
+        req.referrer,
+        swScope.location.origin,
+        req.headers.get('sec-fetch-site') || '',
+        req.headers.get('origin') || ''
+      );
+      const upperMethod = req.method.toUpperCase();
+      if (!childSess && (upperMethod === 'GET' || upperMethod === 'HEAD')) {
+        childSess = await registry.resolveBoundReferrerSession(swScope, req.referrer);
+      }
+      if (childSess) {
+        if (event.resultingClientId) {
+          registry.bindClient(event.resultingClientId, childSess.tabId, false);
+        }
+        auth = { allowed: true, session: childSess, sameOriginClient: true };
+      }
+    } else if (req.mode !== 'navigate' && event.clientId) {
+      // Inherited same-origin subcontexts (blob: Classic/Module Worker, about:srcdoc / about:blank / blob: iframe)
+      // never trigger an initial SW fetch; bind strictly via SW clients inspection + tabId disambiguation.
+      const inheritedSess = await registry.resolveInheritedSubcontextSession(
+        swScope,
+        event.clientId,
+        req.referrer
+      );
+      if (inheritedSess) {
+        auth = { allowed: true, session: inheritedSess, sameOriginClient: true };
+      }
+    }
+  }
   if (!auth.allowed) {
     // Emit per-tab P2P_SW_EVICTED recovery hint whenever an existing live nested appFrame/worker
     // lost its session binding — including iframe reload/back/forward where event.clientId is ""
@@ -823,6 +1150,15 @@ export async function handleFetchEvent(
       let liveCaller = callerId
         ? await registry.isLiveNestedAppClient(swScope, callerId)
         : null;
+      // Never misclassify an unresolvable inherited subcontext (e.g. ambiguous multi-tab Tier 2
+      // blob Worker / srcdoc) as an evicted SW while active sessions still exist!
+      if (
+        liveCaller &&
+        registry.getActiveSessionCount() > 0 &&
+        registry.isInheritedSubcontextClient(liveCaller, swScope.location.origin)
+      ) {
+        liveCaller = null;
+      }
       const fetchSite = (req.headers.get('sec-fetch-site') || '').toLowerCase();
       const isReloadOrHistorySite =
         fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'none';
@@ -840,6 +1176,21 @@ export async function handleFetchEvent(
           liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
         } catch {
           // ignore
+        }
+        // Workers & srcdoc frames don't run the Portal eviction bridge; also notify a live appFrame window!
+        if (
+          liveCaller.type !== 'window' ||
+          liveCaller.url === 'about:srcdoc' ||
+          liveCaller.url === 'about:blank'
+        ) {
+          const liveWin = await registry.findAnyLiveNestedAppClient(swScope);
+          if (liveWin && liveWin.id !== liveCaller.id) {
+            try {
+              liveWin.postMessage({ type: 'P2P_SW_EVICTED' });
+            } catch {
+              // ignore
+            }
+          }
         }
         return buildSwEvictedResponse(req.mode === 'navigate');
       }

@@ -10,6 +10,7 @@
  *  Suite 5: Capability Live Revocation, Agent Restart Persistence, StaticFS Hardening & Ed25519 TOFU Red-Screen
  *  Suite 6: Safari 17–26.x Transferable ReadableStream Fallback (Chunked Port Download + Upload + XHR Progress)
  *  Suite 7: Accept-Language Negotiation, Subpath SPA Entry (-target .../subapp) & Connection Lifecycle Logs
+ *  Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes, CookieStore, <a download> & Protocol-Relative URLs
  */
 
 import test from 'node:test';
@@ -20,6 +21,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   buildV7Binaries,
   createTempWorkdir,
@@ -2171,5 +2173,353 @@ test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subap
     if (agentProc) await agentProc.stop();
     await signalProc.stop();
     await new Promise((resolve) => subpathBackend.close(resolve));
+  }
+});
+
+// ============================================================================
+// Suite 8: Black-Box Exploratory Regressions (Pre-compressed br/deflate,
+//          blob Workers & srcdoc, Same-Origin Child Iframes, window.cookieStore,
+//          Streaming <a download> Zero-Signal-Leak & Protocol-Relative URLs)
+// ============================================================================
+test('V7 Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes, CookieStore, <a download> & Protocol-Relative URLs', async () => {
+  const sigPort = await getFreePort();
+  const backendPort = await getFreePort();
+  const chromeProfile = path.join(workDir, 'suite8-profile');
+  const dlDir = path.join(workDir, 'suite8-downloads');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+  fs.mkdirSync(dlDir, { recursive: true });
+
+  const brIndexPlain = `<!DOCTYPE html><html><head><title>precompressed-br</title></head><body><h1 id="br-h1">PRECOMPRESSED BR OK</h1><script src="/br-app.js"></script></body></html>`;
+  const brJsPlain = `window.BR_JS_OK = 'PRECOMPRESSED-BR-JS-EXECUTED';`;
+  const deflatePlain = `<!DOCTYPE html><html><head><title>precompressed-deflate</title></head><body><h1 id="def-h1">PRECOMPRESSED DEFLATE OK</h1></body></html>`;
+  const brIndexBuf = zlib.brotliCompressSync(Buffer.from(brIndexPlain, 'utf8'));
+  const brJsBuf = zlib.brotliCompressSync(Buffer.from(brJsPlain, 'utf8'));
+  const deflateBuf = zlib.deflateSync(Buffer.from(deflatePlain, 'utf8'));
+
+  const labBackend = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html><html><head><title>suite8-lab</title></head><body>
+        <h1 id="s8-h1">SUITE8 READY</h1>
+        <iframe id="pre" src="/inner.html"></iframe>
+        <iframe id="tgt" name="tgt"></iframe>
+        <iframe id="postTgt" name="postTgt"></iframe>
+        <a id="lnkTgt" href="/target.html" target="tgt">go-tgt</a>
+        <a id="dlAnchor" href="/dl-attachment" download style="display:block;width:200px;height:40px">DL</a>
+        <form id="postForm" method="POST" action="/target-post" target="postTgt"><input name="v" value="42"></form>
+        <form id="blockedForm" method="POST" action="/target-post" target="postTgt"><input name="v" value="blocked"></form>
+      </body></html>`);
+      return;
+    }
+    if (u.pathname === '/inner.html' || u.pathname === '/target.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html><html><body><h1 id="h">INNER ${u.pathname}</h1><script>fetch('/api/echo').then(r=>r.json()).then(d=>{document.getElementById('h').dataset.status=d.ok?'200':'err';});</script></body></html>`);
+      return;
+    }
+    if (u.pathname === '/target-post' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!DOCTYPE html><html><body><div id="posted">${Buffer.concat(chunks).toString('utf8')}</div></body></html>`);
+      });
+      return;
+    }
+    if (u.pathname === '/br-page') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Encoding': 'br',
+        'Content-Length': String(brIndexBuf.length),
+        'Cache-Control': 'no-transform',
+      });
+      res.end(brIndexBuf);
+      return;
+    }
+    if (u.pathname === '/br-app.js') {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Encoding': 'br',
+        'Content-Length': String(brJsBuf.length),
+        'Cache-Control': 'no-transform',
+      });
+      res.end(brJsBuf);
+      return;
+    }
+    if (u.pathname === '/deflate-page') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Encoding': 'deflate',
+        'Content-Length': String(deflateBuf.length),
+      });
+      res.end(deflateBuf);
+      return;
+    }
+    if (u.pathname === '/api/echo') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, cookie: req.headers.cookie || '' }));
+      return;
+    }
+    if (u.pathname === '/dl-attachment') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="fallback.bin"; filename*=UTF-8\'\'%E4%B8%AD%E6%96%87%E6%96%87%E4%BB%B6.bin',
+        'Content-Length': '4',
+      });
+      res.end(Buffer.from('DATA'));
+      return;
+    }
+    if (u.pathname === '/dl-inline') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': '6' });
+      res.end('EXPORT');
+      return;
+    }
+    res.writeHead(404);
+    res.end('nf');
+  });
+  await new Promise((resolve) => labBackend.listen(backendPort, '127.0.0.1', resolve));
+
+  const sigSecret = 's8-secret-16bytes-ok';
+  const portalOrigin = `https://portal.example.com:${sigPort}`;
+  const connectProxy = await startLoopbackConnectProxy();
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-portal-origin', portalOrigin,
+    '-sandbox-origin', `https://*.sandbox.example.net:${sigPort}`,
+    '-tls-cert', tlsCert.certPath,
+    '-tls-key', tlsCert.keyPath,
+    '-signal-secret', sigSecret,
+  ]);
+
+  let agentProc = null;
+  let chrome = null;
+  try {
+    await waitFor(
+      async () => (await httpsGet(`${portalOrigin}/healthz`, tlsCert.certPem, 'portal.example.com')).status === 200,
+      10_000,
+      'suite8 signal /healthz'
+    );
+    agentProc = spawnLoggedProcess(
+      agentBin,
+      [
+        '-id', 'suite8',
+        '-signal', `wss://portal.example.com:${sigPort}/ws`,
+        '-signal-secret', sigSecret,
+        '-access-secret', 's8-owner-pass',
+        '-ephemeral-identity',
+        '-target', `http://127.0.0.1:${backendPort}`,
+        '-ice-mdns=false',
+        '-stun-servers', 'none',
+      ],
+      {
+        env: {
+          SSL_CERT_FILE: tlsCert.certPath,
+          HTTPS_PROXY: `http://127.0.0.1:${connectProxy.port}`,
+          https_proxy: `http://127.0.0.1:${connectProxy.port}`,
+          NO_PROXY: '',
+          no_proxy: '',
+        },
+      }
+    );
+    await waitFor(() => agentProc.getLogs().includes('Registered node=suite8'), 10_000, 'suite8 agent reg');
+
+    chrome = await launchHeadlessChrome(chromeProfile, chromeHttpsArgs());
+    const dlEvents = [];
+    chrome.client.on('Browser.downloadWillBegin', (p) => dlEvents.push({ ev: 'begin', ...p }));
+    chrome.client.on('Browser.downloadProgress', (p) => dlEvents.push({ ev: 'prog', ...p }));
+    await chrome.client.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: dlDir,
+      eventsEnabled: true,
+    });
+
+    const tab = await openPageTab(chrome.client, `${portalOrigin}/#suite8`);
+    await submitOwnerPassword(tab, 's8-owner-pass');
+    const isS8Frame = (u) => u.includes('.sandbox.example.net') && !u.includes('/__p2p_gw__/') && !u.includes('/inner.html') && !u.includes('/target');
+    await waitFor(
+      () => tab.evalInChildFrame(isS8Frame, `document.getElementById('s8-h1')?.textContent === 'SUITE8 READY'`).catch(() => false),
+      20_000,
+      'suite8 root appFrame READY'
+    );
+
+    // 8A. Bug 3: Initial HTML child iframe + <a target="tgt"> + dynamic iframe + POST form target!
+    await waitFor(
+      () => tab.evalInChildFrame(
+        isS8Frame,
+        `(() => {
+          const pre = document.getElementById('pre');
+          return pre?.contentDocument?.getElementById('h')?.textContent === 'INNER /inner.html' &&
+                 pre?.contentDocument?.getElementById('h')?.dataset?.status === '200';
+        })()`
+      ).catch(() => false),
+      15_000,
+      'initial HTML child iframe #pre loaded & fetched /api/echo'
+    );
+    await tab.evalInChildFrame(isS8Frame, `document.getElementById('lnkTgt').click()`);
+    await waitFor(
+      () => tab.evalInChildFrame(
+        isS8Frame,
+        `document.getElementById('tgt')?.contentDocument?.getElementById('h')?.textContent === 'INNER /target.html'`
+      ).catch(() => false),
+      15_000,
+      '<a target="tgt"> child iframe loaded'
+    );
+    await tab.evalInChildFrame(isS8Frame, `(() => {
+      const f = document.createElement('iframe');
+      f.id = 'dyn';
+      f.referrerPolicy = 'no-referrer';
+      f.src = '/inner.html?dyn=1';
+      document.body.appendChild(f);
+    })()`);
+    await waitFor(
+      () => tab.evalInChildFrame(
+        isS8Frame,
+        `document.getElementById('dyn')?.contentDocument?.getElementById('h')?.textContent === 'INNER /inner.html'`
+      ).catch(() => false),
+      15_000,
+      'dynamic no-referrer child iframe loaded'
+    );
+    // P2-5: Application submit handler calling preventDefault() MUST block submission without double-firing!
+    const preventedRes = await tab.evalInChildFrame(isS8Frame, `(() => {
+      let calls = 0;
+      const bf = document.getElementById('blockedForm');
+      bf.addEventListener('submit', (e) => { calls++; e.preventDefault(); });
+      bf.requestSubmit();
+      return { calls, tgtHref: document.getElementById('postTgt')?.contentWindow?.location?.href };
+    })()`);
+    assert.equal(preventedRes.calls, 1, 'P2-5: prevented form submit must fire app handler once');
+    assert.equal(preventedRes.tgtHref, 'about:blank', 'P2-5: prevented form submit must NOT navigate target iframe');
+
+    // Fresh unbound <iframe name="postTgt"> receiving POST form (exercises SW_EXPECT_CHILD_NAV + Origin check live!)
+    await tab.evalInChildFrame(isS8Frame, `document.getElementById('postForm').requestSubmit()`);
+    await waitFor(
+      () => tab.evalInChildFrame(
+        isS8Frame,
+        `document.getElementById('postTgt')?.contentDocument?.getElementById('posted')?.textContent === 'v=42'`
+      ).catch(() => false),
+      15_000,
+      'POST <form target="postTgt"> fresh unbound child iframe submitted'
+    );
+
+    // 8B. Bug 2 (blob classic/module Workers + srcdoc), Bug 4 (cookieStore), Obs 4.3a (protocol-relative URL)
+    const subRes = await tab.evalInChildFrame(isS8Frame, `(async () => {
+      const abs = new URL('/api/echo', location.origin).href;
+      const runWorker = (src, opts) => new Promise((resolve) => {
+        const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), opts);
+        const t = setTimeout(() => { w.terminate(); resolve({ timeout: true }); }, 10000);
+        w.onmessage = (e) => { clearTimeout(t); w.terminate(); resolve(e.data); };
+        w.onerror = (e) => { clearTimeout(t); w.terminate(); resolve({ err: e.message || 'error' }); };
+        if (!opts) w.postMessage('go');
+      });
+      const blobClassic = await runWorker("self.onmessage=async()=>{const r=await fetch('" + abs + "');postMessage({status:r.status,body:await r.json()});};");
+      const blobModule = await runWorker("const r=await fetch('" + abs + "');postMessage({status:r.status,body:await r.json()});", { type: 'module' });
+      const srcdocRes = await new Promise((resolve) => {
+        const f = document.createElement('iframe');
+        f.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+        const t = setTimeout(() => resolve({ timeout: true }), 10000);
+        const onM = (e) => { if (e.data && e.data.sdEcho) { clearTimeout(t); window.removeEventListener('message', onM); resolve(e.data.sdEcho); } };
+        window.addEventListener('message', onM);
+        f.srcdoc = "<!doctype html><script>fetch('" + abs + "').then(async r=>parent.postMessage({sdEcho:{status:r.status,body:await r.json()}},'*'))<\\/script>";
+        document.body.appendChild(f);
+      });
+
+      // Bug 4: cookieStore 7 sets + delete + getAll + upstream Cookie header
+      await cookieStore.set({ name: 'k1', value: 'v1' });
+      await cookieStore.set({ name: 'k2', value: 'v2', path: '/' });
+      await cookieStore.set({ name: 'k3', value: 'v3', path: '/', secure: true });
+      await cookieStore.set({ name: 'k4', value: 'v4', path: '/', sameSite: 'lax' });
+      await cookieStore.set({ name: 'k5', value: 'v5', path: '/', expires: Date.now() + 3600000 });
+      await cookieStore.set({ name: 'k6', value: 'v6', path: '/', domain: location.hostname });
+      await cookieStore.set('k7', 'v7');
+      await cookieStore.delete('k1');
+      const csAll = (await cookieStore.getAll()).map(c => c.name + '=' + c.value).sort();
+      const echoAfterCs = await fetch('/api/echo', { credentials: 'include' }).then(r => r.json());
+
+      // Obs 4.3a: protocol-relative URL targeting HTTP backend under HTTPS sandbox
+      const protoRelResp = await fetch('//127.0.0.1:${backendPort}/api/echo').then(r => ({ status: r.status }));
+
+      return { blobClassic, blobModule, srcdocRes, csAll, upstreamCookie: echoAfterCs.cookie, docCookie: document.cookie, protoRelResp };
+    })()`);
+
+    assert.equal(subRes.blobClassic.status, 200, `blob-classic Worker must get 200, got ${JSON.stringify(subRes.blobClassic)}`);
+    assert.equal(subRes.blobModule.status, 200, `blob-module Worker must get 200, got ${JSON.stringify(subRes.blobModule)}`);
+    assert.equal(subRes.srcdocRes.status, 200, `srcdoc iframe must get 200, got ${JSON.stringify(subRes.srcdocRes)}`);
+    assert.deepEqual(subRes.csAll, ['k2=v2', 'k3=v3', 'k4=v4', 'k5=v5', 'k6=v6', 'k7=v7']);
+    for (const pair of ['k2=v2', 'k3=v3', 'k4=v4', 'k5=v5', 'k6=v6', 'k7=v7']) {
+      assert.ok(subRes.upstreamCookie.includes(pair), `upstream Cookie missing ${pair}: got ${subRes.upstreamCookie}`);
+    }
+    assert.ok(!subRes.upstreamCookie.includes('k1=v1'), 'deleted k1 must not be sent upstream');
+    assert.equal(subRes.protoRelResp.status, 200, 'protocol-relative URL targeting HTTP backend must succeed');
+
+    // 8C. Bug 5A: Real click on <a href="/dl-attachment" download> + detached programmatic a.click()
+    await tab.evalInChildFrame(isS8Frame, `window.__s8BeforeUnload = 0; window.addEventListener('beforeunload', () => { window.__s8BeforeUnload++; });`);
+    const aRect = await tab.evalInChildFrame(isS8Frame, `(() => { const r = document.getElementById('dlAnchor').getBoundingClientRect(); return { x: r.left + 20, y: r.top + 15 }; })()`);
+    const fRect = await tab.eval(`(() => { const r = document.querySelector('iframe.p2p-app-frame').getBoundingClientRect(); return { x: r.left, y: r.top }; })()`);
+    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
+    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
+
+    await waitFor(
+      () => dlEvents.some((e) => e.ev === 'prog' && e.state === 'completed'),
+      15_000,
+      'anchor <a download> completed'
+    );
+    const firstBegin = dlEvents.find((e) => e.ev === 'begin');
+    assert.ok(
+      firstBegin?.url?.includes('/__p2p_gw__/download?token='),
+      `<a download> must route through SW /__p2p_gw__/download (never leak to signal), got ${JSON.stringify(firstBegin)}`
+    );
+    assert.equal(firstBegin?.suggestedFilename, '中文文件.bin', `expected 中文文件.bin, got ${JSON.stringify(firstBegin)}`);
+    assert.equal(fs.readFileSync(path.join(dlDir, '中文文件.bin'), 'utf8'), 'DATA');
+    assert.equal(await tab.evalInChildFrame(isS8Frame, `window.__s8BeforeUnload`), 0, '<a download> must NOT fire beforeunload on appFrame');
+    assert.equal(
+      tab.getCapturedResponses().some((r) => r.url.includes('/dl-attachment') && r.status === 404),
+      false,
+      '<a download> must never bypass SW to hit signal 404'
+    );
+
+    // Detached programmatic <a href="/dl-inline" download="导出.txt">.click()
+    const prevDlCount = dlEvents.filter((e) => e.ev === 'prog' && e.state === 'completed').length;
+    await tab.evalInChildFrame(isS8Frame, `(() => {
+      const a = document.createElement('a');
+      a.href = '/dl-inline';
+      a.download = '导出.txt';
+      a.click();
+    })()`);
+    await waitFor(
+      () => dlEvents.filter((e) => e.ev === 'prog' && e.state === 'completed').length > prevDlCount,
+      15_000,
+      'detached programmatic a.click() download completed'
+    );
+    assert.equal(fs.readFileSync(path.join(dlDir, '导出.txt'), 'utf8'), 'EXPORT');
+
+    // 8D. Bug 1: Non-negotiated pre-compressed Content-Encoding: br (HTML + JS) & deflate (HTML)
+    await tab.evalInChildFrame(isS8Frame, `location.href = '/br-page'`);
+    await waitFor(
+      () => tab.evalInChildFrame(
+        (u) => u.includes('/br-page'),
+        `document.getElementById('br-h1')?.textContent === 'PRECOMPRESSED BR OK' && window.BR_JS_OK === 'PRECOMPRESSED-BR-JS-EXECUTED' && document.compatMode === 'CSS1Compat'`
+      ).catch(() => false),
+      15_000,
+      'non-negotiated br HTML + br JS rendered and executed'
+    );
+    await tab.evalInChildFrame((u) => u.includes('/br-page'), `location.href = '/deflate-page'`);
+    await waitFor(
+      () => tab.evalInChildFrame(
+        (u) => u.includes('/deflate-page'),
+        `document.getElementById('def-h1')?.textContent === 'PRECOMPRESSED DEFLATE OK' && document.compatMode === 'CSS1Compat'`
+      ).catch(() => false),
+      15_000,
+      'non-negotiated deflate HTML rendered'
+    );
+
+    assert.deepEqual(tab.getGatewayErrors(), []);
+    assert.deepEqual(tab.getExceptions(), []);
+    await tab.close();
+  } finally {
+    if (chrome) await chrome.close();
+    if (agentProc) await agentProc.stop();
+    await signalProc.stop();
+    await connectProxy.close();
+    await new Promise((resolve) => labBackend.close(resolve));
   }
 });
