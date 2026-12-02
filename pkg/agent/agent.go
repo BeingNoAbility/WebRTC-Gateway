@@ -47,6 +47,8 @@ const (
 	MaxStagedCandBytesGlobal  = 1 * 1024 * 1024
 	MaxStagedCandCountSession = 128
 	DisconnectGraceTimeout    = 30 * time.Second
+	capRevokePollInterval     = 1 * time.Second
+	expiryFullSweepInterval   = 15 * time.Second
 )
 
 // Config configures the Intranet Agent.
@@ -304,34 +306,64 @@ func (a *Agent) sendSignalError(sessionID, code, msg string) {
 	})
 }
 
+func (a *Agent) hasActiveCapabilitySession() bool {
+	a.sessMu.Lock()
+	defer a.sessMu.Unlock()
+	for _, s := range a.sessions {
+		s.mu.Lock()
+		activeCap := s.state == StateAuthenticated && (s.capJTI != "" || s.capExp > 0)
+		s.mu.Unlock()
+		if activeCap {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) sweepCapabilitySessions(now time.Time, fullSweep bool) {
+	if !fullSweep && !a.hasActiveCapabilitySession() {
+		return
+	}
+	// Reload external CLI changes OUTSIDE a.sessMu so no disk I/O or flock runs under session locks.
+	a.capStore.MaybeReload()
+	nowUnix := now.Unix()
+	var victims []*VisitorSession
+	a.sessMu.Lock()
+	for _, s := range a.sessions {
+		s.mu.Lock()
+		expired := s.state == StateAuthenticated && s.capExp > 0 && nowUnix >= s.capExp
+		revoked := s.state == StateAuthenticated && s.capJTI != "" && a.capStore.IsRevoked(s.capJTI)
+		if expired || revoked {
+			victims = append(victims, s)
+		}
+		s.mu.Unlock()
+	}
+	a.sessMu.Unlock()
+	for _, s := range victims {
+		a.closeSession(s)
+	}
+	if fullSweep {
+		a.capStore.PruneExpired(now)
+	}
+}
+
 // expirySweepLoop actively disconnects expired or revoked capability sessions and prunes stale records.
+// When any capability session is active, it performs a lightweight 1s stat check so external CLI
+// -revoke-cap updates converge within ~1s while keeping idle polling at 15s.
 func (a *Agent) expirySweepLoop() {
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
+	pollTicker := time.NewTicker(capRevokePollInterval)
+	defer pollTicker.Stop()
+	lastFullSweep := time.Now()
 	for {
 		select {
 		case <-a.rootCtx.Done():
 			return
-		case now := <-ticker.C:
-			// Reload external CLI changes OUTSIDE a.sessMu so no disk I/O or flock runs under session locks.
-			a.capStore.MaybeReload()
-			nowUnix := now.Unix()
-			var victims []*VisitorSession
-			a.sessMu.Lock()
-			for _, s := range a.sessions {
-				s.mu.Lock()
-				expired := s.state == StateAuthenticated && s.capExp > 0 && nowUnix >= s.capExp
-				revoked := s.state == StateAuthenticated && s.capJTI != "" && a.capStore.IsRevoked(s.capJTI)
-				if expired || revoked {
-					victims = append(victims, s)
-				}
-				s.mu.Unlock()
+		case now := <-pollTicker.C:
+			fullSweep := now.Sub(lastFullSweep) >= expiryFullSweepInterval
+			if fullSweep {
+				lastFullSweep = now
 			}
-			a.sessMu.Unlock()
-			for _, s := range victims {
-				a.closeSession(s)
-			}
-			a.capStore.PruneExpired(now)
+			a.sweepCapabilitySessions(now, fullSweep)
 		}
 	}
 }

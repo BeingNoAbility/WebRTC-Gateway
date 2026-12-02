@@ -34,28 +34,48 @@ export function computeXhrBodyByteLength(
   if (body === null || body === undefined) {
     return { hasBody: false, total: 0 };
   }
-  if (typeof Blob !== 'undefined' && body instanceof Blob) {
-    return { hasBody: body.size > 0, total: body.size };
-  }
-  if (body instanceof ArrayBuffer) {
-    return { hasBody: body.byteLength > 0, total: body.byteLength };
-  }
-  if (ArrayBuffer.isView(body)) {
-    return { hasBody: body.byteLength > 0, total: body.byteLength };
-  }
   if (typeof body === 'string') {
     if (body.length === 0) return { hasBody: false, total: 0 };
     const total =
       typeof Blob === 'function' ? new Blob([body]).size : textEncoder.encode(body).byteLength;
     return { hasBody: total > 0, total };
   }
-  if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
-    const s = body.toString();
+  if (ArrayBuffer.isView(body)) {
+    return { hasBody: body.byteLength > 0, total: body.byteLength };
+  }
+  // Use Object.prototype.toString alongside instanceof so cross-realm objects from same-origin
+  // about:blank / about:srcdoc child iframes still report accurate upload byte lengths.
+  const tag = typeof body === 'object' ? Object.prototype.toString.call(body) : '';
+  if (
+    (typeof Blob !== 'undefined' && body instanceof Blob) ||
+    ((tag === '[object Blob]' || tag === '[object File]') &&
+      typeof (body as { size?: unknown }).size === 'number')
+  ) {
+    const size = (body as { size: number }).size;
+    return { hasBody: size > 0, total: size };
+  }
+  if (
+    body instanceof ArrayBuffer ||
+    (tag === '[object ArrayBuffer]' &&
+      typeof (body as { byteLength?: unknown }).byteLength === 'number')
+  ) {
+    const byteLength = (body as { byteLength: number }).byteLength;
+    return { hasBody: byteLength > 0, total: byteLength };
+  }
+  if (
+    (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) ||
+    (tag === '[object URLSearchParams]' &&
+      typeof (body as { toString?: unknown }).toString === 'function')
+  ) {
+    const s = (body as URLSearchParams).toString();
     if (s.length === 0) return { hasBody: false, total: 0 };
     const total = typeof Blob === 'function' ? new Blob([s]).size : textEncoder.encode(s).byteLength;
     return { hasBody: total > 0, total };
   }
-  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+  if (
+    (typeof FormData !== 'undefined' && body instanceof FormData) ||
+    tag === '[object FormData]'
+  ) {
     // Exact multipart serialized byte length is provided by SW via request Content-Length.
     return { hasBody: true, total: 0 };
   }

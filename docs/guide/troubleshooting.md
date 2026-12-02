@@ -25,7 +25,10 @@ TURN_PASS=replace-with-turn-secret \
   -turn-user turn_user
 ```
 
-在浏览器右下角 SmartPill 面板中打开“网络设置”，也可填写 RFC 7065 格式的 TURN URI（注意格式为 `turn:host:port`，不要写成 `turn://host:port`）。
+在浏览器右下角 SmartPill 面板中打开“网络设置”，也可填写 RFC 7065 格式的 TURN URI（注意格式为 `turn:host:port`，不要写成 `turn://host:port`）：
+
+- **TURN 凭据完整性与刷新后重填**：填写 TURN URI 时必须同时提供非空用户名与非空白密码（缺少凭据或孤立填写用户名/密码会被 Fail-Closed 拒绝保存）。为避免凭据落盘，TURN 密码仅驻留当前标签页内存、不写入 `localStorage`；若勾选了“强制 TURN 中继模式”，刷新页面后须在网络设置中重新输入 TURN 密码（否则连接会立即提示缺少凭据而非等待握手超时）；
+- **强制 TURN 中继与默认 `-ice-mdns=true`**：在禁用组播或无 mDNS 解析的隔离容器/VPC 环境中，开启默认 `-ice-mdns=true` 的 Agent 会按 Fail-Closed 隐私策略丢弃明文内网 `host` 候选。若此时仅在浏览器勾选“强制 TURN 中继模式”而未为 Agent 配置 TURN，TURN 服务器按 RFC 5766 无法为未知对端地址建立转发许可（`CreatePermission`），Portal 会在握手超时诊断中明确提示收到 `0` 个远端候选；请为 Agent 同步配置 `-turn-url` / `-turn-user` / `TURN_PASS`（推荐，保持 `-ice-mdns=true` 不泄露内网 IP），或仅在完全受控的可信内网中显式传入 `-ice-mdns=false`。
 
 ### 2. 服务端或 Agent 启动即退出（Fail-Closed 拒绝启动）
 
@@ -71,7 +74,8 @@ TURN_PASS=replace-with-turn-secret \
 服务端与 Agent 均会输出经过控制字符净化的脱敏连接生命周期日志（绝不记录口令、能力令牌正文或内部 URL 查询串）：
 
 - **信令端（`cmd/signal`）**：记录 `[Signal] Agent online ... auth=<true|false>`、`[Signal] Agent rejected ... code=NODE_OWNERSHIP_CONFLICT|REGISTRY_FULL` 与 `[Signal] Agent offline ... reason=disconnected|replaced|shutdown uptime=...`（其中 `replaced` 表示同一 `node_id` 新连接上线顶替旧会话）；
-- **Agent 端（`cmd/agent`）**：记录 `[Agent] Visitor connected ... role=owner|capability|public`（能力分享附带 `jti=...`）、`[Agent] Visitor auth rejected ... code=RATE_LIMITED|AUTH_FAILED|CAP_INVALID|CAP_REVOKED_OR_FULL` 与 `[Agent] Visitor disconnected ... duration=...`，可用于区分网络断连、速率限流与能力令牌失效。
+- **Agent 端（`cmd/agent`）**：记录 `[Agent] Visitor connected ... role=owner|capability|public`（能力分享附带 `jti=...`）、`[Agent] Visitor auth rejected ... code=RATE_LIMITED|AUTH_FAILED|CAP_INVALID|CAP_REVOKED_OR_FULL` 与 `[Agent] Visitor disconnected ... duration=...`，可用于区分网络断连、速率限流与能力令牌失效；
+- **浏览器异常强杀（`SIGKILL`）的 ICE 收敛窗口**：访客正常关闭标签页或退出页面时会话立即清理；若访客浏览器进程被异常强杀且未发出关闭帧，Pion ICE 按默认保活窗口在约 **30 秒**（5 秒失活探测 + 25 秒失败判定）内收敛关闭会话，随后 `webrtc_agent_active_sessions` 归零并输出 `[Agent] Visitor disconnected`。
 
 ---
 

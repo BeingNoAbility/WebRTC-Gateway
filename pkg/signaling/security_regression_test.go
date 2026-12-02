@@ -1,16 +1,23 @@
 package signaling
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -719,6 +726,300 @@ func TestRegression_P2_AssetCacheControlRequiresContentHash(t *testing.T) {
 			t.Fatalf("unhashed asset %q must not be cached immutable, got %q", unhashed, got)
 		}
 	}
+}
+
+func TestRegression_Round3_UnmaskedAndNegativeLenWSFramesClose1002(t *testing.T) {
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:          "127.0.0.1:8888",
+		PortalOrigin:  "https://portal.example.com",
+		SandboxOrigin: "https://*.sandbox.example.net",
+		SignalSecret:  testStrongSecret,
+		StaticFS:      testDistFS(),
+	})
+	if err != nil {
+		t.Fatalf("NewSignalServer: %v", err)
+	}
+	defer srv.Shutdown()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	addr := strings.TrimPrefix(ts.URL, "http://")
+
+	dialRawWS := func(reqPath string, extraHeaders map[string]string) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var b strings.Builder
+		b.WriteString("GET " + reqPath + " HTTP/1.1\r\n")
+		b.WriteString("Host: portal.example.com\r\n")
+		b.WriteString("Upgrade: websocket\r\n")
+		b.WriteString("Connection: Upgrade\r\n")
+		b.WriteString("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+		b.WriteString("Sec-WebSocket-Version: 13\r\n")
+		for k, v := range extraHeaders {
+			b.WriteString(k + ": " + v + "\r\n")
+		}
+		b.WriteString("\r\n")
+		if _, err := io.WriteString(conn, b.String()); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write upgrade %s: %v", reqPath, err)
+		}
+		br := bufio.NewReader(conn)
+		statusLine, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(statusLine, " 101 ") {
+			_ = conn.Close()
+			t.Fatalf("expected 101 for %s, got line=%q err=%v", reqPath, statusLine, err)
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				_ = conn.Close()
+				t.Fatalf("read headers %s: %v", reqPath, err)
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		return conn, br
+	}
+
+	readServerFrame := func(br *bufio.Reader) (opcode byte, payload []byte, err error) {
+		var hdr [2]byte
+		if _, err = io.ReadFull(br, hdr[:]); err != nil {
+			return 0, nil, err
+		}
+		opcode = hdr[0] & 0x0f
+		length := uint64(hdr[1] & 0x7f)
+		switch length {
+		case 126:
+			var ext [2]byte
+			if _, err = io.ReadFull(br, ext[:]); err != nil {
+				return 0, nil, err
+			}
+			length = uint64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err = io.ReadFull(br, ext[:]); err != nil {
+				return 0, nil, err
+			}
+			length = binary.BigEndian.Uint64(ext[:])
+		}
+		payload = make([]byte, length)
+		_, err = io.ReadFull(br, payload)
+		return opcode, payload, err
+	}
+
+	buildClientFrame := func(opcode byte, payload []byte, masked bool) []byte {
+		var out []byte
+		out = append(out, 0x80|opcode)
+		maskBit := byte(0)
+		if masked {
+			maskBit = 0x80
+		}
+		switch {
+		case len(payload) < 126:
+			out = append(out, maskBit|byte(len(payload)))
+		case len(payload) <= 65535:
+			out = append(out, maskBit|126, byte(len(payload)>>8), byte(len(payload)))
+		default:
+			t.Fatalf("payload too large for helper: %d", len(payload))
+		}
+		if !masked {
+			return append(out, payload...)
+		}
+		maskKey := [4]byte{0x12, 0x34, 0x56, 0x78}
+		out = append(out, maskKey[:]...)
+		for i, c := range payload {
+			out = append(out, c^maskKey[i&3])
+		}
+		return out
+	}
+
+	expectClose1002 := func(name string, conn net.Conn, br *bufio.Reader) {
+		t.Helper()
+		for i := 0; i < 6; i++ {
+			op, pl, err := readServerFrame(br)
+			if err != nil {
+				t.Fatalf("%s: failed before Close 1002 frame: %v", name, err)
+			}
+			if op == 0x8 {
+				if len(pl) < 2 {
+					t.Fatalf("%s: Close frame missing status code", name)
+				}
+				code := binary.BigEndian.Uint16(pl[:2])
+				if code != uint16(websocket.StatusProtocolError) {
+					t.Fatalf("%s: expected Close 1002 (ProtocolError), got %d (reason=%q)", name, code, string(pl[2:]))
+				}
+				return
+			}
+		}
+		t.Fatalf("%s: did not receive Close 1002 within 6 frames", name)
+	}
+
+	// 1. Client WS: unmasked text frame -> MUST receive Close 1002 (never 1000).
+	{
+		conn, br := dialRawWS("/ws/client/node-r3", map[string]string{"Origin": "https://portal.example.com"})
+		defer conn.Close()
+		if _, err := conn.Write(buildClientFrame(0x1, []byte(`{"type":"offer"}`), false)); err != nil {
+			t.Fatal(err)
+		}
+		expectClose1002("client unmasked text", conn, br)
+	}
+
+	// 2. Client WS: unmasked ping frame -> MUST receive Close 1002.
+	{
+		conn, br := dialRawWS("/ws/client/node-r3", map[string]string{"Origin": "https://portal.example.com"})
+		defer conn.Close()
+		if _, err := conn.Write(buildClientFrame(0x9, []byte("hi"), false)); err != nil {
+			t.Fatal(err)
+		}
+		expectClose1002("client unmasked ping", conn, br)
+	}
+
+	// 3. Client WS: masked frame with MSB=1 on 64-bit length (negative payload length, RFC 6455 §5.2) -> Close 1002.
+	{
+		conn, br := dialRawWS("/ws/client/node-r3", map[string]string{"Origin": "https://portal.example.com"})
+		defer conn.Close()
+		badLenFrame := []byte{
+			0x81, 0xff, // FIN=1, text, MASK=1, 64-bit len
+			0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // MSB set -> negative int64
+			0x11, 0x22, 0x33, 0x44,
+		}
+		if _, err := conn.Write(badLenFrame); err != nil {
+			t.Fatal(err)
+		}
+		expectClose1002("client negative 64-bit len", conn, br)
+	}
+
+	// 4. Agent WS handshake: unmasked text frame during registration -> Close 1002 (never 4008 / 1000).
+	{
+		conn, br := dialRawWS("/ws/agent/node-r3-hs", map[string]string{
+			"Authorization": "Bearer " + testStrongSecret,
+		})
+		defer conn.Close()
+		if _, err := conn.Write(buildClientFrame(0x1, []byte(`{"type":"register"}`), false)); err != nil {
+			t.Fatal(err)
+		}
+		expectClose1002("agent handshake unmasked text", conn, br)
+	}
+
+	// 5. Agent WS steady state: unmasked text frame after valid Ed25519 registration -> Close 1002
+	// AND Agent offline lifecycle log MUST report reason=disconnected (never falsely reason=replaced, P2-4).
+	{
+		var logMu sync.Mutex
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&syncBufWriter{mu: &logMu, buf: &logBuf})
+		defer log.SetOutput(origOut)
+
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, br := dialRawWS("/ws/agent/node-r3-steady", map[string]string{
+			"Authorization": "Bearer " + testStrongSecret,
+		})
+		defer conn.Close()
+		op, chalRaw, err := readServerFrame(br)
+		if err != nil || op != 0x1 {
+			t.Fatalf("expected challenge text frame, got op=%d err=%v", op, err)
+		}
+		var chal ChallengeDTO
+		if err := json.Unmarshal(chalRaw, &chal); err != nil || chal.Nonce == "" {
+			t.Fatalf("invalid challenge: %s (%v)", string(chalRaw), err)
+		}
+		transcript, err := AppendLenPrefixed([]byte("p2pgw-v7:register-v2:"), "node-r3-steady", chal.Nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := ed25519.Sign(priv, transcript)
+		regPayload, _ := json.Marshal(map[string]any{
+			"type":                 "register",
+			"pk":                   base64.RawURLEncoding.EncodeToString(pub),
+			"sig":                  base64.RawURLEncoding.EncodeToString(sig),
+			"require_visitor_auth": true,
+		})
+		if _, err := conn.Write(buildClientFrame(0x1, regPayload, true)); err != nil {
+			t.Fatal(err)
+		}
+		op, regResp, err := readServerFrame(br)
+		if err != nil || op != 0x1 || !strings.Contains(string(regResp), `"registered"`) {
+			t.Fatalf("expected registered frame, got op=%d body=%q err=%v", op, string(regResp), err)
+		}
+		if _, err := conn.Write(buildClientFrame(0x1, []byte(`{"type":"ping"}`), false)); err != nil {
+			t.Fatal(err)
+		}
+		expectClose1002("agent steady-state unmasked text", conn, br)
+		_ = conn.Close()
+
+		// Wait deterministically for the handler defer to flush the Agent offline log line.
+		deadline := time.Now().Add(2 * time.Second)
+		var offlineLine string
+		for time.Now().Before(deadline) {
+			logMu.Lock()
+			out := logBuf.String()
+			logMu.Unlock()
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, "[Signal] Agent offline") && strings.Contains(line, "node=node-r3-steady") {
+					offlineLine = line
+					break
+				}
+			}
+			if offlineLine != "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if offlineLine == "" {
+			logMu.Lock()
+			out := logBuf.String()
+			logMu.Unlock()
+			t.Fatalf("expected Agent offline lifecycle log for node-r3-steady, got:\n%s", out)
+		}
+		if !strings.Contains(offlineLine, "reason=disconnected") || strings.Contains(offlineLine, "reason=replaced") {
+			t.Fatalf("protocol error disconnect MUST log reason=disconnected (never reason=replaced), got: %s", offlineLine)
+		}
+	}
+
+	// 6. Control case: properly masked text frame on client WS stays open and returns INVALID_OFFER.
+	{
+		conn, br := dialRawWS("/ws/client/node-r3", map[string]string{"Origin": "https://portal.example.com"})
+		defer conn.Close()
+		if _, err := conn.Write(buildClientFrame(0x1, []byte(`{"type":"offer"}`), true)); err != nil {
+			t.Fatal(err)
+		}
+		var gotInvalidOffer bool
+		for i := 0; i < 4; i++ {
+			op, pl, err := readServerFrame(br)
+			if err != nil {
+				t.Fatalf("masked control failed: %v", err)
+			}
+			if op == 0x8 {
+				t.Fatalf("masked control unexpectedly closed: %v", pl)
+			}
+			if op == 0x1 && strings.Contains(string(pl), `"INVALID_OFFER"`) {
+				gotInvalidOffer = true
+				break
+			}
+		}
+		if !gotInvalidOffer {
+			t.Fatal("masked control did not receive INVALID_OFFER")
+		}
+	}
+}
+
+type syncBufWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *syncBufWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
 
 func FuzzCanonicalizeHTTPPathAndHost(f *testing.F) {

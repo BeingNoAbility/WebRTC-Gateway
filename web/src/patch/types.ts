@@ -16,8 +16,27 @@ export interface PrivateSWHandle {
   addMessageListener: (fn: (ev: MessageEvent) => void) => void;
 }
 
-export function makeRewriteCtx(cfg: RuntimePatchConfig): UrlRewriteContext {
-  const baseHref = typeof document !== 'undefined' ? document.baseURI : location.href;
+export function resolveEffectiveBaseHref(
+  targetWin: Window | undefined,
+  fallbackHref: string
+): string {
+  try {
+    const rawBase = targetWin?.document?.baseURI || targetWin?.location?.href || '';
+    if (rawBase && (rawBase.startsWith('http://') || rawBase.startsWith('https://'))) {
+      return rawBase;
+    }
+  } catch {
+    // ignore cross-origin or detached window errors
+  }
+  return fallbackHref;
+}
+
+export function makeRewriteCtxForWindow(
+  cfg: RuntimePatchConfig,
+  targetWin?: Window
+): UrlRewriteContext {
+  const fallbackHref = typeof document !== 'undefined' ? document.baseURI : location.href;
+  const baseHref = targetWin ? resolveEffectiveBaseHref(targetWin, fallbackHref) : fallbackHref;
   return {
     currentOrigin: location.origin,
     portalOrigin: cfg.portalOrigin,
@@ -26,4 +45,8 @@ export function makeRewriteCtx(cfg: RuntimePatchConfig): UrlRewriteContext {
     pinnedPk: cfg.pinnedPk,
     baseHref,
   };
+}
+
+export function makeRewriteCtx(cfg: RuntimePatchConfig): UrlRewriteContext {
+  return makeRewriteCtxForWindow(cfg);
 }

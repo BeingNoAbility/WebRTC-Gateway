@@ -45,6 +45,33 @@ const DISCONNECT_GRACE_MS = 2_500;
 const INITIAL_HANDSHAKE_TIMEOUT_MS = 15_000;
 const RECONNECT_HANDSHAKE_TIMEOUT_MS = 10_000;
 
+export interface HandshakeTimeoutDiag {
+  relayOnly: boolean;
+  localRelayCandidateGathered: boolean;
+  remoteCandidatesReceived: number;
+  remoteDescApplied: boolean;
+}
+
+/**
+ * Formats an actionable initial WebRTC handshake timeout status message using only
+ * locally observable ICE/signaling state (preserving the `WebRTC handshake timed out` prefix).
+ */
+export function formatHandshakeTimeoutReason(diag: HandshakeTimeoutDiag): string {
+  if (diag.relayOnly) {
+    if (diag.remoteDescApplied && diag.remoteCandidatesReceived === 0) {
+      return 'WebRTC handshake timed out (TURN Relay Only: received 0 ICE candidates from Agent — configure -turn-url on Agent, or set -ice-mdns=false on a trusted LAN)';
+    }
+    if (!diag.localRelayCandidateGathered) {
+      return 'WebRTC handshake timed out (TURN Relay Only: failed to gather local TURN relay candidate — verify TURN URI, credentials, and reachability)';
+    }
+    return 'WebRTC handshake timed out (TURN Relay Only: verify Agent -turn-url or network path to TURN server)';
+  }
+  if (diag.remoteDescApplied && diag.remoteCandidatesReceived === 0) {
+    return 'WebRTC handshake timed out (received 0 ICE candidates from Agent — check Agent -ice-mdns or -turn-url)';
+  }
+  return 'WebRTC handshake timed out';
+}
+
 export interface PeerSessionCallbacks {
   onStatus: (status: string, detail?: string) => void;
   onLog: (line: string) => void;
@@ -82,6 +109,8 @@ export class PeerSession {
   private pendingLocalCandidates: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }> = [];
   private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
   private remoteDescApplied = false;
+  private localRelayCandidateGathered = false;
+  private remoteCandidatesReceived = 0;
   private waitingForPasswordBeforePC = false;
 
   constructor(
@@ -158,6 +187,16 @@ export class PeerSession {
     this.pcInFlight = false;
     this.waitingForPasswordBeforePC = false;
     this.joinedAgentPk = '';
+
+    // Fail-Closed fast-fail BEFORE opening signaling or prompting for Owner password:
+    // if `relayOnly` was persisted across a full reload while the RAM-only TURN password was cleared,
+    // immediately surface an actionable error without stranding the non-dismissible auth modal.
+    if (this.icePrefs.relayOnly && buildIceServers(this.icePrefs).length === 0) {
+      const reason = 'TURN Relay Only requires re-entering the TURN password in ICE Settings';
+      this.callbacks.onLog(`[Tunnel] ${reason}`);
+      this.callbacks.onStatus('error', reason);
+      return;
+    }
 
     if (!isSilentReconnect) {
       this.callbacks.onStatus('connecting', 'Connecting to signaling server...');
@@ -421,6 +460,8 @@ export class PeerSession {
     this.pendingLocalCandidates = [];
     this.pendingRemoteCandidates = [];
     this.remoteDescApplied = false;
+    this.localRelayCandidateGathered = false;
+    this.remoteCandidatesReceived = 0;
     this.currentOfferDesc = null;
     this.currentAnswerDesc = null;
     this.currentVisitorNonce = '';
@@ -435,8 +476,16 @@ export class PeerSession {
 
     const iceServers = buildIceServers(this.icePrefs);
     if (this.icePrefs.relayOnly && iceServers.length === 0) {
+      const reason = 'TURN Relay Only requires re-entering the TURN password in ICE Settings';
+      this.callbacks.onLog(`[Tunnel] ${reason}`);
+      this.cancelSilentReconnect();
+      this.closeSignaling();
+      this.callbacks.onStatus('error', reason);
+      return;
+    }
+    if (this.icePrefs.turnUrl.trim() && (!this.icePrefs.turnUser.trim() || !this.icePrefs.turnPass.trim())) {
       this.callbacks.onLog(
-        '[Tunnel] TURN relay-only mode has no active TURN credentials (re-enter TURN password in ICE Settings)'
+        '[Tunnel] Saved TURN server is inactive until TURN credentials are re-entered in ICE Settings'
       );
     }
     const rtcConfig: RTCConfiguration = {
@@ -458,10 +507,16 @@ export class PeerSession {
           this.teardownPeerConnection('WebRTC reconnect handshake timed out');
           this.scheduleSilentReconnect('WebRTC reconnect handshake timed out');
         } else {
-          this.callbacks.onLog('[Tunnel] Initial WebRTC handshake timed out');
-          this.teardownPeerConnection('WebRTC handshake timed out');
+          const reason = formatHandshakeTimeoutReason({
+            relayOnly: this.icePrefs.relayOnly,
+            localRelayCandidateGathered: this.localRelayCandidateGathered,
+            remoteCandidatesReceived: this.remoteCandidatesReceived,
+            remoteDescApplied: this.remoteDescApplied,
+          });
+          this.callbacks.onLog(`[Tunnel] Initial ${reason}`);
+          this.teardownPeerConnection(reason);
           this.closeSignaling();
-          this.callbacks.onStatus('error', 'WebRTC handshake timed out');
+          this.callbacks.onStatus('error', reason);
         }
       }
     }, watchdogMs);
@@ -616,6 +671,9 @@ export class PeerSession {
 
     pc.onicecandidate = (ev) => {
       if (this.generation !== gen || this.pc !== pc || !ev.candidate) return;
+      if (/\btyp\s+relay\b/i.test(ev.candidate.candidate)) {
+        this.localRelayCandidateGathered = true;
+      }
       const item = {
         candidate: ev.candidate.candidate,
         sdpMid: ev.candidate.sdpMid,
@@ -799,6 +857,9 @@ export class PeerSession {
 
   private async handleSignalingCandidate(gen: number, msg: SignalCandidateMsg): Promise<void> {
     if (this.generation !== gen || !this.pc) return;
+    if (msg.candidate && msg.candidate.trim() !== '') {
+      this.remoteCandidatesReceived++;
+    }
     const init: RTCIceCandidateInit = {
       candidate: msg.candidate,
       sdpMid: msg.sdpMid || undefined,

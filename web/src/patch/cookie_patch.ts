@@ -653,10 +653,52 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
   return { store, notifyDeltas };
 }
 
+export function resolveEffectiveCookiePathname(
+  targetWin: Window | undefined,
+  fallbackPathname: string,
+  expectedOrigin?: string
+): string {
+  const allowedOrigin = expectedOrigin ?? (typeof location !== 'undefined' ? location.origin : '');
+  try {
+    const href = targetWin?.location?.href || '';
+    if (href.startsWith('http://') || href.startsWith('https://')) {
+      const parsed = new URL(href);
+      if (!allowedOrigin || parsed.origin === allowedOrigin) {
+        return parsed.pathname || '/';
+      }
+      return fallbackPathname || '/';
+    }
+    const base = targetWin?.document?.baseURI || '';
+    if (base.startsWith('http://') || base.startsWith('https://')) {
+      const parsed = new URL(base);
+      // RFC 6265 / WHATWG HTML: a cross-origin `<base href>` must NEVER change a document's cookie path.
+      if (!allowedOrigin || parsed.origin === allowedOrigin) {
+        return parsed.pathname || '/';
+      }
+    }
+  } catch {
+    // ignore detached / opaque / cross-origin errors
+  }
+  return fallbackPathname || '/';
+}
+
+export interface AttachedCookieWindowHandle {
+  detach: () => void;
+  restore: () => void;
+}
+
+export interface AttachCookieWindowOptions {
+  skipPagehideListener?: boolean;
+}
+
 export interface CookieBridgeState {
   getUnsyncedMutationsPayload: () => { b64: string; maxSeq: number; list: ClientCookieMutation[] };
   pruneUnsyncedUpTo: (maxSeq: number) => void;
   applyDeltas: (deltas: CookieDelta[]) => void;
+  attachToWindow: (
+    targetWin: Window,
+    opts?: AttachCookieWindowOptions
+  ) => AttachedCookieWindowHandle | void;
 }
 
 export function installCookiePatch(
@@ -740,93 +782,259 @@ export function installCookiePatch(
     postCookieMutationToSW(seq, mut);
   };
 
-  const virtualCookieStore = createVirtualCookieStore({
-    mirror,
-    getOrigin: () => location.origin,
-    getPathname: () => location.pathname,
-    getHref: () => location.href,
-    isSecureContext: isTargetSecureContext,
-    allowedHosts: allowedCookieHosts,
-    commitMutation: commitClientMutation,
-  });
+  type NotifierEntry = {
+    isMain: boolean;
+    getWin: () => Window | undefined;
+    notify: (deltas: CookieDelta[]) => void;
+  };
+  const childNotifiers = new Set<NotifierEntry>();
 
-  const cookieDescriptor: PropertyDescriptor = {
-    configurable: true,
-    enumerable: true,
-    get() {
-      return mirror.serialize(location.pathname);
-    },
-    set(val: string) {
-      const mut = parseDocumentCookieAssignment(String(val), {
-        pathname: location.pathname,
-        isSecureContext: isTargetSecureContext,
-        allowedHosts: allowedCookieHosts,
-      });
-      if (!mut) return;
-      commitClientMutation(mut);
-    },
+  const pruneClosedNotifiers = () => {
+    for (const entry of Array.from(childNotifiers)) {
+      if (entry.isMain) continue;
+      let closed = false;
+      try {
+        const w = entry.getWin();
+        closed = !w || Boolean(w.closed);
+      } catch {
+        closed = true;
+      }
+      if (closed) {
+        childNotifiers.delete(entry);
+      }
+    }
   };
 
-  let patchedProto = false;
-  if (typeof Document !== 'undefined' && Document.prototype) {
-    try {
-      Object.defineProperty(Document.prototype, 'cookie', cookieDescriptor);
-      patchedProto = true;
-    } catch {
-      patchedProto = false;
-    }
-  }
-  if (!patchedProto) {
-    Object.defineProperty(document, 'cookie', cookieDescriptor);
-  }
+  const attachToWindow = (
+    targetWin: Window,
+    opts: AttachCookieWindowOptions = {}
+  ): AttachedCookieWindowHandle => {
+    pruneClosedNotifiers();
+    const isMain = targetWin === window;
+    const winRef = !isMain && typeof WeakRef === 'function' ? new WeakRef(targetWin) : null;
+    const getWin = (): Window | undefined => (isMain ? window : winRef ? winRef.deref() : targetWin);
 
-  if (typeof window !== 'undefined' && 'cookieStore' in window) {
-    let installedCookieStore = false;
-    try {
-      Object.defineProperty(window, 'cookieStore', {
-        configurable: true,
-        enumerable: true,
-        get: () => virtualCookieStore.store,
-      });
-      installedCookieStore = true;
-    } catch {
-      installedCookieStore = false;
+    const getEffectivePath = () => {
+      if (isMain) return location.pathname;
+      const w = getWin();
+      return w ? resolveEffectiveCookiePathname(w, location.pathname, location.origin) : location.pathname;
+    };
+    const getEffectiveHref = () => {
+      if (isMain) return location.href;
+      const w = getWin();
+      if (!w) return location.href;
+      try {
+        const href = w.location?.href || '';
+        if (href.startsWith('http://') || href.startsWith('https://')) {
+          const parsed = new URL(href);
+          if (parsed.origin === location.origin) return parsed.href;
+        }
+        const base = w.document?.baseURI || '';
+        if (base.startsWith('http://') || base.startsWith('https://')) {
+          const parsed = new URL(base);
+          if (parsed.origin === location.origin) return parsed.href;
+        }
+      } catch {
+        // ignore
+      }
+      return location.href;
+    };
+
+    const virtualCookieStore = createVirtualCookieStore({
+      mirror,
+      getOrigin: () => location.origin,
+      getPathname: getEffectivePath,
+      getHref: getEffectiveHref,
+      isSecureContext: isTargetSecureContext,
+      allowedHosts: allowedCookieHosts,
+      commitMutation: commitClientMutation,
+    });
+
+    const cookieDescriptor: PropertyDescriptor = {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return mirror.serialize(getEffectivePath());
+      },
+      set(val: string) {
+        const mut = parseDocumentCookieAssignment(String(val), {
+          pathname: getEffectivePath(),
+          isSecureContext: isTargetSecureContext,
+          allowedHosts: allowedCookieHosts,
+        });
+        if (!mut) return;
+        commitClientMutation(mut);
+      },
+    };
+
+    const TargetDocument = (targetWin as unknown as { Document?: typeof Document }).Document;
+    let cookieTarget: object | null = null;
+    let origCookieDesc: PropertyDescriptor | undefined;
+    let hadOrigCookieOwn = false;
+    let patchedProto = false;
+    if (typeof TargetDocument !== 'undefined' && TargetDocument?.prototype) {
+      try {
+        origCookieDesc = Object.getOwnPropertyDescriptor(TargetDocument.prototype, 'cookie');
+        hadOrigCookieOwn = Object.prototype.hasOwnProperty.call(TargetDocument.prototype, 'cookie');
+        Object.defineProperty(TargetDocument.prototype, 'cookie', cookieDescriptor);
+        cookieTarget = TargetDocument.prototype;
+        patchedProto = true;
+      } catch {
+        patchedProto = false;
+      }
     }
-    if (!installedCookieStore) {
-      const cs = (window as unknown as { cookieStore?: Record<string, unknown> }).cookieStore;
-      if (cs) {
-        const methods = ['get', 'getAll', 'set', 'delete', 'addEventListener', 'removeEventListener', 'dispatchEvent'] as const;
-        for (const name of methods) {
+    if (!patchedProto && targetWin.document) {
+      try {
+        origCookieDesc = Object.getOwnPropertyDescriptor(targetWin.document, 'cookie');
+        hadOrigCookieOwn = Object.prototype.hasOwnProperty.call(targetWin.document, 'cookie');
+        Object.defineProperty(targetWin.document, 'cookie', cookieDescriptor);
+        cookieTarget = targetWin.document;
+      } catch {
+        // ignore
+      }
+    }
+
+    let installedCookieStore = false;
+    let origCookieStoreDesc: PropertyDescriptor | undefined;
+    let hadOrigCookieStoreOwn = false;
+    let fallbackCookieStoreTarget: Record<string, unknown> | null = null;
+    const fallbackCookieStoreOrigDescs: Array<[string, PropertyDescriptor | undefined, boolean]> = [];
+
+    if ('cookieStore' in targetWin) {
+      try {
+        origCookieStoreDesc = Object.getOwnPropertyDescriptor(targetWin, 'cookieStore');
+        hadOrigCookieStoreOwn = Object.prototype.hasOwnProperty.call(targetWin, 'cookieStore');
+        Object.defineProperty(targetWin, 'cookieStore', {
+          configurable: true,
+          enumerable: true,
+          get: () => virtualCookieStore.store,
+        });
+        installedCookieStore = true;
+      } catch {
+        installedCookieStore = false;
+      }
+      if (!installedCookieStore) {
+        const cs = (targetWin as unknown as { cookieStore?: Record<string, unknown> }).cookieStore;
+        if (cs) {
+          fallbackCookieStoreTarget = cs;
+          const methods = ['get', 'getAll', 'set', 'delete', 'addEventListener', 'removeEventListener', 'dispatchEvent'] as const;
+          for (const name of methods) {
+            try {
+              fallbackCookieStoreOrigDescs.push([
+                name,
+                Object.getOwnPropertyDescriptor(cs, name),
+                Object.prototype.hasOwnProperty.call(cs, name),
+              ]);
+              Object.defineProperty(cs, name, {
+                configurable: true,
+                value: (...args: unknown[]) =>
+                  (virtualCookieStore.store as unknown as Record<string, (...a: unknown[]) => unknown>)[name](...args),
+              });
+            } catch {
+              // ignore
+            }
+          }
           try {
-            Object.defineProperty(cs, name, {
+            fallbackCookieStoreOrigDescs.push([
+              'onchange',
+              Object.getOwnPropertyDescriptor(cs, 'onchange'),
+              Object.prototype.hasOwnProperty.call(cs, 'onchange'),
+            ]);
+            Object.defineProperty(cs, 'onchange', {
               configurable: true,
-              value: (...args: unknown[]) =>
-                (virtualCookieStore.store as unknown as Record<string, (...a: unknown[]) => unknown>)[name](...args),
+              get: () => virtualCookieStore.store.onchange,
+              set: (fn: ((ev: Event) => unknown) | null) => {
+                virtualCookieStore.store.onchange = fn;
+              },
             });
           } catch {
             // ignore
           }
         }
+      }
+    }
+
+    const entry: NotifierEntry = { isMain, getWin, notify: virtualCookieStore.notifyDeltas };
+    childNotifiers.add(entry);
+    const detach = () => {
+      childNotifiers.delete(entry);
+    };
+    if (!isMain && !opts.skipPagehideListener) {
+      try {
+        targetWin.addEventListener('pagehide', detach, { once: true });
+      } catch {
+        // ignore
+      }
+    }
+
+    const restore = () => {
+      detach();
+      if (cookieTarget) {
         try {
-          Object.defineProperty(cs, 'onchange', {
-            configurable: true,
-            get: () => virtualCookieStore.store.onchange,
-            set: (fn: ((ev: Event) => unknown) | null) => {
-              virtualCookieStore.store.onchange = fn;
-            },
-          });
+          if (hadOrigCookieOwn && origCookieDesc) {
+            Object.defineProperty(cookieTarget, 'cookie', origCookieDesc);
+          } else {
+            delete (cookieTarget as Record<string, unknown>).cookie;
+          }
         } catch {
           // ignore
         }
       }
-    }
-  }
+      const w = getWin();
+      if (installedCookieStore && w) {
+        try {
+          if (hadOrigCookieStoreOwn && origCookieStoreDesc) {
+            Object.defineProperty(w, 'cookieStore', origCookieStoreDesc);
+          } else {
+            delete (w as unknown as Record<string, unknown>).cookieStore;
+          }
+        } catch {
+          // ignore
+        }
+      } else if (fallbackCookieStoreTarget) {
+        for (const [key, desc, hadOwn] of fallbackCookieStoreOrigDescs) {
+          try {
+            if (hadOwn && desc) {
+              Object.defineProperty(fallbackCookieStoreTarget, key, desc);
+            } else {
+              delete fallbackCookieStoreTarget[key];
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    return { detach, restore };
+  };
+
+  attachToWindow(window);
 
   const applyIncomingDeltas = (deltas: CookieDelta[]) => {
     const valid = deltas.filter(isCookieDelta);
     if (valid.length === 0) return;
     mirror.applyDeltas(valid);
-    virtualCookieStore.notifyDeltas(valid);
+    for (const entry of Array.from(childNotifiers)) {
+      let closed = false;
+      if (!entry.isMain) {
+        try {
+          const w = entry.getWin();
+          closed = !w || Boolean(w.closed);
+        } catch {
+          closed = true;
+        }
+      }
+      if (closed) {
+        childNotifiers.delete(entry);
+        continue;
+      }
+      try {
+        entry.notify(valid);
+      } catch {
+        childNotifiers.delete(entry);
+      }
+    }
   };
 
   if (swHandle) {
@@ -869,5 +1077,6 @@ export function installCookiePatch(
     getUnsyncedMutationsPayload,
     pruneUnsyncedUpTo,
     applyDeltas: applyIncomingDeltas,
+    attachToWindow,
   };
 }

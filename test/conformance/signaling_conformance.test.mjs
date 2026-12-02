@@ -513,4 +513,73 @@ test('Go Signal LocalDev Conformance: rejects *.localhost WebSocket CSWSH Origin
   });
   assert.equal(goodWs.status, 101);
   goodWs.ws.close();
+
+  // Negative test (RFC 6455 §5.1): unmasked client WebSocket frames MUST fail with Close 1002 (never 1000).
+  const readUnmaskedCloseCode = (opcode, payload) =>
+    new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        const key = crypto.randomBytes(16).toString('base64');
+        sock.write(
+          `GET /ws/client/nas HTTP/1.1\r\n` +
+            `Host: localhost:${port}\r\n` +
+            `Upgrade: websocket\r\n` +
+            `Connection: Upgrade\r\n` +
+            `Sec-WebSocket-Key: ${key}\r\n` +
+            `Sec-WebSocket-Version: 13\r\n` +
+            `Origin: http://localhost:${port}\r\n\r\n`
+        );
+      });
+      let buf = Buffer.alloc(0);
+      let upgraded = false;
+      const timer = setTimeout(() => {
+        sock.destroy();
+        reject(new Error('timed out waiting for Close 1002 on unmasked frame'));
+      }, 4000);
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!upgraded) {
+          const idx = buf.indexOf('\r\n\r\n');
+          if (idx < 0) return;
+          const head = buf.subarray(0, idx).toString('utf8');
+          if (!head.includes(' 101 ')) {
+            clearTimeout(timer);
+            sock.destroy();
+            reject(new Error(`expected 101, got ${head}`));
+            return;
+          }
+          buf = buf.subarray(idx + 4);
+          upgraded = true;
+          const pl = Buffer.from(payload);
+          const unmasked = Buffer.concat([Buffer.from([0x80 | opcode, pl.length]), pl]);
+          sock.write(unmasked);
+        }
+        while (buf.length >= 2) {
+          const op = buf[0] & 0x0f;
+          let len = buf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          }
+          if (buf.length < off + len) return;
+          const framePl = buf.subarray(off, off + len);
+          buf = buf.subarray(off + len);
+          if (op === 0x8) {
+            clearTimeout(timer);
+            const code = framePl.length >= 2 ? framePl.readUInt16BE(0) : null;
+            sock.destroy();
+            resolve(code);
+            return;
+          }
+        }
+      });
+      sock.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+  assert.equal(await readUnmaskedCloseCode(0x1, '{"type":"offer"}'), 1002, 'unmasked client text frame MUST close with 1002');
+  assert.equal(await readUnmaskedCloseCode(0x9, 'ping'), 1002, 'unmasked client ping frame MUST close with 1002');
 });

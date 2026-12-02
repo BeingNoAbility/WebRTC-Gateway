@@ -22,6 +22,16 @@ export function isSameCanonicalRequestUrl(
   }
 }
 
+function isReadableStreamLike(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  if (typeof ReadableStream !== 'undefined' && val instanceof ReadableStream) return true;
+  // Cross-realm ReadableStream (e.g. from same-origin about:blank/srcdoc child iframe):
+  // `instanceof ReadableStream` returns false across realms, so check WebIDL brand/methods.
+  if (Object.prototype.toString.call(val) === '[object ReadableStream]') return true;
+  const rec = val as Record<string, unknown>;
+  return typeof rec.getReader === 'function' && typeof rec.pipeThrough === 'function';
+}
+
 export function buildPatchedRequestInit(
   input: Request,
   init: RequestInit | undefined,
@@ -54,7 +64,7 @@ export function buildPatchedRequestInit(
     keepalive: init?.keepalive ?? input.keepalive,
     signal: init?.signal ?? input.signal,
   };
-  if (typeof ReadableStream !== 'undefined' && reqInit.body instanceof ReadableStream) {
+  if (isReadableStreamLike(reqInit.body)) {
     reqInit.duplex = 'half';
     // P1-12 (G28): Fetch spec forbids combining a ReadableStream body with keepalive: true.
     reqInit.keepalive = false;

@@ -6,9 +6,16 @@
 
 import { isCookieDelta, isRecord } from '../shared/ipc';
 import {
+  CHILD_BRIDGE_KEY,
+  installChildIframePatch,
+  isPatchableSameOriginChildWindow,
+  type ChildBridgeControl,
+} from './child_iframe_patch';
+import {
   createVirtualCookieStore,
   installCookiePatch,
   parseDocumentCookieAssignment,
+  resolveEffectiveCookiePathname,
   type CookieParseContext,
 } from './cookie_patch';
 import {
@@ -33,21 +40,30 @@ export {
   computeXhrBodyByteLength,
   createVirtualCookieStore,
   createVirtualEventSourceClass,
+  installChildIframePatch,
   installEventSourcePatch,
   installNavigationPatch,
   installSwKeepalive,
   installXhrPatch,
+  isPatchableSameOriginChildWindow,
   isSameCanonicalRequestUrl,
   parseDocumentCookieAssignment,
+  resolveEffectiveCookiePathname,
   XhrUploadProgressTracker,
   type CookieParseContext,
 };
 
-function captureAndStubServiceWorker(): PrivateSWHandle | null {
-  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+interface ServiceWorkerStubResult {
+  handle: PrivateSWHandle;
+  restore: () => void;
+}
+
+function stubServiceWorkerOnWindow(targetWin: Window): ServiceWorkerStubResult | null {
+  const nav = targetWin?.navigator;
+  if (!nav || !('serviceWorker' in nav)) {
     return null;
   }
-  const realSw = navigator.serviceWorker;
+  const realSw = nav.serviceWorker;
   if (!realSw) return null;
 
   const proto = Object.getPrototypeOf(realSw) as ServiceWorkerContainer | null;
@@ -62,7 +78,9 @@ function captureAndStubServiceWorker(): PrivateSWHandle | null {
   };
 
   const neverReady = new Promise<ServiceWorkerRegistration>(() => {});
-  const dummyTarget = new EventTarget();
+  const TargetEventTarget = (targetWin as unknown as { EventTarget?: typeof EventTarget }).EventTarget || EventTarget;
+  const TargetDOMException = (targetWin as unknown as { DOMException?: typeof DOMException }).DOMException || DOMException;
+  const dummyTarget = new TargetEventTarget();
   const swStub = {
     controller: null,
     ready: neverReady,
@@ -71,7 +89,7 @@ function captureAndStubServiceWorker(): PrivateSWHandle | null {
     onmessageerror: null,
     register: () =>
       Promise.reject(
-        new DOMException('ServiceWorker registration is managed by WebRTC Gateway', 'SecurityError')
+        new TargetDOMException('ServiceWorker registration is managed by WebRTC Gateway', 'SecurityError')
       ),
     getRegistration: () => Promise.resolve(undefined),
     getRegistrations: () => Promise.resolve([]),
@@ -81,24 +99,62 @@ function captureAndStubServiceWorker(): PrivateSWHandle | null {
     dispatchEvent: dummyTarget.dispatchEvent.bind(dummyTarget),
   };
 
+  let restore = () => {};
+  const hadNavOwn = Object.prototype.hasOwnProperty.call(nav, 'serviceWorker');
+  const origNavDesc = Object.getOwnPropertyDescriptor(nav, 'serviceWorker');
   try {
-    Object.defineProperty(navigator, 'serviceWorker', {
+    Object.defineProperty(nav, 'serviceWorker', {
       configurable: true,
       enumerable: true,
       get: () => swStub,
     });
+    restore = () => {
+      try {
+        if (hadNavOwn && origNavDesc) {
+          Object.defineProperty(nav, 'serviceWorker', origNavDesc);
+        } else {
+          delete (nav as unknown as Record<string, unknown>).serviceWorker;
+        }
+      } catch {
+        // ignore
+      }
+    };
   } catch {
+    const keys = ['register', 'getRegistrations', 'getRegistration', 'ready'] as const;
+    const saved = keys.map((k) => ({
+      key: k,
+      hadOwn: Object.prototype.hasOwnProperty.call(realSw, k),
+      desc: Object.getOwnPropertyDescriptor(realSw, k),
+    }));
     try {
       Object.defineProperty(realSw, 'register', { value: swStub.register, configurable: true });
       Object.defineProperty(realSw, 'getRegistrations', { value: swStub.getRegistrations, configurable: true });
       Object.defineProperty(realSw, 'getRegistration', { value: swStub.getRegistration, configurable: true });
       Object.defineProperty(realSw, 'ready', { get: () => neverReady, configurable: true });
+      restore = () => {
+        for (const item of saved) {
+          try {
+            if (item.hadOwn && item.desc) {
+              Object.defineProperty(realSw, item.key, item.desc);
+            } else {
+              delete (realSw as unknown as Record<string, unknown>)[item.key];
+            }
+          } catch {
+            // ignore
+          }
+        }
+      };
     } catch {
       // ignore
     }
   }
 
-  return handle;
+  return { handle, restore };
+}
+
+function captureAndStubServiceWorker(): PrivateSWHandle | null {
+  if (typeof window === 'undefined') return null;
+  return stubServiceWorkerOnWindow(window)?.handle ?? null;
 }
 
 const g = globalThis as unknown as Record<string, unknown>;
@@ -143,6 +199,21 @@ function loadRuntimeConfig(isWorker: boolean): RuntimePatchConfig | null {
 }
 
 if (typeof window !== 'undefined' || typeof self !== 'undefined') {
+  // Per WHATWG HTML §7.5.2.2, navigating an initial `about:blank` iframe to a same-origin HTTP
+  // document reuses the same Window object. Cleanly tear down any temporary parent-installed child
+  // bridge before bootstrapping this document's own full patch.js from `__P2P_GW_BOOT__`.
+  const existingChildBridge = g[CHILD_BRIDGE_KEY] as ChildBridgeControl | undefined;
+  if (
+    existingChildBridge &&
+    typeof existingChildBridge.teardown === 'function' &&
+    g.__P2P_GW_BOOT__ !== undefined
+  ) {
+    try {
+      existingChildBridge.teardown();
+    } catch {
+      // ignore
+    }
+  }
   if (!g.__P2P_GW_PATCH_INSTALLED__) {
     const isWorker = typeof document === 'undefined';
     const cfg = loadRuntimeConfig(isWorker);
@@ -164,19 +235,31 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
             }
           }
         };
+        let totalOpenSockets = 0;
+        const onSocketCountChange = (delta: number) => {
+          totalOpenSockets = Math.max(0, totalOpenSockets + delta);
+        };
         const cookieState = installCookiePatch(cfg, swHandle, notifyPortalSwEvicted);
         installFetchAndXhrPatch(cfg, cookieState, notifyPortalSwEvicted);
         installEventSourcePatch(cfg, { notifyPortalSwEvicted });
-        const wsHandle = installVirtualWebSocket(
+        installVirtualWebSocket(
           cfg,
           swHandle,
           () => cookieState.getUnsyncedMutationsPayload(),
           (maxSeq) => cookieState.pruneUnsyncedUpTo(maxSeq),
-          (deltas) => cookieState.applyDeltas(deltas)
+          (deltas) => cookieState.applyDeltas(deltas),
+          { onOpenCountChange: onSocketCountChange }
         );
+        installChildIframePatch(cfg, {
+          swHandle,
+          cookieState,
+          notifyPortalSwEvicted,
+          stubServiceWorker: (childWin) => stubServiceWorkerOnWindow(childWin)?.restore,
+          onSocketCountChange,
+        });
         installNavigationPatch(cfg, swHandle, notifyPortalSwEvicted);
         installSwKeepalive(swHandle, {
-          hasActiveActivity: () => wsHandle.getOpenSocketCount() > 0,
+          hasActiveActivity: () => totalOpenSockets > 0,
         });
       }
     }

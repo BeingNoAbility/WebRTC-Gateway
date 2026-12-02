@@ -25,7 +25,10 @@ TURN_PASS=replace-with-turn-secret \
   -turn-user turn_user
 ```
 
-Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (use `turn:host:port`, never `turn://host:port`).
+Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (use `turn:host:port`, never `turn://host:port`):
+
+- **TURN credential completeness and post-reload re-entry**: Providing a TURN URI requires both a non-empty username and non-whitespace password (incomplete or orphaned credentials are rejected Fail-Closed before saving). To avoid persisting secrets to disk, the TURN password stays in tab memory only and is never written to `localStorage`; if **Force TURN Relay Only** is enabled, re-enter the TURN password in ICE Settings after a full page reload (otherwise Portal fails fast with a missing-credential hint instead of waiting for the handshake timeout);
+- **Force TURN Relay Only with default `-ice-mdns=true`**: Inside isolated containers or VPCs without multicast/mDNS resolution, an Agent running with default `-ice-mdns=true` drops raw private-IP `host` candidates Fail-Closed. If only the browser enables **Force TURN Relay Only** while the Agent has no TURN server configured, the TURN server cannot install an RFC 5766 `CreatePermission` for the unknown peer IP and Portal's handshake timeout diagnostic explicitly reports receiving `0` remote candidates. Configure `-turn-url` / `-turn-user` / `TURN_PASS` on the Agent as well (recommended, preserving `-ice-mdns=true` IP privacy), or pass `-ice-mdns=false` only on fully trusted private networks.
 
 ### 2. Signal or Agent Exits Immediately at Startup (Fail-Closed)
 
@@ -71,7 +74,8 @@ Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (us
 Both Signal and Agent emit sanitized connection lifecycle logs (never logging passwords, raw capability tokens, or upstream query strings):
 
 - **Signaling server (`cmd/signal`)**: Logs `[Signal] Agent online ... auth=<true|false>`, `[Signal] Agent rejected ... code=NODE_OWNERSHIP_CONFLICT|REGISTRY_FULL`, and `[Signal] Agent offline ... reason=disconnected|replaced|shutdown uptime=...` (`replaced` means a newer Agent socket for the same `node_id` evicted the prior session);
-- **Intranet Agent (`cmd/agent`)**: Logs `[Agent] Visitor connected ... role=owner|capability|public` (with `jti=...` for capabilities), `[Agent] Visitor auth rejected ... code=RATE_LIMITED|AUTH_FAILED|CAP_INVALID|CAP_REVOKED_OR_FULL`, and `[Agent] Visitor disconnected ... duration=...`, helping distinguish network drops, rate limits, and expired/revoked capabilities.
+- **Intranet Agent (`cmd/agent`)**: Logs `[Agent] Visitor connected ... role=owner|capability|public` (with `jti=...` for capabilities), `[Agent] Visitor auth rejected ... code=RATE_LIMITED|AUTH_FAILED|CAP_INVALID|CAP_REVOKED_OR_FULL`, and `[Agent] Visitor disconnected ... duration=...`, helping distinguish network drops, rate limits, and expired/revoked capabilities;
+- **Abrupt browser kill (`SIGKILL`) ICE convergence window**: Normal tab closes clean up sessions immediately; if a visitor browser process is hard-killed without sending a close notification, Pion ICE converges under its default liveness window in ~**30 seconds** (5 s disconnected + 25 s failed), after which `webrtc_agent_active_sessions` drops and Agent logs `[Agent] Visitor disconnected`.
 
 ---
 

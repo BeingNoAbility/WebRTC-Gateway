@@ -2632,6 +2632,15 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       return;
     }
     if (rawUrl.startsWith('/echo') || rawUrl.startsWith('/%2f%2f')) {
+      if (req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ rawUrl, method: req.method, body: Buffer.concat(chunks).toString('utf8') }));
+        });
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ rawUrl }));
       return;
@@ -2676,6 +2685,20 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
     if (rawUrl === '/me') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ cookie: req.headers.cookie || '' }));
+      return;
+    }
+    if (rawUrl === '/realchild') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!DOCTYPE html><html><head><title>realchild</title></head><body><h1 id="rc-h1">REALCHILD OK</h1></body></html>');
+      return;
+    }
+    if (rawUrl === '/sse-blank') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      res.write('id: b1\ndata: blank-sse-ok\n\n');
+      setTimeout(() => res.end(), 50);
       return;
     }
     if (rawUrl === '/sse') {
@@ -2730,6 +2753,44 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
         }
         setTimeout(() => socket.destroy(), 150);
       }, 100);
+    } else if (req.url === '/ws/blank-echo') {
+      let wsBuf = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        wsBuf = Buffer.concat([wsBuf, chunk]);
+        while (wsBuf.length >= 2) {
+          const op = wsBuf[0] & 0x0f;
+          const masked = (wsBuf[1] & 0x80) !== 0;
+          const len = wsBuf[1] & 0x7f;
+          if (len >= 126) return;
+          const hdrLen = 2 + (masked ? 4 : 0);
+          if (wsBuf.length < hdrLen + len) return;
+          const pl = Buffer.alloc(len);
+          if (masked) {
+            const m = wsBuf.subarray(2, 6);
+            for (let i = 0; i < len; i++) pl[i] = wsBuf[6 + i] ^ m[i & 3];
+          } else {
+            wsBuf.copy(pl, 0, 2, 2 + len);
+          }
+          wsBuf = wsBuf.subarray(hdrLen + len);
+          if (op === 0x8) {
+            try {
+              socket.write(Buffer.from([0x88, 0x02, 0x03, 0xe8]));
+            } catch {
+              // ignore
+            }
+            socket.end();
+            return;
+          }
+          if (op === 0x1) {
+            const reply = Buffer.from(`echo:${pl.toString('utf8')}`, 'utf8');
+            try {
+              socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));
+            } catch {
+              // ignore
+            }
+          }
+        }
+      });
     }
   });
   await new Promise((resolve) => labBackend.listen(backendPort, '127.0.0.1', resolve));
@@ -2917,6 +2978,261 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
 
     const appStillAlive = await tab.evalInChildFrame(isS9Frame, `document.getElementById('s9-h1')?.textContent === 'SUITE9 READY'`);
     assert.equal(appStillAlive, true, 'Ticket 12-A: appFrame must stay intact instead of hitting chrome-error://');
+
+    // Round 3 Bug #1: about:blank + document.write() AND srcdoc + document.write() MUST tunnel
+    // fetch (rel + abs), XHR, shared CookieMirror, WebSocket echo, and EventSource with ZERO signal 404s!
+    const r3Blank = await tab.evalInChildFrame(isS9Frame, `(async () => {
+      const wsOrigin = location.origin.replace(/^http/, 'ws');
+      const runBlank = (useSrcdoc) => new Promise((resolve) => {
+        const f = document.createElement('iframe');
+        if (useSrcdoc) f.srcdoc = '';
+        document.body.appendChild(f);
+        const d = f.contentDocument;
+        d.open();
+        d.write(
+          '<scr' + 'ipt>' +
+          '(async () => {' +
+          '  const res = {};' +
+          '  try {' +
+          '    document.cookie = "' + (useSrcdoc ? 'sd_c=2' : 'bl_c=1') + '; Path=/";' +
+          '    res.cookie = document.cookie;' +
+          '    const rRel = await fetch("/echo?tag=' + (useSrcdoc ? 'srcdoc' : 'blank-rel') + '");' +
+          '    res.relStatus = rRel.status; res.relBody = await rRel.json();' +
+          '    const rAbs = await fetch(location.origin + "/echo?tag=blank-abs");' +
+          '    res.absStatus = rAbs.status; res.absBody = await rAbs.json();' +
+          '    const rPost = await fetch(new Request("/echo?tag=blank-post-req", { method: "POST", body: "r3-post-payload" }));' +
+          '    res.postStatus = rPost.status; res.postBody = await rPost.json();' +
+          '    res.xhr = await new Promise((done) => {' +
+          '      const x = new XMLHttpRequest(); x.open("GET", "/echo?tag=blank-xhr");' +
+          '      x.onload = () => done({ status: x.status, body: JSON.parse(x.responseText) });' +
+          '      x.onerror = () => done({ err: true }); x.send();' +
+          '    });' +
+          '    res.ws = await new Promise((done) => {' +
+          '      const ws = new WebSocket("' + wsOrigin + '/ws/blank-echo");' +
+          '      const t = setTimeout(() => { ws.close(); done({ timeout: true }); }, 6000);' +
+          '      ws.onopen = () => ws.send("hi-blank");' +
+          '      ws.onmessage = (e) => { clearTimeout(t); ws.close(); done({ opened: true, msg: e.data }); };' +
+          '      ws.onerror = () => { clearTimeout(t); done({ error: true }); };' +
+          '    });' +
+          '    res.sse = await new Promise((done) => {' +
+          '      const es = new EventSource("/sse-blank");' +
+          '      const t = setTimeout(() => { es.close(); done({ timeout: true }); }, 6000);' +
+          '      es.onmessage = (e) => { clearTimeout(t); es.close(); done({ data: e.data, id: e.lastEventId }); };' +
+          '      es.onerror = () => {};' +
+          '    });' +
+          '  } catch (e) { res.caught = String(e); }' +
+          '  window.__done = res;' +
+          '})();' +
+          '<\\/scr' + 'ipt>'
+        );
+        d.close();
+        const deadline = Date.now() + 10000;
+        const poll = () => {
+          if (f.contentWindow && f.contentWindow.__done) { resolve(f.contentWindow.__done); return; }
+          if (Date.now() > deadline) { resolve({ timeout: true }); return; }
+          setTimeout(poll, 50);
+        };
+        poll();
+      });
+
+      const aboutBlank = await runBlank(false);
+      const srcdocWrite = await runBlank(true);
+      const parentCookie = document.cookie;
+      const upstreamMe = await fetch('/me').then(r => r.json());
+      const blankThenSrc = await new Promise((resolve) => {
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        void f.contentWindow; // triggers initial about:blank bridge before real navigation
+        f.onload = async () => {
+          try {
+            const cw = f.contentWindow;
+            const r = await cw.fetch('/echo?tag=after-real');
+            resolve({
+              h1: f.contentDocument.getElementById('rc-h1')?.textContent,
+              status: r.status,
+              bootDeleted: cw.__P2P_GW_BOOT__ === undefined,
+              patchInstalled: cw.__P2P_GW_PATCH_INSTALLED__ === true,
+              childBridgeRemoved: cw.__P2P_GW_CHILD_BRIDGE__ === undefined,
+              ownXhrProto:
+                cw.XMLHttpRequest !== window.XMLHttpRequest &&
+                Object.getPrototypeOf(cw.XMLHttpRequest.prototype) !== window.XMLHttpRequest.prototype,
+            });
+          } catch (e) { resolve({ err: String(e) }); }
+        };
+        f.src = '/realchild';
+        setTimeout(() => resolve({ timeout: true }), 8000);
+      });
+
+      // P1-1 Path A + B: Sync contentWindow read on srcdoc AND reusing same iframe with a 2nd srcdoc
+      // must BOTH bridge the fresh Window realm (CookieMirror, VirtualWebSocket, and SW stub)!
+      const srcdocReload = await new Promise((resolve) => {
+        const f = document.createElement('iframe');
+        f.srcdoc = '<p id="v1">v1</p>';
+        document.body.appendChild(f);
+        void f.contentWindow; // sync read hits initial about:blank before srcdoc v1 commits!
+        let step = 1;
+        f.onload = async () => {
+          try {
+            if (step === 1) {
+              const swBlocked1 = await f.contentWindow.navigator.serviceWorker
+                .register('/bad1.js')
+                .then(() => false, () => true);
+              f.contentWindow.document.cookie = 'sd_r1=1; Path=/';
+              const r1 = { swBlocked: swBlocked1, cookie: f.contentWindow.document.cookie };
+              step = 2;
+              f.__r1 = r1;
+              f.srcdoc = '<p id="v2">v2</p>';
+              return;
+            }
+            const swBlocked2 = await f.contentWindow.navigator.serviceWorker
+              .register('/bad2.js')
+              .then(() => false, () => true);
+            f.contentWindow.document.cookie = 'sd_r2=2; Path=/';
+            const ws2 = await new Promise((done) => {
+              const ws = new f.contentWindow.WebSocket(wsOrigin + '/ws/blank-echo');
+              const t = setTimeout(() => { ws.close(); done({ timeout: true }); }, 6000);
+              ws.onopen = () => ws.send('reload-v2');
+              ws.onmessage = (e) => { clearTimeout(t); ws.close(); done({ opened: true, msg: e.data }); };
+              ws.onerror = () => { clearTimeout(t); done({ error: true }); };
+            });
+            resolve({
+              v1: f.__r1,
+              v2: { swBlocked: swBlocked2, cookie: f.contentWindow.document.cookie, ws: ws2 },
+            });
+          } catch (e) { resolve({ err: String(e) }); }
+        };
+        setTimeout(() => resolve({ timeout: true }), 10000);
+      });
+
+      // P2-2: document.open()/write() containing a nested declarative srcdoc iframe still bridges the
+      // nested child via the re-armed capture-phase load listener (verified via frames[0] without
+      // touching inner.contentWindow or inner.contentDocument getters!).
+      const nestedAfterDocOpen = await new Promise((resolve) => {
+        const outer = document.createElement('iframe');
+        document.body.appendChild(outer);
+        const od = outer.contentDocument;
+        od.open();
+        od.write(
+          '<iframe id="nested-sd" srcdoc="<script>window.onload = () => { setTimeout(() => { parent.__nestedLoaded = true; }, 20); };</script>"></iframe>'
+        );
+        od.close();
+        const deadline = Date.now() + 8000;
+        const waitNested = async () => {
+          const outerWin = outer.contentWindow;
+          if (outerWin && outerWin.__nestedLoaded && outerWin.frames && outerWin.frames.length > 0) {
+            const innerWin = outerWin.frames[0];
+            try {
+              const swBlocked = await innerWin.navigator.serviceWorker
+                .register('/bad-nested.js')
+                .then(() => false, () => true);
+              innerWin.document.cookie = 'nested_c=9; Path=/';
+              resolve({
+                bridgedByLoad: Boolean(innerWin.__P2P_GW_CHILD_BRIDGE__),
+                swBlocked,
+                cookie: innerWin.document.cookie,
+              });
+            } catch (e) { resolve({ err: String(e) }); }
+            return;
+          }
+          if (Date.now() > deadline) { resolve({ timeout: true }); return; }
+          setTimeout(waitNested, 30);
+        };
+        waitNested();
+      });
+
+      return { aboutBlank, srcdocWrite, parentCookie, upstreamMe, blankThenSrc, srcdocReload, nestedAfterDocOpen };
+    })()`, 30_000);
+
+    assert.equal(r3Blank.aboutBlank.relStatus, 200, `Round 3 Bug #1 about:blank rel fetch failed: ${JSON.stringify(r3Blank.aboutBlank)}`);
+    assert.equal(r3Blank.aboutBlank.relBody.rawUrl, '/echo?tag=blank-rel');
+    assert.equal(r3Blank.aboutBlank.absStatus, 200);
+    assert.equal(r3Blank.aboutBlank.postStatus, 200, `P1-3 cross-realm POST Request failed: ${JSON.stringify(r3Blank.aboutBlank)}`);
+    assert.equal(r3Blank.aboutBlank.postBody.body, 'r3-post-payload');
+    assert.equal(r3Blank.aboutBlank.xhr.status, 200);
+    assert.ok(r3Blank.aboutBlank.cookie.includes('bl_c=1'), `about:blank document.cookie missing bl_c=1: ${r3Blank.aboutBlank.cookie}`);
+    assert.deepEqual(r3Blank.aboutBlank.ws, { opened: true, msg: 'echo:hi-blank' });
+    assert.deepEqual(r3Blank.aboutBlank.sse, { data: 'blank-sse-ok', id: 'b1' });
+
+    assert.equal(r3Blank.srcdocWrite.relStatus, 200, `Round 3 Bug #1 srcdoc write failed: ${JSON.stringify(r3Blank.srcdocWrite)}`);
+    assert.equal(r3Blank.srcdocWrite.postStatus, 200);
+    assert.equal(r3Blank.srcdocWrite.postBody.body, 'r3-post-payload');
+    assert.ok(r3Blank.srcdocWrite.cookie.includes('sd_c=2'), `srcdoc document.cookie missing sd_c=2: ${r3Blank.srcdocWrite.cookie}`);
+    assert.deepEqual(r3Blank.srcdocWrite.ws, { opened: true, msg: 'echo:hi-blank' });
+    assert.ok(r3Blank.parentCookie.includes('bl_c=1') && r3Blank.parentCookie.includes('sd_c=2'));
+    assert.ok(r3Blank.upstreamMe.cookie.includes('bl_c=1') && r3Blank.upstreamMe.cookie.includes('sd_c=2'));
+    assert.deepEqual(r3Blank.blankThenSrc, {
+      h1: 'REALCHILD OK',
+      status: 200,
+      bootDeleted: true,
+      patchInstalled: true,
+      childBridgeRemoved: true,
+      ownXhrProto: true,
+    });
+    assert.equal(r3Blank.srcdocReload?.v1?.swBlocked, true, `P1-1 Path A SW stub failed: ${JSON.stringify(r3Blank.srcdocReload)}`);
+    assert.ok(r3Blank.srcdocReload?.v1?.cookie?.includes('sd_r1=1'));
+    assert.equal(r3Blank.srcdocReload?.v2?.swBlocked, true, `P1-1 Path B 2nd srcdoc SW stub failed: ${JSON.stringify(r3Blank.srcdocReload)}`);
+    assert.ok(r3Blank.srcdocReload?.v2?.cookie?.includes('sd_r2=2'));
+    assert.deepEqual(r3Blank.srcdocReload?.v2?.ws, { opened: true, msg: 'echo:reload-v2' });
+    assert.equal(r3Blank.nestedAfterDocOpen?.bridgedByLoad, true, `P2-2 nested srcdoc must be bridged by capture load: ${JSON.stringify(r3Blank.nestedAfterDocOpen)}`);
+    assert.equal(r3Blank.nestedAfterDocOpen?.swBlocked, true, `P2-2 nested srcdoc after document.open failed: ${JSON.stringify(r3Blank.nestedAfterDocOpen)}`);
+    assert.ok(r3Blank.nestedAfterDocOpen?.cookie?.includes('nested_c=9'));
+    assert.equal(
+      tab.getCapturedResponses().some((r) => r.url.includes('tag=blank') && r.status === 404),
+      false,
+      'about:blank fetch must NEVER bypass SW to hit signal 404'
+    );
+
+    // Round 3 Bug #6: Portal ICE Settings modal rejects incomplete TURN credentials & orphan creds Fail-Closed (stays open, shows error, never saves).
+    const turnModalCheck = await tab.eval(`(() => {
+      localStorage.removeItem('p2p_gw_ice_prefs');
+      const pillBtn = document.querySelector('.p2p-pill-btn');
+      if (pillBtn) pillBtn.click();
+      const settingsBtn = [...document.querySelectorAll('button')].find(b => /ICE Settings|网络设置/.test(b.textContent || ''));
+      if (!settingsBtn) return { noSettingsBtn: true };
+      settingsBtn.click();
+      const card = document.querySelector('.p2p-modal-card');
+      if (!card) return { noModal: true };
+      const inputs = [...card.querySelectorAll('input')];
+      const turnInput = inputs.find(i => (i.placeholder || '').startsWith('turn:'));
+      const userInput = inputs[inputs.indexOf(turnInput) + 1];
+      const passInput = inputs.find(i => i.type === 'password');
+      const relayCheck = inputs.find(i => i.type === 'checkbox');
+      const saveBtn = [...card.querySelectorAll('button[type="submit"]')][0];
+      const cases = [
+        { label: 'url-no-creds', url: 'turn:192.0.2.1:3478', u: '', p: '', relay: false },
+        { label: 'url-user-only', url: 'turn:192.0.2.1:3478', u: 'user1', p: '', relay: false },
+        { label: 'url-pass-only', url: 'turn:192.0.2.1:3478', u: '', p: 'pass1', relay: false },
+        { label: 'url-ws-pass', url: 'turn:192.0.2.1:3478', u: 'user1', p: '   ', relay: false },
+        { label: 'orphan-user', url: '', u: 'orphan', p: '', relay: false },
+        { label: 'relay-incomplete', url: 'turn:192.0.2.1:3478', u: 'user1', p: '', relay: true },
+      ];
+      const results = [];
+      for (const c of cases) {
+        turnInput.value = c.url;
+        userInput.value = c.u;
+        passInput.value = c.p;
+        if (relayCheck) relayCheck.checked = c.relay;
+        saveBtn.click();
+        const errEl = card.querySelector('.p2p-modal-error');
+        results.push({
+          label: c.label,
+          modalOpen: Boolean(document.querySelector('.p2p-modal-card')),
+          errVisible: Boolean(errEl && getComputedStyle(errEl).display !== 'none'),
+          errText: errEl?.textContent || '',
+          saved: localStorage.getItem('p2p_gw_ice_prefs'),
+        });
+      }
+      const closeBtn = [...card.querySelectorAll('button[type="button"]')][0];
+      if (closeBtn) closeBtn.click();
+      return { results };
+    })()`);
+    assert.equal(turnModalCheck.results?.length, 6, `unexpected turnModalCheck: ${JSON.stringify(turnModalCheck)}`);
+    for (const r of turnModalCheck.results) {
+      assert.equal(r.modalOpen, true, `invalid TURN case (${r.label}) must keep ICE modal open`);
+      assert.equal(r.errVisible, true, `invalid TURN case (${r.label}) must display error`);
+      assert.ok(r.errText.length > 0, `invalid TURN case (${r.label}) error text must be non-empty`);
+      assert.equal(r.saved, null, `invalid TURN case (${r.label}) must NOT persist to localStorage`);
+    }
 
     assert.deepEqual(tab.getGatewayErrors(), []);
     assert.deepEqual(tab.getExceptions(), []);

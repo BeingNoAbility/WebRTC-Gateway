@@ -30,9 +30,11 @@ func (s *SignalServer) handleClientWS(w http.ResponseWriter, r *http.Request, no
 	defer s.wsWG.Done()
 
 	sess := NewSession(s.rootCtx, conn, RoleClient, nodeID, newSessionID(), clientIP)
+	closeStatus := websocket.StatusNormalClosure
+	closeReason := ""
 	defer func() {
 		s.Broker.CleanupSession(sess)
-		sess.Close(websocket.StatusNormalClosure, "")
+		sess.Close(closeStatus, closeReason)
 		s.Limiter.ReleaseConn(clientIP)
 	}()
 
@@ -51,6 +53,10 @@ func (s *SignalServer) handleClientWS(w http.ResponseWriter, r *http.Request, no
 	for {
 		_, raw, err := conn.Read(sess.Context())
 		if err != nil {
+			if isWSProtocolReadError(err) {
+				closeStatus = websocket.StatusProtocolError
+				closeReason = "protocol error"
+			}
 			return
 		}
 		if sess.IsEvicted() {

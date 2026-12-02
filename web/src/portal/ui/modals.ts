@@ -11,7 +11,7 @@
 import type { KeyVerifyResult } from '../../shared/identity';
 import {
   saveIcePreferences,
-  validateIceServerUrl,
+  validateIcePreferences,
   type IcePreferences,
 } from '../core/config';
 import type { CapMintResult, CapabilityRecordDTO } from '../core/auth_client';
@@ -48,6 +48,7 @@ export function formatPortalShareLink(
 export class PortalModals {
   private readonly host: HTMLElement;
   private activeOverlay: HTMLElement | null = null;
+  private activeKind: 'auth' | 'key-mismatch' | 'share' | 'settings' | null = null;
 
   constructor(host: HTMLElement) {
     this.host = host;
@@ -62,10 +63,22 @@ export class PortalModals {
       });
       this.activeOverlay.remove();
       this.activeOverlay = null;
+      this.activeKind = null;
     }
   }
 
-  private openOverlay(card: HTMLElement, dismissible: boolean, danger = false): void {
+  closeAuthModal(): void {
+    if (this.activeKind === 'auth') {
+      this.close();
+    }
+  }
+
+  private openOverlay(
+    card: HTMLElement,
+    dismissible: boolean,
+    kind: 'auth' | 'key-mismatch' | 'share' | 'settings',
+    danger = false
+  ): void {
     this.close();
     const overlay = createEl('div', danger ? 'p2p-modal-overlay p2p-modal-danger' : 'p2p-modal-overlay');
     if (dismissible) {
@@ -76,6 +89,7 @@ export class PortalModals {
     overlay.appendChild(card);
     this.host.appendChild(overlay);
     this.activeOverlay = overlay;
+    this.activeKind = kind;
   }
 
   showAuthModal(
@@ -131,7 +145,7 @@ export class PortalModals {
     };
 
     card.appendChild(form);
-    this.openOverlay(card, false);
+    this.openOverlay(card, false, 'auth');
     setTimeout(() => input.focus(), 10);
   }
 
@@ -177,7 +191,7 @@ export class PortalModals {
     }
 
     card.appendChild(actions);
-    this.openOverlay(card, false, true);
+    this.openOverlay(card, false, 'key-mismatch', true);
   }
 
   /**
@@ -367,7 +381,7 @@ export class PortalModals {
     footer.appendChild(closeBtn);
     card.appendChild(footer);
 
-    this.openOverlay(card, true);
+    this.openOverlay(card, true, 'share');
     void refreshList();
   }
 
@@ -451,40 +465,20 @@ export class PortalModals {
       ev.preventDefault();
       errBox.style.display = 'none';
 
-      // Validate every configured STUN & TURN URI strictly per RFC 7065!
-      const rawStun = stunInput.value.trim();
-      if (rawStun) {
-        for (const item of rawStun.split(',')) {
-          const check = validateIceServerUrl(item);
-          if (!check.ok || !/^stuns?:/i.test(check.normalized)) {
-            errBox.textContent = check.error || `Invalid STUN URI: ${item}`;
-            errBox.style.display = 'block';
-            return;
-          }
-        }
-      }
-      const rawTurn = turnInput.value.trim();
-      if (rawTurn) {
-        const check = validateIceServerUrl(rawTurn);
-        if (!check.ok || !/^turns?:/i.test(check.normalized)) {
-          errBox.textContent = check.error || `Invalid TURN URI: ${rawTurn}`;
-          errBox.style.display = 'block';
-          return;
-        }
-      }
-      if (relayCheck.checked && !rawTurn) {
-        errBox.textContent = t('settings.relayNeedsTurn');
-        errBox.style.display = 'block';
-        return;
-      }
-
       const nextPrefs: IcePreferences = {
-        customStun: rawStun,
-        turnUrl: rawTurn,
+        customStun: stunInput.value.trim(),
+        turnUrl: turnInput.value.trim(),
         turnUser: userInput.value.trim(),
         turnPass: passInput.value,
         relayOnly: relayCheck.checked,
       };
+      const check = validateIcePreferences(nextPrefs);
+      if (!check.ok) {
+        errBox.textContent = check.errorKey ? t(check.errorKey) : check.error || t('common.error');
+        errBox.style.display = 'block';
+        return;
+      }
+
       passInput.value = '';
       saveIcePreferences(nextPrefs);
       setLang(langSelect.value as Lang);
@@ -493,6 +487,6 @@ export class PortalModals {
     };
 
     card.appendChild(form);
-    this.openOverlay(card, true);
+    this.openOverlay(card, true, 'settings');
   }
 }
