@@ -115,7 +115,7 @@ SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/docs/co
 
 if [ "$FULL" -eq 1 ]; then
   step "Unified Chrome CDP browser E2E suite (embedded web.DistFS)"
-  SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/e2e/browser_suite.test.mjs
+  SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=120000 test/e2e/browser_suite.test.mjs
 fi
 
 printf '\nAll gate checks passed.\n'

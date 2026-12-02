@@ -147,22 +147,27 @@ export function spawnLoggedProcess(bin, args, opts = {}) {
     child,
     getLogs: () => logs.join(''),
     stop: async () => {
-      if (child.exitCode !== null) return;
-      child.kill('SIGTERM');
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-          resolve();
-        }, 3000);
-        child.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
+      if (child.exitCode === null) {
+        child.kill('SIGTERM');
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 3000);
+          timer.unref?.();
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
         });
-      });
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref?.();
     },
   };
 }
@@ -254,8 +259,51 @@ export class CDPClient {
   }
 }
 
-export async function launchHeadlessChrome(userDataDir, extraArgs = []) {
-  const bin = findBrowserBinary();
+async function terminateChromeProcess(proc, detached) {
+  const signalTree = (sig) => {
+    if (detached && typeof proc.pid === 'number' && proc.pid > 0) {
+      try {
+        process.kill(-proc.pid, sig);
+      } catch {
+        // ignore if group already empty
+      }
+    }
+    try {
+      proc.kill(sig);
+    } catch {
+      // ignore if main process already exited
+    }
+  };
+
+  if (proc.exitCode === null) {
+    signalTree('SIGTERM');
+    await new Promise((r) => {
+      const t = setTimeout(() => {
+        signalTree('SIGKILL');
+        r();
+      }, 3000);
+      t.unref?.();
+      proc.once('exit', () => {
+        clearTimeout(t);
+        r();
+      });
+    });
+  }
+  if (detached && typeof proc.pid === 'number' && proc.pid > 0) {
+    // Reap any lingering crashpad/helper processes in the process group even after main pid exits.
+    try {
+      process.kill(-proc.pid, 'SIGKILL');
+    } catch {
+      // ignore (ESRCH when group already empty)
+    }
+  }
+  proc.stdout?.destroy();
+  proc.stderr?.destroy();
+  proc.unref?.();
+}
+
+async function launchHeadlessChromeOnce(bin, userDataDir, extraArgs, startupTimeoutMs) {
+  const detached = process.platform !== 'win32';
   const proc = spawn(
     bin,
     [
@@ -267,64 +315,106 @@ export async function launchHeadlessChrome(userDataDir, extraArgs = []) {
       '--disable-gpu',
       '--disable-dev-shm-usage',
       '--disable-background-networking',
+      '--disable-crash-reporter',
+      '--disable-breakpad',
+      '--disable-extensions',
+      '--disable-sync',
+      '--disable-component-update',
+      '--password-store=basic',
+      '--use-mock-keychain',
       '--no-first-run',
       '--no-default-browser-check',
       ...extraArgs,
       'about:blank',
     ],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
+    { stdio: ['ignore', 'ignore', 'pipe'], detached }
   );
 
-  let stderrBuf = '';
-  const wsUrl = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Chrome failed to emit DevTools WS URL. stderr:\n${stderrBuf}`));
-    }, 15_000);
-    proc.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
-      const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
-      if (m) {
+  try {
+    let stderrBuf = '';
+    const wsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Chrome failed to emit DevTools WS URL within ${startupTimeoutMs}ms. stderr:\n${stderrBuf}`));
+      }, startupTimeoutMs);
+      timer.unref?.();
+      const onData = (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
+        if (m) {
+          clearTimeout(timer);
+          proc.stderr?.off('data', onData);
+          // Keep draining stderr so Chrome never blocks on a full stderr pipe.
+          proc.stderr?.resume();
+          resolve(m[1]);
+        }
+      };
+      proc.stderr?.on('data', onData);
+      proc.once('exit', (code) => {
         clearTimeout(timer);
-        resolve(m[1]);
-      }
+        reject(new Error(`Chrome exited prematurely (${code}). stderr:\n${stderrBuf}`));
+      });
     });
-    proc.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited prematurely (${code}). stderr:\n${stderrBuf}`));
+
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`Timed out opening CDP WebSocket to ${wsUrl}`));
+      }, 5_000);
+      timer.unref?.();
+      ws.addEventListener(
+        'open',
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true }
+      );
+      ws.addEventListener(
+        'error',
+        () => {
+          clearTimeout(timer);
+          reject(new Error('Failed to open CDP WebSocket'));
+        },
+        { once: true }
+      );
     });
-  });
 
-  const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', () => reject(new Error('Failed to open CDP WebSocket')), { once: true });
-  });
+    const client = new CDPClient(ws);
+    return {
+      client,
+      proc,
+      close: async () => {
+        await client.send('Browser.close', {}, undefined, 2_000).catch(() => {});
+        client.close();
+        await terminateChromeProcess(proc, detached);
+      },
+    };
+  } catch (err) {
+    // Always terminate the entire Chrome process group on startup failure so leaked
+    // crashpad/cat/chrome children can NEVER keep Node's event loop alive indefinitely!
+    await terminateChromeProcess(proc, detached);
+    throw err;
+  }
+}
 
-  const client = new CDPClient(ws);
-  return {
-    client,
-    proc,
-    close: async () => {
-      client.close();
-      if (proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await new Promise((r) => {
-          const t = setTimeout(() => {
-            try {
-              proc.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
-            r();
-          }, 3000);
-          proc.once('exit', () => {
-            clearTimeout(t);
-            r();
-          });
-        });
-      }
-    },
-  };
+export async function launchHeadlessChrome(userDataDir, extraArgs = []) {
+  const bin = findBrowserBinary();
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const dir = attempt === 0 ? userDataDir : `${userDataDir}-retry${attempt}`;
+      if (attempt > 0) fs.mkdirSync(dir, { recursive: true });
+      return await launchHeadlessChromeOnce(bin, dir, extraArgs, 20_000);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 export async function openPageTab(cdp, url, opts = {}) {

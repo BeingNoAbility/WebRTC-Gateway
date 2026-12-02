@@ -13,6 +13,7 @@ jobs:
   test-and-build:
     name: Test & Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -118,7 +119,8 @@ jobs:
         run: node --test test/docs/config_generator.test.mjs
 
       - name: Run Chrome CDP Browser E2E Suites (Embedded DistFS)
+        timeout-minutes: 5
         env:
           AGENT_BIN: ${{ github.workspace }}/bin/agent
           SIGNAL_BIN: ${{ github.workspace }}/bin/signal
-        run: node --test test/e2e/browser_suite.test.mjs
+        run: node --test --test-timeout=120000 test/e2e/browser_suite.test.mjs
