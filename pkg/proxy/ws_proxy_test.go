@@ -3,8 +3,11 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha1" // #nosec G505 -- RFC 6455 Sec-WebSocket-Accept handshake test fixture
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -368,4 +371,187 @@ func TestRegression_P1_1_ClientInitiatedWSCloseDeliversCloseFrameAndBoundsStall(
 		t.Fatalf("stalled backend close exceeded 2s bound: %v", elapsed)
 	}
 	_ = cs.Close()
+}
+
+func TestWSProxySubprotocolStrictnessAndEmptyClose1005(t *testing.T) {
+	// Unit check: validPeerWSCloseCode preserves 1005 while validWSCloseCode still maps outbound 1005 -> 1000.
+	if got := validPeerWSCloseCode(int(websocket.StatusNoStatusRcvd)); got != 1005 {
+		t.Fatalf("expected validPeerWSCloseCode(1005) == 1005, got %d", got)
+	}
+	if got := validWSCloseCode(int(websocket.StatusNoStatusRcvd)); got != 1000 {
+		t.Fatalf("expected outbound validWSCloseCode(1005) == 1000, got %d", got)
+	}
+
+	wsAcceptKey := func(clientKey string) string {
+		h := sha1.New() // #nosec G401 -- RFC 6455 Sec-WebSocket-Accept test fixture
+		_, _ = h.Write([]byte(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		return base64.StdEncoding.EncodeToString(h.Sum(nil))
+	}
+
+	rejectedConnClosedCh := make(chan string, 8)
+	rawSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		nc, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer nc.Close()
+
+		accept := wsAcceptKey(r.Header.Get("Sec-WebSocket-Key"))
+		var hdr strings.Builder
+		hdr.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+		hdr.WriteString("Upgrade: websocket\r\n")
+		hdr.WriteString("Connection: Upgrade\r\n")
+		hdr.WriteString("Sec-WebSocket-Accept: " + accept + "\r\n")
+		switch r.URL.Path {
+		case "/ws/no-subproto":
+			// Deliberately omit Sec-WebSocket-Protocol even though client requested subprotocols.
+		case "/ws/wrong-case-subproto":
+			// Case mismatch: client asked for chat.v2, server sends CHAT.V2 (WHATWG requires exact match).
+			hdr.WriteString("Sec-WebSocket-Protocol: CHAT.V2\r\n")
+		case "/ws/dup-subproto":
+			// Duplicate Sec-WebSocket-Protocol headers violate RFC 6455 §4.1.
+			hdr.WriteString("Sec-WebSocket-Protocol: chat.v2\r\n")
+			hdr.WriteString("Sec-WebSocket-Protocol: evil.v1\r\n")
+		case "/ws/empty-then-unsolicited":
+			// Empty first header + unsolicited second header when client offered no subprotocols.
+			hdr.WriteString("Sec-WebSocket-Protocol: \r\n")
+			hdr.WriteString("Sec-WebSocket-Protocol: evil.v1\r\n")
+		case "/ws/ok-subproto":
+			hdr.WriteString("Sec-WebSocket-Protocol: chat.v2\r\n")
+		}
+		hdr.WriteString("\r\n")
+		_, _ = rw.WriteString(hdr.String())
+		_ = rw.Flush()
+
+		if r.URL.Path == "/ws/empty-close" {
+			// RFC 6455 §5.5.1: FIN=1, opcode=8 (Close), MASK=0, payload len=0 (empty Close frame).
+			_, _ = nc.Write([]byte{0x88, 0x00})
+			_ = nc.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			var tmp [64]byte
+			_, _ = nc.Read(tmp[:])
+			return
+		}
+		if r.URL.Path == "/ws/ok-subproto" {
+			// Send normal 1000 close frame (FIN=1, opcode=8, len=2, code=1000).
+			_, _ = nc.Write([]byte{0x88, 0x02, 0x03, 0xe8})
+			return
+		}
+		// For rejected handshakes, verify WSProxy tears down the TCP socket promptly.
+		_ = nc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var tmp [16]byte
+		if _, rerr := nc.Read(tmp[:]); rerr != nil {
+			rejectedConnClosedCh <- r.URL.Path
+		}
+	}))
+	defer rawSrv.Close()
+	waitRejectedClosed := func(wantPath string) {
+		t.Helper()
+		select {
+		case got := <-rejectedConnClosedCh:
+			if got != wantPath {
+				t.Fatalf("expected backend socket close for %q, got %q", wantPath, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for WSProxy to close backend socket for %q", wantPath)
+		}
+	}
+
+	pol, _ := NewDestinationPolicy(rawSrv.URL, "")
+	wsp, _ := NewWSProxy(WSProxyOptions{Policy: pol})
+
+	dialWS := func(target string, subprotoHdr string) (uint16, string, uint16, string) {
+		cm, sm := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, err := sm.AcceptStream(context.Background())
+			if err != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			wsp.HandleStream(st, rh, "198.51.100.5", NewProxyCookieJar(), nil)
+		}()
+		var hdrs []protocol.HeaderField
+		if subprotoHdr != "" {
+			hdrs = append(hdrs, protocol.HeaderField{Name: "sec-websocket-protocol", Value: subprotoHdr})
+		}
+		reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, FetchCtx: protocol.FetchCtxSameOriginClient,
+			Method: "GET", Target: target, Headers: hdrs,
+		})
+		cs, err := cm.OpenStream(reqTLV, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cs.Close()
+		rb, err := cs.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := protocol.DecodeResponseHeaders(rb)
+		var selProto string
+		for _, h := range resp.Headers {
+			if h.Name == "sec-websocket-protocol" {
+				selProto = h.Value
+			}
+		}
+		var closeCode uint16
+		var closeReason string
+		if resp.Status == http.StatusSwitchingProtocols {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ch, rerr := cs.ReadWSChunk(ctx)
+			cancel()
+			if rerr == nil && ch.Op == protocol.TypeWSClose {
+				closeCode, closeReason, _ = protocol.DecodeWSClosePayload(ch.Payload)
+			}
+		}
+		<-done
+		return resp.Status, selProto, closeCode, closeReason
+	}
+
+	// 1. Negative: upstream 101 omitting Sec-WebSocket-Protocol when client offered subprotocols -> rejected (502).
+	stNo, _, _, _ := dialWS("/ws/no-subproto", "chat.v2, chat.v1")
+	if stNo != http.StatusBadGateway {
+		t.Fatalf("Ticket 9 regression: expected 502 when upstream 101 omits requested subprotocol, got %d", stNo)
+	}
+	waitRejectedClosed("/ws/no-subproto")
+
+	// 2. Negative: case-mismatched subprotocol (CHAT.V2 vs chat.v2) -> rejected (502).
+	stCase, _, _, _ := dialWS("/ws/wrong-case-subproto", "chat.v2, chat.v1")
+	if stCase != http.StatusBadGateway {
+		t.Fatalf("expected 502 on case-mismatched subprotocol, got %d", stCase)
+	}
+	waitRejectedClosed("/ws/wrong-case-subproto")
+
+	// 2b. Negative (P2-1): duplicate Sec-WebSocket-Protocol headers -> rejected (502).
+	stDup, _, _, _ := dialWS("/ws/dup-subproto", "chat.v2")
+	if stDup != http.StatusBadGateway {
+		t.Fatalf("P2-1: expected 502 on duplicate Sec-WebSocket-Protocol headers, got %d", stDup)
+	}
+	waitRejectedClosed("/ws/dup-subproto")
+
+	// 2c. Negative (P2-1): empty + unsolicited Sec-WebSocket-Protocol when client offered none -> rejected (502).
+	stUnsol, _, _, _ := dialWS("/ws/empty-then-unsolicited", "")
+	if stUnsol != http.StatusBadGateway {
+		t.Fatalf("P2-1: expected 502 on empty+unsolicited Sec-WebSocket-Protocol headers, got %d", stUnsol)
+	}
+	waitRejectedClosed("/ws/empty-then-unsolicited")
+
+	// 3. Positive: exact matching subprotocol succeeds with 101 and echoes chat.v2.
+	stOk, protoOk, ccOk, _ := dialWS("/ws/ok-subproto", "chat.v2, chat.v1")
+	if stOk != http.StatusSwitchingProtocols || protoOk != "chat.v2" || ccOk != 1000 {
+		t.Fatalf("expected 101 chat.v2 close=1000, got status=%d proto=%q close=%d", stOk, protoOk, ccOk)
+	}
+
+	// 4. Ticket 10: upstream empty Close frame (0-byte payload) MUST be delivered as 1005 with empty reason!
+	stEmpty, _, ccEmpty, crEmpty := dialWS("/ws/empty-close", "")
+	if stEmpty != http.StatusSwitchingProtocols || ccEmpty != 1005 || crEmpty != "" {
+		t.Fatalf("Ticket 10 regression: expected empty Close frame -> code=1005 reason=\"\", got status=%d code=%d reason=%q",
+			stEmpty, ccEmpty, crEmpty)
+	}
 }

@@ -780,7 +780,7 @@ export function injectWorkerBootstrap(
     `globalThis.__P2P_GW_ESM_PATCH__=true;` +
     `const __oF=globalThis.fetch.bind(globalThis),__tO=${backendOriginJson};` +
     `globalThis.fetch=function(u,i){try{const r=u instanceof Request?u.url:String(u),p=new URL(r,location.href);` +
-    `if(__tO&&p.origin===__tO){const raw=p.pathname+p.search+p.hash,n=raw.startsWith('//')?location.origin+raw:raw;return u instanceof Request?__oF(new Request(n,u),i):__oF(n,i);}}catch(_){}return __oF(u,i);};}\n`;
+    `if(__tO&&p.origin===__tO){const s=p.search||(p.href.split('#',1)[0].endsWith('?')?'?':''),raw=p.pathname+s+p.hash,n=raw.startsWith('//')?location.origin+raw:raw;return u instanceof Request?__oF(new Request(n,u),i):__oF(n,i);}}catch(_){}return __oF(u,i);};}\n`;
 
   // Preserve leading UTF-8 BOM, ES2023 `#!` hashbang line, and `'use strict'` directive prologue.
   const prefixRe =

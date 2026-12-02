@@ -12,6 +12,10 @@ import {
   type CookieParseContext,
 } from './cookie_patch';
 import {
+  createVirtualEventSourceClass,
+  installEventSourcePatch,
+} from './eventsource_patch';
+import {
   buildPatchedRequestInit,
   installFetchAndXhrPatch,
   installWorkerFetchAndXhrPatch,
@@ -28,6 +32,9 @@ export {
   buildPatchedRequestInit,
   computeXhrBodyByteLength,
   createVirtualCookieStore,
+  createVirtualEventSourceClass,
+  installEventSourcePatch,
+  installNavigationPatch,
   installSwKeepalive,
   installXhrPatch,
   isSameCanonicalRequestUrl,
@@ -143,6 +150,7 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
       g.__P2P_GW_PATCH_INSTALLED__ = true;
       if (isWorker) {
         installWorkerFetchAndXhrPatch(cfg);
+        installEventSourcePatch(cfg);
       } else {
         const swHandle = captureAndStubServiceWorker();
         const notifyPortalSwEvicted = () => {
@@ -158,6 +166,7 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
         };
         const cookieState = installCookiePatch(cfg, swHandle, notifyPortalSwEvicted);
         installFetchAndXhrPatch(cfg, cookieState, notifyPortalSwEvicted);
+        installEventSourcePatch(cfg, { notifyPortalSwEvicted });
         const wsHandle = installVirtualWebSocket(
           cfg,
           swHandle,

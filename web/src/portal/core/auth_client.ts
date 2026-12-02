@@ -25,6 +25,79 @@ import { normalizeTargetSubpath } from './config';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const TAB_COOKIE_RESUME_PREFIX = 'p2p_gw_cookie_resume_v1:';
+const MAX_COOKIE_RESUME_TOKEN_LEN = 256;
+
+function tabCookieResumePrefix(nodeId: string): string {
+  return `${TAB_COOKIE_RESUME_PREFIX}${encodeURIComponent(nodeId)}:`;
+}
+
+function tabCookieResumeKey(nodeId: string, pkHash: string, role: 'owner' | 'public'): string {
+  return `${tabCookieResumePrefix(nodeId)}${encodeURIComponent(pkHash)}:${role}`;
+}
+
+function loadTabCookieResumeToken(
+  nodeId: string,
+  pkHash: string,
+  role: 'owner' | 'public'
+): string {
+  if (!pkHash) return '';
+  try {
+    if (typeof sessionStorage === 'undefined') return '';
+    const v = sessionStorage.getItem(tabCookieResumeKey(nodeId, pkHash, role));
+    return typeof v === 'string' && v.length > 0 && v.length <= MAX_COOKIE_RESUME_TOKEN_LEN ? v : '';
+  } catch {
+    return '';
+  }
+}
+
+function saveTabCookieResumeToken(
+  nodeId: string,
+  pkHash: string,
+  role: 'owner' | 'public',
+  token: string
+): void {
+  if (!pkHash || !token || token.length > MAX_COOKIE_RESUME_TOKEN_LEN) return;
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    sessionStorage.setItem(tabCookieResumeKey(nodeId, pkHash, role), token);
+  } catch {
+    // ignore storage quota/privacy restrictions
+  }
+}
+
+function removeTabCookieResumeToken(
+  nodeId: string,
+  pkHash: string,
+  role: 'owner' | 'public'
+): void {
+  if (!pkHash) return;
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    sessionStorage.removeItem(tabCookieResumeKey(nodeId, pkHash, role));
+  } catch {
+    // ignore
+  }
+}
+
+function clearTabCookieResumeTokens(nodeId: string): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    const prefix = tabCookieResumePrefix(nodeId);
+    const toRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(prefix)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      sessionStorage.removeItem(k);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export type AuthFsmState = 'WAIT_CHALLENGE' | 'WAIT_RESULT' | 'AUTHENTICATED' | 'FAILED';
 export type AuthMethod = 'spake2p' | 'cap' | 'public';
@@ -113,6 +186,8 @@ export class AuthClient {
   private spakeCreds: SPAKE2PProverCreds | null = null;
   private spakeCredsAgentPk = '';
   private cookieResumeToken = '';
+  private cookieResumePkHash = '';
+  private cookieResumeRole: 'owner' | 'public' | 'capability' | '' = '';
 
   // Per-handshake ephemeral state.
   private expectedConfirmV: Uint8Array | null = null;
@@ -173,6 +248,9 @@ export class AuthClient {
 
   clearCookieResumeToken(): void {
     this.cookieResumeToken = '';
+    this.cookieResumePkHash = '';
+    this.cookieResumeRole = '';
+    clearTabCookieResumeTokens(this.nodeId);
   }
 
   resetChannel(reason: string): void {
@@ -334,6 +412,21 @@ export class AuthClient {
 
         if (typeof parsed.cookie_resume_token === 'string' && parsed.cookie_resume_token) {
           this.cookieResumeToken = parsed.cookie_resume_token;
+          this.cookieResumePkHash = ctx.verifiedPkHash;
+          this.cookieResumeRole = expectedRole;
+          if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
+            saveTabCookieResumeToken(
+              this.nodeId,
+              ctx.verifiedPkHash,
+              expectedRole,
+              parsed.cookie_resume_token
+            );
+          }
+        } else if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
+          this.cookieResumeToken = '';
+          this.cookieResumePkHash = '';
+          this.cookieResumeRole = '';
+          removeTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
         }
 
         const rawMeta = isRecord(parsed.meta) ? parsed.meta : {};
@@ -456,14 +549,27 @@ export class AuthClient {
     this.spakeCreds = null;
     this.spakeCredsAgentPk = '';
     this.cookieResumeToken = '';
+    this.cookieResumePkHash = '';
+    this.cookieResumeRole = '';
   }
 
   private async sendAuthResponse(gen: number, method: AuthMethod): Promise<void> {
     if (gen !== this.channelGen || !this.channelCtx || this.state !== 'WAIT_CHALLENGE') return;
     const ctx = this.channelCtx;
     const resp: Record<string, unknown> = { method };
-    if (this.cookieResumeToken) {
-      resp.cookie_resume_token = this.cookieResumeToken;
+    const expectedRole: 'owner' | 'public' | 'capability' =
+      method === 'spake2p' ? 'owner' : method === 'cap' ? 'capability' : 'public';
+    let resumeToken =
+      this.cookieResumeToken &&
+      this.cookieResumePkHash === ctx.verifiedPkHash &&
+      this.cookieResumeRole === expectedRole
+        ? this.cookieResumeToken
+        : '';
+    if (!resumeToken && (expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
+      resumeToken = loadTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
+    }
+    if (resumeToken) {
+      resp.cookie_resume_token = resumeToken;
     }
 
     try {

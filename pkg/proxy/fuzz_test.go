@@ -77,9 +77,16 @@ func FuzzResolveSafeRootPath(f *testing.F) {
 		if err != nil {
 			return
 		}
-		// Invariant: resolved URL MUST NEVER escape TargetSubpath or contain backslashes/NUL!
+		// Invariant: resolved URL MUST NEVER escape TargetSubpath (in decoded, canonical, OR wire-escaped form)
+		// and MUST NEVER contain backslashes or NUL!
+		if dest.CanonicalPath != "/sub" && !strings.HasPrefix(dest.CanonicalPath, "/sub/") {
+			t.Fatalf("TargetSubpath canonical escape: raw=%q -> canonical=%q", rawTarget, dest.CanonicalPath)
+		}
 		if dest.URL.Path != "/sub" && !strings.HasPrefix(dest.URL.Path, "/sub/") {
-			t.Fatalf("TargetSubpath escape: raw=%q -> %q", rawTarget, dest.URL.Path)
+			t.Fatalf("TargetSubpath path escape: raw=%q -> %q", rawTarget, dest.URL.Path)
+		}
+		if wire := dest.URL.EscapedPath(); wire != "/sub" && !strings.HasPrefix(wire, "/sub/") {
+			t.Fatalf("TargetSubpath wire escape: raw=%q -> wire=%q", rawTarget, wire)
 		}
 		if strings.ContainsAny(dest.URL.Path, "\\\x00") {
 			t.Fatalf("forbidden char in resolved path: %q", dest.URL.Path)

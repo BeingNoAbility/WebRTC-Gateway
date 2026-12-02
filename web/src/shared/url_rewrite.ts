@@ -88,6 +88,16 @@ function matchTargetOrigin(trimmed: string, parsed: URL, targetOrigin?: string):
 }
 
 /**
+ * Returns the raw query component including a lone trailing `?` (which WHATWG `URL.search` omits).
+ */
+export function extractRawSearch(url: URL): string {
+  if (url.search) return url.search;
+  const hashIdx = url.href.indexOf('#');
+  const beforeHash = hashIdx === -1 ? url.href : url.href.slice(0, hashIdx);
+  return beforeHash.endsWith('?') ? '?' : '';
+}
+
+/**
  * Rewrites an HTTP/HTTPS URL targeting the exact sandbox origin or exact backend target origin.
  * Returns a root-relative path when `<base href>` is same-origin, or an absolute sandbox origin URL
  * when `<base href>` is cross-origin (so browser resolution never drifts to the foreign base!).
@@ -110,7 +120,7 @@ export function rewriteBackendUrl(rawUrl: string, ctx: UrlRewriteContext): strin
     return rawUrl;
   }
 
-  const rel = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  const rel = `${parsed.pathname}${extractRawSearch(parsed)}${parsed.hash}`;
   // P1-2 (G4): Preserve current origin when pathname starts with `//` so browsers never
   // re-parse a same-origin URL (`https://sbx//evil/x`) as a cross-origin scheme-relative URL.
   const prefix = eff.crossOriginBase || rel.startsWith('//') ? eff.curUrl.origin : '';
@@ -121,7 +131,7 @@ export function rewriteBackendUrl(rawUrl: string, ctx: UrlRewriteContext): strin
 
   const targetMatch = matchTargetOrigin(trimmed, parsed, ctx.targetOrigin);
   if (targetMatch) {
-    const targetRel = `${targetMatch.pathname}${targetMatch.search}${targetMatch.hash}`;
+    const targetRel = `${targetMatch.pathname}${extractRawSearch(targetMatch)}${targetMatch.hash}`;
     const targetPrefix = eff.crossOriginBase || targetRel.startsWith('//') ? eff.curUrl.origin : '';
     return `${targetPrefix}${targetRel}`;
   }
@@ -154,18 +164,18 @@ export function rewriteWebSocketTarget(rawUrl: string, ctx: UrlRewriteContext): 
   const hostPort = parsed.host.toLowerCase();
 
   if (hostPort === curHost) {
-    return `${parsed.pathname}${parsed.search}`;
+    return `${parsed.pathname}${extractRawSearch(parsed)}`;
   }
   if (ctx.targetOrigin) {
     try {
       const t = new URL(ctx.targetOrigin);
       if (hostPort === t.host.toLowerCase() && httpScheme === t.protocol.slice(0, -1)) {
-        return `${parsed.pathname}${parsed.search}`;
+        return `${parsed.pathname}${extractRawSearch(parsed)}`;
       }
       if (trimmed.startsWith('//') && !trimmed.startsWith('///') && !trimmed.startsWith('//\\')) {
         const relTarget = new URL(trimmed, t.origin);
         if (relTarget.origin === t.origin) {
-          return `${relTarget.pathname}${relTarget.search}`;
+          return `${relTarget.pathname}${extractRawSearch(relTarget)}`;
         }
       }
     } catch {
@@ -203,11 +213,11 @@ export function resolvePortalPopupUrl(rawUrl: string, ctx: UrlRewriteContext): s
 
   let subPath: string | null = null;
   if (resolved.origin === eff.curUrl.origin) {
-    subPath = `${resolved.pathname}${resolved.search}${resolved.hash}`;
+    subPath = `${resolved.pathname}${extractRawSearch(resolved)}${resolved.hash}`;
   } else {
     const targetMatch = matchTargetOrigin(trimmed, resolved, ctx.targetOrigin);
     if (targetMatch) {
-      subPath = `${targetMatch.pathname}${targetMatch.search}${targetMatch.hash}`;
+      subPath = `${targetMatch.pathname}${extractRawSearch(targetMatch)}${targetMatch.hash}`;
     }
   }
   if (!subPath) return null;

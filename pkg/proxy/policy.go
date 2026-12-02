@@ -53,8 +53,8 @@ func StaticPathPrefixFromContext(ctx context.Context) string {
 }
 
 // AllowsPath validates a resolved destination against the capability scope's PathPrefix using
-// BOTH the canonical decoded path AND RawPath (eliminates %2F differential bypass and
-// TargetSubpath+PathPrefix mismatch bypasses).
+// BOTH the canonical decoded path AND the wire-escaped path (eliminates %2F differential bypass,
+// ..%2F traversal bypass, and TargetSubpath+PathPrefix mismatch bypasses).
 func (c *CapabilityScope) AllowsPath(dest *ResolvedDestination) bool {
 	if c == nil {
 		return true
@@ -72,18 +72,18 @@ func (c *CapabilityScope) AllowsPath(dest *ResolvedDestination) bool {
 		!strings.HasPrefix(cleanPrefix, dest.TargetSubpath+"/") {
 		allowedPrefix = path.Clean(dest.TargetSubpath + cleanPrefix)
 	}
-	cleanReq := cleanPathPreserveSlash(dest.URL.Path)
-	if cleanReq != allowedPrefix && !strings.HasPrefix(cleanReq, allowedPrefix+"/") {
+	canonReq := dest.CanonicalPath
+	if canonReq == "" {
+		canonReq = cleanPathPreserveSlash(dest.URL.Path)
+	}
+	if canonReq != allowedPrefix && !strings.HasPrefix(canonReq, allowedPrefix+"/") {
 		return false
 	}
-	// H-7: When RawPath preserves %2F, require literal '/' boundary for allowedPrefix so
-	// `/public%2Fsecret` can NEVER bypass PathPrefix="/public"!
-	if dest.URL.RawPath != "" {
-		if dest.URL.RawPath != allowedPrefix && !strings.HasPrefix(dest.URL.RawPath, allowedPrefix+"/") {
-			return false
-		}
-	}
-	return true
+	// H-7: Also require literal '/' boundary on the wire-escaped path so `/public%2Fsecret`
+	// can NEVER bypass PathPrefix="/public", while still permitting valid percent-encoded
+	// non-ASCII or space segments (e.g. PathPrefix="/shared docs" or "/文档").
+	wirePath := dest.URL.EscapedPath()
+	return isWireUnderPrefix(wirePath, allowedPrefix)
 }
 
 // AllowsDestination validates a request AFTER policy.Resolve() against both Readonly method rules
@@ -145,14 +145,19 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 			rawPath = ep
 		}
 		// If TargetSubpath is configured, the literal upstream Destination header is NOT rewritten,
-		// so require the raw path itself to stay inside TargetSubpath instead of relying on Resolve auto-prefixing.
+		// so require BOTH canonical decoded and wire paths to stay inside TargetSubpath instead of
+		// relying on Resolve auto-prefixing.
 		if p.TargetSubpath != "" {
-			cleanRaw, rawP, _, perr := parseAndCleanPath(rawPath)
+			parsedDest, perr := parseAndCleanPath(rawPath)
 			if perr != nil {
 				return false
 			}
-			underSub := (cleanRaw == p.TargetSubpath || strings.HasPrefix(cleanRaw, p.TargetSubpath+"/")) &&
-				(rawP == "" || rawP == p.TargetSubpath || strings.HasPrefix(rawP, p.TargetSubpath+"/"))
+			rawCheck := parsedDest.wireRawPath
+			if rawCheck == "" {
+				rawCheck = (&url.URL{Path: parsedDest.wirePath}).EscapedPath()
+			}
+			underSub := isUnderSubpath(parsedDest.canonicalPath, p.TargetSubpath) &&
+				isWireUnderPrefix(rawCheck, p.TargetSubpath)
 			if !underSub {
 				return false
 			}
@@ -172,12 +177,13 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 // shared identically by HTTPProxy and WSProxy.
 // Strict 1 Agent = 1 Target Origin (zero external/multi-domain proxying).
 type DestinationPolicy struct {
-	TargetBase     *url.URL
-	TargetScheme   string // "http" or "https"
-	TargetHost     string // lowercase hostname without port
-	TargetPort     string // canonical port ("80", "443", or explicit)
-	TargetHostPort string // canonical host[:port]
-	TargetSubpath  string // "" or "/subpath" (cleaned, no trailing slash)
+	TargetBase           *url.URL
+	TargetScheme         string // "http" or "https"
+	TargetHost           string // lowercase hostname without port
+	TargetPort           string // canonical port ("80", "443", or explicit)
+	TargetHostPort       string // canonical host[:port]
+	TargetSubpath        string // "" or "/subpath" (cleaned, no trailing slash)
+	TargetSubpathEscaped string // "" or Go-valid escaped form of TargetSubpath (e.g. "/my%20app")
 
 	// Optional -upstream-host override for virtual-host reverse proxies (Nginx/Caddy/Ingress).
 	UpstreamHost     string // "" or canonical host[:port]
@@ -206,10 +212,13 @@ func NewDestinationPolicy(targetRaw string, upstreamHostRaw string) (*Destinatio
 		port = defaultSchemePort(scheme)
 	}
 	sub := ""
+	subEscaped := ""
 	if u.Path != "" && u.Path != "/" {
 		sub = strings.TrimRight(path.Clean("/"+u.Path), "/")
 		if sub == "/" {
 			sub = ""
+		} else {
+			subEscaped = (&url.URL{Path: sub}).EscapedPath()
 		}
 	}
 
@@ -219,15 +228,16 @@ func NewDestinationPolicy(targetRaw string, upstreamHostRaw string) (*Destinatio
 	}
 
 	return &DestinationPolicy{
-		TargetBase:       u,
-		TargetScheme:     scheme,
-		TargetHost:       host,
-		TargetPort:       port,
-		TargetHostPort:   canonicalHostPort(scheme, host, port),
-		TargetSubpath:    sub,
-		UpstreamHost:     upCanon,
-		UpstreamHostName: upHost,
-		UpstreamPort:     upPort,
+		TargetBase:           u,
+		TargetScheme:         scheme,
+		TargetHost:           host,
+		TargetPort:           port,
+		TargetHostPort:       canonicalHostPort(scheme, host, port),
+		TargetSubpath:        sub,
+		TargetSubpathEscaped: subEscaped,
+		UpstreamHost:         upCanon,
+		UpstreamHostName:     upHost,
+		UpstreamPort:         upPort,
 	}, nil
 }
 
@@ -344,14 +354,162 @@ func normalizeOriginScheme(scheme string) string {
 	}
 }
 
-// ResolvedDestination is the canonical validated upstream URL for HTTP or WS proxying.
+// ResolvedDestination is the validated upstream URL for HTTP or WS proxying together with
+// its canonical decoded path (used strictly for security/confinement checks without mutating
+// the upstream wire path).
 type ResolvedDestination struct {
 	URL           *url.URL
+	CanonicalPath string
 	TargetSubpath string
+}
+
+type parsedTargetPath struct {
+	decodedPath   string
+	canonicalPath string
+	wirePath      string
+	wireRawPath   string
+	rawQuery      string
+	forceQuery    bool
+}
+
+func isUnderSubpath(p, subpath string) bool {
+	return p == subpath || strings.HasPrefix(p, subpath+"/")
+}
+
+func isUnreservedASCIIByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func fromHexByte(b byte) byte {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0'
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10
+	default:
+		return 0
+	}
+}
+
+// isGoValidRawPathByte matches the exact byte set accepted unescaped by Go net/url.validEncoded(..., encodePath).
+func isGoValidRawPathByte(c byte) bool {
+	if isUnreservedASCIIByte(c) || c == '/' {
+		return true
+	}
+	switch c {
+	case '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '[', ']':
+		return true
+	}
+	return false
+}
+
+// normalizeWireRawPath preserves every valid existing %XX triplet (including hex case and %2F)
+// while percent-encoding any byte rejected by Go net/url.validEncoded (e.g. '|', space, non-ASCII)
+// so URL.EscapedPath() never silently discards RawPath and rewrites %2F to '/'.
+func normalizeWireRawPath(rawPath string) string {
+	needsEscape := false
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] == '%' && i+2 < len(rawPath) && isHexByte(rawPath[i+1]) && isHexByte(rawPath[i+2]) {
+			i += 2
+			continue
+		}
+		if !isGoValidRawPathByte(rawPath[i]) {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		return rawPath
+	}
+	const hexDigits = "0123456789ABCDEF"
+	var sb strings.Builder
+	sb.Grow(len(rawPath) + 16)
+	for i := 0; i < len(rawPath); i++ {
+		c := rawPath[i]
+		if c == '%' && i+2 < len(rawPath) && isHexByte(rawPath[i+1]) && isHexByte(rawPath[i+2]) {
+			sb.WriteString(rawPath[i : i+3])
+			i += 2
+			continue
+		}
+		if isGoValidRawPathByte(c) {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('%')
+			sb.WriteByte(hexDigits[c>>4])
+			sb.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return sb.String()
+}
+
+// isWireUnderPrefix checks that wirePath stays within canonicalPrefix along literal '/' segment
+// boundaries (never treating %2F as a separator, never allowing leading '//', and never allowing
+// needlessly percent-encoded ASCII unreserved bytes in the prefix span such as /%70ublic), while
+// supporting spaces, non-ASCII UTF-8 (both upper and lower hex), and sub-delims in prefixes.
+func isWireUnderPrefix(wirePath, canonicalPrefix string) bool {
+	if canonicalPrefix == "" || canonicalPrefix == "/" {
+		return strings.HasPrefix(wirePath, "/")
+	}
+	if !strings.HasPrefix(wirePath, "/") || strings.HasPrefix(wirePath, "//") {
+		return false
+	}
+	prefixSegs := strings.Split(strings.TrimPrefix(canonicalPrefix, "/"), "/")
+	wireSegs := strings.Split(strings.TrimPrefix(wirePath, "/"), "/")
+	if len(wireSegs) < len(prefixSegs) {
+		return false
+	}
+	for i, wantSeg := range prefixSegs {
+		gotRaw := wireSegs[i]
+		for j := 0; j < len(gotRaw); j++ {
+			if gotRaw[j] == '%' {
+				if j+2 >= len(gotRaw) || !isHexByte(gotRaw[j+1]) || !isHexByte(gotRaw[j+2]) {
+					return false
+				}
+				decodedByte := (fromHexByte(gotRaw[j+1]) << 4) | fromHexByte(gotRaw[j+2])
+				if decodedByte == '/' || isUnreservedASCIIByte(decodedByte) {
+					return false
+				}
+				j += 2
+			}
+		}
+		gotUnescaped, err := url.PathUnescape(gotRaw)
+		if err != nil || gotUnescaped != wantSeg {
+			return false
+		}
+	}
+	return true
+}
+
+// hasRawDotSegment reports whether rawPath (split strictly on literal '/', never decoding %2F)
+// contains any dot-segment (`.` / `..`, including percent-encoded `%2e` / `%2e%2e`).
+func hasRawDotSegment(rawPath string) bool {
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+		if strings.ContainsRune(seg, '%') {
+			if u, err := url.PathUnescape(seg); err == nil && (u == "." || u == "..") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Resolve translates an incoming request target strictly to the single configured -target origin
 // (confined to TargetSubpath when configured). Cross-origin proxy prefixes are rejected Fail-Closed.
+// Wire paths without literal dot-segments preserve `%2F`, consecutive slashes `//`, reserved
+// characters, percent-hex case, and empty trailing `?` queries verbatim while confinement checks
+// validate BOTH canonical decoded and wire forms.
 func (p *DestinationPolicy) Resolve(rawTarget string, isWS bool) (*ResolvedDestination, error) {
 	if rawTarget == "" || !strings.HasPrefix(rawTarget, "/") {
 		return nil, fmt.Errorf("%w: target must start with /", ErrUnsafeDestination)
@@ -363,69 +521,111 @@ func (p *DestinationPolicy) Resolve(rawTarget string, isWS bool) (*ResolvedDesti
 		return nil, fmt.Errorf("%w: cross-origin proxying is not supported (configure a local reverse proxy behind -target)", ErrUnsafeDestination)
 	}
 
-	cleanReq, rawP, rawQuery, err := parseAndCleanPath(rawTarget)
+	parsed, err := parseAndCleanPath(rawTarget)
 	if err != nil {
 		return nil, err
 	}
-	if strings.HasPrefix(cleanReq, forbiddenCrossOriginProxyPrefix) {
+	if strings.HasPrefix(parsed.canonicalPath, forbiddenCrossOriginProxyPrefix) ||
+		strings.HasPrefix(parsed.decodedPath, forbiddenCrossOriginProxyPrefix) ||
+		strings.HasPrefix(parsed.wireRawPath, forbiddenCrossOriginProxyPrefix) {
 		return nil, fmt.Errorf("%w: cross-origin proxying is not supported (configure a local reverse proxy behind -target)", ErrUnsafeDestination)
 	}
 
-	// Subpath confinement: ensure `-target http://host/subpath` can NEVER be escaped via `/../admin`
-	// or `/subpath%2Fsecret` (H-7: when rawP preserves %2F, require literal TargetSubpath boundary).
-	finalPath := cleanReq
-	finalRawPath := rawP
+	// Subpath confinement: ensure `-target http://host/subpath` can NEVER be escaped in EITHER
+	// wire or decoded canonical form (blocks `/../admin`, `/subpath%2Fsecret`, `/subpath/..%2fadmin`,
+	// and `/..%2f..%2fadmin` Fail-Closed).
+	finalPath := parsed.wirePath
+	finalRawPath := parsed.wireRawPath
+	finalCanonical := parsed.canonicalPath
 	if p.TargetSubpath != "" {
-		alreadyUnder := (cleanReq == p.TargetSubpath || strings.HasPrefix(cleanReq, p.TargetSubpath+"/")) &&
-			(rawP == "" || rawP == p.TargetSubpath || strings.HasPrefix(rawP, p.TargetSubpath+"/"))
-		if !alreadyUnder {
-			if cleanReq == "/" {
+		rawCheck := parsed.wireRawPath
+		if rawCheck == "" {
+			rawCheck = (&url.URL{Path: parsed.wirePath}).EscapedPath()
+		}
+		rawUnder := isWireUnderPrefix(rawCheck, p.TargetSubpath)
+		canonUnder := isUnderSubpath(parsed.canonicalPath, p.TargetSubpath)
+		if rawUnder && !canonUnder {
+			return nil, fmt.Errorf("%w: encoded path traversal escapes target subpath", ErrUnsafeDestination)
+		}
+		if !(rawUnder && canonUnder) {
+			if rawCheck == "/" {
 				finalPath = p.TargetSubpath + "/"
+				if parsed.wireRawPath != "" {
+					finalRawPath = p.TargetSubpathEscaped + "/"
+				}
 			} else {
-				finalPath = p.TargetSubpath + cleanReq
+				finalPath = p.TargetSubpath + parsed.wirePath
+				if parsed.wireRawPath != "" {
+					finalRawPath = p.TargetSubpathEscaped + parsed.wireRawPath
+				}
 			}
-			if rawP != "" {
-				finalRawPath = p.TargetSubpath + rawP
+			finalCanonical = cleanPathPreserveSlash(finalPath)
+			if !isUnderSubpath(finalCanonical, p.TargetSubpath) || !isUnderSubpath(finalPath, p.TargetSubpath) {
+				return nil, fmt.Errorf("%w: path escapes target subpath", ErrUnsafeDestination)
 			}
 		}
 	}
 
 	u := &url.URL{
-		Scheme:   wsOrHTTPScheme(p.TargetScheme, isWS),
-		Host:     p.TargetHostPort,
-		Path:     finalPath,
-		RawPath:  finalRawPath,
-		RawQuery: rawQuery,
+		Scheme:     wsOrHTTPScheme(p.TargetScheme, isWS),
+		Host:       p.TargetHostPort,
+		Path:       finalPath,
+		RawPath:    finalRawPath,
+		ForceQuery: parsed.forceQuery,
+		RawQuery:   parsed.rawQuery,
 	}
-	return &ResolvedDestination{URL: u, TargetSubpath: p.TargetSubpath}, nil
+	return &ResolvedDestination{
+		URL:           u,
+		CanonicalPath: finalCanonical,
+		TargetSubpath: p.TargetSubpath,
+	}, nil
 }
 
-func parseAndCleanPath(rawPathAndQuery string) (cleanPath, rawPath, rawQuery string, err error) {
-	reqPath, rawQuery := splitPathQuery(rawPathAndQuery)
+func parseAndCleanPath(rawPathAndQuery string) (parsedTargetPath, error) {
+	reqPath, rawQuery, hasQuery := splitPathQuery(rawPathAndQuery)
+	if reqPath == "" || !strings.HasPrefix(reqPath, "/") {
+		return parsedTargetPath{}, fmt.Errorf("%w: path must start with /", ErrUnsafeDestination)
+	}
+	for i := 0; i < len(reqPath); i++ {
+		if reqPath[i] < 0x20 || reqPath[i] == 0x7f {
+			return parsedTargetPath{}, fmt.Errorf("%w: control character forbidden in path", ErrUnsafeDestination)
+		}
+	}
 	if strings.ContainsRune(reqPath, '\\') || strings.Contains(strings.ToLower(reqPath), "%5c") {
-		return "", "", "", fmt.Errorf("%w: backslash forbidden in path", ErrUnsafeDestination)
+		return parsedTargetPath{}, fmt.Errorf("%w: backslash forbidden in path", ErrUnsafeDestination)
 	}
 	decodedPath, uerr := url.PathUnescape(reqPath)
 	if uerr != nil {
-		return "", "", "", fmt.Errorf("%w: invalid percent-encoding in path", ErrUnsafeDestination)
+		return parsedTargetPath{}, fmt.Errorf("%w: invalid percent-encoding in path", ErrUnsafeDestination)
 	}
 	if strings.ContainsRune(decodedPath, '\\') || strings.ContainsRune(decodedPath, '\x00') {
-		return "", "", "", fmt.Errorf("%w: forbidden character in decoded path", ErrUnsafeDestination)
+		return parsedTargetPath{}, fmt.Errorf("%w: forbidden character in decoded path", ErrUnsafeDestination)
 	}
 	// Reject path parameter traversal (`..;` / `.;` used to bypass reverse proxies on Tomcat/Spring).
 	for _, seg := range strings.Split(decodedPath, "/") {
 		if strings.HasPrefix(seg, "..;") || strings.HasPrefix(seg, ".;") {
-			return "", "", "", fmt.Errorf("%w: path parameter traversal forbidden", ErrUnsafeDestination)
+			return parsedTargetPath{}, fmt.Errorf("%w: path parameter traversal forbidden", ErrUnsafeDestination)
 		}
 	}
-	cleanP := cleanPathPreserveSlash(decodedPath)
+	canonPath := cleanPathPreserveSlash(decodedPath)
 
-	// Preserve %2F in RawPath when there is no dot-segment traversal (GitLab / S3 API compatibility).
-	lowerReq := strings.ToLower(reqPath)
-	if strings.Contains(lowerReq, "%2f") && !strings.Contains(decodedPath, "/../") && !strings.HasSuffix(decodedPath, "/..") && !strings.Contains(lowerReq, "%2e") {
-		rawPath = reqPath
+	// Collapse ONLY literal dot-segments (`/.`, `/..`, `/%2e%2e/`); preserve all other wire paths
+	// verbatim (`%2F`, `..%2F`, `//`, RFC 3986 sub-delims, percent-hex case) so the proxy never
+	// synthesizes a path-traversal differential or rewrites S3/GitLab keys.
+	wirePath := decodedPath
+	wireRawPath := normalizeWireRawPath(reqPath)
+	if hasRawDotSegment(reqPath) {
+		wirePath = canonPath
+		wireRawPath = ""
 	}
-	return cleanP, rawPath, rawQuery, nil
+	return parsedTargetPath{
+		decodedPath:   decodedPath,
+		canonicalPath: canonPath,
+		wirePath:      wirePath,
+		wireRawPath:   wireRawPath,
+		rawQuery:      rawQuery,
+		forceQuery:    hasQuery && rawQuery == "",
+	}, nil
 }
 
 // RewriteLocationHeader rewrites same-target (or same-upstream-host) Location headers to safe
@@ -492,7 +692,7 @@ func (p *DestinationPolicy) RewriteLocationHeader(loc string, currentDest *Resol
 	suffix := resolved.EscapedPath()
 	// Normalize leading multiple slashes (`//evil.example` -> `/evil.example`) to block protocol-relative redirects.
 	suffix = "/" + strings.TrimLeft(suffix, "/")
-	if resolved.RawQuery != "" {
+	if resolved.RawQuery != "" || resolved.ForceQuery {
 		suffix += "?" + resolved.RawQuery
 	}
 	if frag := resolved.EscapedFragment(); frag != "" {
@@ -536,11 +736,11 @@ func wsOrHTTPScheme(httpScheme string, isWS bool) string {
 	return "ws"
 }
 
-func splitPathQuery(raw string) (p, q string) {
+func splitPathQuery(raw string) (p, q string, hasQuery bool) {
 	if idx := strings.IndexByte(raw, '?'); idx >= 0 {
-		return raw[:idx], raw[idx+1:]
+		return raw[:idx], raw[idx+1:], true
 	}
-	return raw, ""
+	return raw, "", false
 }
 
 func cleanPathPreserveSlash(rawPath string) string {
@@ -726,7 +926,7 @@ func (p *DestinationPolicy) sanitizeReferer(rawRef string) string {
 		refPath = "/" + strings.TrimLeft(refPath, "/")
 	}
 	out := p.EffectiveOrigin() + refPath
-	if u.RawQuery != "" {
+	if u.RawQuery != "" || u.ForceQuery {
 		out += "?" + u.RawQuery
 	}
 	return out

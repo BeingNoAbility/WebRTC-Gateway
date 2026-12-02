@@ -11,6 +11,7 @@
 import { randomHex } from '../shared/crypto';
 import type { BackendMeta, CookieDelta } from '../shared/ipc';
 import { isBackendMeta, isCookieDelta, isRecord } from '../shared/ipc';
+import { extractRawSearch } from '../shared/url_rewrite';
 import { CookieMirror } from './cookie_sync';
 
 export interface TabSession {
@@ -99,7 +100,7 @@ export function sanitizeGatewaySubTarget(rawTarget: string): string | null {
     const parsed = new URL(rawTarget, 'https://sandbox.invalid');
     if (parsed.origin !== 'https://sandbox.invalid') return null;
     if (parsed.pathname.startsWith('/__p2p_gw__/')) return null;
-    return `${parsed.pathname}${parsed.search}`;
+    return `${parsed.pathname}${extractRawSearch(parsed)}`;
   } catch {
     return null;
   }
@@ -165,7 +166,7 @@ export function sanitizeEnterNextPath(rawNext: string, reqOrigin: string): strin
       }
       safeHash = asciiHash;
     }
-    return `${parsed.pathname}${parsed.search}${safeHash}`;
+    return `${parsed.pathname}${extractRawSearch(parsed)}${safeHash}`;
   } catch {
     return '/';
   }

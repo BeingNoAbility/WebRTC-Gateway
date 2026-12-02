@@ -1,5 +1,5 @@
 import { isRecord } from '../shared/ipc';
-import { resolvePortalPopupUrl, rewriteBackendUrl } from '../shared/url_rewrite';
+import { extractRawSearch, resolvePortalPopupUrl, rewriteBackendUrl } from '../shared/url_rewrite';
 import { makeRewriteCtx, type PrivateSWHandle, type RuntimePatchConfig } from './types';
 
 const MAX_CONCURRENT_DOWNLOAD_IFRAMES = 16;
@@ -17,7 +17,53 @@ function toSameOriginGatewaySubTarget(rawUrl: string, cfg: RuntimePatchConfig): 
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.origin !== location.origin) return null;
     if (parsed.pathname.startsWith('/__p2p_gw__/')) return null;
-    return `${parsed.pathname}${parsed.search}`;
+    return `${parsed.pathname}${extractRawSearch(parsed)}`;
+  } catch {
+    return null;
+  }
+}
+
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+function getLinkRawHref(el: Element): string {
+  return (
+    el.getAttribute('href') ||
+    (typeof el.getAttributeNS === 'function' ? el.getAttributeNS(XLINK_NS, 'href') : null) ||
+    el.getAttribute('xlink:href') ||
+    ''
+  );
+}
+
+function findClickedLink(ev: MouseEvent): Element | null {
+  if (typeof ev.composedPath === 'function') {
+    for (const node of ev.composedPath()) {
+      if (!node || typeof node !== 'object') continue;
+      const el = node as Element;
+      const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
+      if ((tag === 'a' || tag === 'area') && typeof el.getAttribute === 'function' && getLinkRawHref(el)) {
+        return el;
+      }
+    }
+  }
+  const target = ev.target as Element | null;
+  if (!target || typeof target.closest !== 'function') return null;
+  try {
+    return target.closest('a[href], a[xlink\\:href], area[href]');
+  } catch {
+    return target.closest('a[href]');
+  }
+}
+
+function toExternalHttpUrl(rawUrl: string): string | null {
+  if (!rawUrl) return null;
+  if (!location.origin || location.origin === 'null') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  try {
+    const parsed = new URL(trimmed, document.baseURI);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.origin === location.origin) return null;
+    return parsed.href;
   } catch {
     return null;
   }
@@ -35,6 +81,9 @@ export function installNavigationPatch(
   swHandle: PrivateSWHandle | null = null,
   notifyPortalSwEvicted?: () => void
 ): void {
+  const isDirectAppFrame = Boolean(
+    window.parent && window.parent !== window && window.parent === window.top
+  );
   const getSwTarget = async (): Promise<ServiceWorker | null> => {
     if (!swHandle) return null;
     const ctrl = swHandle.getController();
@@ -344,9 +393,9 @@ export function installNavigationPatch(
     'click',
     (ev: MouseEvent) => {
       if (ev.defaultPrevented || ev.button !== 0) return;
-      const anchor = (ev.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      const anchor = findClickedLink(ev);
       if (!anchor) return;
-      const rawHref = anchor.getAttribute('href') || '';
+      const rawHref = getLinkRawHref(anchor);
       if (!rawHref || rawHref.startsWith('#')) return;
 
       const ctx = makeRewriteCtx(cfg);
@@ -359,7 +408,13 @@ export function installNavigationPatch(
         }
       }
 
-      const rawTarget = anchor.getAttribute('target') || '';
+      const ownTarget = anchor.getAttribute('target') || '';
+      const baseTarget = ownTarget
+        ? ''
+        : (typeof document.querySelector === 'function'
+            ? document.querySelector('base[target]')?.getAttribute('target') || ''
+            : '');
+      const rawTarget = ownTarget || baseTarget;
       const tgt = rawTarget.toLowerCase();
       if (tgt === '_top' || tgt === '_parent') {
         anchor.setAttribute('target', '_self');
@@ -374,7 +429,31 @@ export function installNavigationPatch(
       }
       const rewritten = rewriteBackendUrl(rawHref, ctx);
       if (rewritten !== rawHref) {
-        anchor.setAttribute('href', rewritten);
+        if (anchor.hasAttribute('href')) {
+          anchor.setAttribute('href', rewritten);
+        } else if (typeof anchor.setAttributeNS === 'function' && anchor.getAttributeNS?.(XLINK_NS, 'href')) {
+          anchor.setAttributeNS(XLINK_NS, 'xlink:href', rewritten);
+        } else if (anchor.hasAttribute('xlink:href')) {
+          anchor.setAttribute('xlink:href', rewritten);
+        }
+      }
+      // Ticket 12-A: Portal's strict Fail-Closed CSP (`frame-src <sandboxOrigin>`) blocks navigating
+      // the root `appFrame` to any external origin. Redirect same-frame external HTTP(S) link clicks
+      // (excluding Shift/Alt modifier clicks and `<base target="childFrame">`) to a new tab with
+      // `noopener,noreferrer` so Portal CSP stays strict and the sandbox origin is never leaked in Referer.
+      if (
+        isDirectAppFrame &&
+        !ev.shiftKey &&
+        !ev.altKey &&
+        !anchor.hasAttribute('download') &&
+        (!tgt || tgt === '_self' || tgt === '_top' || tgt === '_parent')
+      ) {
+        const extHref = toExternalHttpUrl(rewritten);
+        if (extHref) {
+          ev.preventDefault();
+          origWindowOpen(extHref, '_blank', 'noopener,noreferrer');
+          return;
+        }
       }
       if (isNamedFrameTarget(rawTarget) && swHandle) {
         const subTarget = toSameOriginGatewaySubTarget(rewritten, cfg);
@@ -467,8 +546,6 @@ export function installNavigationPatch(
 
   // Sync top-level appFrame route & document title to Portal ONLY from direct child of Portal (`window.parent === window.top`),
   // never from nested sub-iframes inside the app!
-  const isDirectAppFrame =
-    window.parent && window.parent !== window && window.parent === window.top;
   if (isDirectAppFrame && cfg.portalOrigin) {
     const postToPortal = (msg: Record<string, unknown>) => {
       try {
