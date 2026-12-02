@@ -11,6 +11,7 @@
  *  Suite 6: Safari 17–26.x Transferable ReadableStream Fallback (Chunked Port Download + Upload + XHR Progress)
  *  Suite 7: Accept-Language Negotiation, Subpath SPA Entry (-target .../subapp) & Connection Lifecycle Logs
  *  Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes, CookieStore, <a download> & Protocol-Relative URLs
+ *  Suite 9: Wire Path Preservation, Multi-Value Headers/statusText, Portal Reload Cookie Resume, WS Subprotocol/1005, SSE Last-Event-ID & External Link _blank
  */
 
 import test from 'node:test';
@@ -2518,8 +2519,380 @@ test('V7 Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes,
   } finally {
     if (chrome) await chrome.close();
     if (agentProc) await agentProc.stop();
-    await signalProc.stop();
+    if (signalProc) await signalProc.stop();
     await connectProxy.close();
     await new Promise((resolve) => labBackend.close(resolve));
+  }
+});
+
+// ============================================================================
+// Suite 9: Round 2 Black-Box Audit Regressions
+// Verifies Tickets 1-3 (exact wire path/query preservation + ..%2f non-collapse),
+// Ticket 4 (multi-value response headers), Ticket 5 (standard statusText),
+// Ticket 8a (top-level Portal reload preserves HttpOnly & visible cookies),
+// Tickets 9-10 (WS subprotocol strict rejection + empty Close frame -> 1005),
+// Ticket 11 (EventSource auto-reconnect preserves Last-Event-ID),
+// and Ticket 12-A (same-frame external <a href> opens _blank without crashing appFrame).
+// ============================================================================
+test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cookies, WS Subprotocol/1005, SSE Last-Event-ID & External Links', async () => {
+  const sigPort = await getFreePort();
+  const backendPort = await getFreePort();
+  const extPort = await getFreePort();
+  const chromeProfile = path.join(workDir, 'suite9-profile');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+
+  const extSockets = new Set();
+  const extServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body><h1 id="ext-ok">EXTERNAL-OK</h1></body></html>');
+  });
+  extServer.on('connection', (s) => {
+    extSockets.add(s);
+    s.once('close', () => extSockets.delete(s));
+  });
+  await new Promise((resolve) => extServer.listen(extPort, '127.0.0.1', resolve));
+
+  const labSockets = new Set();
+  const sseSeenLeis = [];
+  const labBackend = http.createServer((req, res) => {
+    const rawUrl = req.url || '/';
+    if (rawUrl === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Suite9</title></head><body>` +
+        `<h1 id="s9-h1">SUITE9 READY</h1>` +
+        `<a id="extLink" href="http://127.0.0.1:${extPort}/ext" style="display:inline-block;padding:12px;">External Link</a>` +
+        `</body></html>`
+      );
+      return;
+    }
+    if (rawUrl === '/admin/secret') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ADMIN-SECRET');
+      return;
+    }
+    if (rawUrl === '/bucket/a//b.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OBJECT-DOUBLE-SLASH');
+      return;
+    }
+    if (rawUrl === '/bucket/a/b.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OBJECT-SINGLE-SLASH');
+      return;
+    }
+    if (rawUrl === '/bucket/%2Fleading.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OBJECT-ENCODED-SLASH');
+      return;
+    }
+    if (rawUrl === '/bucket/..%2F..%2Fescape.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OBJECT-DOTDOT-NAME');
+      return;
+    }
+    if (rawUrl.startsWith('/echo') || rawUrl.startsWith('/%2f%2f')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ rawUrl }));
+      return;
+    }
+    if (rawUrl === '/multi') {
+      res.writeHead(200, [
+        ['Content-Type', 'text/plain'],
+        ['X-Multi', 'alpha'],
+        ['X-Multi', 'beta'],
+        ['X-Multi', 'gamma'],
+        ['Warning', '199 gw "w1"'],
+        ['Warning', '299 gw "w2"'],
+        ['Via', '1.1 alpha'],
+        ['Via', '1.1 beta'],
+        ['Content-Language', 'en'],
+        ['Content-Language', 'de'],
+        ['X-Custom', 'one'],
+        ['X-Custom', 'two'],
+      ]);
+      res.end('multi-ok');
+      return;
+    }
+    if (rawUrl === '/st418') {
+      res.writeHead(418, { 'Content-Type': 'text/plain' });
+      res.end('teapot');
+      return;
+    }
+    if (rawUrl === '/st429') {
+      res.writeHead(429, { 'Content-Type': 'text/plain', 'Retry-After': '30' });
+      res.end('slow');
+      return;
+    }
+    if (rawUrl === '/login') {
+      res.writeHead(200, [
+        ['Content-Type', 'text/plain'],
+        ['Set-Cookie', 'sid=s9-httponly; Path=/; HttpOnly'],
+        ['Set-Cookie', 'theme=dark; Path=/'],
+      ]);
+      res.end('LOGGED-IN');
+      return;
+    }
+    if (rawUrl === '/me') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cookie: req.headers.cookie || '' }));
+      return;
+    }
+    if (rawUrl === '/sse') {
+      const rawLei = req.headers['last-event-id'] || null;
+      // Node HTTP parser decodes header bytes as Latin-1; decode UTF-8 bytes sent on wire.
+      const lei = rawLei === null ? null : Buffer.from(rawLei, 'latin1').toString('utf8');
+      sseSeenLeis.push(lei);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      if (lei === '事件-3') {
+        res.write('id: 4\ndata: e4\n\n');
+        setTimeout(() => res.end(), 50);
+      } else {
+        res.write('retry: 80\nid: 1\ndata: e1\n\nid: 2\ndata: e2\n\nid: 事件-3\ndata: e3\n\n');
+        setTimeout(() => res.end(), 50);
+      }
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('NOT-FOUND');
+  });
+
+  labBackend.on('connection', (s) => {
+    labSockets.add(s);
+    s.once('close', () => labSockets.delete(s));
+  });
+  labBackend.on('upgrade', (req, socket) => {
+    labSockets.add(socket);
+    socket.once('close', () => labSockets.delete(socket));
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    const lines = [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+    ];
+    // Deliberately omit Sec-WebSocket-Protocol on both /ws/no-subproto and /ws/empty-close.
+    socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    socket.on('error', () => {});
+    if (req.url === '/ws/empty-close') {
+      setTimeout(() => {
+        try {
+          socket.write(Buffer.from([0x88, 0x00]));
+        } catch {
+          // ignore
+        }
+        setTimeout(() => socket.destroy(), 150);
+      }, 100);
+    }
+  });
+  await new Promise((resolve) => labBackend.listen(backendPort, '127.0.0.1', resolve));
+
+  const sigSecret = 's9-secret-16bytes-ok';
+  const portalOrigin = `http://localhost:${sigPort}`;
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-dev',
+    '-signal-secret', sigSecret,
+  ]);
+  let agentProc = null;
+  let chrome = null;
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      await r.body?.cancel();
+      return r.ok;
+    }, 10_000, 'suite9 signal /healthz');
+
+    agentProc = spawnLoggedProcess(agentBin, [
+      '-id', 'suite9',
+      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret', sigSecret,
+      '-access-secret', 's9-owner-pass',
+      '-identity-key', path.join(workDir, 'suite9.key'),
+      '-target', `http://127.0.0.1:${backendPort}`,
+      '-ice-mdns=false',
+      '-stun-servers', 'none',
+    ]);
+    await waitFor(() => agentProc.getLogs().includes('Registered node=suite9'), 10_000, 'suite9 agent reg');
+
+    chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
+    const tab = await openPageTab(chrome.client, `${portalOrigin}/#suite9`);
+    await submitOwnerPassword(tab, 's9-owner-pass');
+    const isS9Frame = (u) => u.includes('.localhost:') && !u.includes('/__p2p_gw__/');
+    await waitFor(
+      () => tab.evalInChildFrame(isS9Frame, `document.getElementById('s9-h1')?.textContent === 'SUITE9 READY'`).catch(() => false),
+      20_000,
+      'suite9 appFrame READY'
+    );
+
+    // 9A + 9B + 9C + 9D: Run wire-path, multi-header, statusText, WS subprotocol/1005 & SSE Last-Event-ID probes inside appFrame.
+    const probe = await tab.evalInChildFrame(isS9Frame, `(async () => {
+      const getText = async (p) => { const r = await fetch(p); return { status: r.status, statusText: r.statusText, body: await r.text() }; };
+      const getJson = async (p) => { const r = await fetch(p); return { status: r.status, json: await r.json() }; };
+
+      // Tickets 1-3
+      const traversal = await getText('/public/..%2f..%2fadmin/secret');
+      const s3Double = await getText('/bucket/a//b.txt');
+      const s3Encoded = await getText('/bucket/%2Fleading.txt');
+      const s3DotDot = await getText('/bucket/..%2F..%2Fescape.txt');
+      const emptyQ = await getJson('/echo?');
+      const multiSlash = await getJson('/echo//double///slash');
+      const reserved = await getJson("/echo/~user/!$&'()*+,;=:@[]");
+      const pctCase = await getJson('/echo/a%0d%0aX-Injected:1');
+      const leadingPct = await getJson('/%2f%2fevil.example/x');
+      const semiBlock = await fetch('/echo/..;/..;/etc/passwd').then(r => r.status);
+
+      // Ticket 4 & 5
+      const multiR = await fetch('/multi');
+      const multiHeaders = {
+        xMulti: multiR.headers.get('x-multi'),
+        warning: multiR.headers.get('warning'),
+        via: multiR.headers.get('via'),
+        contentLanguage: multiR.headers.get('content-language'),
+        xCustom: multiR.headers.get('x-custom'),
+        statusText: multiR.statusText,
+      };
+      const st418 = await getText('/st418');
+      const st429 = await getText('/st429');
+      const st404 = await getText('/missing');
+      const xhr404 = await new Promise((resolve) => {
+        const x = new XMLHttpRequest();
+        x.open('GET', '/missing');
+        x.onload = () => resolve({ status: x.status, statusText: x.statusText });
+        x.send();
+      });
+
+      // Ticket 9: 101 omitting requested subprotocol MUST fail with error + close 1006 (never open)
+      const wsOrigin = location.origin.replace(/^http/, 'ws');
+      const wsNoSub = await new Promise((resolve) => {
+        const events = [];
+        const ws = new WebSocket(wsOrigin + '/ws/no-subproto', ['chat.v2', 'chat.v1']);
+        const t = setTimeout(() => { ws.close(); resolve({ events, timeout: true }); }, 5000);
+        ws.onopen = () => events.push('open');
+        ws.onerror = () => events.push('error');
+        ws.onclose = (e) => { clearTimeout(t); resolve({ events, code: e.code, protocol: ws.protocol }); };
+      });
+
+      // Ticket 10: empty Close frame -> code 1005, reason '', wasClean true
+      const wsEmptyClose = await new Promise((resolve) => {
+        const ws = new WebSocket(wsOrigin + '/ws/empty-close');
+        const t = setTimeout(() => { ws.close(); resolve({ timeout: true }); }, 5000);
+        ws.onclose = (e) => { clearTimeout(t); resolve({ code: e.code, reason: e.reason, wasClean: e.wasClean }); };
+      });
+
+      // Ticket 11: EventSource auto-reconnect preserves Last-Event-ID with zero duplicates
+      const sseIds = await new Promise((resolve) => {
+        const ids = [];
+        const es = new EventSource('/sse');
+        const t = setTimeout(() => { es.close(); resolve(ids); }, 8000);
+        es.onmessage = (e) => {
+          ids.push(e.lastEventId + ':' + e.data);
+          if (ids.length >= 4) { clearTimeout(t); es.close(); resolve(ids); }
+        };
+      });
+
+      // Ticket 8a step 1: login sets HttpOnly sid + visible theme
+      await fetch('/login');
+      const beforeReloadMe = await fetch('/me').then(r => r.json());
+      const beforeReloadDocCookie = document.cookie;
+
+      return {
+        traversal, s3Double, s3Encoded, s3DotDot,
+        emptyQ, multiSlash, reserved, pctCase, leadingPct, semiBlock,
+        multiHeaders, st418, st429, st404, xhr404,
+        wsNoSub, wsEmptyClose, sseIds,
+        beforeReloadMe, beforeReloadDocCookie,
+      };
+    })()`, 30_000);
+
+    // Assert Tickets 1-3
+    assert.equal(probe.traversal.status, 404, 'Ticket 1: /public/..%2f..%2fadmin/secret must NOT fold to /admin/secret');
+    assert.equal(probe.s3Double.body, 'OBJECT-DOUBLE-SLASH');
+    assert.equal(probe.s3Encoded.body, 'OBJECT-ENCODED-SLASH');
+    assert.equal(probe.s3DotDot.body, 'OBJECT-DOTDOT-NAME');
+    assert.equal(probe.emptyQ.json.rawUrl, '/echo?');
+    assert.equal(probe.multiSlash.json.rawUrl, '/echo//double///slash');
+    assert.equal(probe.reserved.json.rawUrl, "/echo/~user/!$&'()*+,;=:@[]");
+    assert.equal(probe.pctCase.json.rawUrl, '/echo/a%0d%0aX-Injected:1');
+    assert.equal(probe.leadingPct.json.rawUrl, '/%2f%2fevil.example/x');
+    assert.equal(probe.semiBlock, 403, '..; traversal must remain 403 Fail-Closed');
+
+    // Assert Tickets 4 & 5
+    assert.equal(probe.multiHeaders.xMulti, 'alpha, beta, gamma');
+    assert.equal(probe.multiHeaders.warning, '199 gw "w1", 299 gw "w2"');
+    assert.equal(probe.multiHeaders.via, '1.1 alpha, 1.1 beta');
+    assert.equal(probe.multiHeaders.contentLanguage, 'en, de');
+    assert.equal(probe.multiHeaders.xCustom, 'one, two');
+    assert.equal(probe.multiHeaders.statusText, 'OK');
+    assert.equal(probe.st418.statusText, "I'm a Teapot");
+    assert.equal(probe.st429.statusText, 'Too Many Requests');
+    assert.equal(probe.st404.statusText, 'Not Found');
+    assert.equal(probe.xhr404.statusText, 'Not Found');
+
+    // Assert Tickets 9 & 10
+    assert.ok(!probe.wsNoSub.events.includes('open'), `Ticket 9: WS without subprotocol must not open: ${JSON.stringify(probe.wsNoSub)}`);
+    assert.ok(probe.wsNoSub.events.includes('error'));
+    assert.equal(probe.wsNoSub.code, 1006);
+    assert.deepEqual(probe.wsEmptyClose, { code: 1005, reason: '', wasClean: true });
+
+    // Assert Ticket 11 + P1-3 (non-ASCII UTF-8 Last-Event-ID without double-UTF-8 mojibake)
+    assert.deepEqual(probe.sseIds, ['1:e1', '2:e2', '事件-3:e3', '4:e4']);
+    assert.deepEqual(sseSeenLeis, [null, '事件-3'], 'Ticket 11 / P1-3: EventSource reconnect MUST deliver exact UTF-8 Last-Event-ID: 事件-3');
+
+    // Assert Ticket 8a: Top-level Portal reload preserves BOTH HttpOnly sid and visible theme!
+    assert.ok(probe.beforeReloadMe.cookie.includes('sid=s9-httponly'));
+    assert.ok(probe.beforeReloadDocCookie.includes('theme=dark'));
+    await tab.reload();
+    await submitOwnerPassword(tab, 's9-owner-pass');
+    await waitFor(
+      () => tab.evalInChildFrame(isS9Frame, `document.getElementById('s9-h1')?.textContent === 'SUITE9 READY'`).catch(() => false),
+      20_000,
+      'suite9 appFrame READY after Portal reload'
+    );
+    const afterReload = await tab.evalInChildFrame(isS9Frame, `(async () => ({
+      me: await fetch('/me').then(r => r.json()),
+      docCookie: document.cookie,
+    }))()`);
+    assert.ok(
+      afterReload.me.cookie.includes('sid=s9-httponly') && afterReload.me.cookie.includes('theme=dark'),
+      `Ticket 8a: Portal reload lost proxied app cookies: ${JSON.stringify(afterReload)}`
+    );
+    assert.ok(afterReload.docCookie.includes('theme=dark'), 'Ticket 8a: visible cookie mirror must be restored after Portal reload');
+
+    // Assert Ticket 12-A: Real user click on same-frame external <a href> opens new tab and preserves appFrame!
+    const aRect = await tab.evalInChildFrame(isS9Frame, `(() => { const r = document.getElementById('extLink').getBoundingClientRect(); return { x: r.left + 20, y: r.top + 12 }; })()`);
+    const fRect = await tab.eval(`(() => { const r = document.querySelector('iframe.p2p-app-frame').getBoundingClientRect(); return { x: r.left, y: r.top }; })()`);
+    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
+    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
+
+    const extTargetUrl = `http://127.0.0.1:${extPort}/ext`;
+    await waitFor(async () => {
+      const { targetInfos } = await chrome.client.send('Target.getTargets');
+      return targetInfos.some((t) => t.type === 'page' && t.url === extTargetUrl);
+    }, 10_000, 'Ticket 12-A external link opened in new tab');
+
+    const appStillAlive = await tab.evalInChildFrame(isS9Frame, `document.getElementById('s9-h1')?.textContent === 'SUITE9 READY'`);
+    assert.equal(appStillAlive, true, 'Ticket 12-A: appFrame must stay intact instead of hitting chrome-error://');
+
+    assert.deepEqual(tab.getGatewayErrors(), []);
+    assert.deepEqual(tab.getExceptions(), []);
+    await tab.close();
+  } finally {
+    if (chrome) await chrome.close();
+    if (agentProc) await agentProc.stop();
+    if (signalProc) await signalProc.stop();
+    for (const s of labSockets) s.destroy();
+    for (const s of extSockets) s.destroy();
+    labBackend.closeAllConnections?.();
+    extServer.closeAllConnections?.();
+    await new Promise((resolve) => labBackend.close(resolve));
+    await new Promise((resolve) => extServer.close(resolve));
   }
 });

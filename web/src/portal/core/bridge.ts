@@ -44,6 +44,8 @@ const MAX_CONCURRENT_WS_STREAMS = 64;
 const MAX_PENDING_WS_WRITE_BYTES = MAX_WS_MESSAGE_BYTES; // 16 MiB strict per-WS outbound buffer cap
 const WS_CLOSE_ACK_TIMEOUT_MS = 2_000;
 const MAX_ROUTE_SYNC_LEN = 4096;
+// RFC 6455 §4.1 / RFC 9110 §5.6.2 token characters for Sec-WebSocket-Protocol entries.
+const WS_SUBPROTOCOL_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 const FORBIDDEN_SANDBOX_REQ_HEADERS = new Set([
   'host',
@@ -618,9 +620,18 @@ export class TunnelBridge {
     }
 
     const headers: HeaderField[] = [];
-    const protocols = Array.isArray(msg.protocols)
-      ? msg.protocols.filter((p): p is string => typeof p === 'string').slice(0, 16)
-      : [];
+    const protocols: string[] = [];
+    if (Array.isArray(msg.protocols)) {
+      const seenProtos = new Set<string>();
+      for (const rawProto of msg.protocols.slice(0, 16)) {
+        if (typeof rawProto !== 'string' || !WS_SUBPROTOCOL_TOKEN_RE.test(rawProto) || seenProtos.has(rawProto)) {
+          this.rejectWsPort(wsPort, 'Invalid or duplicate WebSocket subprotocol');
+          return;
+        }
+        seenProtos.add(rawProto);
+        protocols.push(rawProto);
+      }
+    }
     if (protocols.length > 0) {
       headers.push({ name: 'sec-websocket-protocol', value: protocols.join(', ') });
     }
@@ -830,12 +841,28 @@ export class TunnelBridge {
       return;
     }
 
-    let negotiatedProto = '';
+    const protoVals: string[] = [];
     for (const h of resp.headers) {
-      if (h.name === 'sec-websocket-protocol') {
-        negotiatedProto = h.value;
-        break;
+      if (h.name.toLowerCase() === 'sec-websocket-protocol') {
+        protoVals.push(h.value);
       }
+    }
+    // WHATWG WebSockets / Fetch §4.5 & RFC 6455 §4.1: offered subprotocols require a single
+    // exact selected match; duplicate or unrequested Sec-WebSocket-Protocol headers must fail.
+    let negotiatedProto = '';
+    if (protocols.length > 0) {
+      if (protoVals.length !== 1 || !protoVals[0] || !protocols.includes(protoVals[0])) {
+        const reason = 'WebSocket handshake failed: server did not select a requested subprotocol';
+        this.rejectWsPort(wsPort, reason);
+        finishWs(1006, reason, false, true);
+        return;
+      }
+      negotiatedProto = protoVals[0];
+    } else if (protoVals.length > 0) {
+      const reason = 'WebSocket handshake failed: unexpected Sec-WebSocket-Protocol header';
+      this.rejectWsPort(wsPort, reason);
+      finishWs(1006, reason, false, true);
+      return;
     }
     const cookieDeltas = fromCookieTLVEntries(resp.cookieDeltas);
     if (cookieDeltas.length > 0) {

@@ -42,7 +42,7 @@ flowchart LR
 - **零离线暴破预言机**：访客口令（`ACCESS_SECRET`，与 `-allow-public` 互斥，并存启动即拒）结合已校验的 `agent_pk` 与 `node_id` 经 1-Block `PBKDF2-HMAC-SHA256`（300,000 次迭代）+ `HKDF-SHA256`（`p2pgw-v7:spake2p-w0w1`）派生为 SPAKE2+ 验证子（`w0`, `L = w1·G`），并在 DTLS `p2pctrl` 内完成 **RFC 9383 SPAKE2+（P-256）双向零知识认证**（验证双方 `confirm_p` 与 `confirm_v`，严格要求完成远端证书指纹核验并下发挑战后方受理 `AUTH_RESPONSE`，拒绝降级与认证前任何数据通道业务帧）；
 - **先输入口令后建联与单连接单次尝试**：Portal 在收到 `JoinedDTO` 后先展示口令弹窗，待用户输入完毕再建立 `RTCPeerConnection`，避免人类输入耗时触发 10 秒 `UnauthSessionTimeout`；每条连接严格仅允许 1 次认证尝试；认证完成后 Portal 立即关闭信令 WebSocket；
 - **抗 IPv6 轮换、单 IP 串行化与全局 Fail-Closed 限流**：`VisitorAuthLimiter` 先对 IPv4-mapped IPv6 调用 `Unmap()` 再将真实 IPv6 归一至 `/64` 前缀，同时执行单 IP 并发握手上限（`4`）、单 IP 认证尝试串行化、活跃 5 分钟锁定永不驱逐的 LRU 表、表满 Fail-Closed 及全局失败速率上限（60 次/分钟），且对信令传入的 `ClientIP` 严格按 `netip.ParseAddr` 校验；
-- **统一静默重连**：断连时按需重连信令、新建 `RTCPeerConnection` 并复用当前 Tab 内存派生的 `(w0, w1)` 静默完成完整 SPAKE2+ 重认证，不落盘明文口令且保活 `appFrame`。
+- **统一静默重连与同标签刷新 Cookie 续用边界**：断连时按需重连信令、新建 `RTCPeerConnection` 并复用当前 Tab 内存派生的 `(w0, w1)` 静默完成完整 SPAKE2+ 重认证，不落盘明文口令且保活 `appFrame`；`owner` / `public` 会话可将服务端签发的不透明 `cookie_resume_token` 按 `(nodeId, verifiedPkHash, role)` 严格绑定存入当前标签页 `sessionStorage`（能力分享永不写入，重置沙箱即清空），使得同标签顶层刷新且 Agent 进程未重启时可续用内存中的 `ProxyCookieJar`（SPAKE2+ 凭据仍仅驻留内存并在 `pagehide` 清零，Agent 进程重启仍清空全内存 Cookie 池）。
 
 ---
 
@@ -63,7 +63,7 @@ flowchart LR
 ```
 
 - **零密码再输入签发、跨进程锁合并与实时持续吊销**：Owner 可在 Portal 分享弹窗内经分片 `p2pctrl` 的 `CAP_REQ` 签发、列举并即时吊销能力令牌，也可用 CLI `./bin/agent -mint-link 24h -mint-readonly -mint-path /public` 离线签发；`-state-file` 经跨进程文件锁 + `AtomicFileStore` 读盘并集合并（`revoked` 只增不减）原子持久化，活跃 Agent 按文件变更轻量重载并立即使吊销与新签发记录生效；Portal 载入分享链接后立即使用 `history.replaceState` 清洗地址栏中的 `cap=` 参数；
-- **后置规范化范围与独立会话隔离**：Agent 在 `DestinationPolicy.Resolve` 规范化路径（叠加 `TargetSubpath`）之后才校验 `path_prefix` 与 `readonly`（并剥离 `X-HTTP-Method-Override`），运行时同步检查令牌过期，并为每个能力访客分配独立 `guestPool` 随机 `ProxyCookieJar`（`cap:<jti>:<rand>`），杜绝同链访客共享 `HttpOnly` 会话；
+- **后置双层路径范围与独立会话隔离**：Agent 在 `DestinationPolicy.Resolve` 同时校验解码规范路径与字面 `/` 分段线路径（确保 `%2F`、`..%2F`、空格及非 ASCII UTF-8 前缀既不被错误折叠，也无法突破 `TargetSubpath` 与 `path_prefix` 边界），并校验 `readonly`（剥离 `X-HTTP-Method-Override`）与运行时过期，同时为每个能力访客分配独立 `guestPool` 随机 `ProxyCookieJar`（`cap:<jti>:<rand>`），杜绝同链访客共享 `HttpOnly` 会话；
 - **安全声明说明**：分享链接本质为持有者令牌（Bearer Capability），请为外部分享设置短有效期、最小路径前缀与只读权限，并在不需要时即时吊销。
 
 ---
@@ -81,6 +81,6 @@ flowchart LR
 
 ## 5. 单目标代理边界、Fail-Closed mDNS、客户端 IP 透传与 `O_NOFOLLOW` 静态沙箱
 
-- **严格单目标精确源与 WS 302 逃逸阻断**：每个 Agent 仅允许转发至管理员显式配置的单一 `-target` 精确 `(scheme, host, port)` 及可选子路径，拒绝 `/__p2p_proxy__/`、`//` 同源开放重定向、反斜杠与 `..;` 穿越；消费 P2PMux V8 `FetchCtx` 位域（未置位 `SameOriginClient` 一律 Fail-Closed 判跨站）；`-upstream-host` 仅覆写虚拟主机 `Host`/源语义及默认 HTTPS SNI，不改变实际拨号目标；WebSocket 拨号禁用 302 重定向；
+- **严格单目标精确源、线路径保真与 WS 握手硬校验**：每个 Agent 仅允许转发至管理员显式配置的单一 `-target` 精确 `(scheme, host, port)` 及可选子路径，将安全判定用规范路径与线路径解耦以原样保留无字面点段的 `%2F`、`..%2F`、`//`、保留字符与空 `?` 查询，同时 Fail-Closed 拒绝 `/__p2p_proxy__/`、`//` 同源开放重定向、原始控制字符、反斜杠与 `..;` 穿越；消费 P2PMux V8 `FetchCtx` 位域（未置位 `SameOriginClient` 一律 Fail-Closed 判跨站）；`-upstream-host` 仅覆写虚拟主机 `Host`/源语义及默认 HTTPS SNI，不改变实际拨号目标；WebSocket 拨号禁用 302 重定向，并由 Go `WSProxy` 与 Portal `TunnelBridge` 双端严格校验 WHATWG / RFC 6455 `Sec-WebSocket-Protocol` 单一精确匹配（拒绝缺失、不匹配、未请求或重复子协议头）；Portal CSP 始终保持严格的 `frame-src <sandboxOrigin>` 约束，不对外部跨源 `302` 导航或跨源表单提交放宽策略；
 - **Fail-Closed mDNS 候选清洗与可信代理从右向左剥离**：启用 `-ice-mdns=true`（默认）时，Agent 在出站 `OnICECandidate` 阶段强制丢弃一切非 `.local` 的 `typ host` 候选，并按 RFC 8828 §5.2 将 `srflx`/`relay` 中的 `raddr`/`rport` 置零，即使宿主禁用了 IPv6 或组播也绝不泄露内网真实 IP；Go 信令对 `r.URL.EscapedPath()` 做单次规范化解码防二次编码绕过，默认 `-trusted-proxies` 仅信任回环地址并从右向左剥离 `X-Forwarded-For`；
 - **默认 Fail-Closed `O_NOFOLLOW` 的 Go `os.Root` 静态适配器**：`-dir` / `-file` 逐级调用 `os.Root.OpenRoot` 加 `O_RDONLY|O_NONBLOCK|O_NOFOLLOW` 打开，**默认拒绝全部符号链接**、点文件与 FIFO 阻塞（仅在显式启用 `-follow-symlinks` 时允许有限跳数解析，且目标真实路径必须严格位于根目录与当前能力 `path_prefix` 边界内），并默认对**全部**静态文件（含无扩展名文件）下发 `Content-Security-Policy: sandbox`。

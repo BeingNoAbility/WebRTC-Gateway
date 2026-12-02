@@ -650,3 +650,81 @@ func TestHTTPProxyNonNegotiatedContentEncodingAndBombGuard(t *testing.T) {
 		t.Fatalf("expected ErrDecompressionBomb on >1024x brotli stream, got %v", readErr)
 	}
 }
+
+func TestHTTPProxyPreservesExactRequestURIOnWire(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI == "/admin/secret" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ADMIN-SECRET")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "URI:"+r.RequestURI)
+	}))
+	defer srv.Close()
+
+	pol, err := NewDestinationPolicy(srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(target string, capScope *CapabilityScope) (uint16, string) {
+		cm, sm := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			hp.HandleStream(st, rh, "198.51.100.12", NewProxyCookieJar(), capScope)
+		}()
+		reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: protocol.FetchCtxSameOriginClient,
+			Method:   http.MethodGet,
+			Target:   target,
+		})
+		cs, oerr := cm.OpenStream(reqTLV, false)
+		if oerr != nil {
+			t.Fatal(oerr)
+		}
+		defer cs.Close()
+		rb, rerr := cs.ReadResponseHeaders(context.Background())
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		resp, _ := protocol.DecodeResponseHeaders(rb)
+		body, _ := io.ReadAll(cs)
+		<-done
+		return resp.Status, string(body)
+	}
+
+	cases := []string{
+		"/public/..%2f..%2fadmin/secret",
+		"/bucket/a//b.txt",
+		"/bucket/%2Fleading.txt",
+		"/bucket/..%2F..%2Fescape.txt",
+		"/echo?",
+		"/echo/~user/!$&'()*+,;=:@[]",
+		"/echo/a%0d%0aX-Injected:1",
+		"/%2f%2fevil.example/x",
+	}
+	for _, tc := range cases {
+		st, body := doReq(tc, nil)
+		if st != http.StatusOK || body != "URI:"+tc {
+			t.Fatalf("HTTPProxy altered wire RequestURI for %q: status=%d body=%q", tc, st, body)
+		}
+	}
+
+	// Negative test: capability /public MUST still return 403 on /public/..%2f..%2fadmin/secret.
+	stCap, _ := doReq("/public/..%2f..%2fadmin/secret", &CapabilityScope{PathPrefix: "/public", Readonly: true})
+	if stCap != http.StatusForbidden {
+		t.Fatalf("expected 403 for capability escape /public/..%%2f..%%2fadmin/secret, got %d", stCap)
+	}
+}

@@ -13,6 +13,7 @@ import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
 import { buildAcceptLanguageHeader } from '../shared/accept_language';
 import type { ClientCookieMutation } from '../shared/ipc';
 import { UPLOAD_PROGRESS_HEADER, isValidUploadId } from '../shared/upload_progress';
+import { extractRawSearch } from '../shared/url_rewrite';
 import {
   broadcastClientCookieDeltas,
   decodeClientMutationsHeader,
@@ -41,15 +42,111 @@ export { GATEWAY_BOOT_SCRIPT_PATH };
 const MAX_WORKER_INJECT_BYTES = 4 * 1024 * 1024;
 const CSP_NONCE_TOKEN_RE = /^'nonce-([A-Za-z0-9+/=_-]{1,128})'$/i;
 
-const MULTI_VALUE_RESPONSE_HEADERS = new Set([
-  'vary',
-  'link',
-  'cache-control',
-  'www-authenticate',
-  'proxy-authenticate',
-  'access-control-expose-headers',
-  'content-security-policy',
+// RFC 9110 singleton response headers where comma-joining duplicate values is invalid or unsafe.
+// All other standard and custom response headers are combined with Headers.append() per RFC 9110 §5.3.
+const SINGLE_VALUE_RESPONSE_HEADERS = new Set([
+  'location',
+  'content-location',
+  'content-type',
+  'content-disposition',
+  'content-length',
+  'content-range',
+  'etag',
+  'last-modified',
+  'date',
+  'expires',
+  'retry-after',
+  'age',
+  'refresh',
 ]);
+
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+function decodeUtf8ByteString(value: string): string {
+  let hasNonAscii = false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code > 0xff) return value;
+    if (code > 0x7f) hasNonAscii = true;
+  }
+  if (!hasNonAscii) return value;
+  const bytes = new Uint8Array(value.length);
+  for (let i = 0; i < value.length; i++) {
+    bytes[i] = value.charCodeAt(i);
+  }
+  try {
+    return strictUtf8Decoder.decode(bytes);
+  } catch {
+    return value;
+  }
+}
+
+const STANDARD_STATUS_TEXT: Readonly<Record<number, string>> = {
+  200: 'OK',
+  201: 'Created',
+  202: 'Accepted',
+  203: 'Non-Authoritative Information',
+  204: 'No Content',
+  205: 'Reset Content',
+  206: 'Partial Content',
+  207: 'Multi-Status',
+  208: 'Already Reported',
+  226: 'IM Used',
+  300: 'Multiple Choices',
+  301: 'Moved Permanently',
+  302: 'Found',
+  303: 'See Other',
+  304: 'Not Modified',
+  305: 'Use Proxy',
+  307: 'Temporary Redirect',
+  308: 'Permanent Redirect',
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  402: 'Payment Required',
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  406: 'Not Acceptable',
+  407: 'Proxy Authentication Required',
+  408: 'Request Timeout',
+  409: 'Conflict',
+  410: 'Gone',
+  411: 'Length Required',
+  412: 'Precondition Failed',
+  413: 'Content Too Large',
+  414: 'URI Too Long',
+  415: 'Unsupported Media Type',
+  416: 'Range Not Satisfiable',
+  417: 'Expectation Failed',
+  418: "I'm a Teapot",
+  421: 'Misdirected Request',
+  422: 'Unprocessable Content',
+  423: 'Locked',
+  424: 'Failed Dependency',
+  425: 'Too Early',
+  426: 'Upgrade Required',
+  428: 'Precondition Required',
+  429: 'Too Many Requests',
+  431: 'Request Header Fields Too Large',
+  451: 'Unavailable For Legal Reasons',
+  500: 'Internal Server Error',
+  501: 'Not Implemented',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+  504: 'Gateway Timeout',
+  505: 'HTTP Version Not Supported',
+  506: 'Variant Also Negotiates',
+  507: 'Insufficient Storage',
+  508: 'Loop Detected',
+  510: 'Not Extended',
+  511: 'Network Authentication Required',
+};
+
+export function standardStatusText(status: number): string {
+  return Object.prototype.hasOwnProperty.call(STANDARD_STATUS_TEXT, status)
+    ? STANDARD_STATUS_TEXT[status]
+    : '';
+}
 
 const STRIPPED_FOR_APP_HEADERS = new Set([
   'content-security-policy-report-only',
@@ -375,10 +472,10 @@ export function buildSafeResponseHeaders(
     }
 
     const safeVal = sanitizeResponseHeaderValue(k, f.value);
-    if (MULTI_VALUE_RESPONSE_HEADERS.has(k)) {
-      headers.append(k, safeVal);
-    } else {
+    if (SINGLE_VALUE_RESPONSE_HEADERS.has(k)) {
       headers.set(k, safeVal);
+    } else {
+      headers.append(k, safeVal);
     }
   }
 
@@ -547,7 +644,10 @@ export function collectRequestHeaders(
     }
     if (lower === 'referer') hasReferer = true;
     if (lower === 'accept-language') hasAcceptLanguage = true;
-    out.push({ name: lower, value });
+    // Fetch Headers stores UTF-8 Last-Event-ID bytes as Latin-1 ByteString code units;
+    // restore UTF-8 string once before TLV UTF-8 encoding so non-ASCII event IDs never double-encode.
+    const normalizedValue = lower === 'last-event-id' ? decodeUtf8ByteString(value) : value;
+    out.push({ name: lower, value: normalizedValue });
   });
 
   if (!hasAcceptLanguage) {
@@ -957,7 +1057,12 @@ export async function handleDownloadRequest(
 
     // Follow bounded same-origin 3xx redirects while keeping the download route & filename hint.
     if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
-      const locField = tunnelResp.headers.find((h) => h.name.toLowerCase() === 'location');
+      let locField: HeaderField | undefined;
+      for (const h of tunnelResp.headers) {
+        if (h.name.toLowerCase() === 'location') {
+          locField = h;
+        }
+      }
       tunnelResp.cancel();
       if (!locField) {
         return new Response('Upstream redirect missing Location header', {
@@ -1042,18 +1147,19 @@ export async function handleDownloadRequest(
 
     headers.set('content-disposition', buildDownloadContentDisposition(upstreamCD, filename, target));
 
+    const statusText = standardStatusText(status);
     if (isNullBody || !tunnelResp.bodyStream) {
       if (isNullBody && tunnelResp.bodyStream) {
         tunnelResp.cancel();
       }
-      return new Response(null, { status, headers });
+      return new Response(null, { status, statusText, headers });
     }
 
     let body: ReadableStream<Uint8Array> = tunnelResp.bodyStream;
     if (decompressGzip) {
       body = pipeThroughBoundedDecompression(body, 'gzip');
     }
-    return new Response(body, { status, headers });
+    return new Response(body, { status, statusText, headers });
   } catch (err) {
     tunnelResp.cancel();
     const msg = err instanceof Error ? err.message : 'Failed to build gateway download response';
@@ -1101,7 +1207,7 @@ export async function handleFetchEvent(
     // iframe succeeds via clientId / replacesClientId so no 3s dangling token remains open.
     registry.clearChildNavExpectation(
       auth.session.tabId,
-      `${reqUrl.pathname}${reqUrl.search}`,
+      `${reqUrl.pathname}${extractRawSearch(reqUrl)}`,
       req.method
     );
   }
@@ -1109,7 +1215,7 @@ export async function handleFetchEvent(
     // Same-origin child iframe navigation (initial HTML, <a/form target>, dynamic iframe.src):
     // Chromium omits both clientId and replacesClientId on initial child iframe navigations.
     if (req.mode === 'navigate' && req.destination === 'iframe') {
-      const childTarget = `${reqUrl.pathname}${reqUrl.search}`;
+      const childTarget = `${reqUrl.pathname}${extractRawSearch(reqUrl)}`;
       let childSess = registry.consumeChildNavExpectation(
         childTarget,
         req.method,
@@ -1202,7 +1308,7 @@ export async function handleFetchEvent(
   }
 
   const session = auth.session;
-  const target = `${reqUrl.pathname}${reqUrl.search}`;
+  const target = `${reqUrl.pathname}${extractRawSearch(reqUrl)}`;
   const {
     headers: reqHeaders,
     inlineMutations,
@@ -1365,8 +1471,12 @@ export async function handleFetchEvent(
       }
     }
 
+    const statusText = standardStatusText(status);
     if (isNullBody || !tunnelResp.bodyStream) {
-      return new Response(null, { status, headers });
+      if (isNullBody && tunnelResp.bodyStream) {
+        tunnelResp.cancel();
+      }
+      return new Response(null, { status, statusText, headers });
     }
 
     let body: ReadableStream<Uint8Array> | string = tunnelResp.bodyStream;
@@ -1392,7 +1502,7 @@ export async function handleFetchEvent(
       }
     }
 
-    return new Response(body, { status, headers });
+    return new Response(body, { status, statusText, headers });
   } catch (err) {
     tunnelResp.cancel();
     const msg = err instanceof Error ? err.message : 'Failed to build gateway response';

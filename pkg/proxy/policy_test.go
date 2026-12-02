@@ -406,3 +406,156 @@ func TestFetchContextFailClosed(t *testing.T) {
 		t.Fatalf("internal X-P2P-Upload-Id header leaked upstream: %q", upHdrs.Get("X-P2P-Upload-Id"))
 	}
 }
+
+func TestDestinationPolicyWirePathPreservationAndConfinement(t *testing.T) {
+	polRoot, err := NewDestinationPolicy("http://192.0.2.10:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Tickets 1-3: Preserve %2F, ..%2F, consecutive slashes, empty query '?',
+	//    RFC 3986 sub-delims/brackets, and percent-hex case verbatim on the wire!
+	verbatimCases := []string{
+		"/public/..%2f..%2fadmin/secret",
+		"/bucket/a//b.txt",
+		"/bucket/dir//deep.txt",
+		"/bucket/%2Fleading.txt",
+		"/bucket/..%2F..%2Fescape.txt",
+		"/echo?",
+		"/echo//double///slash",
+		"/echo/~user/!$&'()*+,;=:@[]",
+		"/echo/a%0d%0aX-Injected:1",
+		"/%2f%2fevil.example/x",
+		"/api/v4/projects/team%2Fcore/files/src%2Fmain.go",
+	}
+	for _, tc := range verbatimCases {
+		dest, rerr := polRoot.Resolve(tc, false)
+		if rerr != nil {
+			t.Fatalf("Resolve(%q) unexpectedly failed: %v", tc, rerr)
+		}
+		if got := dest.URL.RequestURI(); got != tc {
+			t.Fatalf("wire RequestURI altered: want=%q got=%q (Path=%q RawPath=%q ForceQuery=%v)",
+				tc, got, dest.URL.Path, dest.URL.RawPath, dest.URL.ForceQuery)
+		}
+	}
+
+	// 2. Negative tests: CapabilityScope.PathPrefix MUST still reject ..%2f escapes (dual canonical + wire check).
+	scope := &CapabilityScope{PathPrefix: "/public", Readonly: true}
+	for _, escape := range []string{
+		"/public/..%2f..%2fadmin/secret",
+		"/public//..%2f..%2fadmin/secret",
+		"/public%2Fsecret",
+		"/public%2f..%2fadmin",
+		"/public/%2e%2e/admin",
+	} {
+		dest, rerr := polRoot.Resolve(escape, false)
+		if rerr != nil {
+			continue
+		}
+		if scope.AllowsDestination(protocol.StreamKindHTTP, http.MethodGet, dest) {
+			t.Fatalf("capability scope /public MUST reject %q (canonical=%q wire=%q)", escape, dest.CanonicalPath, dest.URL.RequestURI())
+		}
+	}
+	// Legitimate consecutive-slash and %2F keys strictly inside /public remain allowed.
+	for _, allowed := range []string{
+		"/public/a//b.txt",
+		"/public/group%2Frepo",
+		"/public/sub/a/..%2fb",
+	} {
+		dest, rerr := polRoot.Resolve(allowed, false)
+		if rerr != nil || !scope.AllowsDestination(protocol.StreamKindHTTP, http.MethodGet, dest) {
+			t.Fatalf("legitimate in-scope path %q rejected: err=%v dest=%+v", allowed, rerr, dest)
+		}
+	}
+
+	// 3. Negative tests: TargetSubpath confinement MUST reject ..%2f escapes Fail-Closed while preserving in-subpath keys.
+	polSub, err := NewDestinationPolicy("http://192.0.2.10:8080/app", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, subEscape := range []string{
+		"/app/..%2f..%2fadmin",
+		"/..%2f..%2fadmin",
+		"/app/sub/..%2f..%2f..%2fadmin",
+	} {
+		if d, rerr := polSub.Resolve(subEscape, false); rerr == nil {
+			t.Fatalf("TargetSubpath=/app MUST fail closed on %q, got canonical=%q wire=%q", subEscape, d.CanonicalPath, d.URL.RequestURI())
+		}
+	}
+	// Raw dot-segment under TargetSubpath must NOT double-prefix `/app/app/...`.
+	subDot, err := polSub.Resolve("/app/./items?k=1", false)
+	if err != nil || subDot.URL.RequestURI() != "/app/items?k=1" {
+		t.Fatalf("TargetSubpath raw dot segment corrupted: err=%v got=%v", err, subDot)
+	}
+	// Raw CTLs and ..; remain Fail-Closed.
+	for _, bad := range []string{"/echo/..;/..;/etc/passwd", "/bad\r\npath", "/bad\x7fpath", "/a/..%2f..%2f__p2p_proxy__/evil"} {
+		if _, rerr := polRoot.Resolve(bad, false); rerr == nil {
+			t.Fatalf("expected Fail-Closed rejection for %q", bad)
+		}
+	}
+
+	// 4. Adversarial review P1-1: non-ASCII / space CapabilityScope.PathPrefix & TargetSubpath,
+	//    plus WHATWG-valid '|' preserving %2F in Go RawPath.
+	for _, tc := range []struct {
+		prefix string
+		allow  []string
+		deny   []string
+	}{
+		{
+			prefix: "/shared docs",
+			allow:  []string{"/shared%20docs/a.txt", "/shared%20docs/sub/a%2Fb.txt"},
+			deny:   []string{"/shared%20docs%2Fsecret", "/shared%20docs/..%2Fsecret", "//shared%20docs/a.txt", "/%73hared%20docs/a.txt"},
+		},
+		{
+			prefix: "/文档",
+			allow:  []string{"/%E6%96%87%E6%A1%A3/a.txt", "/%e6%96%87%e6%a1%a3/sub/a%2Fb.txt"},
+			deny:   []string{"/%E6%96%87%E6%A1%A3%2Fsecret", "/%E6%96%87%E6%A1%A3/..%2f..%2fsecret"},
+		},
+	} {
+		sc := &CapabilityScope{PathPrefix: tc.prefix, Readonly: true}
+		for _, okPath := range tc.allow {
+			dest, rerr := polRoot.Resolve(okPath, false)
+			if rerr != nil || !sc.AllowsPath(dest) {
+				t.Fatalf("P1-1: PathPrefix=%q MUST allow %q (err=%v dest=%+v)", tc.prefix, okPath, rerr, dest)
+			}
+		}
+		for _, badPath := range tc.deny {
+			dest, rerr := polRoot.Resolve(badPath, false)
+			if rerr == nil && sc.AllowsPath(dest) {
+				t.Fatalf("P1-1: PathPrefix=%q MUST deny %q (canonical=%q wire=%q)", tc.prefix, badPath, dest.CanonicalPath, dest.URL.EscapedPath())
+			}
+		}
+	}
+
+	polSpaceSub, err := NewDestinationPolicy("http://192.0.2.10:8080/my%20app", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, rerr := polSpaceSub.Resolve("/my%20app/page", false); rerr != nil || d.URL.EscapedPath() != "/my%20app/page" {
+		t.Fatalf("P1-1: TargetSubpath=/my%%20app must not double-prefix: err=%v got=%v", rerr, d)
+	}
+	if d, rerr := polSpaceSub.Resolve("/item/a%2Fb", false); rerr != nil || d.URL.EscapedPath() != "/my%20app/item/a%2Fb" {
+		t.Fatalf("P1-1: TargetSubpath=/my%%20app must preserve %%2F: err=%v got=%v", rerr, d)
+	}
+	if d, rerr := polRoot.Resolve("/a%2Fb/c|d", false); rerr != nil || d.URL.EscapedPath() != "/a%2Fb/c%7Cd" {
+		t.Fatalf("P1-1: WHATWG-valid '|' must preserve %%2F in RawPath: err=%v got=%v", rerr, d)
+	}
+	if !polSpaceSub.AllowsDestinationHeader(
+		[]protocol.HeaderField{{Name: "Destination", Value: "/my%20app/docs/a.txt"}},
+		&CapabilityScope{PathPrefix: "/my app/docs"},
+	) {
+		t.Fatal("P1-1: AllowsDestinationHeader must allow space-encoded TargetSubpath")
+	}
+
+	// 5. Adversarial review P2-3: RewriteLocationHeader and sanitizeReferer preserve lone trailing '?'.
+	curDest, err := polRoot.Resolve("/api/items?", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := polRoot.RewriteLocationHeader("http://192.0.2.10:8080/api/items?#h", curDest); got != "/api/items?#h" {
+		t.Fatalf("P2-3: RewriteLocationHeader dropped lone '?': got=%q", got)
+	}
+	if got := polRoot.sanitizeReferer("https://sbx.example/api/items?"); got != "http://192.0.2.10:8080/api/items?" {
+		t.Fatalf("P2-3: sanitizeReferer dropped lone '?': got=%q", got)
+	}
+}

@@ -18,7 +18,7 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 | **Android Chromium 浏览器** | Chromium / Blink | Tier 2 | 社区验证 | Chrome Android、Edge Mobile 等现代版本 |
 
 > [!NOTE]
-> **Tier 1** 表示每次 CI 均通过 `test/e2e/browser_suite.test.mjs` 自动化实测验证（包含 Safari 17–26.x `Transferable ReadableStream` 分块回退、XHR 上传进度时序、`Accept-Language` 合成、子路径入口、非协商 `br`/`deflate` 解压、`blob:` Worker/`srcdoc`/同源子 iframe、`window.cookieStore` 与流式 `<a download>` 专项回归）；**Tier 2** 表示基于标准 Web API 预期可用但独立引擎不直接纳入 Linux CI 自动执行。
+> **Tier 1** 表示每次 CI 均通过 `test/e2e/browser_suite.test.mjs` 自动化实测验证（包含 Safari 17–26.x `Transferable ReadableStream` 分块回退、XHR 上传进度时序、`Accept-Language` 合成、子路径入口、非协商 `br`/`deflate` 解压、`blob:` Worker/`srcdoc`/同源子 iframe、`window.cookieStore`、流式 `<a download>`、线路径原样透传、多值响应头与标准 `statusText`、同标签刷新 Cookie 续用、WS 子协议严格校验与空 Close `1005`、SSE `Last-Event-ID` 断线重连及外域链接 `_blank` 专项回归）；**Tier 2** 表示基于标准 Web API 预期可用但独立引擎不直接纳入 Linux CI 自动执行。
 
 ---
 
@@ -39,6 +39,7 @@ WebRTC Gateway 基于标准 Web 规范（WebRTC DataChannel、Service Worker、F
 - **跨站 Cookie 与会话保持**：目标应用的 `HttpOnly` Cookie 完全由 Agent 内存中的 `ProxyCookieJar` 维护，不依赖浏览器第三方 Cookie，因此不受 Safari ITP 拦截；
 - **纯内存 `CookieMirror` 与 W3C `window.cookieStore`**：非 `HttpOnly` Cookie 不会写入真实浏览器 Cookie（杜绝跨节点污染与第三方上下文 `Cookie was malformed` 报错），`patch.js` 在沙箱内存中同时接管 `Document.prototype.cookie` 与 `window.cookieStore` 并经 P2PMux V8 行内请求/响应 TLV 双向同步；
 - **原生 Transferable `ReadableStream`、Safari 分块回退、XHR 上传进度恢复、流式 `<a download>` 与流式解压**：Service Worker 与 Portal 间优先通过可转移 `ReadableStream` 零拷贝传递请求/响应体；在不支持转移 `ReadableStream` 的浏览器（如 Safari 17–26.x）上自动经同一单请求 `MessagePort` 透明回退为拉取流控的 `ArrayBuffer` 分块传输（在 Firefox `FetchEvent.request.body === undefined` 场景自动分块流式回退）；针对 Chromium 在 SW 拦截下抑制 `xhr.upload.onprogress` 的平台限制，`patch.js` 与 SW 为 Window 及常规 `DedicatedWorker` 中的同源异步 XHR 恢复受背压驱动的 W3C `xhr.upload` 进度事件，并通过 `XhrUploadProgressTracker` 在快速 `2xx`/`3xx` 上传时保证 `xhr.upload` 终态事件先于 `xhr.onload` 触发（若引擎已原生派发 `isTrusted` 进度事件则自动让位，且内部关联头严格在 SW 与代理层剥离）；针对 Chromium 点击 `<a download>` 绕过 SW 直连网络的问题，`patch.js` 拦截同源 HTTP(S) 锚点与离屏 `a.click()` 并经 `/__p2p_gw__/download` 单次令牌执行 O(1) 流式下载；同时使用浏览器原生 `DecompressionStream('gzip')` 解压隧道压缩流（零第三方 JS 压缩库依赖），上游非协商 `br`/`deflate` 由 Agent 侧有界流式解压；
+- **多值响应头、标准 `statusText`、SSE `Last-Event-ID` 与 WebSocket 协议一致性**：SW 对除 RFC 9110 单值头（`Location`、`Content-Location`、`Content-Type` 等）外的全部响应头使用 `Headers.append()` 保留多值合并语义，并按 IANA 状态码表合成标准 `Response.statusText` / `XHR.statusText`（RFC 9110 §15.1 / HTTP/2 场景下不回传自定义 reason-phrase）；针对 Chromium 在 SW 拦截下丢弃 `EventSource` 自动重连 `Last-Event-ID` 头的平台缺陷，`patch.js` 提供基于 `fetch()` 的 WHATWG HTML §9.2 `EventSource` 包装层并在 SW 侧还原 UTF-8 事件 ID，保证重连游标无损且支持 `503 x-p2p-sw-evicted` 节流恢复；WebSocket 严格校验子协议单一精确匹配并完整保留对端空 Close 帧为 `1005`（`wasClean: true`、空 `reason`）；
 - **`Accept-Language` 内容协商自动合成**：因浏览器依据 WHATWG Fetch §4.5 在 Service Worker `fetch` 拦截之后才附加 `Accept-Language`，当 SW 拦截请求或 `VirtualWebSocket` 握手缺少该头部时，SW 与 Portal `TunnelBridge` 会读取标准 `navigator.languages` / `navigator.language` 清洗并合成符合 RFC 9110 §12.5.4 的 `Accept-Language` 请求头（显式设置时优先透传）；
 - **已知引擎与安全边界**：
   - WebKit/Safari 若未暴露 `RTCDtlsTransport.getRemoteCertificates()`，浏览器侧依赖底层 DTLS 栈对已签名 SDP 指纹行的绑定校验（Agent 侧始终直接校验远端真实 DTLS 证书）；

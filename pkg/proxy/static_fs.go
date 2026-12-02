@@ -161,7 +161,7 @@ func (h *StaticFSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Bad Request", http.StatusBadRequest)
 				return
 			}
-			if r.URL.RawQuery != "" {
+			if r.URL.RawQuery != "" || r.URL.ForceQuery {
 				redir += "?" + r.URL.RawQuery
 			}
 			http.Redirect(w, r, redir, http.StatusMovedPermanently) // #nosec G710 -- root-relative path built from cleaned virtual request path with // prefix rejected

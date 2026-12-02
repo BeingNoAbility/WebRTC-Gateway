@@ -177,6 +177,36 @@ func (wp *WSProxy) HandleStream(
 		_ = stream.Close()
 		return
 	}
+	// WHATWG WebSockets / Fetch §4.5 & RFC 6455 §4.1: validate raw Sec-WebSocket-Protocol
+	// response header cardinality and exact token match (coder/websocket only inspects Header.Get,
+	// so duplicate headers or an empty-then-unsolicited pair would otherwise slip through).
+	var spVals []string
+	if resp != nil {
+		spVals = resp.Header.Values("Sec-WebSocket-Protocol")
+	}
+	if len(subprotocols) == 0 {
+		if len(spVals) > 0 || conn.Subprotocol() != "" {
+			_ = conn.CloseNow()
+			wp.writeError(stream, http.StatusBadGateway)
+			_ = stream.Close()
+			return
+		}
+	} else {
+		negotiated := conn.Subprotocol()
+		matched := false
+		for _, sp := range subprotocols {
+			if sp == negotiated {
+				matched = true
+				break
+			}
+		}
+		if len(spVals) != 1 || spVals[0] == "" || negotiated != spVals[0] || !matched {
+			_ = conn.CloseNow()
+			wp.writeError(stream, http.StatusBadGateway)
+			_ = stream.Close()
+			return
+		}
+	}
 	conn.SetReadLimit(MaxWSFramePayloadBytes)
 
 	// Mark long-lived only after 101 Switching Protocols succeeds so failed upgrades never leak slots
@@ -292,7 +322,12 @@ func (wp *WSProxy) HandleStream(
 			}
 			var closeErr websocket.CloseError
 			if errors.As(err, &closeErr) {
-				sendWSClose(validWSCloseCode(int(closeErr.Code)), closeErr.Reason)
+				peerCode := validPeerWSCloseCode(int(closeErr.Code))
+				peerReason := closeErr.Reason
+				if peerCode == uint16(websocket.StatusNoStatusRcvd) {
+					peerReason = ""
+				}
+				sendWSClose(peerCode, peerReason)
 			}
 		}
 
@@ -524,6 +559,15 @@ func (wp *WSProxy) writeError(stream *mux.Stream, status uint16) {
 	} else {
 		stream.Reset(protocol.ErrCodeInternalError)
 	}
+}
+
+// validPeerWSCloseCode preserves all wire-valid RFC 6455 close codes PLUS 1005 (StatusNoStatusRcvd)
+// when an upstream sends a valid 0-byte empty Close frame so the browser CloseEvent sees code 1005.
+func validPeerWSCloseCode(code int) uint16 {
+	if code == int(websocket.StatusNoStatusRcvd) {
+		return uint16(websocket.StatusNoStatusRcvd)
+	}
+	return validWSCloseCode(code)
 }
 
 // validWSCloseCode preserves ALL RFC 6455 §7.4.1 wire-valid status codes (1000..1003, 1007..1014,
