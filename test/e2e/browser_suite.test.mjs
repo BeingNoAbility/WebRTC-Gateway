@@ -555,6 +555,47 @@ async function submitOwnerPassword(tab, password) {
   })()`);
 }
 
+/**
+ * Dispatches a real trusted CDP mouse click into a cross-origin OOPIF iframe element.
+ * Synchronizes parent & child paint frames first and retries mouse dispatch ONLY while the
+ * element has not yet received any click (eliminates Viz OOPIF hit-test surface startup races).
+ */
+async function clickChildFrameElement(cdp, tab, framePredicate, elementId) {
+  await cdp.send('Page.bringToFront', {}, tab.sessionId);
+  await waitFor(
+    () => tab.evalInChildFrame(framePredicate, `document.readyState === 'complete' && Boolean(document.getElementById(${JSON.stringify(elementId)}))`).catch(() => false),
+    10_000,
+    `OOPIF #${elementId} ready`
+  );
+  await tab.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  const counterKey = `__p2pClickCount_${elementId}`;
+  await tab.evalInChildFrame(
+    framePredicate,
+    `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => {
+      window[${JSON.stringify(counterKey)}] = 0;
+      document.getElementById(${JSON.stringify(elementId)}).addEventListener('click', () => {
+        window[${JSON.stringify(counterKey)}]++;
+      }, true);
+      r(true);
+    })))`
+  );
+  const aRect = await tab.evalInChildFrame(
+    framePredicate,
+    `(() => { const r = document.getElementById(${JSON.stringify(elementId)}).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`
+  );
+  const fRect = await tab.eval(
+    `(() => { const r = document.querySelector('iframe.p2p-app-frame').getBoundingClientRect(); return { x: r.left, y: r.top }; })()`
+  );
+  const clickX = Math.round(fRect.x + aRect.x);
+  const clickY = Math.round(fRect.y + aRect.y);
+  await waitFor(async () => {
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: clickX, y: clickY }, tab.sessionId);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: clickX, y: clickY, button: 'left', clickCount: 1 }, tab.sessionId);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: clickX, y: clickY, button: 'left', clickCount: 1 }, tab.sessionId);
+    return tab.evalInChildFrame(framePredicate, `window[${JSON.stringify(counterKey)}] > 0`).catch(() => false);
+  }, 5_000, `OOPIF mouse click delivered to #${elementId} at (${clickX},${clickY})`, 150);
+}
+
 // ============================================================================
 // Suite 1: Embedded DistFS + 3-Tier Deployment (Local / Tier 1 Fixed / Tier 3 Wildcard)
 // ============================================================================
@@ -2455,10 +2496,7 @@ test('V7 Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes,
 
     // 8C. Bug 5A: Real click on <a href="/dl-attachment" download> + detached programmatic a.click()
     await tab.evalInChildFrame(isS8Frame, `window.__s8BeforeUnload = 0; window.addEventListener('beforeunload', () => { window.__s8BeforeUnload++; });`);
-    const aRect = await tab.evalInChildFrame(isS8Frame, `(() => { const r = document.getElementById('dlAnchor').getBoundingClientRect(); return { x: r.left + 20, y: r.top + 15 }; })()`);
-    const fRect = await tab.eval(`(() => { const r = document.querySelector('iframe.p2p-app-frame').getBoundingClientRect(); return { x: r.left, y: r.top }; })()`);
-    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
-    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
+    await clickChildFrameElement(chrome.client, tab, isS8Frame, 'dlAnchor');
 
     await waitFor(
       () => dlEvents.some((e) => e.ev === 'prog' && e.state === 'completed'),
@@ -2869,10 +2907,7 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
     assert.ok(afterReload.docCookie.includes('theme=dark'), 'Ticket 8a: visible cookie mirror must be restored after Portal reload');
 
     // Assert Ticket 12-A: Real user click on same-frame external <a href> opens new tab and preserves appFrame!
-    const aRect = await tab.evalInChildFrame(isS9Frame, `(() => { const r = document.getElementById('extLink').getBoundingClientRect(); return { x: r.left + 20, y: r.top + 12 }; })()`);
-    const fRect = await tab.eval(`(() => { const r = document.querySelector('iframe.p2p-app-frame').getBoundingClientRect(); return { x: r.left, y: r.top }; })()`);
-    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
-    await chrome.client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: fRect.x + aRect.x, y: fRect.y + aRect.y, button: 'left', clickCount: 1 }, tab.sessionId);
+    await clickChildFrameElement(chrome.client, tab, isS9Frame, 'extLink');
 
     const extTargetUrl = `http://127.0.0.1:${extPort}/ext`;
     await waitFor(async () => {
