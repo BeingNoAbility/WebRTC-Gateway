@@ -1,4 +1,4 @@
-import { CookieMirrorStore } from '../shared/cookie_mirror';
+import { CookieMirrorStore, cookieEntryKey, type MirrorCookieEntry } from '../shared/cookie_mirror';
 import { base64UrlEncode } from '../shared/crypto';
 import {
   isCookieDelta,
@@ -9,6 +9,64 @@ import {
 import type { PrivateSWHandle, RuntimePatchConfig } from './types';
 
 const textEncoder = new TextEncoder();
+const MAX_COOKIE_LIFETIME_MS = 400 * 24 * 3600 * 1000;
+const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const VALID_SAME_SITE = new Set(['strict', 'lax', 'none']);
+
+export type VirtualCookieSameSite = 'strict' | 'lax' | 'none';
+
+export interface VirtualCookieListItem {
+  name: string;
+  value: string;
+  domain: string | null;
+  path: string;
+  expires: number | null;
+  secure: boolean;
+  sameSite: VirtualCookieSameSite;
+  partitioned: boolean;
+}
+
+export interface VirtualCookieStore extends EventTarget {
+  onchange: ((ev: Event) => unknown) | null;
+  get(nameOrOptions?: string | { name?: string; url?: string }): Promise<VirtualCookieListItem | null>;
+  getAll(nameOrOptions?: string | { name?: string; url?: string }): Promise<VirtualCookieListItem[]>;
+  set(
+    nameOrOptions:
+      | string
+      | {
+          name: string;
+          value: string;
+          expires?: number | Date | null;
+          domain?: string | null;
+          path?: string;
+          sameSite?: string;
+          secure?: boolean;
+          partitioned?: boolean;
+        },
+    value?: string
+  ): Promise<void>;
+  delete(
+    nameOrOptions:
+      | string
+      | {
+          name: string;
+          domain?: string | null;
+          path?: string;
+          partitioned?: boolean;
+        }
+  ): Promise<void>;
+}
+
+export interface VirtualCookieStoreDeps {
+  mirror: ClientCookieMirror;
+  getOrigin: () => string;
+  getPathname: () => string;
+  getHref: () => string;
+  isSecureContext: boolean;
+  allowedHosts: string[];
+  commitMutation: (mut: ClientCookieMutation) => void;
+  now?: () => number;
+}
 
 function defaultCookiePath(pathname: string): string {
   if (!pathname || !pathname.startsWith('/')) return '/';
@@ -147,12 +205,452 @@ export function parseDocumentCookieAssignment(
 
 export class ClientCookieMirror extends CookieMirrorStore {
   applyMutation(mut: ClientCookieMutation, now = Date.now()): void {
-    this.setOrDelete(mut.op, mut.name, mut.value, mut.path, mut.expires, now);
+    this.setOrDelete(mut.op, mut.name, mut.value, mut.path, mut.expires, now, mut.secure);
   }
 
   serialize(pathname: string, now = Date.now()): string {
     return this.serializeForPath(pathname, now);
   }
+}
+
+function validateCookieNameOrThrow(name: unknown): string {
+  if (typeof name !== 'string') {
+    throw new TypeError("Failed to execute on 'CookieStore': cookie name must be a string");
+  }
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 255 || !COOKIE_NAME_RE.test(trimmed)) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie name is malformed");
+  }
+  return trimmed;
+}
+
+function validateCookieValueOrThrow(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new TypeError("Failed to execute on 'CookieStore': cookie value must be a string");
+  }
+  if (textEncoder.encode(value).byteLength > 4096) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie value exceeds 4096 bytes");
+  }
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 0x3b) {
+      throw new TypeError("Failed to execute on 'CookieStore': Cookie value contains illegal characters");
+    }
+  }
+  return value;
+}
+
+function validateCookiePathOrThrow(rawPath: unknown): string {
+  if (rawPath === undefined || rawPath === null || rawPath === '') return '/';
+  if (typeof rawPath !== 'string' || !rawPath.startsWith('/') || rawPath.length > 1024) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie path must start with '/'");
+  }
+  for (let i = 0; i < rawPath.length; i++) {
+    const c = rawPath.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 0x3b) {
+      throw new TypeError("Failed to execute on 'CookieStore': Cookie path contains illegal characters");
+    }
+  }
+  return rawPath;
+}
+
+function isIpLiteralHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '');
+  if (h.includes(':')) return true; // IPv6 literal
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h);
+}
+
+function validateCookieDomainOrThrow(rawDomain: unknown, allowedHosts: string[]): boolean {
+  if (rawDomain === undefined || rawDomain === null || rawDomain === '') {
+    return false;
+  }
+  if (typeof rawDomain !== 'string') {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie domain must be a string");
+  }
+  const trimmed = rawDomain.trim();
+  // W3C Cookie Store API forbids leading dots in `domain` (unlike legacy Set-Cookie).
+  if (trimmed.startsWith('.')) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie domain must not start with '.'");
+  }
+  const dom = trimmed.toLowerCase();
+  if (!dom || /[\s;\x00-\x1f\x7f]/.test(dom)) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie domain is malformed");
+  }
+  if (allowedHosts.length > 0) {
+    const matches = allowedHosts.some((h) => {
+      if (h === dom) return true;
+      // Suffix matching requires non-IP host, multi-label domain (blocks TLD `'net'`, `'localhost'`, `'1'`),
+      // and refuses `.localhost` parent suffix per RFC 6761.
+      if (isIpLiteralHost(h) || isIpLiteralHost(dom)) return false;
+      if (!dom.includes('.') || dom.endsWith('.localhost')) return false;
+      return h.endsWith(`.${dom}`);
+    });
+    if (!matches) {
+      throw new TypeError("Failed to execute on 'CookieStore': Cookie domain must domain-match current host");
+    }
+  }
+  return true;
+}
+
+function buildCookieChangeEvent(
+  changed: VirtualCookieListItem[],
+  deleted: VirtualCookieListItem[]
+): Event {
+  const Ctor = (globalThis as {
+    CookieChangeEvent?: new (
+      type: string,
+      init: { changed: VirtualCookieListItem[]; deleted: VirtualCookieListItem[] }
+    ) => Event;
+  }).CookieChangeEvent;
+  if (typeof Ctor === 'function') {
+    try {
+      return new Ctor('change', { changed, deleted });
+    } catch {
+      // fall back to generic Event with read-only properties
+    }
+  }
+  const ev = new Event('change');
+  Object.defineProperty(ev, 'changed', { value: Object.freeze(changed.slice()), enumerable: true });
+  Object.defineProperty(ev, 'deleted', { value: Object.freeze(deleted.slice()), enumerable: true });
+  return ev;
+}
+
+/**
+ * Pure in-memory W3C Cookie Store API (`window.cookieStore`) backed by `ClientCookieMirror` and
+ * synchronized with Agent `ProxyCookieJar` — eliminates cross-site iframe `TypeError: Cookie was malformed`
+ * failures AND prevents native `cookieStore.set` from leaking cookies into the real browser cookie jar.
+ */
+export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
+  store: VirtualCookieStore;
+  notifyDeltas: (deltas: CookieDelta[]) => void;
+} {
+  const allowedHosts = deps.allowedHosts.map((h) => h.toLowerCase()).filter(Boolean);
+  const maxHostBytes = allowedHosts.reduce(
+    (acc, h) => Math.max(acc, textEncoder.encode(h).byteLength),
+    0
+  );
+  const nowFn = deps.now ?? (() => Date.now());
+  const sameSiteByKey = new Map<string, VirtualCookieSameSite>();
+  let onchangeHandler: ((ev: Event) => unknown) | null = null;
+
+  const pruneSameSiteMetadata = () => {
+    for (const k of sameSiteByKey.keys()) {
+      if (!deps.mirror.hasKey(k)) {
+        sameSiteByKey.delete(k);
+      }
+    }
+  };
+
+  const toListItem = (e: MirrorCookieEntry): VirtualCookieListItem => {
+    const key = cookieEntryKey(e.path, e.name);
+    return {
+      name: e.name,
+      value: e.value,
+      domain: null,
+      path: e.path,
+      expires: e.expires > 0 ? e.expires : null,
+      secure: Boolean(e.secure),
+      sameSite: sameSiteByKey.get(key) ?? 'lax',
+      partitioned: false,
+    };
+  };
+
+  const resolveQueryTarget = (
+    nameOrOptions?: string | { name?: string; url?: string }
+  ): { reqPath: string; nameFilter?: string } => {
+    if (nameOrOptions === undefined || nameOrOptions === null) {
+      return { reqPath: deps.getPathname() };
+    }
+    if (typeof nameOrOptions === 'string') {
+      return { reqPath: deps.getPathname(), nameFilter: nameOrOptions };
+    }
+    if (!isRecord(nameOrOptions)) {
+      throw new TypeError("Failed to execute on 'CookieStore': options must be a string or object");
+    }
+    let reqPath = deps.getPathname();
+    if (nameOrOptions.url !== undefined && nameOrOptions.url !== null) {
+      let parsed: URL;
+      try {
+        parsed = new URL(String(nameOrOptions.url), deps.getHref());
+      } catch {
+        throw new TypeError("Failed to execute on 'CookieStore': Invalid URL");
+      }
+      if (parsed.origin !== deps.getOrigin()) {
+        throw new TypeError("Failed to execute on 'CookieStore': URL must match the document origin");
+      }
+      reqPath = parsed.pathname || '/';
+    }
+    const nameFilter =
+      nameOrOptions.name !== undefined && nameOrOptions.name !== null
+        ? String(nameOrOptions.name)
+        : undefined;
+    return { reqPath, nameFilter };
+  };
+
+  // Subclass EventTarget directly so `ev.target === window.cookieStore` per W3C spec (P2-4).
+  class VirtualCookieStoreImpl extends EventTarget implements VirtualCookieStore {
+    get onchange(): ((ev: Event) => unknown) | null {
+      return onchangeHandler;
+    }
+    set onchange(fn: ((ev: Event) => unknown) | null) {
+      onchangeHandler = typeof fn === 'function' ? fn : null;
+    }
+
+    async getAll(nameOrOptions?: string | { name?: string; url?: string }): Promise<VirtualCookieListItem[]> {
+      const { reqPath, nameFilter } = resolveQueryTarget(nameOrOptions);
+      const list = deps.mirror.queryForPath(reqPath, nameFilter, nowFn()).map(toListItem);
+      pruneSameSiteMetadata();
+      return list;
+    }
+
+    async get(nameOrOptions?: string | { name?: string; url?: string }): Promise<VirtualCookieListItem | null> {
+      const { reqPath, nameFilter } = resolveQueryTarget(nameOrOptions);
+      const list = deps.mirror.queryForPath(reqPath, nameFilter, nowFn());
+      pruneSameSiteMetadata();
+      return list.length > 0 ? toListItem(list[0]) : null;
+    }
+
+    async set(
+      nameOrOptions:
+        | string
+        | {
+            name: string;
+            value: string;
+            expires?: number | Date | null;
+            domain?: string | null;
+            path?: string;
+            sameSite?: string;
+            secure?: boolean;
+            partitioned?: boolean;
+          },
+      valueArg?: string
+    ): Promise<void> {
+      let opts: {
+        name: unknown;
+        value: unknown;
+        expires?: number | Date | null;
+        domain?: string | null;
+        path?: string;
+        sameSite?: string;
+        secure?: boolean;
+      };
+      if (typeof nameOrOptions === 'string') {
+        if (arguments.length < 2) {
+          throw new TypeError("Failed to execute 'set' on 'CookieStore': 2 arguments required");
+        }
+        opts = { name: nameOrOptions, value: String(valueArg) };
+      } else if (isRecord(nameOrOptions)) {
+        opts = nameOrOptions as typeof opts;
+      } else {
+        throw new TypeError("Failed to execute 'set' on 'CookieStore': invalid arguments");
+      }
+
+      const name = validateCookieNameOrThrow(opts.name);
+      const value = validateCookieValueOrThrow(opts.value);
+      const path = validateCookiePathOrThrow(opts.path);
+      const hasDomain = validateCookieDomainOrThrow(opts.domain, allowedHosts);
+
+      // Align total entry byte ceiling with Go ProxyCookieJar (name + value + host + path + 32 <= 4096).
+      const totalEntryBytes =
+        textEncoder.encode(name).byteLength +
+        textEncoder.encode(value).byteLength +
+        maxHostBytes +
+        textEncoder.encode(path).byteLength +
+        32;
+      if (totalEntryBytes > 4096) {
+        throw new TypeError("Failed to execute 'set' on 'CookieStore': Cookie entry exceeds maximum 4096-byte budget");
+      }
+
+      let sameSite: VirtualCookieSameSite = 'lax';
+      if (opts.sameSite !== undefined && opts.sameSite !== null) {
+        const s = String(opts.sameSite);
+        if (!VALID_SAME_SITE.has(s)) {
+          throw new TypeError(`Failed to execute 'set' on 'CookieStore': Invalid sameSite value '${s}'`);
+        }
+        sameSite = s as VirtualCookieSameSite;
+      }
+
+      const now = nowFn();
+      let expires: number | undefined;
+      let isDelete = false;
+      if (opts.expires !== undefined && opts.expires !== null) {
+        const rawMs = opts.expires instanceof Date ? opts.expires.getTime() : Number(opts.expires);
+        if (!Number.isFinite(rawMs)) {
+          throw new TypeError("Failed to execute 'set' on 'CookieStore': Invalid expires timestamp");
+        }
+        if (rawMs <= now) {
+          isDelete = true;
+          expires = 1;
+        } else {
+          expires = Math.min(rawMs, now + MAX_COOKIE_LIFETIME_MS);
+        }
+      }
+
+      const lowerName = name.toLowerCase();
+      const hasPrefixSecure = lowerName.startsWith('__secure-') || lowerName.startsWith('__host-');
+      if (hasPrefixSecure && opts.secure === false) {
+        throw new TypeError("Failed to execute 'set' on 'CookieStore': __Secure-/__Host- cookie requires secure=true");
+      }
+      if (sameSite === 'none' && opts.secure === false) {
+        throw new TypeError("Failed to execute 'set' on 'CookieStore': SameSite=None requires secure=true");
+      }
+
+      const existing = deps.mirror.getEntry(path, name, now);
+      const inheritSecure =
+        opts.secure === undefined && Boolean(existing?.secure) && deps.isSecureContext;
+      const needsSecure =
+        opts.secure === true || hasPrefixSecure || sameSite === 'none' || inheritSecure;
+      if (needsSecure && !deps.isSecureContext) {
+        throw new TypeError("Failed to execute 'set' on 'CookieStore': Secure cookie requires secure target context");
+      }
+      if (lowerName.startsWith('__host-') && (hasDomain || path !== '/')) {
+        throw new TypeError("Failed to execute 'set' on 'CookieStore': __Host- cookie requires path='/' and no domain");
+      }
+
+      const key = cookieEntryKey(path, name);
+      if (isDelete) {
+        const mut: ClientCookieMutation = { op: 'del', name, path };
+        if (needsSecure) mut.secure = true;
+        deps.commitMutation(mut);
+        sameSiteByKey.delete(key);
+        pruneSameSiteMetadata();
+        if (existing) {
+          emitChange([], [{
+            name,
+            value: '',
+            domain: null,
+            path,
+            expires: null,
+            secure: Boolean(existing.secure || needsSecure),
+            sameSite,
+            partitioned: false,
+          }]);
+        }
+        return;
+      }
+
+      const mut: ClientCookieMutation = { op: 'set', name, value, path, expires };
+      if (needsSecure) mut.secure = true;
+      deps.commitMutation(mut);
+      sameSiteByKey.set(key, sameSite);
+      pruneSameSiteMetadata();
+      emitChange([{
+        name,
+        value,
+        domain: null,
+        path,
+        expires: expires ?? null,
+        secure: needsSecure,
+        sameSite,
+        partitioned: false,
+      }], []);
+    }
+
+    async delete(
+      nameOrOptions:
+        | string
+        | {
+            name: string;
+            domain?: string | null;
+            path?: string;
+            partitioned?: boolean;
+          }
+    ): Promise<void> {
+      let opts: { name: unknown; domain?: string | null; path?: string };
+      if (typeof nameOrOptions === 'string') {
+        opts = { name: nameOrOptions };
+      } else if (isRecord(nameOrOptions)) {
+        opts = nameOrOptions as typeof opts;
+      } else {
+        throw new TypeError("Failed to execute 'delete' on 'CookieStore': invalid arguments");
+      }
+
+      const name = validateCookieNameOrThrow(opts.name);
+      const path = validateCookiePathOrThrow(opts.path);
+      const hasDomain = validateCookieDomainOrThrow(opts.domain, allowedHosts);
+      const lowerName = name.toLowerCase();
+      const needsSecure = lowerName.startsWith('__secure-') || lowerName.startsWith('__host-');
+      if (needsSecure && !deps.isSecureContext) {
+        throw new TypeError("Failed to execute 'delete' on 'CookieStore': Secure cookie requires secure target context");
+      }
+      if (lowerName.startsWith('__host-') && (hasDomain || path !== '/')) {
+        throw new TypeError("Failed to execute 'delete' on 'CookieStore': __Host- cookie requires path='/' and no domain");
+      }
+
+      const now = nowFn();
+      const existing = deps.mirror.getEntry(path, name, now);
+      const key = cookieEntryKey(path, name);
+      const prevSameSite = sameSiteByKey.get(key) ?? 'lax';
+      sameSiteByKey.delete(key);
+      const mut: ClientCookieMutation = { op: 'del', name, path };
+      if (needsSecure || existing?.secure) mut.secure = true;
+      deps.commitMutation(mut);
+      pruneSameSiteMetadata();
+      if (existing) {
+        emitChange([], [{
+          name,
+          value: '',
+          domain: null,
+          path,
+          expires: null,
+          secure: Boolean(existing.secure || needsSecure),
+          sameSite: prevSameSite,
+          partitioned: false,
+        }]);
+      }
+    }
+  }
+
+  const store = new VirtualCookieStoreImpl();
+
+  const emitChange = (changed: VirtualCookieListItem[], deleted: VirtualCookieListItem[]) => {
+    if (changed.length === 0 && deleted.length === 0) return;
+    const ev = buildCookieChangeEvent(changed, deleted);
+    store.dispatchEvent(ev);
+    if (typeof onchangeHandler === 'function') {
+      onchangeHandler.call(store, ev);
+    }
+  };
+
+  const notifyDeltas = (deltas: CookieDelta[]) => {
+    const now = nowFn();
+    const changed: VirtualCookieListItem[] = [];
+    const deleted: VirtualCookieListItem[] = [];
+    for (const d of deltas) {
+      const path = d.path || '/';
+      const key = cookieEntryKey(path, d.name);
+      const isExpired = d.expires !== undefined && d.expires > 0 && d.expires <= now;
+      if (d.op === 'del' || isExpired) {
+        const prevSameSite = sameSiteByKey.get(key) ?? 'lax';
+        sameSiteByKey.delete(key);
+        deleted.push({
+          name: d.name,
+          value: '',
+          domain: null,
+          path,
+          expires: null,
+          secure: Boolean(d.secure),
+          sameSite: prevSameSite,
+          partitioned: false,
+        });
+      } else {
+        changed.push({
+          name: d.name,
+          value: d.value ?? '',
+          domain: null,
+          path,
+          expires: d.expires && d.expires > 0 ? d.expires : null,
+          secure: Boolean(d.secure),
+          sameSite: sameSiteByKey.get(key) ?? 'lax',
+          partitioned: false,
+        });
+      }
+    }
+    pruneSameSiteMetadata();
+    emitChange(changed, deleted);
+  };
+
+  return { store, notifyDeltas };
 }
 
 export interface CookieBridgeState {
@@ -234,6 +732,24 @@ export function installCookiePatch(
     }
   };
 
+  const commitClientMutation = (mut: ClientCookieMutation) => {
+    mirror.applyMutation(mut);
+    const seq = ++mutSeq;
+    unsyncedMuts.push({ seq, ts: Date.now(), mut });
+    if (unsyncedMuts.length > 128) unsyncedMuts.shift();
+    postCookieMutationToSW(seq, mut);
+  };
+
+  const virtualCookieStore = createVirtualCookieStore({
+    mirror,
+    getOrigin: () => location.origin,
+    getPathname: () => location.pathname,
+    getHref: () => location.href,
+    isSecureContext: isTargetSecureContext,
+    allowedHosts: allowedCookieHosts,
+    commitMutation: commitClientMutation,
+  });
+
   const cookieDescriptor: PropertyDescriptor = {
     configurable: true,
     enumerable: true,
@@ -247,11 +763,7 @@ export function installCookiePatch(
         allowedHosts: allowedCookieHosts,
       });
       if (!mut) return;
-      mirror.applyMutation(mut);
-      const seq = ++mutSeq;
-      unsyncedMuts.push({ seq, ts: Date.now(), mut });
-      if (unsyncedMuts.length > 128) unsyncedMuts.shift();
-      postCookieMutationToSW(seq, mut);
+      commitClientMutation(mut);
     },
   };
 
@@ -268,6 +780,55 @@ export function installCookiePatch(
     Object.defineProperty(document, 'cookie', cookieDescriptor);
   }
 
+  if (typeof window !== 'undefined' && 'cookieStore' in window) {
+    let installedCookieStore = false;
+    try {
+      Object.defineProperty(window, 'cookieStore', {
+        configurable: true,
+        enumerable: true,
+        get: () => virtualCookieStore.store,
+      });
+      installedCookieStore = true;
+    } catch {
+      installedCookieStore = false;
+    }
+    if (!installedCookieStore) {
+      const cs = (window as unknown as { cookieStore?: Record<string, unknown> }).cookieStore;
+      if (cs) {
+        const methods = ['get', 'getAll', 'set', 'delete', 'addEventListener', 'removeEventListener', 'dispatchEvent'] as const;
+        for (const name of methods) {
+          try {
+            Object.defineProperty(cs, name, {
+              configurable: true,
+              value: (...args: unknown[]) =>
+                (virtualCookieStore.store as unknown as Record<string, (...a: unknown[]) => unknown>)[name](...args),
+            });
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          Object.defineProperty(cs, 'onchange', {
+            configurable: true,
+            get: () => virtualCookieStore.store.onchange,
+            set: (fn: ((ev: Event) => unknown) | null) => {
+              virtualCookieStore.store.onchange = fn;
+            },
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const applyIncomingDeltas = (deltas: CookieDelta[]) => {
+    const valid = deltas.filter(isCookieDelta);
+    if (valid.length === 0) return;
+    mirror.applyDeltas(valid);
+    virtualCookieStore.notifyDeltas(valid);
+  };
+
   if (swHandle) {
     swHandle.addMessageListener((ev: MessageEvent) => {
       const data = ev.data;
@@ -279,7 +840,7 @@ export function installCookiePatch(
       if (data.type !== 'P2P_COOKIE_MIRROR_UPDATE' || !Array.isArray(data.deltas)) {
         return;
       }
-      mirror.applyDeltas(data.deltas.filter(isCookieDelta));
+      applyIncomingDeltas(data.deltas);
       const ackPort = ev.ports?.[0];
       if (ackPort) {
         try {
@@ -307,6 +868,6 @@ export function installCookiePatch(
   return {
     getUnsyncedMutationsPayload,
     pruneUnsyncedUpTo,
-    applyDeltas: (deltas) => mirror.applyDeltas(deltas),
+    applyDeltas: applyIncomingDeltas,
   };
 }

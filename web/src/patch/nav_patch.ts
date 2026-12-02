@@ -1,10 +1,222 @@
+import { isRecord } from '../shared/ipc';
 import { resolvePortalPopupUrl, rewriteBackendUrl } from '../shared/url_rewrite';
 import { makeRewriteCtx, type PrivateSWHandle, type RuntimePatchConfig } from './types';
 
+const MAX_CONCURRENT_DOWNLOAD_IFRAMES = 16;
+const DOWNLOAD_IFRAME_CLEANUP_MS = 60_000;
+const SW_IPC_TIMEOUT_MS = 5_000;
+const CHILD_NAV_ACK_TIMEOUT_MS = 200;
+
+function toSameOriginGatewaySubTarget(rawUrl: string, cfg: RuntimePatchConfig): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  const rewritten = rewriteBackendUrl(trimmed, makeRewriteCtx(cfg));
+  try {
+    const parsed = new URL(rewritten, document.baseURI);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.origin !== location.origin) return null;
+    if (parsed.pathname.startsWith('/__p2p_gw__/')) return null;
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function isNamedFrameTarget(tgt: string): boolean {
+  const lower = tgt.trim().toLowerCase();
+  return Boolean(
+    lower && lower !== '_self' && lower !== '_blank' && lower !== '_top' && lower !== '_parent'
+  );
+}
+
 export function installNavigationPatch(
   cfg: RuntimePatchConfig,
-  swHandle: PrivateSWHandle | null = null
+  swHandle: PrivateSWHandle | null = null,
+  notifyPortalSwEvicted?: () => void
 ): void {
+  const getSwTarget = async (): Promise<ServiceWorker | null> => {
+    if (!swHandle) return null;
+    const ctrl = swHandle.getController();
+    if (ctrl) return ctrl;
+    try {
+      const reg = await swHandle.getReady();
+      return reg.active ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const activeDownloadFrames: Array<{
+    frame: HTMLIFrameElement;
+    cleanup: () => void;
+    disarmCspFallback: () => void;
+  }> = [];
+
+  const triggerSwStreamingDownload = (targetPath: string, filename: string): void => {
+    if (!swHandle) return;
+    void (async () => {
+      const sw = await getSwTarget();
+      if (!sw) return;
+      const token = await new Promise<string | null>((resolve) => {
+        const ch = new MessageChannel();
+        let settled = false;
+        const finish = (tok: string | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          ch.port1.onmessage = null;
+          try {
+            ch.port1.close();
+          } catch {
+            // ignore
+          }
+          resolve(tok);
+        };
+        const timer = setTimeout(() => finish(null), SW_IPC_TIMEOUT_MS);
+        ch.port1.onmessage = (ev: MessageEvent) => {
+          const data = ev.data;
+          if (isRecord(data) && data.ok === true && typeof data.token === 'string' && data.token) {
+            finish(data.token);
+            return;
+          }
+          if (isRecord(data) && data.evicted === true) {
+            notifyPortalSwEvicted?.();
+          }
+          finish(null);
+        };
+        try {
+          sw.postMessage({ type: 'SW_PREPARE_DOWNLOAD', target: targetPath, filename }, [ch.port2]);
+        } catch {
+          finish(null);
+        }
+      });
+      if (!token) return;
+
+      const encodedTok = encodeURIComponent(token);
+      const dlUrl = `/__p2p_gw__/download?token=${encodedTok}`;
+      const host = document.body || document.documentElement;
+      if (!host) {
+        location.assign(dlUrl);
+        return;
+      }
+
+      // P2-2: Disarm any older CSP fallback listeners before mounting a new download iframe so an
+      // expired token's listener can NEVER hijack the page on a subsequent CSP violation!
+      for (const existing of activeDownloadFrames) {
+        existing.disarmCspFallback();
+      }
+      while (activeDownloadFrames.length >= MAX_CONCURRENT_DOWNLOAD_IFRAMES) {
+        const oldest = activeDownloadFrames.shift();
+        oldest?.cleanup();
+      }
+
+      const dlFrame = document.createElement('iframe');
+      dlFrame.setAttribute('aria-hidden', 'true');
+      dlFrame.setAttribute('tabindex', '-1');
+      dlFrame.style.cssText = 'display:none;width:0;height:0;border:0;position:absolute;';
+
+      let cleaned = false;
+      let cspArmed = true;
+      let fallbackTriggered = false;
+      let entryRef: {
+        frame: HTMLIFrameElement;
+        cleanup: () => void;
+        disarmCspFallback: () => void;
+      };
+
+      const disarmCspFallback = () => {
+        if (!cspArmed) return;
+        cspArmed = false;
+        clearTimeout(cspDisarmTimer);
+        document.removeEventListener('securitypolicyviolation', onCspViolation);
+      };
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(cleanupTimer);
+        disarmCspFallback();
+        const idx = activeDownloadFrames.indexOf(entryRef);
+        if (idx >= 0) activeDownloadFrames.splice(idx, 1);
+        try {
+          dlFrame.remove();
+        } catch {
+          // ignore
+        }
+      };
+      const onCspViolation = (ev: SecurityPolicyViolationEvent) => {
+        if (!cspArmed || fallbackTriggered) return;
+        const dir = (ev.effectiveDirective || ev.violatedDirective || '').toLowerCase();
+        if (
+          (dir === 'frame-src' || dir === 'child-src' || dir === 'default-src') &&
+          typeof ev.blockedURI === 'string' &&
+          ev.blockedURI.includes('/__p2p_gw__/download')
+        ) {
+          if (ev.blockedURI.includes('token=') && !ev.blockedURI.includes(`token=${encodedTok}`)) {
+            return;
+          }
+          fallbackTriggered = true;
+          cleanup();
+          // Upstream CSP explicitly blocks child iframes (`frame-src 'none'`): fall back to
+          // same-frame navigation without relaxing upstream CSP (keeps O(1) SW streaming intact).
+          location.assign(dlUrl);
+        }
+      };
+      const cspDisarmTimer = setTimeout(disarmCspFallback, SW_IPC_TIMEOUT_MS);
+      const cleanupTimer = setTimeout(cleanup, DOWNLOAD_IFRAME_CLEANUP_MS);
+      document.addEventListener('securitypolicyviolation', onCspViolation);
+      dlFrame.addEventListener('load', () => {
+        disarmCspFallback();
+        setTimeout(cleanup, 1_000);
+      });
+
+      entryRef = { frame: dlFrame, cleanup, disarmCspFallback };
+      activeDownloadFrames.push(entryRef);
+      dlFrame.src = dlUrl;
+      host.appendChild(dlFrame);
+    })();
+  };
+
+  const sendChildNavExpectation = (
+    targetPath: string,
+    method: string,
+    awaitAck = false
+  ): Promise<void> => {
+    const ctrl = swHandle?.getController();
+    if (!ctrl) return Promise.resolve();
+    if (!awaitAck) {
+      try {
+        ctrl.postMessage({ type: 'SW_EXPECT_CHILD_NAV', target: targetPath, method });
+      } catch {
+        // ignore
+      }
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const ch = new MessageChannel();
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ch.port1.onmessage = null;
+        try {
+          ch.port1.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, CHILD_NAV_ACK_TIMEOUT_MS);
+      ch.port1.onmessage = () => finish();
+      try {
+        ctrl.postMessage({ type: 'SW_EXPECT_CHILD_NAV', target: targetPath, method }, [ch.port2]);
+      } catch {
+        finish();
+      }
+    });
+  };
+
   const origWindowOpen = window.open.bind(window);
   window.open = function (url?: string | URL, target?: string, features?: string): Window | null {
     if (url) {
@@ -14,11 +226,118 @@ export function installNavigationPatch(
         const popup = resolvePortalPopupUrl(String(url), ctx);
         if (popup) return origWindowOpen(popup, normTarget || '_blank', features);
       } else {
-        return origWindowOpen(rewriteBackendUrl(String(url), ctx), normTarget, features);
+        const rewritten = rewriteBackendUrl(String(url), ctx);
+        if (isNamedFrameTarget(normTarget)) {
+          const subTarget = toSameOriginGatewaySubTarget(rewritten, cfg);
+          if (subTarget) {
+            void sendChildNavExpectation(subTarget, 'GET', false);
+          }
+        }
+        return origWindowOpen(rewritten, normTarget, features);
       }
     }
     return origWindowOpen(url, target, features);
   };
+
+  // Support detached `<a download>` programmatic downloads (`document.createElement('a'); a.click()`).
+  if (typeof HTMLAnchorElement !== 'undefined' && HTMLAnchorElement.prototype) {
+    const origAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement): void {
+      if (!this.isConnected && this.hasAttribute('download') && swHandle) {
+        const rawHref = this.getAttribute('href') || '';
+        const subTarget = toSameOriginGatewaySubTarget(rawHref, cfg);
+        if (subTarget) {
+          triggerSwStreamingDownload(subTarget, this.getAttribute('download') || '');
+          return;
+        }
+      }
+      return origAnchorClick.call(this);
+    };
+  }
+
+  // Register same-origin dynamic child iframe navigations (`iframe.src = ...` / `setAttribute('src', ...)`)
+  // and rewrite explicit backend-origin iframe URLs before Chromium starts the navigation fetch.
+  if (typeof HTMLIFrameElement !== 'undefined' && HTMLIFrameElement.prototype) {
+    const srcDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+    if (srcDesc && typeof srcDesc.set === 'function' && typeof srcDesc.get === 'function') {
+      const origSrcGet = srcDesc.get;
+      const origSrcSet = srcDesc.set;
+      try {
+        Object.defineProperty(HTMLIFrameElement.prototype, 'src', {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return origSrcGet.call(this);
+          },
+          set(val: string) {
+            const raw = String(val);
+            const rewritten = rewriteBackendUrl(raw, makeRewriteCtx(cfg));
+            const subTarget = toSameOriginGatewaySubTarget(rewritten, cfg);
+            if (subTarget && swHandle) {
+              void sendChildNavExpectation(subTarget, 'GET', false);
+            }
+            origSrcSet.call(this, rewritten);
+          },
+        });
+      } catch {
+        // ignore if non-configurable
+      }
+    }
+    const origSetAttr = HTMLIFrameElement.prototype.setAttribute;
+    HTMLIFrameElement.prototype.setAttribute = function (
+      this: HTMLIFrameElement,
+      name: string,
+      value: string
+    ): void {
+      if (name.toLowerCase() === 'src') {
+        const rewritten = rewriteBackendUrl(String(value), makeRewriteCtx(cfg));
+        const subTarget = toSameOriginGatewaySubTarget(rewritten, cfg);
+        if (subTarget && swHandle) {
+          void sendChildNavExpectation(subTarget, 'GET', false);
+        }
+        return origSetAttr.call(this, name, rewritten);
+      }
+      return origSetAttr.call(this, name, value);
+    };
+  }
+
+  // Register same-origin `blob:` Worker URLs with SW for exact per-tab binding (also supports Tier 2 multi-tab)
+  // and rewrite explicit backend-origin Worker script URLs without mutating Blob payloads.
+  if (typeof window.Worker === 'function' && swHandle) {
+    const OrigWorker = window.Worker;
+    const PatchedWorker = function (
+      this: unknown,
+      scriptURL: string | URL,
+      options?: WorkerOptions
+    ): Worker {
+      const raw = String(scriptURL);
+      if (raw.startsWith(`blob:${location.origin}/`)) {
+        try {
+          swHandle.getController()?.postMessage({ type: 'SW_REGISTER_BLOB_WORKER', blobUrl: raw });
+        } catch {
+          // ignore
+        }
+        return new OrigWorker(scriptURL, options);
+      }
+      const rewritten = rewriteBackendUrl(raw, makeRewriteCtx(cfg));
+      return new OrigWorker(rewritten !== raw ? rewritten : scriptURL, options);
+    } as unknown as typeof Worker;
+    PatchedWorker.prototype = OrigWorker.prototype;
+    try {
+      Object.setPrototypeOf(PatchedWorker, OrigWorker);
+    } catch {
+      // ignore
+    }
+    try {
+      Object.defineProperty(window, 'Worker', {
+        configurable: true,
+        writable: true,
+        value: PatchedWorker,
+      });
+    } catch {
+      // ignore
+    }
+  }
 
   // Bubble phase so SPA routers calling `ev.preventDefault()` run first.
   document.addEventListener(
@@ -31,7 +350,17 @@ export function installNavigationPatch(
       if (!rawHref || rawHref.startsWith('#')) return;
 
       const ctx = makeRewriteCtx(cfg);
-      const tgt = (anchor.getAttribute('target') || '').toLowerCase();
+      if (anchor.hasAttribute('download')) {
+        const subTarget = toSameOriginGatewaySubTarget(rawHref, cfg);
+        if (subTarget && swHandle) {
+          ev.preventDefault();
+          triggerSwStreamingDownload(subTarget, anchor.getAttribute('download') || '');
+          return;
+        }
+      }
+
+      const rawTarget = anchor.getAttribute('target') || '';
+      const tgt = rawTarget.toLowerCase();
       if (tgt === '_top' || tgt === '_parent') {
         anchor.setAttribute('target', '_self');
       }
@@ -47,27 +376,93 @@ export function installNavigationPatch(
       if (rewritten !== rawHref) {
         anchor.setAttribute('href', rewritten);
       }
+      if (isNamedFrameTarget(rawTarget) && swHandle) {
+        const subTarget = toSameOriginGatewaySubTarget(rewritten, cfg);
+        if (subTarget) {
+          const relTokens = (anchor.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+          const suppressesReferrer =
+            relTokens.includes('noreferrer') ||
+            (anchor.getAttribute('referrerpolicy') || '').toLowerCase() === 'no-referrer';
+          if (suppressesReferrer) {
+            ev.preventDefault();
+            void sendChildNavExpectation(subTarget, 'GET', true).then(() => {
+              origWindowOpen(subTarget, rawTarget);
+            });
+          } else {
+            void sendChildNavExpectation(subTarget, 'GET', false);
+          }
+        }
+      }
     },
     false
   );
 
+  // Bubble phase (matching `click` listener) so application validation / SPA submit handlers calling
+  // `ev.preventDefault()` always run first and are never bypassed or double-fired (P2-5).
+  const resubmittingForms = new WeakSet<HTMLFormElement>();
   document.addEventListener(
     'submit',
     (ev: SubmitEvent) => {
+      if (ev.defaultPrevented) return;
       const form = ev.target as HTMLFormElement | null;
       if (!form || form.tagName !== 'FORM') return;
-      const tgt = (form.getAttribute('target') || '').toLowerCase();
+      const submitter = ev.submitter as HTMLElement | null;
+      const subTargetAttr = submitter?.getAttribute?.('formtarget');
+      const rawTarget = subTargetAttr !== null && subTargetAttr !== undefined
+        ? subTargetAttr
+        : form.getAttribute('target') || '';
+      const tgt = rawTarget.toLowerCase();
       if (tgt === '_top' || tgt === '_parent') {
-        form.setAttribute('target', '_self');
+        if (subTargetAttr !== null && subTargetAttr !== undefined && submitter) {
+          submitter.setAttribute('formtarget', '_self');
+        } else {
+          form.setAttribute('target', '_self');
+        }
+      }
+      const subActionAttr = submitter?.getAttribute?.('formaction');
+      if (subActionAttr) {
+        const rewrittenSub = rewriteBackendUrl(subActionAttr, makeRewriteCtx(cfg));
+        if (rewrittenSub !== subActionAttr && submitter) {
+          submitter.setAttribute('formaction', rewrittenSub);
+        }
       }
       const rawAction = form.getAttribute('action');
-      if (!rawAction) return;
-      const rewritten = rewriteBackendUrl(rawAction, makeRewriteCtx(cfg));
-      if (rewritten !== rawAction) {
-        form.setAttribute('action', rewritten);
+      if (rawAction) {
+        const rewritten = rewriteBackendUrl(rawAction, makeRewriteCtx(cfg));
+        if (rewritten !== rawAction) {
+          form.setAttribute('action', rewritten);
+        }
+      }
+      if (isNamedFrameTarget(rawTarget) && swHandle) {
+        const methodAttr =
+          submitter?.getAttribute?.('formmethod') || form.getAttribute('method') || 'GET';
+        const method = methodAttr.toUpperCase();
+        const effectiveAction =
+          submitter?.getAttribute?.('formaction') || form.getAttribute('action') || location.href;
+        const subTarget = toSameOriginGatewaySubTarget(effectiveAction, cfg);
+        if (subTarget && method === 'POST') {
+          if (resubmittingForms.has(form)) {
+            resubmittingForms.delete(form);
+            return;
+          }
+          ev.preventDefault();
+          void sendChildNavExpectation(subTarget, 'POST', true).then(() => {
+            resubmittingForms.add(form);
+            try {
+              if (typeof form.requestSubmit === 'function') {
+                form.requestSubmit(submitter || undefined);
+              } else {
+                HTMLFormElement.prototype.submit.call(form);
+              }
+            } catch {
+              resubmittingForms.delete(form);
+              HTMLFormElement.prototype.submit.call(form);
+            }
+          });
+        }
       }
     },
-    true
+    false
   );
 
   // Sync top-level appFrame route & document title to Portal ONLY from direct child of Portal (`window.parent === window.top`),

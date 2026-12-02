@@ -3765,3 +3765,477 @@ test('Accept-Language synthesis & TargetSubpath initial path alignment (positive
     assert.equal(authedInfo.meta.targetSubpath, tc.want);
   }
 });
+
+test('Black-box repro regressions (Bugs 2, 3, 4, 5A & Obs 4.3a): protocol-relative URL, CookieStore, download tokens, child iframe & inherited subcontexts', async () => {
+  const swOrigin = 'https://sbx-repro.sandbox.example:8443';
+  const portalOrigin = 'https://portal.example:8443';
+  const openPorts = [];
+  const makeCh = () => {
+    const ch = new MessageChannel();
+    openPorts.push(ch.port1, ch.port2);
+    return ch;
+  };
+
+  try {
+    // --- 1. Observation 4.3a: Protocol-relative URLs under HTTPS sandbox wrapping HTTP target ---
+    const rwCtx = {
+      currentOrigin: swOrigin,
+      portalOrigin,
+      nodeId: 'node-a',
+      targetOrigin: 'http://127.0.0.1:18081',
+      baseHref: `${swOrigin}/app/`,
+    };
+    assert.equal(
+      urlMod.rewriteBackendUrl('//127.0.0.1:18081/api/echo?x=1', rwCtx),
+      '/api/echo?x=1',
+      'protocol-relative URL targeting HTTP backend must rewrite to root-relative path under HTTPS sandbox'
+    );
+    assert.equal(
+      urlMod.resolvePortalPopupUrl('//127.0.0.1:18081/page', rwCtx),
+      `${portalOrigin}/#node-a?path=%2Fpage`,
+      'protocol-relative popup URL targeting HTTP backend must resolve to Portal URL'
+    );
+    // Negative: explicit wrong scheme or foreign protocol-relative host MUST NOT be rewritten!
+    assert.equal(
+      urlMod.rewriteBackendUrl('https://127.0.0.1:18081/api/echo', rwCtx),
+      'https://127.0.0.1:18081/api/echo',
+      'explicit https:// against http:// targetOrigin must NOT be rewritten'
+    );
+    assert.equal(
+      urlMod.rewriteBackendUrl('//evil.example/api/echo', rwCtx),
+      '//evil.example/api/echo',
+      'foreign protocol-relative host must NOT be rewritten'
+    );
+    // P3-3: rewriteWebSocketTarget protocol-relative parity + negative explicit-scheme/foreign checks
+    assert.equal(
+      urlMod.rewriteWebSocketTarget('//127.0.0.1:18081/ws?t=1', rwCtx),
+      '/ws?t=1',
+      'P3-3: protocol-relative WebSocket URL targeting HTTP backend must rewrite'
+    );
+    assert.equal(
+      urlMod.rewriteWebSocketTarget('wss://127.0.0.1:18081/ws', rwCtx),
+      null,
+      'P3-3: explicit wss:// against http:// targetOrigin must NOT be rewritten'
+    );
+    assert.equal(
+      urlMod.rewriteWebSocketTarget('//evil.example/ws', rwCtx),
+      null,
+      'P3-3: foreign protocol-relative WebSocket host must NOT be rewritten'
+    );
+
+    // --- 2. Bug 4: W3C window.cookieStore backed by ClientCookieMirror ---
+    const cookieMirror = new (await loadTsModule('web/src/patch/cookie_patch.ts')).ClientCookieMirror();
+    const emittedMuts = [];
+    let fakeNow = 1_700_000_000_000;
+    const { store: cs, notifyDeltas } = patchMod.createVirtualCookieStore({
+      mirror: cookieMirror,
+      getOrigin: () => swOrigin,
+      getPathname: () => '/app/view',
+      getHref: () => `${swOrigin}/app/view`,
+      isSecureContext: true,
+      allowedHosts: ['sbx-repro.sandbox.example', '127.0.0.1'],
+      commitMutation: (m) => {
+        cookieMirror.applyMutation(m, fakeNow);
+        emittedMuts.push(m);
+      },
+      now: () => fakeNow,
+    });
+    const changeEvents = [];
+    cs.addEventListener('change', (ev) => {
+      changeEvents.push({ changed: ev.changed.map((c) => `${c.name}=${c.value}`), deleted: ev.deleted.map((c) => c.name) });
+    });
+
+    await cs.set({ name: 'k1', value: 'v1' });
+    await cs.set({ name: 'k2', value: 'v2', path: '/' });
+    await cs.set({ name: 'k3', value: 'v3', path: '/', secure: true });
+    await cs.set({ name: 'k4', value: 'v4', path: '/', sameSite: 'strict' });
+    await cs.set({ name: 'k5', value: 'v5', path: '/', expires: fakeNow + 3_600_000 });
+    await cs.set({ name: 'k6', value: 'v6', path: '/', domain: 'sbx-repro.sandbox.example' });
+    await cs.set('k7', 'v7');
+    await cs.delete('k1');
+
+    const allCookies = await cs.getAll();
+    const names = allCookies.map((c) => `${c.name}=${c.value}`).sort();
+    assert.deepEqual(names, ['k2=v2', 'k3=v3', 'k4=v4', 'k5=v5', 'k6=v6', 'k7=v7']);
+    const k4 = await cs.get('k4');
+    assert.equal(k4?.sameSite, 'strict');
+    assert.equal(await cs.get('k1'), null);
+    assert.ok(cookieMirror.serialize('/app/view', fakeNow).includes('k7=v7'));
+    assert.ok(!cookieMirror.serialize('/app/view', fakeNow).includes('k1=v1'));
+    assert.equal(changeEvents.length, 8, 'every set/delete must dispatch change event');
+    notifyDeltas([{ op: 'set', name: 'srv', value: 'ok', path: '/' }]);
+    assert.equal(changeEvents[changeEvents.length - 1].changed[0], 'srv=ok');
+
+    // Negative tests for virtual CookieStore: cross-origin url, foreign domain, illegal chars, non-secure target!
+    await assert.rejects(() => cs.get({ url: 'https://evil.example/' }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'bad', value: 'x', domain: 'evil.example' }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'bad', value: 'x', domain: '1' }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'bad', value: 'x', domain: 'example' }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'bad', value: 'x', domain: '.sandbox.example' }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'bad;name', value: 'x' }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'k', value: 'a;b' }), TypeError);
+    await assert.rejects(() => cs.set({ name: '__Host-x', value: '1', path: '/sub' }), TypeError);
+    await assert.rejects(() => cs.set({ name: '__Secure-x', value: '1', secure: false }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'k', value: 'v', sameSite: 'none', secure: false }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'k', value: 'x'.repeat(4060) }), TypeError);
+
+    // P2-4: Inheriting Secure on update + no spurious delete event on missing cookie + expired set delta -> deleted + ev.target === cs!
+    await cs.set({ name: 'sec_tok', value: 'old', path: '/', secure: true });
+    await cs.set('sec_tok', 'new');
+    assert.equal((await cs.get('sec_tok'))?.secure, true, 'P2-4: updating existing Secure cookie must preserve secure=true');
+    const prevEventCount = changeEvents.length;
+    await cs.delete('nonexistent_cookie');
+    assert.equal(changeEvents.length, prevEventCount, 'P2-4: deleting non-existent cookie must not emit change event');
+    let lastEventTarget = null;
+    cs.addEventListener('change', (ev) => { lastEventTarget = ev.target; }, { once: true });
+    notifyDeltas([{ op: 'set', name: 'exp_srv', value: 'gone', path: '/', expires: fakeNow - 1000 }]);
+    assert.equal(lastEventTarget, cs, 'P2-4: CookieStore change event target must be cookieStore itself');
+    assert.equal(changeEvents[changeEvents.length - 1].deleted[0], 'exp_srv', 'P2-4: expired set delta must report in deleted[]');
+
+    const { store: httpCs } = patchMod.createVirtualCookieStore({
+      mirror: new (await loadTsModule('web/src/patch/cookie_patch.ts')).ClientCookieMirror(),
+      getOrigin: () => swOrigin,
+      getPathname: () => '/',
+      getHref: () => `${swOrigin}/`,
+      isSecureContext: false,
+      allowedHosts: ['sbx-repro.localhost', '192.0.2.10'],
+      commitMutation: () => {},
+      now: () => fakeNow,
+    });
+    await assert.rejects(() => httpCs.set({ name: 'k', value: 'v', secure: true }), TypeError);
+    await assert.rejects(() => httpCs.set({ name: 'k', value: 'v', sameSite: 'none' }), TypeError);
+    await assert.rejects(() => httpCs.set({ name: 'k', value: 'v', domain: 'localhost' }), TypeError);
+    await assert.rejects(() => httpCs.set({ name: '__Secure-k', value: 'v' }), TypeError);
+    await httpCs.set({ name: 'plain', value: 'ok' }); // non-secure cookie allowed on HTTP target!
+
+    // --- 3. Bug 5A: /__p2p_gw__/download single-use tokens, Content-Disposition & 302 redirect chaining ---
+    assert.equal(
+      fetchMod.buildDownloadContentDisposition(
+        'attachment; filename="fallback.bin"; filename*=UTF-8\'\'%E4%B8%AD%E6%96%87%E6%96%87%E4%BB%B6.bin',
+        '',
+        '/dl-attachment'
+      ),
+      'attachment; filename="fallback.bin"; filename*=UTF-8\'\'%E4%B8%AD%E6%96%87%E6%96%87%E4%BB%B6.bin'
+    );
+    const customCd = fetchMod.buildDownloadContentDisposition('', '中文报表.csv', '/export');
+    assert.ok(customCd.startsWith('attachment; filename="download.csv"; filename*=UTF-8\'\'%E4%B8%AD%E6%96%87%E6%8A%A5%E8%A1%A8.csv'));
+    // P3-2: ASCII control characters (0x01..0x1F, 0x7F) must be stripped from Content-Disposition filenames!
+    const ctlCd = fetchMod.buildDownloadContentDisposition('', 'a\x07\x1bb\x7fc.txt', '/dl/%1bfile');
+    assert.equal(/[\x00-\x1f\x7f]/.test(ctlCd), false, `Content-Disposition must never contain CTL bytes: ${JSON.stringify(ctlCd)}`);
+
+    const dlReg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const dlCh = makeCh();
+    dlReg.attachPort(
+      'tab-dl',
+      portalOrigin,
+      { nodeId: 'formnode', backendOrigin: 'http://127.0.0.1:18102', isStaticMode: false, sameSiteMode: false },
+      dlCh.port1
+    );
+    dlReg.bindClient('c-dl-root', 'tab-dl', true);
+    // Negative: gateway internal or protocol-relative download target rejected!
+    assert.equal(dlReg.registerDownloadToken('tab-dl', '/__p2p_gw__/sw.js', ''), null);
+    assert.equal(dlReg.registerDownloadToken('tab-dl', '//evil.example/a', ''), null);
+
+    dlCh.port2.onmessage = (ev) => {
+      const msg = ev.data;
+      if (msg?.type !== 'TUNNEL_FETCH_REQUEST') return;
+      const reqPort = ev.ports[0];
+      reqPort.postMessage({ type: 'REQ_ACK' });
+      if (msg.target === '/dl-redir') {
+        reqPort.postMessage({
+          type: 'RESP_START',
+          status: 302,
+          respFlags: 0,
+          headers: [{ name: 'location', value: '/dl-final' }],
+          cookieDeltas: [],
+          hasBody: false,
+        });
+        reqPort.postMessage({ type: 'RESP_DONE' });
+      } else if (msg.target === '/dl-ext-redir') {
+        reqPort.postMessage({
+          type: 'RESP_START',
+          status: 302,
+          respFlags: 0,
+          headers: [{ name: 'location', value: 'https://evil.example/phish.exe' }],
+          cookieDeltas: [],
+          hasBody: false,
+        });
+        reqPort.postMessage({ type: 'RESP_DONE' });
+      } else if (msg.target === '/dl-404') {
+        reqPort.postMessage({
+          type: 'RESP_START',
+          status: 404,
+          respFlags: 0,
+          headers: [{ name: 'content-type', value: 'text/plain' }],
+          cookieDeltas: [],
+          hasBody: false,
+        });
+        reqPort.postMessage({ type: 'RESP_DONE' });
+      } else {
+        const bodyStream = new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('DATA'));
+            c.close();
+          },
+        });
+        reqPort.postMessage(
+          {
+            type: 'RESP_START',
+            status: 200,
+            respFlags: 0,
+            headers: [
+              { name: 'content-type', value: 'application/octet-stream' },
+              {
+                name: 'content-disposition',
+                value: 'attachment; filename="fallback.bin"; filename*=UTF-8\'\'%E4%B8%AD%E6%96%87%E6%96%87%E4%BB%B6.bin',
+              },
+            ],
+            cookieDeltas: [],
+            hasBody: true,
+            bodyStream,
+          },
+          [bodyStream]
+        );
+        reqPort.postMessage({ type: 'RESP_DONE' });
+      }
+    };
+
+    const mockDlSwScope = {
+      location: { origin: swOrigin },
+      clients: { get: async () => undefined, matchAll: async () => [] },
+    };
+    const makeDlEvent = (tok, overrides = {}) => ({
+      clientId: '',
+      resultingClientId: '',
+      waitUntil() {},
+      request: {
+        url: `${swOrigin}/__p2p_gw__/download?token=${encodeURIComponent(tok)}`,
+        method: overrides.method ?? 'GET',
+        mode: overrides.mode ?? 'navigate',
+        destination: overrides.destination ?? 'iframe',
+        credentials: 'include',
+        referrer: `${swOrigin}/`,
+        headers: new Headers(),
+      },
+    });
+
+    // Negative: destination === 'document' MUST be blocked 403!
+    const tokDoc = dlReg.registerDownloadToken('tab-dl', '/dl-final', '');
+    const respDoc = await fetchMod.handleDownloadRequest(mockDlSwScope, dlReg, makeDlEvent(tokDoc, { destination: 'document' }));
+    assert.equal(respDoc.status, 403, 'download route MUST reject destination=document');
+
+    // Positive: 302 same-origin redirect -> chained single-use token -> 200 DATA + exact filename*!
+    const tokRedir = dlReg.registerDownloadToken('tab-dl', '/dl-redir', '');
+    const respRedir = await fetchMod.handleDownloadRequest(mockDlSwScope, dlReg, makeDlEvent(tokRedir));
+    assert.equal(respRedir.status, 302);
+    const nextLoc = respRedir.headers.get('location') || '';
+    assert.ok(nextLoc.startsWith('/__p2p_gw__/download?token='), `expected chained download token, got ${nextLoc}`);
+    // Replay of consumed token MUST fail 403!
+    const respReplay = await fetchMod.handleDownloadRequest(mockDlSwScope, dlReg, makeDlEvent(tokRedir));
+    assert.equal(respReplay.status, 403, 'download token must be strictly single-use');
+
+    const chainedTok = new URL(nextLoc, swOrigin).searchParams.get('token');
+    const respFinal = await fetchMod.handleDownloadRequest(mockDlSwScope, dlReg, makeDlEvent(chainedTok));
+    assert.equal(respFinal.status, 200);
+    assert.equal(
+      respFinal.headers.get('content-disposition'),
+      'attachment; filename="fallback.bin"; filename*=UTF-8\'\'%E4%B8%AD%E6%96%87%E6%96%87%E4%BB%B6.bin'
+    );
+    assert.equal(await respFinal.text(), 'DATA');
+
+    // Negative: cross-origin redirect -> 403; 404 upstream HTML -> sandboxed text/plain on dlFrame OR 204 on bound fallback!
+    const tokExt = dlReg.registerDownloadToken('tab-dl', '/dl-ext-redir', '');
+    assert.equal((await fetchMod.handleDownloadRequest(mockDlSwScope, dlReg, makeDlEvent(tokExt))).status, 403);
+    const tok404 = dlReg.registerDownloadToken('tab-dl', '/dl-404', 'err.bin');
+    const resp404 = await fetchMod.handleDownloadRequest(mockDlSwScope, dlReg, makeDlEvent(tok404));
+    assert.equal(resp404.status, 404);
+    assert.equal(resp404.headers.get('content-disposition'), null, 'non-2xx download response must NOT force Content-Disposition: attachment');
+    assert.ok(
+      resp404.headers.get('content-security-policy')?.includes('sandbox'),
+      'P1-2: non-2xx hidden-iframe download error MUST enforce CSP sandbox (zero script execution / SW exposure)'
+    );
+    const tok404Bound = dlReg.registerDownloadToken('tab-dl', '/dl-404', 'err.bin');
+    const resp404Bound = await fetchMod.handleDownloadRequest(mockDlSwScope, dlReg, {
+      ...makeDlEvent(tok404Bound),
+      clientId: 'c-dl-root',
+    });
+    assert.equal(resp404Bound.status, 204, 'P1-2: non-2xx fallback download from bound appFrame must return 204 to keep appFrame intact');
+
+    // P2-3: DeadBridgePortError in Tier 2 multi-tab download MUST notify ONLY dead tab's clients, NEVER healthy sibling tab!
+    const dlCh2 = makeCh();
+    dlReg.attachPort(
+      'tab-dl-healthy',
+      portalOrigin,
+      { nodeId: 'formnode2', backendOrigin: 'http://127.0.0.1:18103', isStaticMode: false, sameSiteMode: false },
+      dlCh2.port1
+    );
+    dlReg.bindClient('c-dl-healthy-root', 'tab-dl-healthy', true);
+    const deadTabEvictMsgs = [];
+    const healthyTabEvictMsgs = [];
+    const tier2DlSwScope = {
+      location: { origin: swOrigin },
+      clients: {
+        get: async (id) => {
+          if (id === 'c-dl-root') return { id, type: 'window', frameType: 'nested', url: `${swOrigin}/a`, postMessage: (m) => deadTabEvictMsgs.push(m) };
+          if (id === 'c-dl-healthy-root') return { id, type: 'window', frameType: 'nested', url: `${swOrigin}/b`, postMessage: (m) => healthyTabEvictMsgs.push(m) };
+          return undefined;
+        },
+        matchAll: async () => [
+          { id: 'c-dl-healthy-root', type: 'window', frameType: 'nested', url: `${swOrigin}/b`, postMessage: (m) => healthyTabEvictMsgs.push(m) },
+        ],
+      },
+    };
+    const tokDead = dlReg.registerDownloadToken('tab-dl', '/dl-final', '');
+    dlReg.getSessionByTabId('tab-dl').port = null; // trigger immediate DeadBridgePortError for tab-dl
+    const deadDlResp = await fetchMod.handleDownloadRequest(tier2DlSwScope, dlReg, makeDlEvent(tokDead));
+    assert.equal(deadDlResp.status, 503);
+    assert.equal(deadTabEvictMsgs.length, 1, 'P2-3: dead download tab must receive P2P_SW_EVICTED');
+    assert.equal(healthyTabEvictMsgs.length, 0, 'P2-3: healthy sibling Tier 2 tab must NEVER receive P2P_SW_EVICTED');
+
+    // --- 4. Bug 3 & Bug 2: Same-origin child iframe authorization + blob Worker & srcdoc binding ---
+    const subReg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const subCh1 = makeCh();
+    subReg.attachPort(
+      'tab-1',
+      portalOrigin,
+      { nodeId: 'repro3', backendOrigin: 'http://127.0.0.1:18093', isStaticMode: false, sameSiteMode: false },
+      subCh1.port1
+    );
+    subReg.bindClient('c-root-1', 'tab-1', true);
+
+    const mockSubClients = new Map([
+      ['c-root-1', { id: 'c-root-1', type: 'window', frameType: 'nested', url: `${swOrigin}/app` }],
+      ['c-bridge', { id: 'c-bridge', type: 'window', frameType: 'nested', url: `${swOrigin}/__p2p_gw__/bridge.html?tab=x` }],
+      ['c-blob-1', { id: 'c-blob-1', type: 'worker', frameType: 'none', url: `blob:${swOrigin}/1111-aaaa` }],
+      ['c-blob-evil', { id: 'c-blob-evil', type: 'worker', frameType: 'none', url: 'blob:https://evil.example/9999' }],
+      ['c-srcdoc-1', { id: 'c-srcdoc-1', type: 'window', frameType: 'nested', url: 'about:srcdoc' }],
+    ]);
+    const mockSubSwScope = {
+      location: { origin: swOrigin },
+      clients: {
+        get: async (id) => mockSubClients.get(id),
+        matchAll: async () => Array.from(mockSubClients.values()).filter((c) => c.type === 'window'),
+      },
+    };
+
+    // Bug 3 Positive: bound WindowClient referrer authorizes initial HTML child iframe (isRoot=false!)
+    const refSess = await subReg.resolveBoundReferrerSession(mockSubSwScope, `${swOrigin}/app`);
+    assert.equal(refSess?.tabId, 'tab-1');
+    // Origin-only referrer (`Referrer-Policy: origin`) also resolves cleanly when unambiguous:
+    assert.equal((await subReg.resolveBoundReferrerSession(mockSubSwScope, `${swOrigin}/`))?.tabId, 'tab-1');
+    // Bug 3 Negative: empty, cross-site, and bridge.html referrers MUST all return null!
+    assert.equal(await subReg.resolveBoundReferrerSession(mockSubSwScope, ''), null);
+    assert.equal(await subReg.resolveBoundReferrerSession(mockSubSwScope, 'https://evil.example/app'), null);
+    assert.equal(await subReg.resolveBoundReferrerSession(mockSubSwScope, `${swOrigin}/__p2p_gw__/bridge.html?tab=x`), null);
+
+    // Bug 3 Positive + Negative for SW_EXPECT_CHILD_NAV (including P1-1 Sec-Fetch-Site / Origin / dangling clear!):
+    assert.equal(subReg.registerChildNavExpectation('c-bridge', '/inner.html', 'GET'), false, 'unbound bridge.html MUST NOT register child nav');
+    assert.equal(subReg.registerChildNavExpectation('c-root-1', '/inner.html?dyn=1', 'POST'), true);
+    // P1-1 Negative: Cross-site referrer, Sec-Fetch-Site: cross-site/same-site, cross-origin Origin, Origin: null, or missing Origin on POST MUST ALL fail WITHOUT consuming the expectation!
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', 'https://evil.example/', swOrigin, '', swOrigin), null);
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', '', swOrigin, 'cross-site', 'https://evil.example'), null);
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', '', swOrigin, 'same-site', swOrigin), null);
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', '', swOrigin, '', 'https://evil.example'), null);
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', '', swOrigin, '', 'null'), null);
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', '', swOrigin, '', ''), null, 'P1-1: POST child nav MUST require Origin === swOrigin');
+    // Matching same-origin POST (even with no-referrer) succeeds once:
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', '', swOrigin, 'same-origin', swOrigin)?.tabId, 'tab-1');
+    assert.equal(subReg.consumeChildNavExpectation('/inner.html?dyn=1', 'POST', '', swOrigin, 'same-origin', swOrigin), null, 'child nav expectation must be single-use');
+    // P1-1: clearChildNavExpectation removes dangling token immediately when bound child navigates via replacesClientId!
+    assert.equal(subReg.registerChildNavExpectation('c-root-1', '/rebound.html', 'GET'), true);
+    subReg.clearChildNavExpectation('tab-1', '/rebound.html', 'GET');
+    assert.equal(subReg.consumeChildNavExpectation('/rebound.html', 'GET', '', swOrigin, '', ''), null, 'P1-1: cleared expectation must not dangle');
+
+    // Bug 2 Positive: blob Worker & srcdoc iframe resolve and bind with isRoot=false!
+    assert.equal(subReg.registerBlobWorker('c-bridge', `blob:${swOrigin}/1111-aaaa`, swOrigin), false);
+    assert.equal(subReg.registerBlobWorker('c-root-1', `blob:${swOrigin}/1111-aaaa`, swOrigin), true);
+    const blobSess = await subReg.resolveInheritedSubcontextSession(mockSubSwScope, 'c-blob-1', '');
+    assert.equal(blobSess?.tabId, 'tab-1');
+    assert.equal(subReg.isBoundClient('c-blob-1'), true);
+    assert.equal(subReg.getSessionByTabId('tab-1').rootClientId, 'c-root-1', 'blob Worker MUST NOT overwrite rootClientId');
+
+    const srcdocSess = await subReg.resolveInheritedSubcontextSession(mockSubSwScope, 'c-srcdoc-1', `${swOrigin}/app`);
+    assert.equal(srcdocSess?.tabId, 'tab-1');
+    assert.equal(subReg.isBoundClient('c-srcdoc-1'), true);
+    assert.equal(subReg.getSessionByTabId('tab-1').rootClientId, 'c-root-1', 'srcdoc iframe MUST NOT overwrite rootClientId');
+
+    // Bug 2 Negative: foreign blob Worker & unbound bridge.html MUST return null!
+    assert.equal(await subReg.resolveInheritedSubcontextSession(mockSubSwScope, 'c-blob-evil', ''), null);
+    assert.equal(await subReg.resolveInheritedSubcontextSession(mockSubSwScope, 'c-bridge', `${swOrigin}/app`), null);
+
+    // Tier 2 multi-tab isolation negative test: 2 tabs on same origin with identical URL -> ambiguous referrer/unregistered blob MUST fail closed (403, NOT 503!)
+    const subCh2 = makeCh();
+    subReg.attachPort(
+      'tab-2',
+      portalOrigin,
+      { nodeId: 'repro3-b', backendOrigin: 'http://127.0.0.1:18094', isStaticMode: false, sameSiteMode: false },
+      subCh2.port1
+    );
+    subReg.bindClient('c-root-2', 'tab-2', true);
+    mockSubClients.set('c-root-2', { id: 'c-root-2', type: 'window', frameType: 'nested', url: `${swOrigin}/app` });
+    mockSubClients.set('c-blob-unreg', { id: 'c-blob-unreg', type: 'worker', frameType: 'none', url: `blob:${swOrigin}/unreg` });
+    assert.equal(
+      await subReg.resolveBoundReferrerSession(mockSubSwScope, `${swOrigin}/app`),
+      null,
+      'Tier 2 multi-tab exact URL collision MUST fail closed'
+    );
+    const ambigResp = await fetchMod.handleFetchEvent(mockSubSwScope, subReg, {
+      clientId: 'c-blob-unreg',
+      resultingClientId: '',
+      waitUntil() {},
+      request: {
+        url: `${swOrigin}/api/echo`,
+        method: 'GET',
+        mode: 'cors',
+        destination: '',
+        credentials: 'include',
+        referrer: '',
+        headers: new Headers(),
+      },
+    });
+    assert.equal(ambigResp.status, 403, 'unresolvable multi-tab blob Worker MUST return 403 (never false 503 SW evicted!)');
+
+    // True SW eviction (0 sessions): blob Worker fetch returns 503 AND notifies live nested appFrame WindowClient!
+    const emptyReg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const evictedMessages = [];
+    const evictedClients = new Map([
+      ['c-blob-ev', { id: 'c-blob-ev', type: 'worker', frameType: 'none', url: `blob:${swOrigin}/ev`, postMessage(m) { evictedMessages.push(['worker', m]); } }],
+      ['c-app-win', { id: 'c-app-win', type: 'window', frameType: 'nested', url: `${swOrigin}/app`, postMessage(m) { evictedMessages.push(['window', m]); } }],
+    ]);
+    const emptySwScope = {
+      location: { origin: swOrigin },
+      clients: {
+        get: async (id) => evictedClients.get(id),
+        matchAll: async () => [evictedClients.get('c-app-win')],
+      },
+    };
+    const evResp = await fetchMod.handleFetchEvent(emptySwScope, emptyReg, {
+      clientId: 'c-blob-ev',
+      resultingClientId: '',
+      waitUntil() {},
+      request: {
+        url: `${swOrigin}/api/echo`,
+        method: 'GET',
+        mode: 'cors',
+        destination: '',
+        credentials: 'include',
+        referrer: '',
+        headers: new Headers(),
+      },
+    });
+    assert.equal(evResp.status, 503);
+    assert.ok(
+      evictedMessages.some(([who, m]) => who === 'window' && m?.type === 'P2P_SW_EVICTED'),
+      'evicted SW blob Worker request MUST notify live appFrame WindowClient for Portal recovery'
+    );
+  } finally {
+    for (const p of openPorts) {
+      try {
+        p.onmessage = null;
+        p.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+});

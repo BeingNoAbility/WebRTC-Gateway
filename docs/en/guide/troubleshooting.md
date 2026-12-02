@@ -88,3 +88,9 @@ Use the Share modal inside an authenticated Owner session (or `./bin/agent -port
 
 ### Q: Will switching between Wi-Fi and cellular lose my current SPA route?
 Portal's unified silent reconnect automatically builds a fresh `RTCPeerConnection` and silently re-authenticates with the tab's in-memory SPAKE2+ verifier, keeping `appFrame` mounted without reloading or re-prompting for a password.
+
+### Q: Why does `window.open(..., '_blank')` for a download or a full browser refresh prompt for the access secret again?
+To enforce Fail-Closed sandbox containment (`destination === 'document'` is unconditionally blocked on the bare sandbox origin) and keep credentials strictly RAM-only per tab (wiped on `pagehide`), `_blank` popups open a fresh Portal tab that must authenticate independently. Downloads triggered via same-frame navigation or `<a download>` stream directly inside the active session without opening a new tab or prompting for credentials.
+
+### Q: Why does a Linux distro `chromium` package time out with `Timed out waiting for sandbox Service Worker bridge to initialize`?
+Some distro-packaged Chromium builds (such as Debian `chromium` 156) deny third-party cross-site iframe Service Worker registration by default (logging `The user denied permission to use Service Worker`). Use official Google Chrome, Chrome for Testing, or Microsoft Edge, or allow site data and Service Workers for the sandbox origin in browser settings.

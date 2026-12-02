@@ -8,6 +8,7 @@
  * - Background-tab-safe 3000ms `BRIDGE_PING` timeout.
  */
 
+import { randomHex } from '../shared/crypto';
 import type { BackendMeta, CookieDelta } from '../shared/ipc';
 import { isBackendMeta, isCookieDelta, isRecord } from '../shared/ipc';
 import { CookieMirror } from './cookie_sync';
@@ -31,6 +32,26 @@ interface EnterNonceEntry {
   expiresAt: number;
 }
 
+interface DownloadTokenEntry {
+  tabId: string;
+  target: string;
+  filename: string;
+  redirectsLeft: number;
+  expiresAt: number;
+}
+
+interface ChildNavExpectation {
+  tabId: string;
+  target: string;
+  method: string;
+  expiresAt: number;
+}
+
+interface BlobWorkerEntry {
+  tabId: string;
+  expiresAt: number;
+}
+
 export interface EnterNavCheck {
   method?: string;
   mode?: string;
@@ -40,13 +61,54 @@ export interface EnterNavCheck {
 
 const ENTER_NONCE_TTL_MS = 30_000;
 const EXPECT_ROOT_NAV_TTL_MS = 3_000;
+const DOWNLOAD_TOKEN_TTL_MS = 30_000;
+const CHILD_NAV_EXPECT_TTL_MS = 3_000;
+const BLOB_WORKER_TTL_MS = 5 * 60_000;
 const MAX_ENTER_NONCES = 64;
+const MAX_DOWNLOAD_TOKENS = 128;
+const MAX_DOWNLOAD_TOKENS_PER_TAB = 32;
+export const MAX_DOWNLOAD_REDIRECTS = 5;
+const MAX_CHILD_NAV_EXPECTS = 128;
+const MAX_CHILD_NAV_EXPECTS_PER_TAB = 16;
+const MAX_BLOB_WORKERS = 256;
+const MAX_BLOB_WORKERS_PER_TAB = 64;
 const CLIENT_PRUNE_INTERVAL_MS = 30_000;
 const CLIENT_PRUNE_GRACE_MS = 15_000;
 const ORPHAN_SESSION_GRACE_MS = 10_000;
 export const BRIDGE_PING_TIMEOUT_MS = 3_000;
 export const MAX_CLIENTS_PER_TAB = 64;
 export const MAX_TOTAL_CLIENTS = 512;
+
+/**
+ * Validates and normalizes an internal same-origin sub-target (`pathname + search`) for
+ * `/__p2p_gw__/download` tokens and `SW_EXPECT_CHILD_NAV` registrations. Rejects control chars,
+ * backslashes, scheme-relative `//`, and gateway internal paths `/__p2p_gw__/`.
+ */
+export function sanitizeGatewaySubTarget(rawTarget: string): string | null {
+  if (!rawTarget || typeof rawTarget !== 'string') return null;
+  for (let i = 0; i < rawTarget.length; i++) {
+    const c = rawTarget.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 0x5c) {
+      return null;
+    }
+  }
+  if (!rawTarget.startsWith('/') || rawTarget.startsWith('//')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawTarget, 'https://sandbox.invalid');
+    if (parsed.origin !== 'https://sandbox.invalid') return null;
+    if (parsed.pathname.startsWith('/__p2p_gw__/')) return null;
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeDownloadFilenameHint(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.replace(/[\x00-\x1f\x7f/\\";]/g, '').trim().slice(0, 255);
+}
 
 export function readServerInjectedPortalOrigins(): Set<string> {
   const out = new Set<string>();
@@ -114,6 +176,9 @@ export class SessionRegistry {
   private clientToTab = new Map<string, string>();
   private clientBoundAt = new Map<string, number>();
   private enterNonces = new Map<string, EnterNonceEntry>();
+  private downloadTokens = new Map<string, DownloadTokenEntry>();
+  private childNavExpectations: ChildNavExpectation[] = [];
+  private blobWorkers = new Map<string, BlobWorkerEntry>();
   private pingWaiters = new Map<
     string,
     { resolve: (alive: boolean) => void; timer: ReturnType<typeof setTimeout> }
@@ -573,6 +638,406 @@ export class SessionRegistry {
         this.enterNonces.delete(nonce);
       }
     }
+    for (const [token, entry] of this.downloadTokens) {
+      if (entry.tabId === tabId) {
+        this.downloadTokens.delete(token);
+      }
+    }
+    if (this.childNavExpectations.length > 0) {
+      this.childNavExpectations = this.childNavExpectations.filter((e) => e.tabId !== tabId);
+    }
+    for (const [blobUrl, entry] of this.blobWorkers) {
+      if (entry.tabId === tabId) {
+        this.blobWorkers.delete(blobUrl);
+      }
+    }
+  }
+
+  /**
+   * Issues a strictly single-use 128-bit download token bound to an already-active `tabId`
+   * and sanitized same-origin `target` so `<a download>` routes cleanly through the SW without
+   * bypassing SW to the signaling server or buffering files in RAM.
+   */
+  registerDownloadToken(
+    tabId: string,
+    rawTarget: string,
+    rawFilename = '',
+    redirectsLeft = MAX_DOWNLOAD_REDIRECTS,
+    now = Date.now()
+  ): string | null {
+    if (!tabId || !this.sessions.has(tabId)) return null;
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) return null;
+    const filename = sanitizeDownloadFilenameHint(rawFilename);
+
+    for (const [k, v] of this.downloadTokens) {
+      if (v.expiresAt <= now || !this.sessions.has(v.tabId)) {
+        this.downloadTokens.delete(k);
+      }
+    }
+
+    let tabCount = 0;
+    let oldestTabKey: string | null = null;
+    for (const [k, v] of this.downloadTokens) {
+      if (v.tabId === tabId) {
+        if (!oldestTabKey) oldestTabKey = k;
+        tabCount++;
+      }
+    }
+    if (tabCount >= MAX_DOWNLOAD_TOKENS_PER_TAB && oldestTabKey) {
+      this.downloadTokens.delete(oldestTabKey);
+    }
+    while (this.downloadTokens.size >= MAX_DOWNLOAD_TOKENS) {
+      const oldest = this.downloadTokens.keys().next().value;
+      if (!oldest) break;
+      this.downloadTokens.delete(oldest);
+    }
+
+    const token = randomHex(16);
+    this.downloadTokens.set(token, {
+      tabId,
+      target,
+      filename,
+      redirectsLeft: Math.max(0, Math.min(MAX_DOWNLOAD_REDIRECTS, redirectsLeft)),
+      expiresAt: now + DOWNLOAD_TOKEN_TTL_MS,
+    });
+    return token;
+  }
+
+  consumeDownloadToken(
+    token: string,
+    now = Date.now()
+  ): { session: TabSession; target: string; filename: string; redirectsLeft: number } | null {
+    const trimmed = (token || '').trim();
+    if (!trimmed) return null;
+    const entry = this.downloadTokens.get(trimmed);
+    // Single-use: always delete on lookup.
+    this.downloadTokens.delete(trimmed);
+    if (!entry || entry.expiresAt <= now) return null;
+    const session = this.sessions.get(entry.tabId);
+    if (!session) return null;
+    return {
+      session,
+      target: entry.target,
+      filename: entry.filename,
+      redirectsLeft: entry.redirectsLeft,
+    };
+  }
+
+  /**
+   * Records a short-lived (3s), single-use, target+method-bound child iframe navigation
+   * expectation from an already-bound parent client (covers dynamic `iframe.src`,
+   * `<a target>`, `<form method="POST" target>`, `referrerpolicy="no-referrer"`, and Tier 2 multi-tab).
+   */
+  registerChildNavExpectation(
+    clientId: string,
+    rawTarget: string,
+    rawMethod = 'GET',
+    now = Date.now()
+  ): boolean {
+    if (!clientId) return false;
+    const session = this.getBoundSession(clientId, '');
+    if (!session) return false;
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) return false;
+    const method = (rawMethod || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') return false;
+
+    this.childNavExpectations = this.childNavExpectations.filter(
+      (e) => e.expiresAt > now && this.sessions.has(e.tabId)
+    );
+
+    let tabCount = 0;
+    let oldestTabIdx = -1;
+    for (let i = 0; i < this.childNavExpectations.length; i++) {
+      if (this.childNavExpectations[i].tabId === session.tabId) {
+        if (oldestTabIdx === -1) oldestTabIdx = i;
+        tabCount++;
+      }
+    }
+    if (tabCount >= MAX_CHILD_NAV_EXPECTS_PER_TAB && oldestTabIdx >= 0) {
+      this.childNavExpectations.splice(oldestTabIdx, 1);
+    }
+    while (this.childNavExpectations.length >= MAX_CHILD_NAV_EXPECTS) {
+      this.childNavExpectations.shift();
+    }
+
+    this.childNavExpectations.push({
+      tabId: session.tabId,
+      target,
+      method,
+      expiresAt: now + CHILD_NAV_EXPECT_TTL_MS,
+    });
+    return true;
+  }
+
+  clearChildNavExpectation(tabId: string, rawTarget: string, rawMethod: string): void {
+    if (!tabId || this.childNavExpectations.length === 0) return;
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) return;
+    const method = (rawMethod || 'GET').toUpperCase();
+    const idx = this.childNavExpectations.findIndex(
+      (e) => e.tabId === tabId && e.target === target && e.method === method
+    );
+    if (idx >= 0) {
+      this.childNavExpectations.splice(idx, 1);
+    }
+  }
+
+  consumeChildNavExpectation(
+    rawTarget: string,
+    rawMethod: string,
+    referrer: string,
+    swOrigin: string,
+    secFetchSite = '',
+    origin = '',
+    now = Date.now()
+  ): TabSession | null {
+    // Reject cross-site / same-site Fetch Metadata unconditionally (anti-CSRF!).
+    const fetchSite = (secFetchSite || '').trim().toLowerCase();
+    if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
+      return null;
+    }
+
+    const method = (rawMethod || 'GET').toUpperCase();
+    const normOrigin = (origin || '').trim();
+    // Reject any cross-origin or opaque `Origin: null` header unconditionally.
+    if (normOrigin && normOrigin !== swOrigin) {
+      return null;
+    }
+    // Non-GET/HEAD child navigations (e.g. POST form to target iframe) MUST prove same-origin
+    // via browser-enforced `Origin: <swOrigin>` (preserved even under `Referrer-Policy: no-referrer`).
+    if (method !== 'GET' && method !== 'HEAD' && normOrigin !== swOrigin) {
+      return null;
+    }
+
+    // Reject any cross-origin or gateway-internal referrer unconditionally (anti-CSRF!).
+    if (referrer && referrer !== 'about:client') {
+      try {
+        const refUrl = new URL(referrer);
+        if (refUrl.origin !== swOrigin || refUrl.pathname.startsWith('/__p2p_gw__/')) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) return null;
+
+    this.childNavExpectations = this.childNavExpectations.filter(
+      (e) => e.expiresAt > now && this.sessions.has(e.tabId)
+    );
+
+    const matchingIndices: number[] = [];
+    const matchingTabs = new Set<string>();
+    for (let i = 0; i < this.childNavExpectations.length; i++) {
+      const e = this.childNavExpectations[i];
+      if (e.target === target && e.method === method) {
+        matchingIndices.push(i);
+        matchingTabs.add(e.tabId);
+      }
+    }
+    if (matchingIndices.length === 0 || matchingTabs.size !== 1) {
+      // Zero matches or ambiguous across multiple Tier 2 tabs -> Fail-Closed.
+      return null;
+    }
+    const idx = matchingIndices[0];
+    const [consumed] = this.childNavExpectations.splice(idx, 1);
+    return this.sessions.get(consumed.tabId) ?? null;
+  }
+
+  /**
+   * Registers a same-origin `blob:` Worker URL created by an already-bound parent client so
+   * Tier 2 multi-tab deployments can route the blob Worker's first fetch to the exact `tabId`.
+   */
+  registerBlobWorker(
+    clientId: string,
+    blobUrl: string,
+    swOrigin: string,
+    now = Date.now()
+  ): boolean {
+    if (!clientId || !blobUrl || typeof blobUrl !== 'string' || blobUrl.length > 512) return false;
+    if (!blobUrl.startsWith(`blob:${swOrigin}/`)) return false;
+    const session = this.getBoundSession(clientId, '');
+    if (!session) return false;
+
+    for (const [k, v] of this.blobWorkers) {
+      if (v.expiresAt <= now || !this.sessions.has(v.tabId)) {
+        this.blobWorkers.delete(k);
+      }
+    }
+
+    let tabCount = 0;
+    let oldestTabKey: string | null = null;
+    for (const [k, v] of this.blobWorkers) {
+      if (v.tabId === session.tabId) {
+        if (!oldestTabKey) oldestTabKey = k;
+        tabCount++;
+      }
+    }
+    if (tabCount >= MAX_BLOB_WORKERS_PER_TAB && oldestTabKey) {
+      this.blobWorkers.delete(oldestTabKey);
+    }
+    while (this.blobWorkers.size >= MAX_BLOB_WORKERS) {
+      const oldest = this.blobWorkers.keys().next().value;
+      if (!oldest) break;
+      this.blobWorkers.delete(oldest);
+    }
+
+    this.blobWorkers.set(blobUrl, {
+      tabId: session.tabId,
+      expiresAt: now + BLOB_WORKER_TTL_MS,
+    });
+    return true;
+  }
+
+  resolveBlobWorkerSession(blobUrl: string, now = Date.now()): TabSession | null {
+    if (!blobUrl) return null;
+    const entry = this.blobWorkers.get(blobUrl);
+    if (!entry) return null;
+    if (entry.expiresAt <= now) {
+      this.blobWorkers.delete(blobUrl);
+      return null;
+    }
+    const session = this.sessions.get(entry.tabId) ?? null;
+    if (!session) {
+      this.blobWorkers.delete(blobUrl);
+    }
+    return session;
+  }
+
+  private async sessionHasLiveBoundWindow(
+    swScope: ServiceWorkerGlobalScope,
+    session: TabSession
+  ): Promise<boolean> {
+    if (!swScope?.clients || typeof swScope.clients.get !== 'function') return false;
+    for (const cid of session.clientIds) {
+      const c = await swScope.clients.get(cid).catch(() => undefined);
+      if (!c || c.type !== 'window' || typeof c.url !== 'string') continue;
+      try {
+        const cu = new URL(c.url);
+        if (cu.origin === swScope.location.origin && !cu.pathname.startsWith('/__p2p_gw__/')) {
+          return true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Resolves the unique bound `TabSession` owning a same-origin referrer URL by matching ONLY
+   * against currently live, already-bound non-gateway `WindowClient`s. Never accepts cross-site,
+   * empty, or `/__p2p_gw__/` referrers, and fails closed on multi-tab Tier 2 ambiguity.
+   */
+  async resolveBoundReferrerSession(
+    swScope: ServiceWorkerGlobalScope,
+    referrer: string
+  ): Promise<TabSession | null> {
+    if (!referrer || referrer === 'about:client') return null;
+    if (!swScope?.clients || typeof swScope.clients.get !== 'function') return null;
+    let refUrl: URL;
+    try {
+      refUrl = new URL(referrer);
+    } catch {
+      return null;
+    }
+    if (refUrl.origin !== swScope.location.origin || refUrl.pathname.startsWith('/__p2p_gw__/')) {
+      return null;
+    }
+    const refNoHash = `${refUrl.origin}${refUrl.pathname}${refUrl.search}`;
+
+    const exactMatchTabs = new Set<string>();
+    const allLiveWindowTabs = new Set<string>();
+    for (const sess of this.sessions.values()) {
+      for (const cid of sess.clientIds) {
+        const c = await swScope.clients.get(cid).catch(() => undefined);
+        if (!c || c.type !== 'window' || typeof c.url !== 'string') continue;
+        let cu: URL;
+        try {
+          cu = new URL(c.url);
+        } catch {
+          continue;
+        }
+        if (cu.origin !== swScope.location.origin || cu.pathname.startsWith('/__p2p_gw__/')) {
+          continue;
+        }
+        allLiveWindowTabs.add(sess.tabId);
+        const clientNoHash = `${cu.origin}${cu.pathname}${cu.search}`;
+        if (clientNoHash === refNoHash) {
+          exactMatchTabs.add(sess.tabId);
+        }
+      }
+    }
+
+    if (exactMatchTabs.size === 1) {
+      const onlyTab = exactMatchTabs.values().next().value;
+      return onlyTab ? (this.sessions.get(onlyTab) ?? null) : null;
+    }
+    if (exactMatchTabs.size > 1) {
+      // Multi-tab Tier 2 exact URL collision -> Fail-Closed unless disambiguated by explicit token.
+      return null;
+    }
+    // `Referrer-Policy: origin` / `strict-origin` strips path & query down to `${origin}/`.
+    if (refUrl.pathname === '/' && !refUrl.search && allLiveWindowTabs.size === 1) {
+      const onlyTab = allLiveWindowTabs.values().next().value;
+      return onlyTab ? (this.sessions.get(onlyTab) ?? null) : null;
+    }
+    return null;
+  }
+
+  /**
+   * Resolves & binds inherited same-origin subcontexts that never trigger an initial SW fetch
+   * (`blob:<swOrigin>/...` Classic/Module Workers, `about:srcdoc`, `about:blank`, and `blob:` iframes)
+   * without weakening cross-site CSRF defense or Tier 2 multi-tab isolation.
+   */
+  async resolveInheritedSubcontextSession(
+    swScope: ServiceWorkerGlobalScope,
+    clientId: string,
+    referrer: string,
+    now = Date.now()
+  ): Promise<TabSession | null> {
+    if (!clientId || !swScope?.clients || typeof swScope.clients.get !== 'function') {
+      return null;
+    }
+    const caller = await swScope.clients.get(clientId).catch(() => undefined);
+    if (!caller || typeof caller.url !== 'string') return null;
+
+    const swOrigin = swScope.location.origin;
+    const isBlobWorker =
+      (caller.type === 'worker' || caller.type === 'sharedworker') &&
+      caller.url.startsWith(`blob:${swOrigin}/`);
+    const isInheritedNestedWindow =
+      caller.type === 'window' &&
+      (caller as WindowClient).frameType === 'nested' &&
+      (caller.url === 'about:srcdoc' ||
+        caller.url === 'about:blank' ||
+        caller.url.startsWith(`blob:${swOrigin}/`));
+
+    if (!isBlobWorker && !isInheritedNestedWindow) {
+      return null;
+    }
+
+    let matched: TabSession | null = null;
+    if (isBlobWorker) {
+      matched = this.resolveBlobWorkerSession(caller.url, now);
+    }
+    if (!matched && referrer) {
+      matched = await this.resolveBoundReferrerSession(swScope, referrer);
+    }
+    if (!matched && this.sessions.size === 1) {
+      const single = this.getSingleActiveSession();
+      if (single && (await this.sessionHasLiveBoundWindow(swScope, single))) {
+        matched = single;
+      }
+    }
+    if (!matched) return null;
+
+    this.bindClient(clientId, matched.tabId, false);
+    return matched;
   }
 
   registerClientWebSocket(session: TabSession, clientId: string, wsId: string): void {
@@ -741,6 +1206,13 @@ export class SessionRegistry {
       return null;
     }
     if (!caller || typeof caller.url !== 'string') return null;
+    if (
+      caller.type === 'window' &&
+      (caller as WindowClient).frameType === 'nested' &&
+      (caller.url === 'about:srcdoc' || caller.url === 'about:blank')
+    ) {
+      return caller;
+    }
     try {
       const cu = new URL(caller.url);
       if (cu.origin !== swScope.location.origin) return null;
@@ -755,6 +1227,12 @@ export class SessionRegistry {
       return caller;
     }
     return null;
+  }
+
+  isInheritedSubcontextClient(caller: Client | null, swOrigin: string): boolean {
+    if (!caller || typeof caller.url !== 'string') return false;
+    if (caller.url === 'about:srcdoc' || caller.url === 'about:blank') return true;
+    return caller.url.startsWith(`blob:${swOrigin}/`);
   }
 
   async findAnyLiveNestedAppClient(swScope: ServiceWorkerGlobalScope): Promise<Client | null> {

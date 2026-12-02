@@ -88,3 +88,9 @@ TURN_PASS=replace-with-turn-secret \
 
 ### Q: 手机在 Wi-Fi 与蜂窝网络之间切换会丢失当前页面吗？
 Portal 的统一静默重连会在底层连接断开后自动新建 `RTCPeerConnection`，复用当前 Tab 内存派生的 SPAKE2+ 验证器完成重认证，整个过程保持 `appFrame` 挂载不刷新且不重弹密码框。
+
+### Q: 为什么点击 `window.open(..., '_blank')` 下载附件或刷新整个浏览器标签页后会重新要求输入口令？
+为守住防沙箱逃逸与零凭据落盘边界，SW 无条件阻断裸沙箱源顶层打开（`destination === 'document'`），并将 `_blank` 弹窗路由至新的 Portal 标签页；同时 SPAKE2+ 验证器仅驻留当前标签页内存且在页面离开时立即清零，因此新标签页或顶层刷新需要重新认证。应用若通过同页导航或 `<a download>` 触发下载，则会直接在当前会话内 O(1) 流式下载，无需重新输入口令。
+
+### Q: Linux 上使用发行版 `chromium` 包提示 `Timed out waiting for sandbox Service Worker bridge to initialize`？
+部分发行版打包的 Chromium（如 Debian `chromium` 156）默认策略会拒绝跨站 iframe 内的第三方 Service Worker 注册（控制台可见 `The user denied permission to use Service Worker`）。请改用官方 Google Chrome、Chrome for Testing 或 Microsoft Edge，或在浏览器设置中允许对应沙箱站点使用站点数据与 Service Worker。

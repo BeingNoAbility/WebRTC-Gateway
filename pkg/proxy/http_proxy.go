@@ -238,15 +238,58 @@ func (p *HTTPProxy) HandleStream(
 	isPartial := resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != ""
 	noTransform := hasNoTransformCacheControl(resp.Header.Values("Cache-Control"))
 
-	// Native browser DecompressionStream('gzip') pipeline (zero double-transcoding, zero strong ETag loss!):
-	// 1) Passthrough ONLY if Content-Encoding is a single exact "gzip" token and body is non-empty!
-	// 2) Compress ONLY if uncompressed, non-empty, non-partial, no `Cache-Control: no-transform`, compressible MIME!
+	// Native browser DecompressionStream('gzip') pipeline (zero double-transcoding, zero strong ETag loss!)
+	// plus bounded Agent-side streaming decompression for non-negotiated Content-Encoding (`br`, `deflate`,
+	// or `gzip`/`x-gzip` when the browser lacks DecompressionStream), since synthetic Service Worker
+	// Responses are never auto-decoded by browsers per the WHATWG Fetch specification.
 	passthroughGzip := !isNullBody && !isPartial && clientAcceptsGzip &&
-		resp.ContentLength != 0 && len(ceTokens) == 1 && ceTokens[0] == "gzip"
-	compressGzip := !isNullBody && !isPartial && !noTransform && clientAcceptsGzip &&
-		resp.ContentLength != 0 && len(ceTokens) == 0 &&
-		ShouldCompressContentType(resp.Header.Get("Content-Type"), resp.ContentLength)
+		resp.ContentLength != 0 && len(ceTokens) == 1 &&
+		(ceTokens[0] == "gzip" || ceTokens[0] == "x-gzip")
+
+	var agentDecompressEnc string
+	if !isNullBody && !isPartial && resp.ContentLength != 0 && len(ceTokens) == 1 {
+		switch ceTokens[0] {
+		case "deflate", "br":
+			agentDecompressEnc = ceTokens[0]
+		case "gzip", "x-gzip":
+			if !clientAcceptsGzip {
+				agentDecompressEnc = "gzip"
+			}
+		}
+	}
+
+	var bodySrc io.Reader = resp.Body
+	var decompEmpty bool
+	if agentDecompressEnc != "" {
+		decompReader, isEmpty, derr := NewUpstreamDecompressReader(resp.Body, agentDecompressEnc)
+		if derr != nil {
+			if stream.Context().Err() != nil {
+				return
+			}
+			p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream compressed response invalid")
+			return
+		}
+		if isEmpty {
+			decompEmpty = true
+		} else {
+			bodySrc = decompReader
+			defer func() {
+				_ = decompReader.Close()
+			}()
+		}
+	}
+
+	// Compress ONLY if uncompressed (or decoded by Agent), non-empty, non-partial, no `Cache-Control: no-transform`, compressible MIME!
+	var compressGzip bool
+	if !isNullBody && !isPartial && !noTransform && clientAcceptsGzip && !decompEmpty {
+		if len(ceTokens) == 0 && resp.ContentLength != 0 && ShouldCompressContentType(resp.Header.Get("Content-Type"), resp.ContentLength) {
+			compressGzip = true
+		} else if agentDecompressEnc != "" && ShouldCompressContentType(resp.Header.Get("Content-Type"), -1) {
+			compressGzip = true
+		}
+	}
 	swDecompressGzip := passthroughGzip || compressGzip
+	stripEncodingAndLen := swDecompressGzip || agentDecompressEnc != ""
 
 	dropSet := StripResponseHopByHop(resp.Header)
 	var outFields []protocol.HeaderField
@@ -255,14 +298,22 @@ func (p *HTTPProxy) HandleStream(
 		if dropSet[lk] || lk == "set-cookie" {
 			continue
 		}
-		if swDecompressGzip && (lk == "content-encoding" || lk == "content-length") {
+		if stripEncodingAndLen && (lk == "content-encoding" || lk == "content-length") {
 			continue
 		}
 		for _, v := range vals {
 			if lk == "location" {
 				v = p.policy.RewriteLocationHeader(v, dest)
+			} else if lk == "etag" && agentDecompressEnc != "" {
+				// RFC 9110 §8.8.3.3 / §13.1.5: weaken strong ETag when Agent permanently removes
+				// non-negotiated Content-Encoding so If-None-Match 304 still works while preventing
+				// If-Range + 206 byte-range splicing of compressed bytes onto decoded plaintext.
+				trimmed := strings.TrimSpace(v)
+				if strings.HasPrefix(trimmed, "\"") {
+					v = "W/" + trimmed
+				}
 			}
-			// Preserve strong ETag! Gateway gzip is transparent hop-by-hop transfer compression;
+			// Preserve strong ETag on transparent hop-by-hop tunnel gzip (`passthroughGzip` / `compressGzip`);
 			// SW decompresses back to exact original representation bytes before returning to the app.
 			outFields = append(outFields, protocol.HeaderField{
 				Name:  lk,
@@ -286,7 +337,7 @@ func (p *HTTPProxy) HandleStream(
 		return
 	}
 
-	if isNullBody {
+	if isNullBody || decompEmpty {
 		_ = stream.WriteHeaders(respTLV, true)
 		return
 	}
@@ -303,7 +354,7 @@ func (p *HTTPProxy) HandleStream(
 	}
 
 	bufPtr := proxyCopyBufPool.Get().(*[]byte)
-	_, copyErr := io.CopyBuffer(dst, resp.Body, *bufPtr)
+	_, copyErr := io.CopyBuffer(dst, bodySrc, *bufPtr)
 	proxyCopyBufPool.Put(bufPtr)
 	if copyErr != nil {
 		if gzW != nil {

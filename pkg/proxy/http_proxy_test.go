@@ -2,8 +2,11 @@ package proxy
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,7 +16,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
+
+	"github.com/andybalholm/brotli"
 
 	"webrtc-gateway/pkg/protocol"
 )
@@ -389,5 +395,258 @@ func TestHTTPProxyCredentialsOmitIgnoresMutationsAndSetCookie(t *testing.T) {
 	stored := jar.BuildCookieHeaderWithContext(pol.EffectiveBaseURL(), CookieRequestContext{Method: "GET", SameOriginClient: true})
 	if strings.Contains(stored, "leaked=") || strings.Contains(stored, "jsmut=") {
 		t.Fatalf("credentials:omit mutated jar: %q", stored)
+	}
+}
+
+func TestHTTPProxyNonNegotiatedContentEncodingAndBombGuard(t *testing.T) {
+	htmlPlain := "<!doctype html><html><head><title>precompressed</title></head><body><h1>OK</h1>" + strings.Repeat("A", 1400) + "</body></html>"
+	jsPlain := "window.APP_OK = 'PRECOMPRESSED-JS-EXECUTED';\n"
+
+	var brHTML bytes.Buffer
+	bw := brotli.NewWriter(&brHTML)
+	_, _ = bw.Write([]byte(htmlPlain))
+	_ = bw.Close()
+
+	var brJS bytes.Buffer
+	bwJS := brotli.NewWriter(&brJS)
+	_, _ = bwJS.Write([]byte(jsPlain))
+	_ = bwJS.Close()
+
+	var zlibHTML bytes.Buffer
+	zw := zlib.NewWriter(&zlibHTML)
+	_, _ = zw.Write([]byte(htmlPlain))
+	_ = zw.Close()
+
+	var rawDeflateHTML bytes.Buffer
+	fw, _ := flate.NewWriter(&rawDeflateHTML, flate.DefaultCompression)
+	_, _ = fw.Write([]byte(htmlPlain))
+	_ = fw.Close()
+
+	var gzPlain bytes.Buffer
+	gw := gzip.NewWriter(&gzPlain)
+	_, _ = gw.Write([]byte(htmlPlain))
+	_ = gw.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/br-notransform":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "br")
+			w.Header().Set("Cache-Control", "no-transform")
+			w.Header().Set("ETag", `"strong-br-etag"`)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", brHTML.Len()))
+			w.WriteHeader(200)
+			_, _ = w.Write(brHTML.Bytes())
+		case "/br-js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.Header().Set("Content-Encoding", "br")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", brJS.Len()))
+			w.WriteHeader(200)
+			_, _ = w.Write(brJS.Bytes())
+		case "/deflate-zlib":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "deflate")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", zlibHTML.Len()))
+			w.WriteHeader(200)
+			_, _ = w.Write(zlibHTML.Bytes())
+		case "/deflate-raw":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "deflate")
+			w.Header().Set("Cache-Control", "no-transform")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", rawDeflateHTML.Len()))
+			w.WriteHeader(200)
+			_, _ = w.Write(rawDeflateHTML.Bytes())
+		case "/x-gzip":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "x-gzip")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", gzPlain.Len()))
+			w.WriteHeader(200)
+			_, _ = w.Write(gzPlain.Bytes())
+		case "/corrupt-br":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "br")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte{0xff, 0xff, 0xff, 0xff, 0x00, 0x01})
+		case "/corrupt-deflate":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "deflate")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("definitely-not-deflate-bytes"))
+		case "/empty-chunked-br":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "br")
+			w.WriteHeader(200)
+			// Chunked 0-byte body (no Content-Length)
+		case "/partial-br":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Encoding", "br")
+			w.Header().Set("Content-Range", "bytes 0-3/10")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte{1, 2, 3, 4})
+		}
+	}))
+	defer backend.Close()
+
+	pol, err := NewDestinationPolicy(backend.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(target string, fetchCtx uint8) (*protocol.ResponseHeaders, []byte) {
+		cm, sm := newTestMuxPair(t)
+		go func() {
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
+			hp.HandleStream(st, rh, "198.51.100.2", nil, nil)
+		}()
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: fetchCtx,
+			Method:   "GET",
+			Target:   target,
+		})
+		s, oerr := cm.OpenStream(tlv, false)
+		if oerr != nil {
+			t.Fatal(oerr)
+		}
+		rb, rerr := s.ReadResponseHeaders(context.Background())
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		resp, _ := protocol.DecodeResponseHeaders(rb)
+		body, _ := io.ReadAll(s)
+		_ = s.Close()
+		return resp, body
+	}
+
+	hasHeader := func(hdrs []protocol.HeaderField, name string) (string, bool) {
+		for _, h := range hdrs {
+			if strings.EqualFold(h.Name, name) {
+				return h.Value, true
+			}
+		}
+		return "", false
+	}
+	gunzip := func(b []byte) string {
+		gr, gerr := gzip.NewReader(bytes.NewReader(b))
+		if gerr != nil {
+			t.Fatalf("expected valid gzip payload: %v", gerr)
+		}
+		defer gr.Close()
+		out, _ := io.ReadAll(gr)
+		return string(out)
+	}
+
+	withGzip := protocol.FetchCtxSameOriginClient | protocol.FetchCtxClientDecompressGzip
+	noGzip := protocol.FetchCtxSameOriginClient
+
+	// 1. Non-negotiated br + Cache-Control: no-transform -> decoded to exact plaintext, no gzip re-wrap, Content-Encoding stripped.
+	rBrNT, bBrNT := doReq("/br-notransform", withGzip)
+	if rBrNT.Status != 200 || rBrNT.RespFlags&protocol.RespFlagDecompressGzip != 0 {
+		t.Fatalf("br no-transform unexpected status=%d flags=%#x", rBrNT.Status, rBrNT.RespFlags)
+	}
+	if _, ok := hasHeader(rBrNT.Headers, "content-encoding"); ok {
+		t.Fatalf("br no-transform must strip Content-Encoding header")
+	}
+	if etag, ok := hasHeader(rBrNT.Headers, "etag"); !ok || etag != `W/"strong-br-etag"` {
+		t.Fatalf("Agent-decompressed br must weaken strong ETag to W/..., got %q (%v)", etag, ok)
+	}
+	if string(bBrNT) != htmlPlain {
+		t.Fatalf("br no-transform body mismatch: got len=%d want len=%d", len(bBrNT), len(htmlPlain))
+	}
+
+	// 2. Non-negotiated br JS without no-transform -> decoded & tunnel-gzipped cleanly.
+	rBrJS, bBrJS := doReq("/br-js", withGzip)
+	if rBrJS.Status != 200 || rBrJS.RespFlags&protocol.RespFlagDecompressGzip == 0 {
+		t.Fatalf("br-js expected tunnel gzip re-compression: status=%d flags=%#x", rBrJS.Status, rBrJS.RespFlags)
+	}
+	if got := gunzip(bBrJS); got != jsPlain {
+		t.Fatalf("br-js decoded mismatch: got %q want %q", got, jsPlain)
+	}
+
+	// 3. Non-negotiated zlib deflate -> decoded & tunnel-gzipped cleanly.
+	rDef, bDef := doReq("/deflate-zlib", withGzip)
+	if rDef.Status != 200 || rDef.RespFlags&protocol.RespFlagDecompressGzip == 0 {
+		t.Fatalf("deflate-zlib expected status=200 + tunnel gzip, got status=%d flags=%#x", rDef.Status, rDef.RespFlags)
+	}
+	if got := gunzip(bDef); got != htmlPlain {
+		t.Fatalf("deflate-zlib mismatch: len=%d", len(got))
+	}
+
+	// 4. Non-standard raw RFC 1951 deflate fallback -> decoded cleanly to plaintext, including 1-byte chunked reads (P2-1)!
+	rRaw, bRaw := doReq("/deflate-raw", withGzip)
+	if rRaw.Status != 200 || string(bRaw) != htmlPlain {
+		t.Fatalf("deflate-raw failed: status=%d len=%d", rRaw.Status, len(bRaw))
+	}
+	oneByteDec, isEmptyOne, errOne := NewUpstreamDecompressReader(iotest.OneByteReader(bytes.NewReader(rawDeflateHTML.Bytes())), "deflate")
+	if errOne != nil || isEmptyOne {
+		t.Fatalf("1-byte chunked raw deflate must succeed without dropping bytes: err=%v empty=%v", errOne, isEmptyOne)
+	}
+	oneByteOut, _ := io.ReadAll(oneByteDec)
+	_ = oneByteDec.Close()
+	if string(oneByteOut) != htmlPlain {
+		t.Fatalf("1-byte chunked raw deflate payload mismatch: got len=%d want len=%d", len(oneByteOut), len(htmlPlain))
+	}
+
+	// 5. x-gzip alias -> direct passthrough when client supports gzip; Agent-side decode when client lacks DecompressionStream.
+	rXGzPass, bXGzPass := doReq("/x-gzip", withGzip)
+	if rXGzPass.Status != 200 || rXGzPass.RespFlags&protocol.RespFlagDecompressGzip == 0 {
+		t.Fatalf("x-gzip passthrough failed: status=%d flags=%#x", rXGzPass.Status, rXGzPass.RespFlags)
+	}
+	if got := gunzip(bXGzPass); got != htmlPlain {
+		t.Fatalf("x-gzip passthrough payload mismatch")
+	}
+	rXGzNoDS, bXGzNoDS := doReq("/x-gzip", noGzip)
+	if rXGzNoDS.Status != 200 || rXGzNoDS.RespFlags&protocol.RespFlagDecompressGzip != 0 || string(bXGzNoDS) != htmlPlain {
+		t.Fatalf("x-gzip without client DecompressionStream must decode on Agent: status=%d flags=%#x len=%d", rXGzNoDS.Status, rXGzNoDS.RespFlags, len(bXGzNoDS))
+	}
+
+	// 6. Negative tests: corrupt br/deflate -> 502 Bad Gateway (never truncated 200!); empty chunked br -> clean 200 empty; 206 partial -> untouched passthrough.
+	rBadBr, _ := doReq("/corrupt-br", withGzip)
+	if rBadBr.Status != http.StatusBadGateway {
+		t.Fatalf("corrupt br must fail with 502, got %d", rBadBr.Status)
+	}
+	rBadDef, _ := doReq("/corrupt-deflate", withGzip)
+	if rBadDef.Status != http.StatusBadGateway {
+		t.Fatalf("corrupt deflate must fail with 502, got %d", rBadDef.Status)
+	}
+	rEmptyBr, bEmptyBr := doReq("/empty-chunked-br", withGzip)
+	if rEmptyBr.Status != 200 || len(bEmptyBr) != 0 {
+		t.Fatalf("empty chunked br must return clean empty 200, got status=%d len=%d", rEmptyBr.Status, len(bEmptyBr))
+	}
+	rPart, bPart := doReq("/partial-br", withGzip)
+	if rPart.Status != http.StatusPartialContent || !bytes.Equal(bPart, []byte{1, 2, 3, 4}) {
+		t.Fatalf("206 Partial Content with Content-Encoding: br must bypass Agent decode, got status=%d body=%v", rPart.Status, bPart)
+	}
+	if ce, ok := hasHeader(rPart.Headers, "content-encoding"); !ok || ce != "br" {
+		t.Fatalf("206 Partial Content must preserve Content-Encoding header, got %q (%v)", ce, ok)
+	}
+
+	// 7. Negative test: >1024x brotli decompression bomb must abort with ErrDecompressionBomb in bounded O(1) memory!
+	var bombBuf bytes.Buffer
+	bombW := brotli.NewWriterLevel(&bombBuf, 4)
+	zeroChunk := make([]byte, 64*1024)
+	for i := 0; i < 320; i++ { // 20 MiB of zeros compresses to < 4 KiB (>5,000x ratio)
+		_, _ = bombW.Write(zeroChunk)
+	}
+	_ = bombW.Close()
+	if bombBuf.Len() >= 8192 {
+		t.Fatalf("unexpectedly large brotli bomb sample: %d bytes", bombBuf.Len())
+	}
+	dec, isEmpty, err := NewUpstreamDecompressReader(bytes.NewReader(bombBuf.Bytes()), "br")
+	if err != nil || isEmpty {
+		t.Fatalf("failed to open brotli bomb reader: err=%v empty=%v", err, isEmpty)
+	}
+	defer dec.Close()
+	_, readErr := io.Copy(io.Discard, dec)
+	if !errors.Is(readErr, ErrDecompressionBomb) {
+		t.Fatalf("expected ErrDecompressionBomb on >1024x brotli stream, got %v", readErr)
 	}
 }

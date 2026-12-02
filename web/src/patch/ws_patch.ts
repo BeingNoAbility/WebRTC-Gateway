@@ -5,7 +5,12 @@
  */
 
 import { isCookieDelta, isRecord } from '../shared/ipc';
-import { installCookiePatch, parseDocumentCookieAssignment, type CookieParseContext } from './cookie_patch';
+import {
+  createVirtualCookieStore,
+  installCookiePatch,
+  parseDocumentCookieAssignment,
+  type CookieParseContext,
+} from './cookie_patch';
 import {
   buildPatchedRequestInit,
   installFetchAndXhrPatch,
@@ -22,6 +27,7 @@ import { XhrUploadProgressTracker, computeXhrBodyByteLength } from './xhr_upload
 export {
   buildPatchedRequestInit,
   computeXhrBodyByteLength,
+  createVirtualCookieStore,
   installSwKeepalive,
   installXhrPatch,
   isSameCanonicalRequestUrl,
@@ -159,7 +165,7 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
           (maxSeq) => cookieState.pruneUnsyncedUpTo(maxSeq),
           (deltas) => cookieState.applyDeltas(deltas)
         );
-        installNavigationPatch(cfg, swHandle);
+        installNavigationPatch(cfg, swHandle, notifyPortalSwEvicted);
         installSwKeepalive(swHandle, {
           hasActiveActivity: () => wsHandle.getOpenSocketCount() > 0,
         });

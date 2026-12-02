@@ -40,6 +40,22 @@ export class CookieMirrorStore {
     this.entries.clear();
   }
 
+  getEntry(rawPath: string, name: string, now = Date.now()): MirrorCookieEntry | null {
+    const path = normalizeCookiePath(rawPath);
+    const key = cookieEntryKey(path, name);
+    const e = this.entries.get(key);
+    if (!e) return null;
+    if (e.expires > 0 && e.expires <= now) {
+      this.entries.delete(key);
+      return null;
+    }
+    return { ...e };
+  }
+
+  hasKey(key: string): boolean {
+    return this.entries.has(key);
+  }
+
   setOrDelete(
     op: 'set' | 'del',
     name: string,
@@ -141,18 +157,27 @@ export class CookieMirrorStore {
     return out;
   }
 
-  serializeForPath(reqPath: string, now = Date.now()): string {
+  queryForPath(reqPath: string, nameFilter?: string, now = Date.now()): MirrorCookieEntry[] {
     const matched: MirrorCookieEntry[] = [];
     for (const [k, e] of this.entries) {
       if (e.expires > 0 && e.expires <= now) {
         this.entries.delete(k);
         continue;
       }
+      if (nameFilter !== undefined && e.name !== nameFilter) {
+        continue;
+      }
       if (cookiePathMatches(reqPath, e.path)) {
-        matched.push(e);
+        matched.push({ ...e });
       }
     }
     matched.sort((a, b) => b.path.length - a.path.length);
-    return matched.map((c) => `${c.name}=${c.value}`).join('; ');
+    return matched;
+  }
+
+  serializeForPath(reqPath: string, now = Date.now()): string {
+    return this.queryForPath(reqPath, undefined, now)
+      .map((c) => `${c.name}=${c.value}`)
+      .join('; ');
   }
 }
