@@ -1052,3 +1052,183 @@ func TestAgent_TargetSubpathMetaAndVisitorLifecycleLogs(t *testing.T) {
 	}
 	_ = os.Stderr
 }
+
+func TestRegression_Round3_NonOwnerCapReqRejectedExplicitly_And_FastCLIRevoke(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := dir + "/cap-state.json"
+	id, err := LoadOrCreateIdentity(dir + "/id.key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := proxy.NewDestinationPolicy("http://127.0.0.1:18080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Config{
+		NodeID:      "r3node",
+		AllowPublic: true,
+		Identity:    id,
+		StateFile:   stateFile,
+		HTTPProxy:   hp,
+		ICEMDNS:     false,
+		STUNServers: nil,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	// Seed a tracked capability so stateFile exists on disk.
+	capPayload := CapabilityPayload{
+		V:          CapabilityVersion,
+		JTI:        "cap-r3-fast-revoke",
+		Node:       "r3node",
+		Exp:        time.Now().Add(time.Hour).Unix(),
+		PathPrefix: "/pub",
+		Readonly:   true,
+	}
+	if err := ag.capStore.Track(capPayload); err != nil {
+		t.Fatalf("Track capability: %v", err)
+	}
+	beforeRaw, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read initial stateFile: %v", err)
+	}
+
+	makeCtrlPair := func() (*mux.Mux, chan map[string]any) {
+		ch := make(chan map[string]any, 8)
+		dc := &chanDC{ch: make(chan []byte, 16)}
+		m := mux.New(mux.Config{PoolSize: 1})
+		m.AttachControlDC(dc)
+		go func() {
+			for raw := range dc.ch {
+				f, decErr := protocol.Decode(raw)
+				if decErr != nil {
+					continue
+				}
+				if f.Type == protocol.TypeCapResp {
+					var obj map[string]any
+					if json.Unmarshal(f.Payload, &obj) == nil {
+						ch <- obj
+					}
+				}
+			}
+		}()
+		return m, ch
+	}
+
+	// 1. Pre-auth session MUST still stay silent (zero unauthenticated amplification).
+	preMux, preCh := makeCtrlPair()
+	defer preMux.Close()
+	preSess := &VisitorSession{
+		signalSessionID: "sess-preauth",
+		state:           StateHandshaking,
+		role:            "",
+		mux:             preMux,
+	}
+	ag.handleCapabilityRPC(preSess, []byte(`{"req_id":"pre-1","action":"list"}`))
+	select {
+	case resp := <-preCh:
+		t.Fatalf("pre-auth CAP_REQ must stay silent, got %+v", resp)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 2. Authenticated public & capability sessions MUST receive explicit ok=false error CAP_RESP
+	//    with bounded req_id and ZERO mutation to stateFile.
+	for _, role := range []string{"public", "capability"} {
+		m, ch := makeCtrlPair()
+		defer m.Close()
+		sess := &VisitorSession{
+			signalSessionID: "sess-" + role,
+			state:           StateAuthenticated,
+			role:            role,
+			mux:             m,
+		}
+		sess.authDone.Store(true)
+
+		for _, action := range []string{"list", "mint", "revoke"} {
+			reqID := role + "-" + action
+			body, _ := json.Marshal(capReqEnvelope{ReqID: reqID, Action: action, JTI: capPayload.JTI})
+			ag.handleCapabilityRPC(sess, body)
+			select {
+			case resp := <-ch:
+				if resp["ok"] != false || resp["req_id"] != reqID || resp["error"] != "owner role required" {
+					t.Fatalf("role=%s action=%s unexpected CAP_RESP: %+v", role, action, resp)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("role=%s action=%s timed out waiting for explicit CAP_RESP rejection", role, action)
+			}
+		}
+
+		// Oversized req_id (>64 bytes) MUST be cleared to prevent reflection.
+		longID := strings.Repeat("A", 128)
+		body, _ := json.Marshal(capReqEnvelope{ReqID: longID, Action: "list"})
+		ag.handleCapabilityRPC(sess, body)
+		select {
+		case resp := <-ch:
+			if resp["ok"] != false || resp["req_id"] != "" || resp["error"] != "owner role required" {
+				t.Fatalf("role=%s oversized req_id not bounded: %+v", role, resp)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("role=%s timed out on oversized req_id CAP_REQ", role)
+		}
+	}
+
+	afterRaw, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read stateFile after non-owner CAP_REQ: %v", err)
+	}
+	if !bytes.Equal(beforeRaw, afterRaw) {
+		t.Fatalf("non-owner CAP_REQ mutated stateFile!\nbefore=%s\nafter=%s", string(beforeRaw), string(afterRaw))
+	}
+
+	// 3. O2: Fast 1s active capability session sweep detects external CLI -revoke-cap atomically.
+	capMux := mux.New(mux.Config{PoolSize: 1})
+	defer capMux.Close()
+	activeCapSess := &VisitorSession{
+		signalSessionID: "sess-cap-live",
+		state:           StateAuthenticated,
+		role:            "capability",
+		capJTI:          capPayload.JTI,
+		capExp:          capPayload.Exp,
+		mux:             capMux,
+	}
+	activeCapSess.authDone.Store(true)
+
+	ag.sessMu.Lock()
+	ag.sessions[activeCapSess.signalSessionID] = activeCapSess
+	ag.sessMu.Unlock()
+
+	if !ag.hasActiveCapabilitySession() {
+		t.Fatal("expected hasActiveCapabilitySession() == true with active capability session")
+	}
+
+	// Simulate an external CLI `-revoke-cap` writing a new atomic inode to stateFile.
+	cliStore, err := NewCapabilityStoreWithFile(stateFile)
+	if err != nil {
+		t.Fatalf("open external cliStore: %v", err)
+	}
+	if err := cliStore.Revoke(capPayload.JTI); err != nil {
+		t.Fatalf("cliStore.Revoke: %v", err)
+	}
+
+	// Fast poll pass (fullSweep=false) MUST reload stateFile and immediately disconnect the revoked session!
+	ag.sweepCapabilitySessions(time.Now(), false)
+
+	activeCapSess.mu.Lock()
+	st := activeCapSess.state
+	activeCapSess.mu.Unlock()
+	if st != StateClosed {
+		t.Fatalf("O2 regression: active capability session was NOT closed after fast CLI revoke sweep (state=%v)", st)
+	}
+	if !ag.capStore.IsRevoked(capPayload.JTI) {
+		t.Fatal("O2 regression: capStore snapshot not updated with CLI revocation")
+	}
+	if ag.hasActiveCapabilitySession() {
+		t.Fatal("expected hasActiveCapabilitySession() == false after revoked session closed")
+	}
+}

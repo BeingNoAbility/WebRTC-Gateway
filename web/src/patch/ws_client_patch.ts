@@ -6,7 +6,11 @@ import {
   type WsPortFromPortalMsg,
 } from '../shared/ipc';
 import { rewriteWebSocketTarget } from '../shared/url_rewrite';
-import { makeRewriteCtx, type PrivateSWHandle, type RuntimePatchConfig } from './types';
+import {
+  makeRewriteCtxForWindow,
+  type PrivateSWHandle,
+  type RuntimePatchConfig,
+} from './types';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -21,9 +25,9 @@ function truncateUtf8Bytes(str: string, maxBytes: number): string {
   return textDecoder.decode(bytes.subarray(0, end));
 }
 
-function canonicalizeWebSocketUrl(rawUrl: string): string {
+function canonicalizeWebSocketUrl(rawUrl: string, baseHref: string): string {
   try {
-    const u = new URL(rawUrl, typeof document !== 'undefined' ? document.baseURI : location.href);
+    const u = new URL(rawUrl, baseHref);
     if (u.protocol === 'http:') u.protocol = 'ws:';
     else if (u.protocol === 'https:') u.protocol = 'wss:';
     return u.href;
@@ -53,6 +57,15 @@ export function validateWebSocketSubprotocols(protocols: string[]): void {
 
 export interface VirtualWebSocketHandle {
   getOpenSocketCount: () => number;
+  closeAll: () => void;
+}
+
+export interface InstallVirtualWebSocketOptions {
+  targetWin?: Window;
+  ownerWin?: Window;
+  onOpenCountChange?: (delta: number) => void;
+  registerUnloadCleanup?: (fn: () => void) => void;
+  onConstruct?: () => void;
 }
 
 export function installVirtualWebSocket(
@@ -60,17 +73,62 @@ export function installVirtualWebSocket(
   swHandle: PrivateSWHandle | null,
   getPendingMutations: () => { list: ClientCookieMutation[]; maxSeq: number },
   onMutationsSent: (maxSeq: number) => void,
-  onCookieDeltas: (deltas: CookieDelta[]) => void
+  onCookieDeltas: (deltas: CookieDelta[]) => void,
+  opts: InstallVirtualWebSocketOptions = {}
 ): VirtualWebSocketHandle {
-  const NativeWS = window.WebSocket;
-  if (!swHandle) return { getOpenSocketCount: () => 0 };
+  const win = opts.targetWin ?? window;
+  const ownerWin = opts.ownerWin ?? window;
+  const rawNativeWS = (win as unknown as { WebSocket?: typeof WebSocket }).WebSocket;
+  if (!swHandle || !rawNativeWS) return { getOpenSocketCount: () => 0, closeAll: () => {} };
+  const NativeWS: typeof WebSocket = rawNativeWS;
+
+  type RealmConstructors = {
+    EventTarget?: typeof EventTarget;
+    Event?: typeof Event;
+    MessageEvent?: typeof MessageEvent;
+    CloseEvent?: typeof CloseEvent;
+    DOMException?: typeof DOMException;
+    Blob?: typeof Blob;
+    ArrayBuffer?: typeof ArrayBuffer;
+  };
+  const realm = win as unknown as RealmConstructors;
+  const BaseEventTarget = realm.EventTarget || EventTarget;
+  const EventCtor = realm.Event || Event;
+  const MessageEventCtor = realm.MessageEvent || MessageEvent;
+  const CloseEventCtor = realm.CloseEvent || CloseEvent;
+  const DOMExceptionCtor = realm.DOMException || DOMException;
+  const BlobCtor = realm.Blob || Blob;
+  const ArrayBufferCtor = realm.ArrayBuffer || ArrayBuffer;
 
   const openSockets = new Set<VirtualWebSocket>();
-  window.addEventListener('pagehide', () => {
+  const closeAllOnUnload = () => {
     for (const sock of Array.from(openSockets)) {
       sock.closeOnUnload();
     }
-  });
+  };
+  if (opts.registerUnloadCleanup) {
+    opts.registerUnloadCleanup(closeAllOnUnload);
+  } else {
+    try {
+      ownerWin.addEventListener('pagehide', closeAllOnUnload);
+    } catch {
+      // ignore
+    }
+  }
+  const ensureTargetUnloadHook = () => {
+    if (opts.onConstruct) {
+      opts.onConstruct();
+      return;
+    }
+    if (win === ownerWin) return;
+    try {
+      // Idempotent re-attach survives `document.open()` wiping prior child-window listeners.
+      win.removeEventListener('pagehide', closeAllOnUnload);
+      win.addEventListener('pagehide', closeAllOnUnload);
+    } catch {
+      // ignore
+    }
+  };
 
   type HandlerMap = {
     open: ((this: WebSocket, ev: Event) => unknown) | null;
@@ -79,7 +137,7 @@ export function installVirtualWebSocket(
     close: ((this: WebSocket, ev: CloseEvent) => unknown) | null;
   };
 
-  class VirtualWebSocket extends EventTarget {
+  class VirtualWebSocket extends BaseEventTarget {
     static readonly CONNECTING = 0;
     static readonly OPEN = 1;
     static readonly CLOSING = 2;
@@ -165,12 +223,13 @@ export function installVirtualWebSocket(
     constructor(rawUrl: string | URL, protocols?: string | string[]) {
       super();
       const urlStr = String(rawUrl);
-      const target = rewriteWebSocketTarget(urlStr, makeRewriteCtx(cfg));
+      const ctx = makeRewriteCtxForWindow(cfg, win);
+      const target = rewriteWebSocketTarget(urlStr, ctx);
       if (!target) {
         return new NativeWS(rawUrl, protocols) as unknown as VirtualWebSocket;
       }
 
-      this.url = canonicalizeWebSocketUrl(urlStr);
+      this.url = canonicalizeWebSocketUrl(urlStr, ctx.baseHref || location.href);
       const protoList = Array.isArray(protocols)
         ? protocols.map(String)
         : protocols !== undefined
@@ -183,6 +242,8 @@ export function installVirtualWebSocket(
       this.port.onmessage = (ev: MessageEvent) => this.handlePortMessage(ev.data);
       this.port.start?.();
       openSockets.add(this);
+      opts.onOpenCountChange?.(1);
+      ensureTargetUnloadHook();
 
       const pendingMuts = getPendingMutations();
       const openPayload = {
@@ -223,7 +284,7 @@ export function installVirtualWebSocket(
 
     send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
       if (this.readyState === VirtualWebSocket.CONNECTING) {
-        throw new DOMException(
+        throw new DOMExceptionCtor(
           "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.",
           'InvalidStateError'
         );
@@ -240,7 +301,7 @@ export function installVirtualWebSocket(
         snapshotKind = 'text';
         textVal = data;
         byteLen = textEncoder.encode(data).byteLength;
-      } else if (data instanceof Blob) {
+      } else if (data instanceof Blob || data instanceof BlobCtor) {
         snapshotKind = 'blob';
         blobVal = data;
         byteLen = data.size;
@@ -250,10 +311,16 @@ export function installVirtualWebSocket(
         copy.set(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
         abVal = copy.buffer;
         byteLen = copy.byteLength;
-      } else if (data instanceof ArrayBuffer) {
+      } else if (
+        data instanceof ArrayBuffer ||
+        data instanceof ArrayBufferCtor ||
+        Object.prototype.toString.call(data) === '[object ArrayBuffer]'
+      ) {
         snapshotKind = 'ab';
-        abVal = data.slice(0);
-        byteLen = abVal.byteLength;
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(new Uint8Array(data as ArrayBuffer));
+        abVal = copy.buffer;
+        byteLen = copy.byteLength;
       } else if (typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer) {
         snapshotKind = 'ab';
         const copy = new Uint8Array(data.byteLength);
@@ -295,7 +362,7 @@ export function installVirtualWebSocket(
     close(code?: number, reason = ''): void {
       if (code !== undefined) {
         if (!Number.isInteger(code) || (code !== 1000 && (code < 3000 || code > 4999))) {
-          throw new DOMException(
+          throw new DOMExceptionCtor(
             `Failed to execute 'close' on 'WebSocket': The code must be either 1000, or between 3000 and 4999. ${code} is neither.`,
             'InvalidAccessError'
           );
@@ -304,7 +371,7 @@ export function installVirtualWebSocket(
       const safeCode = code ?? 1000;
       const reasonStr = String(reason);
       if (textEncoder.encode(reasonStr).byteLength > 123) {
-        throw new DOMException(
+        throw new DOMExceptionCtor(
           "Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes.",
           'SyntaxError'
         );
@@ -362,7 +429,7 @@ export function installVirtualWebSocket(
     }
 
     private dispatchErrorAndClose(msg: string): void {
-      this.dispatchEvent(new Event('error'));
+      this.dispatchEvent(new EventCtor('error'));
       this.finalizeClose(1006, msg, false);
     }
 
@@ -378,7 +445,7 @@ export function installVirtualWebSocket(
           if (Array.isArray(msg.cookieDeltas) && msg.cookieDeltas.length > 0) {
             onCookieDeltas(msg.cookieDeltas.filter(isCookieDelta));
           }
-          this.dispatchEvent(new Event('open'));
+          this.dispatchEvent(new EventCtor('open'));
           break;
         }
         case 'WS_ACK': {
@@ -392,9 +459,9 @@ export function installVirtualWebSocket(
             payload = typeof msg.data === 'string' ? msg.data : textDecoder.decode(msg.data);
           } else {
             const ab = msg.data instanceof ArrayBuffer ? msg.data : new ArrayBuffer(0);
-            payload = this.binaryType === 'arraybuffer' ? ab : new Blob([ab]);
+            payload = this.binaryType === 'arraybuffer' ? ab : new BlobCtor([ab]);
           }
-          this.dispatchEvent(new MessageEvent('message', { data: payload, origin: location.origin }));
+          this.dispatchEvent(new MessageEventCtor('message', { data: payload, origin: location.origin }));
           break;
         }
         case 'WS_ERROR': {
@@ -417,7 +484,9 @@ export function installVirtualWebSocket(
         clearTimeout(this.closeFallbackTimer);
         this.closeFallbackTimer = null;
       }
-      openSockets.delete(this);
+      if (openSockets.delete(this)) {
+        opts.onOpenCountChange?.(-1);
+      }
       if (this.port) {
         this.port.onmessage = null;
         try {
@@ -427,14 +496,15 @@ export function installVirtualWebSocket(
         }
         this.port = null;
       }
-      this.dispatchEvent(new CloseEvent('close', { code, reason, wasClean }));
+      this.dispatchEvent(new CloseEventCtor('close', { code, reason, wasClean }));
     }
   }
 
-  (window as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+  (win as unknown as { WebSocket: typeof WebSocket }).WebSocket =
     VirtualWebSocket as unknown as typeof WebSocket;
 
   return {
     getOpenSocketCount: () => openSockets.size,
+    closeAll: closeAllOnUnload,
   };
 }

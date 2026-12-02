@@ -18,6 +18,7 @@ import (
 const (
 	maxCapTTLSec      int64 = 365 * 24 * 3600
 	maxCapRPCInFlight int32 = 4
+	maxCapReqIDLen          = 64
 )
 
 type authResponseEnvelope struct {
@@ -424,10 +425,22 @@ func (a *Agent) rejectDTLSAuth(sess *VisitorSession, code, msg string, retryAfte
 
 func (a *Agent) handleCapabilityRPC(sess *VisitorSession, raw []byte) {
 	sess.mu.Lock()
-	isOwner := sess.state == StateAuthenticated && sess.role == "owner"
+	isAuth := sess.state == StateAuthenticated
+	isOwner := isAuth && sess.role == "owner"
 	m := sess.mux
 	sess.mu.Unlock()
-	if !isOwner || m == nil {
+	if !isAuth || m == nil {
+		return
+	}
+	if !isOwner {
+		var req struct {
+			ReqID string `json:"req_id"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		if len(req.ReqID) > maxCapReqIDLen {
+			req.ReqID = ""
+		}
+		a.sendCapResp(sess, m, req.ReqID, false, "owner role required", nil)
 		return
 	}
 

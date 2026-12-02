@@ -36,8 +36,11 @@ export interface EventSourcePatchDeps {
   NativeEventSource?: typeof EventSource;
   currentOrigin?: string;
   baseHref?: string;
+  getBaseHref?: () => string;
+  targetGlobal?: typeof globalThis;
   notifyPortalSwEvicted?: () => void;
   registerUnloadCleanup?: (fn: () => void) => void;
+  onConstruct?: () => void;
 }
 
 type EventSourceHandlerMap = {
@@ -50,7 +53,19 @@ export function createVirtualEventSourceClass(
   cfg: RuntimePatchConfig,
   deps: EventSourcePatchDeps = {}
 ): typeof EventSource {
-  const NativeES = deps.NativeEventSource ?? (globalThis as { EventSource?: typeof EventSource }).EventSource;
+  type RealmEventCtors = {
+    EventTarget?: typeof EventTarget;
+    Event?: typeof Event;
+    MessageEvent?: typeof MessageEvent;
+    DOMException?: typeof DOMException;
+    EventSource?: typeof EventSource;
+  };
+  const targetG = (deps.targetGlobal ?? globalThis) as typeof globalThis & RealmEventCtors;
+  const BaseEventTarget = targetG.EventTarget || EventTarget;
+  const EventCtor = targetG.Event || Event;
+  const MessageEventCtor = targetG.MessageEvent || MessageEvent;
+  const DOMExceptionCtor = targetG.DOMException || (typeof DOMException === 'function' ? DOMException : undefined);
+  const NativeES = deps.NativeEventSource ?? targetG.EventSource;
   const openSources = new Set<VirtualEventSource>();
 
   const closeAllOnUnload = () => {
@@ -60,11 +75,11 @@ export function createVirtualEventSourceClass(
   };
   if (deps.registerUnloadCleanup) {
     deps.registerUnloadCleanup(closeAllOnUnload);
-  } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('pagehide', closeAllOnUnload);
+  } else if (typeof targetG.addEventListener === 'function') {
+    targetG.addEventListener('pagehide', closeAllOnUnload);
   }
 
-  class VirtualEventSource extends EventTarget {
+  class VirtualEventSource extends BaseEventTarget {
     static readonly CONNECTING = 0;
     static readonly OPEN = 1;
     static readonly CLOSED = 2;
@@ -149,6 +164,7 @@ export function createVirtualEventSourceClass(
       const curOrigin =
         deps.currentOrigin ?? (typeof location !== 'undefined' ? location.origin : '');
       const baseHref =
+        deps.getBaseHref?.() ??
         deps.baseHref ??
         (typeof document !== 'undefined'
           ? document.baseURI
@@ -178,8 +194,8 @@ export function createVirtualEventSourceClass(
       try {
         parsed = new URL(rewritten, baseHref);
       } catch {
-        if (typeof DOMException === 'function') {
-          throw new DOMException(
+        if (DOMExceptionCtor) {
+          throw new DOMExceptionCtor(
             `Failed to construct 'EventSource': Cannot parse URL '${urlStr}'.`,
             'SyntaxError'
           );
@@ -201,6 +217,7 @@ export function createVirtualEventSourceClass(
       this.hasUrlCredentials = hasCreds;
       this.withCredentials = Boolean(eventSourceInitDict?.withCredentials);
       openSources.add(this);
+      deps.onConstruct?.();
 
       queueMicrotask(() => {
         if (this.readyState !== VirtualEventSource.CLOSED) {
@@ -231,13 +248,13 @@ export function createVirtualEventSourceClass(
     private failConnection(): void {
       if (this.readyState === VirtualEventSource.CLOSED) return;
       this.close();
-      this.dispatchEvent(new Event('error'));
+      this.dispatchEvent(new EventCtor('error'));
     }
 
     private scheduleReconnect(gen: number, minDelayMs = 0): void {
       if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) return;
       this.readyState = VirtualEventSource.CONNECTING;
-      this.dispatchEvent(new Event('error'));
+      this.dispatchEvent(new EventCtor('error'));
       if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) return;
       const delay = Math.max(minDelayMs, Math.min(this.reconnectionTimeMs, MAX_RECONNECT_MS));
       this.reconnectTimer = setTimeout(() => {
@@ -317,7 +334,7 @@ export function createVirtualEventSourceClass(
 
       this.readyState = VirtualEventSource.OPEN;
       this.lastEventIdBuffer = this.lastEventId;
-      this.dispatchEvent(new Event('open'));
+      this.dispatchEvent(new EventCtor('open'));
       if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) {
         void resp.body?.cancel().catch(() => {});
         return;
@@ -355,7 +372,7 @@ export function createVirtualEventSourceClass(
         eventType = '';
         if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) return;
         this.dispatchEvent(
-          new MessageEvent(type, {
+          new MessageEventCtor(type, {
             data,
             origin: streamOrigin,
             lastEventId: this.lastEventId,
@@ -509,15 +526,23 @@ export function installEventSourcePatch(
   cfg: RuntimePatchConfig,
   deps: EventSourcePatchDeps = {}
 ): void {
-  if (typeof globalThis.fetch !== 'function') return;
+  const targetG = (deps.targetGlobal ?? globalThis) as typeof globalThis & {
+    EventSource?: typeof EventSource;
+  };
+  const fetchCandidate = deps.fetchImpl ?? targetG.fetch;
+  if (typeof fetchCandidate !== 'function') return;
   const VirtualES = createVirtualEventSourceClass(cfg, deps);
   try {
-    Object.defineProperty(globalThis, 'EventSource', {
+    Object.defineProperty(targetG, 'EventSource', {
       configurable: true,
       writable: true,
       value: VirtualES,
     });
   } catch {
-    (globalThis as { EventSource?: typeof EventSource }).EventSource = VirtualES;
+    try {
+      targetG.EventSource = VirtualES;
+    } catch {
+      // ignore read-only global EventSource
+    }
   }
 }

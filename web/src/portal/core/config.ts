@@ -58,6 +58,70 @@ export function validateIceServerUrl(raw: string): { ok: boolean; normalized: st
   return { ok: true, normalized: s };
 }
 
+export type IcePrefsValidationErrorKey =
+  | 'settings.turnIncompleteCreds'
+  | 'settings.turnCredsNeedUrl'
+  | 'settings.relayNeedsTurn';
+
+export interface IcePrefsValidationResult {
+  ok: boolean;
+  error?: string;
+  errorKey?: IcePrefsValidationErrorKey;
+}
+
+/**
+ * Strictly validates user-submitted ICE / TURN preferences Fail-Closed:
+ * - Every STUN entry must be a valid RFC 7065 `stun:` / `stuns:` URI (no empty trailing commas).
+ * - A TURN URI MUST include both non-empty username and non-whitespace password; orphan credentials
+ *   without a TURN URI are likewise rejected instead of being silently dropped.
+ * - `relayOnly` requires a valid TURN URI together with both username and password.
+ */
+export function validateIcePreferences(prefs: IcePreferences): IcePrefsValidationResult {
+  const rawStun = prefs.customStun.trim();
+  if (rawStun) {
+    for (const item of rawStun.split(',')) {
+      const check = validateIceServerUrl(item);
+      if (!check.ok || !/^stuns?:/i.test(check.normalized)) {
+        return { ok: false, error: check.error || `Invalid STUN URI: ${item}` };
+      }
+    }
+  }
+
+  const rawTurn = prefs.turnUrl.trim();
+  const rawUser = prefs.turnUser.trim();
+  const hasPass = prefs.turnPass.trim().length > 0;
+
+  if (rawTurn) {
+    const check = validateIceServerUrl(rawTurn);
+    if (!check.ok || !/^turns?:/i.test(check.normalized)) {
+      return { ok: false, error: check.error || `Invalid TURN URI: ${rawTurn}` };
+    }
+    if (!rawUser || !hasPass) {
+      return {
+        ok: false,
+        errorKey: 'settings.turnIncompleteCreds',
+        error: 'TURN URI requires both username and password',
+      };
+    }
+  } else if (rawUser || hasPass) {
+    return {
+      ok: false,
+      errorKey: 'settings.turnCredsNeedUrl',
+      error: 'TURN username/password requires a valid TURN URI',
+    };
+  }
+
+  if (prefs.relayOnly && (!rawTurn || !rawUser || !hasPass)) {
+    return {
+      ok: false,
+      errorKey: 'settings.relayNeedsTurn',
+      error: 'A valid TURN URI, username, and password are required when TURN Relay Only mode is enabled',
+    };
+  }
+
+  return { ok: true };
+}
+
 export function buildIceServers(prefs: IcePreferences): RTCIceServer[] {
   const servers: RTCIceServer[] = [];
 
@@ -77,7 +141,7 @@ export function buildIceServers(prefs: IcePreferences): RTCIceServer[] {
     servers.push({ urls: stunList });
   }
 
-  if (prefs.turnUrl.trim() && prefs.turnUser.trim() && prefs.turnPass) {
+  if (prefs.turnUrl.trim() && prefs.turnUser.trim() && prefs.turnPass.trim()) {
     const check = validateIceServerUrl(prefs.turnUrl);
     if (check.ok && /^turns?:/i.test(check.normalized)) {
       // P1-6 (G29): Only emit a TURN entry when BOTH username and credential are present;

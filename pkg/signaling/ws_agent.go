@@ -120,13 +120,16 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	var registered bool
 	var registeredAt time.Time
 	var pkHash string
+	closeStatus := websocket.StatusNormalClosure
+	closeReason := ""
 	defer func() {
 		// CleanupSession acquires and releases Broker.mu; reading IsEvicted() strictly AFTER
-		// CleanupSession establishes a happens-before edge with RegisterAgent's MarkEvicted()
-		// under Broker.mu so a replaced agent never races to log reason=disconnected.
+		// CleanupSession (and BEFORE sess.Close, which sets evicted=true) establishes a happens-before
+		// edge with RegisterAgent's MarkEvicted() so protocol errors log reason=disconnected and
+		// never stall broker eviction for wsCloseGraceTimeout.
 		s.Broker.CleanupSession(sess)
 		wasEvicted := sess.IsEvicted()
-		sess.Close(websocket.StatusNormalClosure, "")
+		sess.Close(closeStatus, closeReason)
 		s.Limiter.ReleaseAgentConn(clientIP)
 		if registered {
 			reason := "disconnected"
@@ -155,6 +158,11 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	_, rawReg, err := conn.Read(hctx)
 	hcancel()
 	if err != nil {
+		if isWSProtocolReadError(err) {
+			closeStatus = websocket.StatusProtocolError
+			closeReason = "protocol error"
+			return
+		}
 		sess.SendErrorAndClose("HANDSHAKE_TIMEOUT", "agent registration timed out", websocket.StatusCode(4008))
 		return
 	}
@@ -197,6 +205,10 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	for {
 		_, raw, err := conn.Read(sess.Context())
 		if err != nil {
+			if isWSProtocolReadError(err) {
+				closeStatus = websocket.StatusProtocolError
+				closeReason = "protocol error"
+			}
 			return
 		}
 		if sess.IsEvicted() || s.Broker.GetAgent(nodeID) != sess {

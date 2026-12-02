@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,6 +161,22 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		n--
 	}
 	return s[:n]
+}
+
+// isWSProtocolReadError reports RFC 6455 frame-layer protocol errors that coder/websocket returns
+// from Conn.Read without writing a Close frame (unmasked client frames per §5.1 and negative
+// 64-bit payload lengths per §5.2).
+func isWSProtocolReadError(err error) bool {
+	if err == nil || websocket.CloseStatus(err) != -1 {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "received unmasked frame from client") ||
+		strings.Contains(msg, "received negative payload length")
 }
 
 // Close sends a clean RFC 6455 Close frame with a bounded 500ms grace timer BEFORE cancelling

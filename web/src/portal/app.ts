@@ -517,6 +517,7 @@ function startRouteConnection(): void {
       onStatus: (status, detail) => {
         pill.setStatus(status, activeNodeId);
         if (status === 'error') {
+          modals.closeAuthModal();
           setBanner(true, detail || t('status.error'), true);
         } else if (status !== 'connected') {
           setBanner(true, detail || t(`status.${status}`));
