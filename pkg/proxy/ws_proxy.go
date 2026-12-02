@@ -270,7 +270,11 @@ func (wp *WSProxy) HandleStream(
 		})
 	}
 	var backendClosedClean atomic.Bool
-	closeBackend := func(code websocket.StatusCode, reason string) bool {
+	var backendCloseMu sync.Mutex
+	var backendPeerCloseCode uint16
+	var backendPeerCloseReason string
+	var backendHasPeerClose bool
+	closeBackend := func(code websocket.StatusCode, reason string) (bool, uint16, string) {
 		closeOnce.Do(func() {
 			reason = sanitizeUTF8CloseReason(reason, 120)
 			// Attempt a strictly bounded 1s RFC 6455 Close handshake BEFORE cancelling pumpCtx:
@@ -287,7 +291,24 @@ func (wp *WSProxy) HandleStream(
 			select {
 			case err := <-done:
 				timer.Stop()
+				var peerClose websocket.CloseError
 				if err == nil {
+					backendClosedClean.Store(true)
+				} else if errors.As(err, &peerClose) {
+					// coder/websocket returns a non-nil CloseError whenever the peer's Close reply
+					// code differs from our sent code (e.g., client sent empty 1005 and upstream
+					// replied 1000, or client sent 3000 and upstream replied 1000). This IS a clean
+					// RFC 6455 close handshake; capture the peer's code/reason to report to the browser.
+					replyCode := validPeerWSCloseCode(int(peerClose.Code))
+					replyReason := peerClose.Reason
+					if replyCode == uint16(websocket.StatusNoStatusRcvd) {
+						replyReason = ""
+					}
+					backendCloseMu.Lock()
+					backendPeerCloseCode = replyCode
+					backendPeerCloseReason = replyReason
+					backendHasPeerClose = true
+					backendCloseMu.Unlock()
 					backendClosedClean.Store(true)
 				} else {
 					pumpCancel()
@@ -301,7 +322,15 @@ func (wp *WSProxy) HandleStream(
 			}
 			pumpCancel()
 		})
-		return backendClosedClean.Load()
+		if !backendClosedClean.Load() {
+			return false, 0, ""
+		}
+		backendCloseMu.Lock()
+		defer backendCloseMu.Unlock()
+		if backendHasPeerClose {
+			return true, backendPeerCloseCode, backendPeerCloseReason
+		}
+		return true, validPeerWSCloseCode(int(code)), reason
 	}
 
 	var wg sync.WaitGroup
@@ -315,11 +344,8 @@ func (wp *WSProxy) HandleStream(
 		bufB := make([]byte, wsStreamChunkSize)
 
 		handleBackendReadErr := func(err error) {
-			if isWSMessageTooBigErr(err) {
-				closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
-				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB")
-				return
-			}
+			// Check peer-initiated RFC 6455 Close frames FIRST so an upstream `close(1009, customReason)`
+			// preserves its exact reason text instead of being mistaken for our local 16 MiB read limit.
 			var closeErr websocket.CloseError
 			if errors.As(err, &closeErr) {
 				peerCode := validPeerWSCloseCode(int(closeErr.Code))
@@ -328,6 +354,11 @@ func (wp *WSProxy) HandleStream(
 					peerReason = ""
 				}
 				sendWSClose(peerCode, peerReason)
+				return
+			}
+			if isWSMessageTooBigErr(err) {
+				closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
+				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB")
 			}
 		}
 
@@ -452,10 +483,13 @@ func (wp *WSProxy) HandleStream(
 					code = uint16(websocket.StatusNormalClosure)
 					reason = ""
 				}
-				validCode := validWSCloseCode(int(code))
-				if closeBackend(websocket.StatusCode(validCode), reason) {
+				validCode := validPeerWSCloseCode(int(code))
+				if validCode == uint16(websocket.StatusNoStatusRcvd) {
+					reason = ""
+				}
+				if clean, replyCode, replyReason := closeBackend(websocket.StatusCode(validCode), reason); clean {
 					// Echo RFC 6455 peer Close ack back to browser so CloseEvent.wasClean === true immediately!
-					sendWSClose(validCode, reason)
+					sendWSClose(replyCode, replyReason)
 				}
 				return
 			}
@@ -465,6 +499,31 @@ func (wp *WSProxy) HandleStream(
 					wsType := websocket.MessageBinary
 					if chunk.Op == protocol.TypeWSText {
 						wsType = websocket.MessageText
+					}
+					// Fast path for complete single-chunk messages (<= 32 KiB): emit a single
+					// unfragmented RFC 6455 FIN=1 frame via conn.Write instead of FIN=0 + empty FIN=1.
+					if chunk.Fin {
+						if len(chunk.Payload) > MaxWSFramePayloadBytes {
+							closeBackend(websocket.StatusMessageTooBig, "client frame exceeds 16 MiB")
+							sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB")
+							return
+						}
+						wctx, wcancel := context.WithCancel(pumpCtx)
+						var writeTimedOut atomic.Bool
+						werr := withWriteDeadline(func() {
+							writeTimedOut.Store(true)
+							wcancel()
+						}, func() error {
+							return conn.Write(wctx, wsType, chunk.Payload)
+						})
+						wcancel()
+						if werr != nil {
+							if writeTimedOut.Load() {
+								rawCapture.forceClose()
+							}
+							return
+						}
+						continue
 					}
 					wctx, wcancel := context.WithCancel(pumpCtx)
 					var w io.WriteCloser
@@ -541,7 +600,11 @@ func isWSMessageTooBigErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if websocket.CloseStatus(err) == websocket.StatusMessageTooBig {
+	var closeErr websocket.CloseError
+	if errors.As(err, &closeErr) {
+		return false
+	}
+	if errors.Is(err, websocket.ErrMessageTooBig) {
 		return true
 	}
 	return strings.Contains(strings.ToLower(err.Error()), "read limited")

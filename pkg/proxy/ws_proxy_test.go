@@ -5,15 +5,19 @@ import (
 	"context"
 	"crypto/sha1" // #nosec G505 -- RFC 6455 Sec-WebSocket-Accept handshake test fixture
 	"encoding/base64"
+	"encoding/binary"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"webrtc-gateway/pkg/mux"
 	"webrtc-gateway/pkg/protocol"
 )
 
@@ -554,4 +558,345 @@ func TestWSProxySubprotocolStrictnessAndEmptyClose1005(t *testing.T) {
 		t.Fatalf("Ticket 10 regression: expected empty Close frame -> code=1005 reason=\"\", got status=%d code=%d reason=%q",
 			stEmpty, ccEmpty, crEmpty)
 	}
+}
+
+func TestWSProxyRound4_1009Reason_Client1005_SingleFrameFIN(t *testing.T) {
+	type rawWSFrame struct {
+		fin     bool
+		opcode  byte
+		payload []byte
+	}
+	readRawWSFrame := func(r io.Reader) (rawWSFrame, error) {
+		var hdr [2]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return rawWSFrame{}, err
+		}
+		fin := (hdr[0] & 0x80) != 0
+		op := hdr[0] & 0x0f
+		masked := (hdr[1] & 0x80) != 0
+		n := uint64(hdr[1] & 0x7f)
+		switch n {
+		case 126:
+			var ext [2]byte
+			if _, err := io.ReadFull(r, ext[:]); err != nil {
+				return rawWSFrame{}, err
+			}
+			n = uint64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err := io.ReadFull(r, ext[:]); err != nil {
+				return rawWSFrame{}, err
+			}
+			n = binary.BigEndian.Uint64(ext[:])
+		}
+		var maskKey [4]byte
+		if masked {
+			if _, err := io.ReadFull(r, maskKey[:]); err != nil {
+				return rawWSFrame{}, err
+			}
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return rawWSFrame{}, err
+		}
+		if masked {
+			for i := range payload {
+				payload[i] ^= maskKey[i%4]
+			}
+		}
+		return rawWSFrame{fin: fin, opcode: op, payload: payload}, nil
+	}
+	writeRawServerWSFrame := func(w io.Writer, op byte, payload []byte) {
+		var hdr []byte
+		if len(payload) < 126 {
+			hdr = []byte{0x80 | op, byte(len(payload))}
+		} else {
+			hdr = []byte{0x80 | op, 126, byte(len(payload) >> 8), byte(len(payload))}
+		}
+		_, _ = w.Write(hdr)
+		if len(payload) > 0 {
+			_, _ = w.Write(payload)
+		}
+	}
+
+	var mu sync.Mutex
+	captured := map[string][]rawWSFrame{}
+	closedCh := map[string]chan struct{}{
+		"/ws/capture":              make(chan struct{}),
+		"/ws/client1005":           make(chan struct{}),
+		"/ws/client1005-reply1000": make(chan struct{}),
+		"/ws/client3000-reply1000": make(chan struct{}),
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ws/close1009-ascii":
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = c.Close(websocket.StatusMessageTooBig, "alpha")
+			return
+		case "/ws/close1009-utf8":
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = c.Close(websocket.StatusMessageTooBig, "中文reason")
+			return
+		case "/ws/oversize":
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			big := make([]byte, MaxWSFramePayloadBytes+1024)
+			_ = c.Write(r.Context(), websocket.MessageBinary, big)
+			return
+		case "/ws/capture", "/ws/client1005", "/ws/client1005-reply1000", "/ws/client3000-reply1000":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			sum := sha1.Sum([]byte(strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key")) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+			accept := base64.StdEncoding.EncodeToString(sum[:])
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+			_ = rw.Flush()
+			var frames []rawWSFrame
+			for {
+				fr, rerr := readRawWSFrame(rw)
+				if rerr != nil {
+					break
+				}
+				frames = append(frames, fr)
+				if fr.opcode == 8 {
+					if r.URL.Path == "/ws/client1005-reply1000" {
+						// Standard RFC 6455 server replies Close(1000, "server-bye") to client's empty Close (1005).
+						pl := append([]byte{0x03, 0xe8}, []byte("server-bye")...)
+						writeRawServerWSFrame(conn, 8, pl)
+					} else if r.URL.Path == "/ws/client3000-reply1000" {
+						pl := append([]byte{0x03, 0xe8}, []byte("ok")...)
+						writeRawServerWSFrame(conn, 8, pl)
+					} else if len(fr.payload) >= 2 {
+						writeRawServerWSFrame(conn, 8, fr.payload[:2])
+					} else {
+						writeRawServerWSFrame(conn, 8, nil)
+					}
+					break
+				}
+			}
+			mu.Lock()
+			captured[r.URL.Path] = frames
+			mu.Unlock()
+			close(closedCh[r.URL.Path])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pol, err := NewDestinationPolicy(srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wp, err := NewWSProxy(WSProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	openTunnelWS := func(target string) (*testWSHandle, func()) {
+		cMux, sMux := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, err := sMux.AcceptStream(context.Background())
+			if err != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			wp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+		}()
+		hdr, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindWS,
+			FetchCtx: protocol.FetchCtxSameOriginClient,
+			Method:   http.MethodGet,
+			Target:   target,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs, err := cMux.OpenStream(hdr, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rawResp, err := cs.ReadResponseHeaders(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("ReadResponseHeaders(%s) failed: %v", target, err)
+		}
+		resp, err := protocol.DecodeResponseHeaders(rawResp)
+		if err != nil || resp.Status != http.StatusSwitchingProtocols {
+			t.Fatalf("expected 101 for %s, got status=%v err=%v", target, resp, err)
+		}
+		return &testWSHandle{stream: cs, done: done}, func() { _ = cs.Close() }
+	}
+
+	// 1. Bug 3: upstream close(1009, "alpha") and close(1009, "中文reason") MUST preserve custom reason.
+	for _, tc := range []struct {
+		path   string
+		reason string
+	}{
+		{"/ws/close1009-ascii", "alpha"},
+		{"/ws/close1009-utf8", "中文reason"},
+	} {
+		h, cleanup := openTunnelWS(tc.path)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ch, err := h.stream.ReadWSChunk(ctx)
+		cancel()
+		if err != nil || ch.Op != protocol.TypeWSClose {
+			t.Fatalf("expected WS_CLOSE on %s, got ch=%+v err=%v", tc.path, ch, err)
+		}
+		code, reason, err := protocol.DecodeWSClosePayload(ch.Payload)
+		if err != nil || code != 1009 || reason != tc.reason {
+			t.Fatalf("Bug 3 regression on %s: got code=%d reason=%q err=%v, want 1009 %q", tc.path, code, reason, err, tc.reason)
+		}
+		<-h.done
+		cleanup()
+	}
+
+	// 1b. Negative: real local >16 MiB message from upstream still closes with 1009 "frame exceeds 16 MiB".
+	{
+		h, cleanup := openTunnelWS("/ws/oversize")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var gotClose bool
+		for {
+			ch, err := h.stream.ReadWSChunk(ctx)
+			if err != nil {
+				break
+			}
+			if ch.Op == protocol.TypeWSClose {
+				code, reason, derr := protocol.DecodeWSClosePayload(ch.Payload)
+				if derr != nil || code != 1009 || reason != "frame exceeds 16 MiB" {
+					t.Fatalf("oversize WS expected 1009 'frame exceeds 16 MiB', got code=%d reason=%q err=%v", code, reason, derr)
+				}
+				gotClose = true
+				break
+			}
+		}
+		if !gotClose {
+			// A large streaming message may have started emitting partial chunks before hitting 16 MiB -> Reset.
+			if h.stream.Context().Err() == nil {
+				t.Fatal("oversize WS stream neither sent 1009 nor reset")
+			}
+		}
+		<-h.done
+		cleanup()
+	}
+
+	// 2. Bug 8: single-chunk client text & binary messages MUST arrive as single FIN=1 frames (no FIN=0 + empty FIN=1).
+	{
+		h, cleanup := openTunnelWS("/ws/capture")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := h.stream.WriteWSChunk(ctx, protocol.TypeWSText, true, []byte(`{"MessageType":"KeepAlive"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.stream.WriteWSChunk(ctx, protocol.TypeWSBinary, true, []byte{1, 2, 3, 4}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.stream.WriteWSClose(1000, "done"); err != nil {
+			t.Fatal(err)
+		}
+		<-closedCh["/ws/capture"]
+		<-h.done
+		cleanup()
+
+		mu.Lock()
+		frames := captured["/ws/capture"]
+		mu.Unlock()
+		if len(frames) != 3 {
+			t.Fatalf("Bug 8 regression: expected exactly 3 frames (text FIN=1, binary FIN=1, close), got %d: %+v", len(frames), frames)
+		}
+		if !frames[0].fin || frames[0].opcode != 1 || string(frames[0].payload) != `{"MessageType":"KeepAlive"}` {
+			t.Fatalf("Bug 8 regression: text frame mismatch: %+v", frames[0])
+		}
+		if !frames[1].fin || frames[1].opcode != 2 || !bytes.Equal(frames[1].payload, []byte{1, 2, 3, 4}) {
+			t.Fatalf("Bug 8 regression: binary frame mismatch: %+v", frames[1])
+		}
+		if frames[2].opcode != 8 || len(frames[2].payload) < 2 || binary.BigEndian.Uint16(frames[2].payload[:2]) != 1000 {
+			t.Fatalf("unexpected close frame: %+v", frames[2])
+		}
+	}
+
+	// 3. Bug 7: client WS_CLOSE(1005, "") MUST send an empty 0-byte Close frame upstream and echo 1005 back.
+	{
+		h, cleanup := openTunnelWS("/ws/client1005")
+		if err := h.stream.WriteWSClose(uint16(websocket.StatusNoStatusRcvd), "ignored-for-1005"); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ch, err := h.stream.ReadWSChunk(ctx)
+		cancel()
+		if err != nil || ch.Op != protocol.TypeWSClose {
+			t.Fatalf("expected echoed WS_CLOSE 1005, got ch=%+v err=%v", ch, err)
+		}
+		code, reason, derr := protocol.DecodeWSClosePayload(ch.Payload)
+		if derr != nil || code != 1005 || reason != "" {
+			t.Fatalf("Bug 7 regression: expected echoed 1005 empty reason, got code=%d reason=%q err=%v", code, reason, derr)
+		}
+		<-closedCh["/ws/client1005"]
+		<-h.done
+		cleanup()
+
+		mu.Lock()
+		frames := captured["/ws/client1005"]
+		mu.Unlock()
+		if len(frames) != 1 || frames[0].opcode != 8 || len(frames[0].payload) != 0 {
+			t.Fatalf("Bug 7 regression: upstream MUST receive a 0-byte empty Close frame, got %+v", frames)
+		}
+	}
+
+	// 4. Adversarial P1-1: client sends WS_CLOSE(1005, "") (or 3000) and upstream replies Close(1000, reason)
+	//    with a different status code; MUST complete cleanly with peer's Close(1000, reason), NEVER 1006/Reset!
+	for _, tc := range []struct {
+		path       string
+		sendCode   uint16
+		sendReason string
+		wantCode   uint16
+		wantReason string
+	}{
+		{"/ws/client1005-reply1000", uint16(websocket.StatusNoStatusRcvd), "", 1000, "server-bye"},
+		{"/ws/client3000-reply1000", 3000, "client-bye", 1000, "ok"},
+	} {
+		h, cleanup := openTunnelWS(tc.path)
+		if err := h.stream.WriteWSClose(tc.sendCode, tc.sendReason); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ch, err := h.stream.ReadWSChunk(ctx)
+		cancel()
+		if err != nil || ch.Op != protocol.TypeWSClose {
+			t.Fatalf("P1-1 regression on %s: expected clean peer WS_CLOSE %d, got ch=%+v err=%v", tc.path, tc.wantCode, ch, err)
+		}
+		code, reason, derr := protocol.DecodeWSClosePayload(ch.Payload)
+		if derr != nil || code != tc.wantCode || reason != tc.wantReason {
+			t.Fatalf("P1-1 regression on %s: got code=%d reason=%q err=%v, want %d %q", tc.path, code, reason, derr, tc.wantCode, tc.wantReason)
+		}
+		<-closedCh[tc.path]
+		<-h.done
+		cleanup()
+	}
+}
+
+type testWSHandle struct {
+	stream *mux.Stream
+	done   chan struct{}
 }

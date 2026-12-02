@@ -449,16 +449,24 @@ export function installChildIframePatch(
     let origEsDesc: SavedDescriptor | null = null;
     let origWsDesc: SavedDescriptor | null = null;
     let cleanedUp = false;
+    const initialHref = String(childWin.location?.href || '');
+    let transitionedFromInitialBlank = false;
+    let transitionVerifyTimer: ReturnType<typeof setTimeout> | null = null;
 
     const { origGetCW, IframeCtor, restoreProto: protoRestorer } = hookIframePrototype(childWin);
     restoreProto = protoRestorer;
     const childLoadHandler = makeCaptureLoadHandler(IframeCtor, origGetCW);
 
     let entry!: ActiveChildEntry;
+    let bridgeControl: ChildBridgeControl | null = null;
 
     const cleanup = (): void => {
       if (cleanedUp) return;
       cleanedUp = true;
+      if (transitionVerifyTimer !== null) {
+        clearTimeout(transitionVerifyTimer);
+        transitionVerifyTimer = null;
+      }
       activeChildBridges.delete(entry);
       try {
         esCleanupFn?.();
@@ -494,7 +502,73 @@ export function installChildIframePatch(
       }
     };
 
-    const childPagehideHandler = (): void => {
+    const childPagehideHandler = (ev?: Event): void => {
+      const w = getChildWin();
+      const persisted = Boolean((ev as PageTransitionEvent | undefined)?.persisted);
+      let curHref = '';
+      let hasSrcdocAttr = false;
+      try {
+        curHref = w ? String(w.location?.href || '') : '';
+        const fe = w?.frameElement;
+        hasSrcdocAttr = Boolean(
+          fe && fe.isConnected && typeof fe.hasAttribute === 'function' && fe.hasAttribute('srcdoc')
+        );
+      } catch {
+        curHref = '';
+        hasSrcdocAttr = false;
+      }
+      // WHATWG HTML §7.5.2.2: When an `<iframe srcdoc="...">` transitions from its initial
+      // `about:blank` document to its first `about:srcdoc` commit, Blink reuses the exact same
+      // `LocalDOMWindow` (keeping WS/SSE alive) while dispatching `pagehide` BEFORE updating
+      // `location.href` to `about:srcdoc` (still `about:blank` during `pagehide` and its microtask,
+      // then `about:srcdoc` on the next turn). On synchronous `iframe.remove()`, `frameElement.isConnected`
+      // flips to `false` and `w.closed` flips to `true` immediately by the microtask.
+      const isInitialBlankSrcdocHide =
+        !transitionedFromInitialBlank &&
+        !persisted &&
+        (initialHref === '' || initialHref === 'about:blank') &&
+        (curHref === '' || curHref === 'about:blank') &&
+        hasSrcdocAttr;
+      if (isInitialBlankSrcdocHide && w) {
+        transitionedFromInitialBlank = true;
+        const verifyStillLive = (requireSrcdocHref: boolean): boolean => {
+          if (cleanedUp) return false;
+          const live = getChildWin();
+          if (!live) {
+            cleanup();
+            return false;
+          }
+          try {
+            const fe = live.frameElement;
+            const liveHref = String(live.location?.href || '');
+            const sameRealm =
+              bridgeControl !== null &&
+              (live as unknown as Record<string, unknown>)[CHILD_BRIDGE_KEY] === bridgeControl;
+            const validHref = requireSrcdocHref
+              ? liveHref === 'about:srcdoc' ||
+                liveHref.startsWith('about:srcdoc?') ||
+                liveHref.startsWith('about:srcdoc#')
+              : isBlankOrSrcdocHref(liveHref);
+            if (live.closed || !fe || !fe.isConnected || !sameRealm || !validHref) {
+              cleanup();
+              return false;
+            }
+          } catch {
+            cleanup();
+            return false;
+          }
+          return true;
+        };
+        queueMicrotask(() => {
+          if (!verifyStillLive(false)) return;
+          transitionVerifyTimer = setTimeout(() => {
+            transitionVerifyTimer = null;
+            if (!verifyStillLive(true)) return;
+            reattachListeners();
+          }, 0);
+        });
+        return;
+      }
       cleanup();
     };
 
@@ -581,7 +655,7 @@ export function installChildIframePatch(
       }
     };
 
-    const bridgeControl: ChildBridgeControl = { teardown, reattachListeners };
+    bridgeControl = { teardown, reattachListeners };
     try {
       Object.defineProperty(childWin, CHILD_BRIDGE_KEY, {
         configurable: true,

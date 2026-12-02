@@ -254,6 +254,7 @@ func runSignal(args []string) error {
 		TrustedProxies:       trustedProxies,
 		ClientIPHeader:       clientIPHeader,
 		Version:              Version,
+		ReadOnly:             *checkFlag,
 	})
 	if err != nil {
 		return fmt.Errorf("startup rejected: %w", err)

@@ -5320,11 +5320,11 @@ test('Round 3 black-box regressions (Bugs #1, #6, #7): Fail-Closed TURN creds, r
 
     const foreignAB = vm.runInNewContext('new ArrayBuffer(64)');
     assert.equal(foreignAB instanceof ArrayBuffer, false);
-    assert.deepEqual(patchMod.computeXhrBodyByteLength(foreignAB), { hasBody: true, total: 64 });
+    assert.deepEqual(patchMod.computeXhrBodyByteLength(foreignAB), { hasBody: true, exactTotal: 64, total: 64 });
     const foreignBlob = { [Symbol.toStringTag]: 'Blob', size: 42 };
-    assert.deepEqual(patchMod.computeXhrBodyByteLength(foreignBlob), { hasBody: true, total: 42 });
+    assert.deepEqual(patchMod.computeXhrBodyByteLength(foreignBlob), { hasBody: true, exactTotal: 42, total: 42 });
     const foreignUSP = { [Symbol.toStringTag]: 'URLSearchParams', toString: () => 'a=1&b=2' };
-    assert.deepEqual(patchMod.computeXhrBodyByteLength(foreignUSP), { hasBody: true, total: 7 });
+    assert.deepEqual(patchMod.computeXhrBodyByteLength(foreignUSP), { hasBody: true, exactTotal: 7, total: 7 });
   }
 
   // End-to-end mock realm bridge check covering P1-1..P1-4 & P2-1..P2-2:
@@ -5641,6 +5641,602 @@ test('Round 3 black-box regressions (Bugs #1, #6, #7): Fail-Closed TURN creds, r
       else delete globalThis.location;
       if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
       else delete globalThis.document;
+    }
+  }
+});
+
+test('Round 4 black-box regressions (Bugs 1, 5, 7, 9, 12, 13, 14, 15): SW 3xx cookie deadlock, Content-Length/FormData progress, srcdoc pagehide, WS 1005, Sec-Fetch-*, CSP & ByteString', async () => {
+  const cookieSyncMod = await loadTsModule('web/src/sw/cookie_sync.ts');
+  const regMod = await loadTsModule('web/src/sw/session_registry.ts');
+  const streamMod = await loadTsModule('web/src/sw/stream_bridge.ts');
+  const fetchMod = await loadTsModule('web/src/sw/fetch_router.ts');
+  const uploadMod = await loadTsModule('web/src/patch/xhr_upload_progress.ts');
+  const wsPatchMod = await loadTsModule('web/src/patch/ws_client_patch.ts');
+  const childMod = await loadTsModule('web/src/patch/child_iframe_patch.ts');
+  const fetchXhrMod = await loadTsModule('web/src/patch/fetch_xhr_patch.ts');
+  const bridgeMod = await loadTsModule('web/src/portal/core/bridge.ts');
+
+  const swOrigin = 'https://sbx-r4.sandbox.example';
+  const portalOrigin = 'https://portal.example';
+
+  // 1. Bug 14 (P0): syncCookieDeltasToClients & SessionRegistry MUST use clients.matchAll() and NEVER deadlock
+  //    calling clients.get(reservedResultingClientId) when a navigation's resultingClientId is in session.clientIds!
+  {
+    const delivered = [];
+    const deadlockingGetCalls = [];
+    const readySibling = {
+      id: 'ready-sibling',
+      type: 'window',
+      url: `${swOrigin}/`,
+      postMessage: (msg) => delivered.push({ to: 'ready-sibling', msg }),
+    };
+    const mockSwScope = {
+      location: { origin: swOrigin },
+      clients: {
+        get: (id) => {
+          if (id === 'reserved-rcid') {
+            deadlockingGetCalls.push(id);
+            return new Promise(() => {}); // simulates Chromium blocking until navigation commits!
+          }
+          if (id === 'ready-sibling') return Promise.resolve(readySibling);
+          return Promise.resolve(undefined);
+        },
+        matchAll: async () => [readySibling],
+      },
+    };
+
+    const deltas = [{ op: 'set', name: 'vis', value: 'v1', path: '/' }];
+    await Promise.race([
+      cookieSyncMod.syncCookieDeltasToClients(
+        mockSwScope,
+        '',
+        ['ready-sibling', 'reserved-rcid'],
+        deltas,
+        'reserved-rcid'
+      ),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Bug 14 deadlock in syncCookieDeltasToClients')), 500)),
+    ]);
+    assert.equal(deadlockingGetCalls.length, 0, 'must NEVER call clients.get on reserved resultingClientId');
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].to, 'ready-sibling');
+
+    // Also verify SessionRegistry.resolveBoundReferrerSession does NOT deadlock when reserved-rcid is bound!
+    const reg = new regMod.SessionRegistry(new Set([portalOrigin]));
+    const ch = new MessageChannel();
+    try {
+      assert.equal(
+        reg.attachPort('tab-r4', portalOrigin, { nodeId: 'n1', backendOrigin: 'http://192.0.2.5:8080' }, ch.port1),
+        true
+      );
+      reg.bindClient('ready-sibling', 'tab-r4', true);
+      reg.bindClient('reserved-rcid', 'tab-r4', false);
+      const resolved = await Promise.race([
+        reg.resolveBoundReferrerSession(mockSwScope, `${swOrigin}/`),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Bug 14 deadlock in resolveBoundReferrerSession')), 500)),
+      ]);
+      assert.equal(resolved?.tabId, 'tab-r4');
+      assert.equal(deadlockingGetCalls.length, 0, 'resolveBoundReferrerSession must NEVER block on clients.get(reserved)');
+    } finally {
+      ch.port1.close();
+      ch.port2.close();
+    }
+  }
+
+  // 2. Bug 1 + Bug 9: X-P2P-Body-Length synthesis, SW bounded pre-buffering (small EOF, oversize fallback,
+  //    slow-stream 50ms timeout without dropping chunks, zero budget leak) & FormData XhrUploadProgressTracker!
+  {
+    const reqWithHint = new Request(`${swOrigin}/strict`, {
+      method: 'POST',
+      headers: { 'x-p2p-body-length': '8', 'x-p2p-upload-id': 'u_1234567890' },
+      body: '12345678',
+    });
+    const col = fetchMod.collectRequestHeaders(reqWithHint, swOrigin, [], true);
+    assert.equal(col.headers.some((h) => h.name === 'x-p2p-body-length'), false, 'x-p2p-body-length must be stripped');
+    assert.equal(col.headers.find((h) => h.name === 'content-length')?.value, '8');
+    assert.equal(col.declaredUploadTotal, 8);
+    // Negative: Portal sanitizeSandboxHeaders also strips x-p2p-body-length!
+    const san = bridgeMod.sanitizeSandboxHeaders([
+      { name: 'x-p2p-body-length', value: '8' },
+      { name: 'content-length', value: '8' },
+    ]);
+    assert.deepEqual(san, [{ name: 'content-length', value: '8' }]);
+
+    // SW bounded pre-buffer: small body <= cap discovers exact knownContentLength and drains cleanly with 0 leaked budget.
+    const smallReq = new Request(`${swOrigin}/strict`, { method: 'POST', body: '12345678' });
+    const smallRes = await streamMod.createTransferableRequestBody(smallReq, undefined, {
+      prebufferForContentLength: true,
+      maxPrebufferBytes: 1024,
+    });
+    assert.equal(smallRes.hasBody, true);
+    assert.equal(smallRes.knownContentLength, 8);
+    const smallBytes = new Uint8Array(await new Response(smallRes.bodyStream).arrayBuffer());
+    assert.equal(new TextDecoder().decode(smallBytes), '12345678');
+    assert.equal(streamMod.getActivePrebufferBytes(), 0, 'pre-buffer global budget must return to 0 after drain');
+
+    // SW bounded pre-buffer: oversize body > cap falls back cleanly to chunked streaming without losing bytes, and cancel releases budget.
+    const bigPayload = new Uint8Array(2048);
+    for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = i & 0xff;
+    const bigReq = new Request(`${swOrigin}/up`, { method: 'POST', body: bigPayload });
+    const bigRes = await streamMod.createTransferableRequestBody(bigReq, undefined, {
+      prebufferForContentLength: true,
+      maxPrebufferBytes: 512,
+    });
+    assert.equal(bigRes.hasBody, true);
+    assert.equal(bigRes.knownContentLength, undefined, 'oversize body must fall back to chunked streaming');
+    const bigOut = new Uint8Array(await new Response(bigRes.bodyStream).arrayBuffer());
+    assert.deepEqual(bigOut, bigPayload, 'oversize pre-buffer fallback must preserve every byte intact');
+    assert.equal(streamMod.getActivePrebufferBytes(), 0);
+
+    // SW bounded pre-buffer: slow/interactive ReadableStream hits timeout and does NOT drop the pending chunk!
+    let emitSlowChunk;
+    const slowStream = new ReadableStream({
+      start(ctrl) {
+        emitSlowChunk = () => {
+          ctrl.enqueue(new TextEncoder().encode('late-chunk'));
+          ctrl.close();
+        };
+      },
+    });
+    const slowReq = { method: 'POST', body: slowStream, signal: undefined };
+    const slowRes = await streamMod.createTransferableRequestBody(slowReq, undefined, {
+      prebufferForContentLength: true,
+      maxPrebufferBytes: 1024,
+      prebufferTimeoutMs: 15,
+    });
+    assert.equal(slowRes.hasBody, true);
+    assert.equal(slowRes.knownContentLength, undefined);
+    setTimeout(emitSlowChunk, 5);
+    const slowText = await new Response(slowRes.bodyStream).text();
+    assert.equal(slowText, 'late-chunk', 'slow stream timeout handoff must NEVER drop the in-flight chunk');
+    assert.equal(streamMod.getActivePrebufferBytes(), 0);
+
+    // Bug 9: FormData estimation gives total > 0 (exactTotal: null) and fast FormData 200 fires upload progress before onload!
+    const fd = new FormData();
+    fd.append('title', 'demo');
+    fd.append('file', new Blob([new Uint8Array(4096)], { type: 'application/pdf' }), 'doc.pdf');
+    const fdSize = uploadMod.computeXhrBodyByteLength(fd);
+    assert.equal(fdSize.hasBody, true);
+    assert.equal(fdSize.exactTotal, null, 'FormData must NEVER claim an exact wire Content-Length');
+    assert.ok(fdSize.total >= 4096, `FormData estimated total must include File size, got ${fdSize.total}`);
+
+    const fired = [];
+    const uploadListeners = new Map();
+    const xhrListeners = new Map();
+    const fakeUpload = {
+      addEventListener: (t, fn) => { (uploadListeners.get(t) || uploadListeners.set(t, new Set()).get(t)).add(fn); },
+      removeEventListener: (t, fn) => { uploadListeners.get(t)?.delete(fn); },
+      dispatchEvent: (ev) => {
+        fired.push({ type: ev.type, loaded: ev.loaded, total: ev.total, lc: ev.lengthComputable });
+        for (const fn of uploadListeners.get(ev.type) || []) fn(ev);
+        return true;
+      },
+    };
+    const fakeXhr = {
+      upload: fakeUpload,
+      readyState: 1,
+      status: 0,
+      addEventListener: (t, fn) => { (xhrListeners.get(t) || xhrListeners.set(t, new Set()).get(t)).add(fn); },
+      removeEventListener: (t, fn) => { xhrListeners.get(t)?.delete(fn); },
+    };
+    const tracker = new uploadMod.XhrUploadProgressTracker(() => ({ onmessage: null, close() {} }));
+    const upId = tracker.track(fakeXhr, fd);
+    assert.ok(upId);
+    // Simulate fast 200 response arriving before BroadcastChannel delivers progress!
+    fakeXhr.readyState = 2;
+    fakeXhr.status = 200;
+    for (const fn of xhrListeners.get('readystatechange') || []) fn();
+    assert.ok(fired.some((e) => e.type === 'progress' && e.lc === true && e.total >= 4096 && e.loaded === e.total));
+    assert.ok(fired.some((e) => e.type === 'load' && e.lc === true));
+    assert.ok(fired.some((e) => e.type === 'loadend' && e.lc === true));
+  }
+
+  // 3. Bug 7: VirtualWebSocket.close() without args sends code 1005 + empty reason (not 1000).
+  {
+    const postedToSW = [];
+    const origLocDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { origin: swOrigin, href: `${swOrigin}/`, protocol: 'https:', host: 'sbx-r4.sandbox.example' },
+    });
+    try {
+      const mockWin = {
+        location: globalThis.location,
+        origin: swOrigin,
+        document: { baseURI: `${swOrigin}/` },
+        WebSocket: class NativeWS {},
+        EventTarget,
+        Event,
+        MessageEvent,
+        DOMException,
+        Blob,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      wsPatchMod.installVirtualWebSocket(
+        { nodeId: 'n1', portalOrigin, backendOrigin: 'http://192.0.2.5:8080', cookieSecureContext: true },
+        {
+          getController: () => ({
+            postMessage: (msg, ports) => postedToSW.push({ msg, port: ports?.[0] }),
+          }),
+          getReady: async () => ({ active: null }),
+          addMessageListener: () => {},
+        },
+        () => ({ b64: '', maxSeq: 0, list: [] }),
+        () => {},
+        () => {},
+        { targetWin: mockWin, ownerWin: mockWin }
+      );
+      const ws = new mockWin.WebSocket('/ws');
+      const swPort = postedToSW[0].port;
+      const clientMsgs = [];
+      swPort.onmessage = (ev) => clientMsgs.push(ev.data);
+      swPort.start?.();
+      swPort.postMessage({ type: 'WS_OPEN', protocol: '' });
+      await new Promise((r) => setTimeout(r, 20));
+      ws.close();
+      await new Promise((r) => setTimeout(r, 20));
+      const closeMsg = clientMsgs.find((m) => m.type === 'WS_CLOSE');
+      assert.deepEqual(closeMsg, { type: 'WS_CLOSE', code: 1005, reason: '' });
+      swPort.close();
+    } finally {
+      if (origLocDesc) Object.defineProperty(globalThis, 'location', origLocDesc);
+      else delete globalThis.location;
+    }
+  }
+
+  // 4. Bug 12: collectRequestHeaders synthesizes Sec-Fetch-Site/Mode/Dest when omitted (and never spoofs same-origin).
+  {
+    const subReq = {
+      method: 'GET',
+      mode: 'cors',
+      destination: '',
+      credentials: 'same-origin',
+      referrer: `${swOrigin}/`,
+      headers: new Headers(),
+    };
+    const subCol = fetchMod.collectRequestHeaders(subReq, swOrigin, [], true, 'en-US', false);
+    const toMap = (arr) => Object.fromEntries(arr.map((h) => [h.name, h.value]));
+    const sm = toMap(subCol.headers);
+    assert.equal(sm['sec-fetch-site'], 'same-origin');
+    assert.equal(sm['sec-fetch-mode'], 'cors');
+    assert.equal(sm['sec-fetch-dest'], 'empty');
+
+    const rootNavReq = {
+      method: 'GET',
+      mode: 'navigate',
+      destination: 'iframe',
+      credentials: 'include',
+      referrer: `${swOrigin}/`,
+      headers: new Headers(),
+    };
+    const rootMap = toMap(fetchMod.collectRequestHeaders(rootNavReq, swOrigin, [], true, 'en-US', true).headers);
+    assert.equal(rootMap['sec-fetch-dest'], 'document', 'root appFrame nav synthesizes Sec-Fetch-Dest: document');
+    const childMap = toMap(fetchMod.collectRequestHeaders(rootNavReq, swOrigin, [], true, 'en-US', false).headers);
+    assert.equal(childMap['sec-fetch-dest'], 'iframe', 'nested child iframe nav preserves Sec-Fetch-Dest: iframe');
+
+    const crossMap = toMap(fetchMod.collectRequestHeaders(subReq, swOrigin, [], false, 'en-US', false).headers);
+    assert.equal(crossMap['sec-fetch-site'], 'cross-site', 'untrusted client must NEVER synthesize same-origin');
+  }
+
+  // 5. Bug 13 & Bug 15 polish: non-HTML fetch preserves raw CSP; Content-Disposition trims leading space; 0x80..0x9F kept.
+  {
+    const nonHtml = fetchMod.buildSafeResponseHeaders(
+      [{ name: 'content-security-policy', value: "default-src 'self'" }],
+      { stripContentLength: false, rewriteCsp: false }
+    );
+    assert.equal(
+      nonHtml.headers.get('content-security-policy'),
+      "default-src 'self'",
+      'Bug 13 polish: non-HTML subresource must not append script-src-elem'
+    );
+
+    const cd = fetchMod.sanitizeContentDisposition(
+      `attachment; filename="测试 image.png"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%20image.png`
+    );
+    assert.equal(
+      cd,
+      `attachment; filename="image.png"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%20image.png`,
+      'Bug 15 polish: filename fallback must not leave a leading space'
+    );
+
+    const c1Val = fetchMod.sanitizeResponseHeaderValue('x-custom', 'a\u0080\u009fb');
+    assert.equal(c1Val, 'a\u0080\u009fb', 'Bug 15 polish: 0x80..0x9F valid Fetch ByteString bytes must be preserved');
+  }
+
+  // 6. Bug 5: initial about:blank -> about:srcdoc reused-Window pagehide preserves active WS/SSE & re-arms listeners,
+  //    while real removal (`about:blank`) and subsequent `srcdoc v1 -> v2` pagehide still clean up immediately!
+  {
+    const childListeners = new Map();
+    const childDocListeners = new Map();
+    let detached = 0;
+    const mockFrame = { isConnected: true, hasAttribute: (a) => a === 'srcdoc' };
+    const childWin = {
+      origin: swOrigin,
+      closed: false,
+      frameElement: mockFrame,
+      location: { href: 'about:blank', origin: swOrigin },
+      document: {
+        baseURI: `${swOrigin}/`,
+        addEventListener: (t, fn) => (childDocListeners.get(t) || childDocListeners.set(t, new Set()).get(t)).add(fn),
+        removeEventListener: (t, fn) => childDocListeners.get(t)?.delete(fn),
+      },
+      fetch: async () => new Response('ok'),
+      XMLHttpRequest: class {},
+      HTMLIFrameElement: class {},
+      addEventListener: (t, fn) => (childListeners.get(t) || childListeners.set(t, new Set()).get(t)).add(fn),
+      removeEventListener: (t, fn) => childListeners.get(t)?.delete(fn),
+      dispatch: (t, ev) => { for (const fn of [...(childListeners.get(t) || [])]) fn(ev); },
+    };
+    const rootWin = {
+      origin: swOrigin,
+      location: { href: `${swOrigin}/`, origin: swOrigin },
+      document: { baseURI: `${swOrigin}/`, addEventListener: () => {}, removeEventListener: () => {} },
+      fetch: async () => new Response('ok'),
+      XMLHttpRequest: class { open() {} },
+      HTMLIFrameElement: class { get contentWindow() { return childWin; } get contentDocument() { return childWin.document; } },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    Object.defineProperty(rootWin.HTMLIFrameElement.prototype, 'contentWindow', {
+      configurable: true,
+      get() { return childWin; },
+    });
+    childMod.installChildIframePatch(
+      { nodeId: 'n1', portalOrigin, backendOrigin: 'http://192.0.2.5:8080', cookieSecureContext: true },
+      {
+        parentWin: rootWin,
+        swHandle: null,
+        cookieState: {
+          getUnsyncedMutationsPayload: () => ({ b64: '', maxSeq: 0, list: [] }),
+          pruneUnsyncedUpTo: () => {},
+          applyDeltas: () => {},
+          attachToWindow: () => ({ detach: () => { detached++; }, restore: () => {} }),
+        },
+        notifyPortalSwEvicted: () => {},
+        stubServiceWorker: () => () => {},
+      }
+    );
+    const iframeInst = new rootWin.HTMLIFrameElement();
+    void iframeInst.contentWindow;
+    assert.equal(detached, 0);
+
+    // Simulate Blink initial about:blank -> about:srcdoc commit:
+    // href is still 'about:blank' synchronously during pagehide & microtask, then commits to 'about:srcdoc' before next macrotask.
+    childWin.dispatch('pagehide', { persisted: false });
+    await Promise.resolve();
+    assert.equal(detached, 0, 'Bug 5: initial about:blank -> about:srcdoc microtask must NOT tear down live connected iframe');
+    childWin.location.href = 'about:srcdoc';
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(detached, 0, 'Bug 5: initial about:blank -> about:srcdoc transition must NOT tear down reused Window');
+    assert.equal(childListeners.get('pagehide')?.size, 1, 'Bug 5: pagehide listener must remain armed after srcdoc commit');
+
+    // Simulate subsequent srcdoc v1 -> v2 reload or removal: MUST clean up immediately!
+    childWin.dispatch('pagehide', { persisted: false });
+    assert.equal(detached, 1, 'subsequent srcdoc pagehide MUST tear down cleanly');
+
+    // Negative: synchronous iframe.remove() on initial about:blank srcdoc MUST clean up by microtask!
+    let removedDetached = 0;
+    const remFrame = { isConnected: true, hasAttribute: (a) => a === 'srcdoc' };
+    const remListeners = new Map();
+    const remWin = {
+      origin: swOrigin,
+      closed: false,
+      frameElement: remFrame,
+      location: { href: 'about:blank', origin: swOrigin },
+      document: { baseURI: `${swOrigin}/`, addEventListener: () => {}, removeEventListener: () => {} },
+      fetch: async () => new Response('ok'),
+      XMLHttpRequest: class {},
+      HTMLIFrameElement: class {},
+      addEventListener: (t, fn) => (remListeners.get(t) || remListeners.set(t, new Set()).get(t)).add(fn),
+      removeEventListener: (t, fn) => remListeners.get(t)?.delete(fn),
+      dispatch: (t, ev) => { for (const fn of [...(remListeners.get(t) || [])]) fn(ev); },
+    };
+    const rootWin2 = {
+      ...rootWin,
+      HTMLIFrameElement: class {},
+    };
+    Object.defineProperty(rootWin2.HTMLIFrameElement.prototype, 'contentWindow', {
+      configurable: true,
+      get() { return remWin; },
+    });
+    childMod.installChildIframePatch(
+      { nodeId: 'n1', portalOrigin, backendOrigin: 'http://192.0.2.5:8080', cookieSecureContext: true },
+      {
+        parentWin: rootWin2,
+        swHandle: null,
+        cookieState: {
+          getUnsyncedMutationsPayload: () => ({ b64: '', maxSeq: 0, list: [] }),
+          pruneUnsyncedUpTo: () => {},
+          applyDeltas: () => {},
+          attachToWindow: () => ({ detach: () => { removedDetached++; }, restore: () => {} }),
+        },
+        notifyPortalSwEvicted: () => {},
+        stubServiceWorker: () => () => {},
+      }
+    );
+    void new rootWin2.HTMLIFrameElement().contentWindow;
+    remWin.dispatch('pagehide', { persisted: false });
+    remFrame.isConnected = false;
+    remWin.closed = true;
+    await Promise.resolve();
+    assert.equal(removedDetached, 1, 'Bug 5 negative: iframe.remove() on initial about:blank MUST clean up by microtask');
+  }
+
+  // 7. Adversarial P1-2: slow navigation (>15s past CLIENT_PRUNE_GRACE_MS) must NEVER deadlock pruneDeadSessions
+  //    or maybePruneClosedClients on Chromium (hanging clients.get) or unbind reserved client on Firefox (omitted from matchAll)!
+  {
+    const reg = new regMod.SessionRegistry(new Set([portalOrigin]));
+    const ch = new MessageChannel();
+    const deadlockingGetIds = [];
+    const committedClient = { id: 'committed-win', type: 'window', url: `${swOrigin}/` };
+    const slowSwScope = {
+      location: { origin: swOrigin },
+      clients: {
+        get: (id) => {
+          deadlockingGetIds.push(id);
+          return new Promise(() => {}); // simulates Chromium blocking clients.get on uncommitted resultingClientId
+        },
+        matchAll: async () => [committedClient], // omits reserved-slow just like Firefox/Chromium before commit
+      },
+    };
+    try {
+      reg.attachPort('tab-slow', portalOrigin, { nodeId: 'n1', backendOrigin: 'http://192.0.2.5:8080' }, ch.port1);
+      ch.port2.onmessage = (ev) => {
+        if (ev.data?.type === 'BRIDGE_PING') {
+          ch.port2.postMessage({ type: 'BRIDGE_PONG', pingId: ev.data.pingId });
+        }
+      };
+      ch.port2.start?.();
+      reg.bindClient('committed-win', 'tab-slow', false);
+      reg.bindClient('reserved-slow', 'tab-slow', true);
+      reg.beginInFlightNavClient('reserved-slow');
+
+      // Fast-forward clientBoundAt past 15s CLIENT_PRUNE_GRACE_MS and reset lastClientPruneAt.
+      const origNow = Date.now;
+      const baseNow = origNow();
+      Date.now = () => baseNow + 60_000;
+      try {
+        await Promise.race([
+          reg.pruneDeadSessions(slowSwScope, '', 200),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('P1-2 deadlock in pruneDeadSessions')), 500)),
+        ]);
+        await Promise.race([
+          reg.maybePruneClosedClients(slowSwScope),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('P1-2 deadlock in maybePruneClosedClients')), 500)),
+        ]);
+        assert.equal(deadlockingGetIds.length, 0, 'P1-2: prune loops must use matchAll() and NEVER call clients.get()');
+        assert.equal(reg.isBoundClient('reserved-slow'), true, 'P1-2: in-flight slow navigation client must NOT be pruned');
+        assert.equal(reg.getBoundSession('reserved-slow')?.rootClientId, 'reserved-slow');
+
+        // Ending in-flight navigation refreshes commit grace window so immediate post-return prune still preserves it!
+        reg.endInFlightNavClient('reserved-slow');
+        Date.now = () => baseNow + 65_000; // only +5s after endInFlightNavClient (< 15s grace)
+        await reg.pruneDeadSessions(slowSwScope, '', 200);
+        assert.equal(reg.isBoundClient('reserved-slow'), true, 'P1-2: post-return grace window must protect committing nav client');
+      } finally {
+        Date.now = origNow;
+      }
+    } finally {
+      ch.port1.close();
+      ch.port2.close();
+    }
+  }
+
+  // 8. Adversarial P1-3: releasePrebuffer releases global budget on orphaned transferred streams,
+  //    abort during slow pre-buffer rejects immediately, and saturated global cap skips pre-buffering.
+  {
+    // (a) Unconsumed pre-buffered stream (> 4 * 64 KiB HWM so bytes remain reserved in preChunks)
+    //     released via releasePrebuffer returns activePrebufferBytes to 0.
+    const orphanReq = new Request(`${swOrigin}/orphan`, { method: 'POST', body: new Uint8Array(512 * 1024) });
+    const orphanRes = await streamMod.createTransferableRequestBody(orphanReq, undefined, {
+      prebufferForContentLength: true,
+      maxPrebufferBytes: 1024 * 1024,
+    });
+    assert.equal(orphanRes.knownContentLength, 512 * 1024);
+    assert.ok(streamMod.getActivePrebufferBytes() > 0, 'unconsumed >256KiB pre-buffered body should reserve global budget');
+    assert.equal(typeof orphanRes.releasePrebuffer, 'function');
+    orphanRes.releasePrebuffer();
+    assert.equal(streamMod.getActivePrebufferBytes(), 0, 'P1-3: releasePrebuffer must free orphaned pre-buffer budget');
+    await orphanRes.bodyStream.cancel().catch(() => {});
+
+    // (b) Immediate abort during slow pre-buffer rejects promptly (< 100ms vs 500ms timeout) and leaks 0 bytes.
+    const ac = new AbortController();
+    const stalledStream = new ReadableStream({
+      start() {}, // never emits
+    });
+    const t0 = Date.now();
+    setTimeout(() => ac.abort(), 10);
+    await assert.rejects(
+      () =>
+        streamMod.createTransferableRequestBody(
+          { method: 'POST', body: stalledStream, signal: ac.signal },
+          undefined,
+          { prebufferForContentLength: true, maxPrebufferBytes: 1024, prebufferTimeoutMs: 500 }
+        ),
+      (err) => err?.name === 'AbortError'
+    );
+    assert.ok(Date.now() - t0 < 200, 'P1-3: abort during pre-buffer must reject immediately without waiting timeout');
+    assert.equal(streamMod.getActivePrebufferBytes(), 0);
+  }
+
+  // 9. Adversarial P2-4, P2-5, P2-6: ws.close(undefined, 'bad') -> (1000, 'bad'); empty FormData -> 44B;
+  //    unknown-size fetch strips caller-supplied X-P2P-Body-Length!
+  {
+    // P2-5: empty FormData estimates 44B closing boundary (not 0).
+    const emptyFd = uploadMod.computeXhrBodyByteLength(new FormData());
+    assert.equal(emptyFd.hasBody, true);
+    assert.equal(emptyFd.exactTotal, null);
+    assert.equal(emptyFd.total, 44, 'P2-5: empty FormData must report non-zero closing boundary estimate');
+
+    // P2-6: buildPatchedRequestInit strips caller-supplied X-P2P-Body-Length when exactTotal is unknown.
+    const poisonedReq = new Request(`${swOrigin}/up`, {
+      method: 'POST',
+      headers: { 'X-P2P-Body-Length': '99999', 'X-App': '1' },
+      body: new FormData(),
+    });
+    const patchedInit = fetchXhrMod.buildPatchedRequestInit(poisonedReq, undefined, undefined);
+    assert.equal(patchedInit.headers.has('x-p2p-body-length'), false, 'P2-6: must strip caller-supplied x-p2p-body-length');
+    assert.equal(patchedInit.headers.get('x-app'), '1');
+
+    // P2-4: ws.close(undefined, 'bad') sends (1000, 'bad'), while ws.close(undefined, '') sends (1005, '').
+    const postedToSW = [];
+    const origLocDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { origin: swOrigin, href: `${swOrigin}/`, protocol: 'https:', host: 'sbx-r4.sandbox.example' },
+    });
+    try {
+      const mockWin = {
+        location: globalThis.location,
+        origin: swOrigin,
+        document: { baseURI: `${swOrigin}/` },
+        WebSocket: class NativeWS {},
+        EventTarget,
+        Event,
+        MessageEvent,
+        DOMException,
+        Blob,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      wsPatchMod.installVirtualWebSocket(
+        { nodeId: 'n1', portalOrigin, backendOrigin: 'http://192.0.2.5:8080', cookieSecureContext: true },
+        {
+          getController: () => ({ postMessage: (msg, ports) => postedToSW.push({ msg, port: ports?.[0] }) }),
+          getReady: async () => ({ active: null }),
+          addMessageListener: () => {},
+        },
+        () => ({ b64: '', maxSeq: 0, list: [] }),
+        () => {},
+        () => {},
+        { targetWin: mockWin, ownerWin: mockWin }
+      );
+      const ws1 = new mockWin.WebSocket('/ws');
+      const p1 = postedToSW[0].port;
+      const msgs1 = [];
+      p1.onmessage = (ev) => msgs1.push(ev.data);
+      p1.start?.();
+      p1.postMessage({ type: 'WS_OPEN', protocol: '' });
+      await new Promise((r) => setTimeout(r, 15));
+      ws1.close(undefined, 'bad');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(msgs1.find((m) => m.type === 'WS_CLOSE'), { type: 'WS_CLOSE', code: 1000, reason: 'bad' });
+      p1.close();
+
+      const ws2 = new mockWin.WebSocket('/ws');
+      const p2 = postedToSW[1].port;
+      const msgs2 = [];
+      p2.onmessage = (ev) => msgs2.push(ev.data);
+      p2.start?.();
+      p2.postMessage({ type: 'WS_OPEN', protocol: '' });
+      await new Promise((r) => setTimeout(r, 15));
+      ws2.close(undefined, '');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(msgs2.find((m) => m.type === 'WS_CLOSE'), { type: 'WS_CLOSE', code: 1005, reason: '' });
+      p2.close();
+    } finally {
+      if (origLocDesc) Object.defineProperty(globalThis, 'location', origLocDesc);
+      else delete globalThis.location;
     }
   }
 });

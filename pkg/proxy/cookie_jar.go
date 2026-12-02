@@ -80,6 +80,7 @@ type storedCookie struct {
 	expires      time.Time
 	hasExpiry    bool
 	createdAt    time.Time
+	createSeq    uint64
 	lastAccessed time.Time
 }
 
@@ -115,6 +116,7 @@ type ProxyCookieJar struct {
 	serverBytes int
 	clientCount int
 	clientBytes int
+	nextSeq     uint64
 }
 
 func NewProxyCookieJar() *ProxyCookieJar {
@@ -219,6 +221,7 @@ func (j *ProxyCookieJar) upsertLocked(key cookieKey, entry *storedCookie) bool {
 		_, bytes = j.bucketStats(entry.fromServer)
 		if bytes+deltaBytes <= maxBytes {
 			entry.createdAt = existing.createdAt
+			entry.createSeq = existing.createSeq
 			j.adjustBucket(entry.fromServer, 0, deltaBytes)
 			tbl[key] = entry
 			return true
@@ -235,6 +238,8 @@ func (j *ProxyCookieJar) upsertLocked(key cookieKey, entry *storedCookie) bool {
 		if existing, exists := tbl[key]; exists {
 			j.adjustBucket(existing.fromServer, -1, -existing.byteSize())
 		}
+		j.nextSeq++
+		entry.createSeq = j.nextSeq
 		tbl[key] = entry
 		j.adjustBucket(entry.fromServer, 1, entry.byteSize())
 		return true
@@ -836,7 +841,16 @@ func (j *ProxyCookieJar) BuildCookieHeaderWithContext(reqURL *url.URL, ctx Cooki
 			if list[i].fromServer != list[k].fromServer {
 				return list[i].fromServer
 			}
-			return list[i].createdAt.Before(list[k].createdAt)
+			if !list[i].createdAt.Equal(list[k].createdAt) {
+				return list[i].createdAt.Before(list[k].createdAt)
+			}
+			if list[i].createSeq != list[k].createSeq {
+				return list[i].createSeq < list[k].createSeq
+			}
+			if list[i].name != list[k].name {
+				return list[i].name < list[k].name
+			}
+			return list[i].path < list[k].path
 		})
 	}
 	sortRFC(serverMatched)

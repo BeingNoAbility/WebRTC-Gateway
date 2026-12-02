@@ -176,6 +176,7 @@ export class SessionRegistry {
   private sessions = new Map<string, TabSession>();
   private clientToTab = new Map<string, string>();
   private clientBoundAt = new Map<string, number>();
+  private inFlightNavClients = new Map<string, number>();
   private enterNonces = new Map<string, EnterNonceEntry>();
   private downloadTokens = new Map<string, DownloadTokenEntry>();
   private childNavExpectations: ChildNavExpectation[] = [];
@@ -909,14 +910,39 @@ export class SessionRegistry {
     return session;
   }
 
+  private async listExecutionReadyBoundWindows(
+    swScope: ServiceWorkerGlobalScope,
+    clientIds: Iterable<string>
+  ): Promise<Client[]> {
+    const allowed = new Set<string>();
+    for (const cid of clientIds) {
+      if (cid) allowed.add(cid);
+    }
+    if (allowed.size === 0 || !swScope?.clients) return [];
+    // Prefer `clients.matchAll()` so reserved uncommitted navigation `resultingClientId`s
+    // never block waiting for execution readiness inside an active FetchEvent.
+    if (typeof swScope.clients.matchAll === 'function') {
+      const live = await swScope.clients
+        .matchAll({ type: 'window', includeUncontrolled: false })
+        .catch(() => [] as readonly Client[]);
+      return live.filter((c) => allowed.has(c.id));
+    }
+    if (typeof swScope.clients.get !== 'function') return [];
+    const out: Client[] = [];
+    for (const cid of allowed) {
+      const c = await swScope.clients.get(cid).catch(() => undefined);
+      if (c && c.type === 'window') out.push(c);
+    }
+    return out;
+  }
+
   private async sessionHasLiveBoundWindow(
     swScope: ServiceWorkerGlobalScope,
     session: TabSession
   ): Promise<boolean> {
-    if (!swScope?.clients || typeof swScope.clients.get !== 'function') return false;
-    for (const cid of session.clientIds) {
-      const c = await swScope.clients.get(cid).catch(() => undefined);
-      if (!c || c.type !== 'window' || typeof c.url !== 'string') continue;
+    const windows = await this.listExecutionReadyBoundWindows(swScope, session.clientIds);
+    for (const c of windows) {
+      if (c.type !== 'window' || typeof c.url !== 'string') continue;
       try {
         const cu = new URL(c.url);
         if (cu.origin === swScope.location.origin && !cu.pathname.startsWith('/__p2p_gw__/')) {
@@ -939,7 +965,7 @@ export class SessionRegistry {
     referrer: string
   ): Promise<TabSession | null> {
     if (!referrer || referrer === 'about:client') return null;
-    if (!swScope?.clients || typeof swScope.clients.get !== 'function') return null;
+    if (!swScope?.clients) return null;
     let refUrl: URL;
     try {
       refUrl = new URL(referrer);
@@ -953,24 +979,28 @@ export class SessionRegistry {
 
     const exactMatchTabs = new Set<string>();
     const allLiveWindowTabs = new Set<string>();
+    const boundIds = new Set<string>();
     for (const sess of this.sessions.values()) {
-      for (const cid of sess.clientIds) {
-        const c = await swScope.clients.get(cid).catch(() => undefined);
-        if (!c || c.type !== 'window' || typeof c.url !== 'string') continue;
-        let cu: URL;
-        try {
-          cu = new URL(c.url);
-        } catch {
-          continue;
-        }
-        if (cu.origin !== swScope.location.origin || cu.pathname.startsWith('/__p2p_gw__/')) {
-          continue;
-        }
-        allLiveWindowTabs.add(sess.tabId);
-        const clientNoHash = `${cu.origin}${cu.pathname}${cu.search}`;
-        if (clientNoHash === refNoHash) {
-          exactMatchTabs.add(sess.tabId);
-        }
+      for (const cid of sess.clientIds) boundIds.add(cid);
+    }
+    const liveWindows = await this.listExecutionReadyBoundWindows(swScope, boundIds);
+    for (const c of liveWindows) {
+      if (c.type !== 'window' || typeof c.url !== 'string') continue;
+      const tabId = this.clientToTab.get(c.id);
+      if (!tabId || !this.sessions.has(tabId)) continue;
+      let cu: URL;
+      try {
+        cu = new URL(c.url);
+      } catch {
+        continue;
+      }
+      if (cu.origin !== swScope.location.origin || cu.pathname.startsWith('/__p2p_gw__/')) {
+        continue;
+      }
+      allLiveWindowTabs.add(tabId);
+      const clientNoHash = `${cu.origin}${cu.pathname}${cu.search}`;
+      if (clientNoHash === refNoHash) {
+        exactMatchTabs.add(tabId);
       }
     }
 
@@ -1060,11 +1090,56 @@ export class SessionRegistry {
     }
   }
 
+  beginInFlightNavClient(clientId: string): void {
+    if (!clientId) return;
+    this.inFlightNavClients.set(clientId, (this.inFlightNavClients.get(clientId) ?? 0) + 1);
+  }
+
+  endInFlightNavClient(clientId: string): void {
+    if (!clientId) return;
+    const prev = this.inFlightNavClients.get(clientId) ?? 0;
+    if (prev <= 1) {
+      this.inFlightNavClients.delete(clientId);
+      // Refresh commit grace window so a slow navigation (>15s) still gets a full commit window
+      // on Firefox/Gecko before becoming eligible for background client pruning.
+      if (this.clientToTab.has(clientId)) {
+        this.clientBoundAt.set(clientId, Date.now());
+      }
+    } else {
+      this.inFlightNavClients.set(clientId, prev - 1);
+    }
+  }
+
+  isInFlightNavClient(clientId: string): boolean {
+    return Boolean(clientId && (this.inFlightNavClients.get(clientId) ?? 0) > 0);
+  }
+
+  private async listLiveClientIds(swScope: ServiceWorkerGlobalScope): Promise<Set<string> | null> {
+    if (typeof swScope.clients?.matchAll !== 'function') {
+      return null;
+    }
+    try {
+      const all = await swScope.clients.matchAll({ type: 'all', includeUncontrolled: true });
+      const ids = new Set<string>();
+      for (const c of all) {
+        if (c && c.id) ids.add(c.id);
+      }
+      return ids;
+    } catch {
+      return null;
+    }
+  }
+
   async pruneDeadClientWebSockets(swScope: ServiceWorkerGlobalScope): Promise<void> {
+    const liveIds = await this.listLiveClientIds(swScope);
     for (const sess of this.sessions.values()) {
       for (const [cid, wsIds] of Array.from(sess.wsByClient.entries())) {
-        const client = await swScope.clients.get(cid).catch(() => undefined);
-        if (!client) {
+        if (this.isInFlightNavClient(cid)) continue;
+        const alive =
+          liveIds !== null
+            ? liveIds.has(cid)
+            : Boolean(await swScope.clients.get(cid).catch(() => undefined));
+        if (!alive) {
           sess.wsByClient.delete(cid);
           sess.clientIds.delete(cid);
           if (sess.rootClientId === cid) sess.rootClientId = '';
@@ -1092,15 +1167,20 @@ export class SessionRegistry {
     }
     const run = (async () => {
       await this.pruneDeadClientWebSockets(swScope);
+      const liveIds = await this.listLiveClientIds(swScope);
       for (const [tabId, sess] of Array.from(this.sessions.entries())) {
         if (tabId === excludeTabId) continue;
         const now = Date.now();
         for (const cid of Array.from(sess.clientIds)) {
+          if (this.isInFlightNavClient(cid)) continue;
           if (now - (this.clientBoundAt.get(cid) ?? 0) < CLIENT_PRUNE_GRACE_MS) {
             continue;
           }
-          const client = await swScope.clients.get(cid).catch(() => undefined);
-          if (!client) {
+          const alive =
+            liveIds !== null
+              ? liveIds.has(cid)
+              : Boolean(await swScope.clients.get(cid).catch(() => undefined));
+          if (!alive) {
             sess.clientIds.delete(cid);
             if (sess.rootClientId === cid) sess.rootClientId = '';
             if (this.clientToTab.get(cid) === tabId) {
@@ -1133,15 +1213,23 @@ export class SessionRegistry {
     if (now - this.lastClientPruneAt < CLIENT_PRUNE_INTERVAL_MS) return;
     this.lastClientPruneAt = now;
     await this.pruneDeadClientWebSockets(swScope);
+    const liveIds = await this.listLiveClientIds(swScope);
     for (const [cid, tabId] of Array.from(this.clientToTab.entries())) {
       // Reserved navigation clients (`resultingClientId` from `/__p2p_gw__/enter` or in-flight
-      // navigations) are invisible to W3C `clients.get(id)` until the response commits (notably in
-      // Firefox/Gecko). Protect freshly bound clients during the commit grace window.
+      // navigations) block `clients.get(id)` in Chromium and are omitted from `clients.matchAll()`
+      // until commit (notably in Firefox/Gecko). Skip active in-flight navigations and freshly
+      // bound clients within the commit grace window.
+      if (this.isInFlightNavClient(cid)) {
+        continue;
+      }
       if (now - (this.clientBoundAt.get(cid) ?? 0) < CLIENT_PRUNE_GRACE_MS) {
         continue;
       }
-      const client = await swScope.clients.get(cid).catch(() => undefined);
-      if (!client) {
+      const alive =
+        liveIds !== null
+          ? liveIds.has(cid)
+          : Boolean(await swScope.clients.get(cid).catch(() => undefined));
+      if (!alive) {
         this.clientToTab.delete(cid);
         this.clientBoundAt.delete(cid);
         const s = this.sessions.get(tabId);

@@ -558,4 +558,26 @@ func TestDestinationPolicyWirePathPreservationAndConfinement(t *testing.T) {
 	if got := polRoot.sanitizeReferer("https://sbx.example/api/items?"); got != "http://192.0.2.10:8080/api/items?" {
 		t.Fatalf("P2-3: sanitizeReferer dropped lone '?': got=%q", got)
 	}
+
+	// 6. Round 4 Bug 1 defense-in-depth: internal x-p2p-body-length MUST be stripped before upstream.
+	san := polRoot.SanitizeRequestHeaders(
+		[]protocol.HeaderField{
+			{Name: "x-p2p-body-length", Value: "1234"},
+			{Name: "x-p2p-upload-id", Value: "u_12345678"},
+			{Name: "sec-fetch-site", Value: "same-origin"},
+		},
+		protocol.FetchCtxSameOriginClient,
+		"POST",
+		curDest,
+		"198.51.100.7",
+		nil,
+		false,
+		false,
+	)
+	if san.Get("X-P2p-Body-Length") != "" || san.Get("X-P2p-Upload-Id") != "" {
+		t.Fatalf("internal X-P2P-* headers leaked to upstream: %+v", san)
+	}
+	if san.Get("Sec-Fetch-Site") != "same-origin" {
+		t.Fatalf("Sec-Fetch-Site must pass through SanitizeRequestHeaders, got %q", san.Get("Sec-Fetch-Site"))
+	}
 }

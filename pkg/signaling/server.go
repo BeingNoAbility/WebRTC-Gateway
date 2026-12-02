@@ -62,6 +62,7 @@ type ServerOptions struct {
 	TrustedProxies       string
 	ClientIPHeader       string // Optional single-value header from trusted proxies
 	Version              string
+	ReadOnly             bool // Read-only preflight mode (-check): never create or mutate bound_keys_file
 }
 
 // SignalServer is the authoritative HTTP/WebSocket signaling broker and static Portal/Sandbox host.
@@ -140,7 +141,7 @@ func NewSignalServer(opts ServerOptions) (*SignalServer, error) {
 		return nil, err
 	}
 
-	broker, err := NewSignalBrokerWithFile(opts.BoundKeysFile)
+	broker, err := newSignalBroker(opts.BoundKeysFile, opts.ReadOnly)
 	if err != nil {
 		return nil, fmt.Errorf("signaling: load bound keys: %w", err)
 	}

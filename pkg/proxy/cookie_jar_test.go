@@ -404,3 +404,35 @@ func TestRegression_P1_15_SurvivingSiblingAfterDeletePreservesSecureFlag(t *test
 		t.Fatalf("P1-15 regression: surviving sibling delta lost Secure flag: %+v", deltas)
 	}
 }
+
+func TestCookieJarDeterministicSerializationOrder(t *testing.T) {
+	u, _ := url.Parse("http://192.0.2.10:8080/")
+	jar := NewProxyCookieJar()
+
+	// All 5 cookies share the exact same createdAt timestamp and Path=/ in one response batch.
+	jar.SaveResponseCookies(u, []string{
+		"c1=v1; Path=/",
+		"c2=v2; Path=/",
+		"c3=v3; Path=/",
+		"c4=v4; Path=/",
+		"c5=v5; Path=/",
+	})
+
+	want := "c1=v1; c2=v2; c3=v3; c4=v4; c5=v5"
+	for i := 0; i < 200; i++ {
+		got := jar.BuildCookieHeaderWithContext(u, CookieRequestContext{SameOriginClient: true, Method: "GET"})
+		if got != want {
+			t.Fatalf("Bug 11 regression (iter %d): unstable Cookie header order: got=%q want=%q", i, got, want)
+		}
+	}
+
+	// Updating c2 in-place MUST preserve its original creation slot per RFC 6265 §5.3.
+	jar.SaveResponseCookies(u, []string{"c2=v2b; Path=/"})
+	wantUpdated := "c1=v1; c2=v2b; c3=v3; c4=v4; c5=v5"
+	for i := 0; i < 100; i++ {
+		got := jar.BuildCookieHeaderWithContext(u, CookieRequestContext{SameOriginClient: true, Method: "GET"})
+		if got != wantUpdated {
+			t.Fatalf("Bug 11 regression after update (iter %d): got=%q want=%q", i, got, wantUpdated)
+		}
+	}
+}
