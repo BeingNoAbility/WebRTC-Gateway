@@ -14,6 +14,7 @@ import (
 type goldenCookieEntry struct {
 	Op        uint8  `json:"op"`
 	Secure    bool   `json:"secure,omitempty"`
+	HttpOnly  bool   `json:"http_only,omitempty"`
 	Name      string `json:"name"`
 	Value     string `json:"value"`
 	Path      string `json:"path"`
@@ -171,6 +172,11 @@ func TestV8GoldenVectors(t *testing.T) {
 			if dec.Status != resp.Status || dec.RespFlags != resp.RespFlags ||
 				len(dec.Headers) != len(resp.Headers) || len(dec.CookieDeltas) != len(resp.CookieDeltas) {
 				t.Fatalf("decoded resp mismatch: %+v", dec)
+			}
+			for i := range resp.CookieDeltas {
+				if dec.CookieDeltas[i] != resp.CookieDeltas[i] {
+					t.Fatalf("decoded cookie delta[%d] mismatch: got %+v want %+v", i, dec.CookieDeltas[i], resp.CookieDeltas[i])
+				}
 			}
 		})
 	}
@@ -377,5 +383,91 @@ func TestFrameBoundariesAndV8Validation(t *testing.T) {
 	hdrs1025 := append(hdrs1024, HeaderField{Name: "x-over", Value: "1"})
 	if _, err := EncodeResponseHeaders(&ResponseHeaders{Status: 200, Headers: hdrs1025}); err != ErrTLVTooManyHeaders {
 		t.Fatalf("GW-08: expected ErrTLVTooManyHeaders for %d headers, got %v", MaxHeaderCount+1, err)
+	}
+}
+
+func TestRound6_CookieDelta256AndHttpOnlyGuard(t *testing.T) {
+	// Ticket 2: 256 response cookie deltas round-trip cleanly; 257 fails closed with ErrTLVTooManyCookies.
+	deltas256 := make([]CookieEntry, MaxResponseCookieDeltas)
+	for i := range deltas256 {
+		deltas256[i] = CookieEntry{
+			Op:    CookieOpSet,
+			Name:  fmt.Sprintf("c%d", i),
+			Value: fmt.Sprintf("v%d", i),
+			Path:  "/",
+		}
+	}
+	raw256, err := EncodeResponseHeaders(&ResponseHeaders{Status: 200, CookieDeltas: deltas256})
+	if err != nil {
+		t.Fatalf("Ticket 2: expected %d cookie deltas to encode cleanly, got %v", MaxResponseCookieDeltas, err)
+	}
+	dec256, err := DecodeResponseHeaders(raw256)
+	if err != nil || len(dec256.CookieDeltas) != MaxResponseCookieDeltas {
+		t.Fatalf("Ticket 2: decode %d cookie deltas failed: len=%d err=%v", MaxResponseCookieDeltas, len(dec256.CookieDeltas), err)
+	}
+	deltas257 := append(deltas256, CookieEntry{Op: CookieOpSet, Name: "over", Value: "1", Path: "/"})
+	if _, err := EncodeResponseHeaders(&ResponseHeaders{Status: 200, CookieDeltas: deltas257}); err != ErrTLVTooManyCookies {
+		t.Fatalf("Ticket 2: expected ErrTLVTooManyCookies for %d deltas, got %v", MaxResponseCookieDeltas+1, err)
+	}
+
+	// Ticket 5: Response HttpOnly guard (value == "") round-trips cleanly.
+	rawGuard, err := EncodeResponseHeaders(&ResponseHeaders{
+		Status: 200,
+		CookieDeltas: []CookieEntry{
+			{Op: CookieOpSet, Name: "sid", Value: "", Path: "/", HttpOnly: true},
+			{Op: CookieOpDel, Name: "old", Value: "", Path: "/app", HttpOnly: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Ticket 5: encode HttpOnly guard failed: %v", err)
+	}
+	decGuard, err := DecodeResponseHeaders(rawGuard)
+	if err != nil || len(decGuard.CookieDeltas) != 2 {
+		t.Fatalf("Ticket 5: decode HttpOnly guard failed: err=%v deltas=%+v", err, decGuard)
+	}
+	if !decGuard.CookieDeltas[0].HttpOnly || decGuard.CookieDeltas[0].Value != "" || decGuard.CookieDeltas[0].Name != "sid" {
+		t.Fatalf("Ticket 5: unexpected decoded set guard: %+v", decGuard.CookieDeltas[0])
+	}
+	if !decGuard.CookieDeltas[1].HttpOnly || decGuard.CookieDeltas[1].Op != CookieOpDel || decGuard.CookieDeltas[1].Value != "" {
+		t.Fatalf("Ticket 5: unexpected decoded del guard: %+v", decGuard.CookieDeltas[1])
+	}
+
+	// Negative: Response HttpOnly guard with non-empty Value MUST be rejected on encode AND decode.
+	if _, err := EncodeResponseHeaders(&ResponseHeaders{
+		Status: 200,
+		CookieDeltas: []CookieEntry{
+			{Op: CookieOpSet, Name: "sid", Value: "leak", Path: "/", HttpOnly: true},
+		},
+	}); err != ErrTLVInvalidCookie {
+		t.Fatalf("Ticket 5 negative: expected ErrTLVInvalidCookie for non-empty HttpOnly response delta, got %v", err)
+	}
+
+	// Negative: Request TLV MUST reject HttpOnly flag on encode AND wire decode.
+	if _, err := EncodeRequestHeaders(&RequestHeaders{
+		Kind:   StreamKindHTTP,
+		Method: "GET",
+		Target: "/",
+		CookieMutations: []CookieEntry{
+			{Op: CookieOpSet, Name: "sid", Value: "", Path: "/", HttpOnly: true},
+		},
+	}); err != ErrTLVInvalidCookie {
+		t.Fatalf("Ticket 5 negative: expected ErrTLVInvalidCookie for HttpOnly request mutation, got %v", err)
+	}
+	reqValid, err := EncodeRequestHeaders(&RequestHeaders{
+		Kind:   StreamKindHTTP,
+		Method: "GET",
+		Target: "/",
+		CookieMutations: []CookieEntry{
+			{Op: CookieOpSet, Name: "a", Value: "", Path: "/"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("encode valid empty req cookie failed: %v", err)
+	}
+	// Flip opFlags bit 6 (CookieOpFlagHttpOnly) on the wire.
+	// Layout: kind(1)+fetchCtx(1)+mLen(1)+"GET"(3)+tLen(2)+"/"(1)+hdrCnt(2)+mutCnt(2) = offset 13 is opFlags.
+	reqValid[13] |= CookieOpFlagHttpOnly
+	if _, err := DecodeRequestHeaders(reqValid); err != ErrTLVInvalidCookie {
+		t.Fatalf("Ticket 5 negative: expected ErrTLVInvalidCookie when wire request sets 0x40, got %v", err)
 	}
 }

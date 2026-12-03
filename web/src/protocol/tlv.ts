@@ -15,7 +15,7 @@ export type StreamKindValue = (typeof StreamKind)[keyof typeof StreamKind];
 export const MAX_HEADER_COUNT = 1024;
 export const MAX_METHOD_LEN = 16;
 export const MAX_REQUEST_COOKIE_MUTATIONS = 32;
-export const MAX_RESPONSE_COOKIE_DELTAS = 64;
+export const MAX_RESPONSE_COOKIE_DELTAS = 256;
 export const MAX_COOKIE_NAME_LEN = 255;
 
 export const FetchCtxFlag = {
@@ -43,8 +43,12 @@ export const CookieOp = {
 } as const;
 
 export const COOKIE_OP_MASK = 0x03;
+export const COOKIE_OP_FLAG_HTTP_ONLY = 0x40;
 export const COOKIE_OP_FLAG_SECURE = 0x80;
-export const COOKIE_OP_VALID_MASK = COOKIE_OP_MASK | COOKIE_OP_FLAG_SECURE;
+export const COOKIE_OP_REQ_VALID_MASK = COOKIE_OP_MASK | COOKIE_OP_FLAG_SECURE;
+export const COOKIE_OP_RESP_VALID_MASK =
+  COOKIE_OP_MASK | COOKIE_OP_FLAG_SECURE | COOKIE_OP_FLAG_HTTP_ONLY;
+export const COOKIE_OP_VALID_MASK = COOKIE_OP_REQ_VALID_MASK;
 
 export type CookieOpValue = (typeof CookieOp)[keyof typeof CookieOp];
 
@@ -56,6 +60,7 @@ export interface HeaderField {
 export interface CookieTLVEntry {
   op: CookieOpValue;
   secure?: boolean;
+  httpOnly?: boolean;
   name: string;
   value: string;
   path: string;
@@ -142,7 +147,11 @@ interface EncodedCookie {
   expiresMs: bigint;
 }
 
-function prepareCookies(entries: CookieTLVEntry[] | undefined, maxCount: number): { list: EncodedCookie[]; byteSize: number } {
+function prepareCookies(
+  entries: CookieTLVEntry[] | undefined,
+  maxCount: number,
+  allowHttpOnly: boolean
+): { list: EncodedCookie[]; byteSize: number } {
   const src = entries ?? [];
   if (src.length > maxCount) {
     throw new Error(`too many cookie records (${src.length} > ${maxCount})`);
@@ -153,6 +162,11 @@ function prepareCookies(entries: CookieTLVEntry[] | undefined, maxCount: number)
     const c = src[i];
     if (c.op !== CookieOp.SET && c.op !== CookieOp.DEL) {
       throw new Error(`invalid cookie op: ${c.op}`);
+    }
+    if (c.httpOnly) {
+      if (!allowHttpOnly || (c.value ?? '') !== '') {
+        throw new Error('invalid HttpOnly cookie TLV entry');
+      }
     }
     const name = textEncoder.encode(c.name);
     const value = textEncoder.encode(c.value ?? '');
@@ -177,7 +191,10 @@ function prepareCookies(entries: CookieTLVEntry[] | undefined, maxCount: number)
     ) {
       throw new RangeError(`invalid cookie expiresMs: ${c.expiresMs}`);
     }
-    const wireOp = c.op | (c.secure ? COOKIE_OP_FLAG_SECURE : 0);
+    const wireOp =
+      c.op |
+      (c.secure ? COOKIE_OP_FLAG_SECURE : 0) |
+      (c.httpOnly ? COOKIE_OP_FLAG_HTTP_ONLY : 0);
     list[i] = { op: wireOp, name, value, path, expiresMs: BigInt(c.expiresMs) };
     byteSize += 1 + 1 + name.byteLength + 2 + value.byteLength + 2 + path.byteLength + 8;
   }
@@ -211,22 +228,25 @@ function decodeCookies(
   raw: Uint8Array,
   view: DataView,
   startPos: number,
-  maxCount: number
+  maxCount: number,
+  allowHttpOnly: boolean
 ): { cookies: CookieTLVEntry[]; nextPos: number } {
   let pos = startPos;
   if (pos + 2 > raw.byteLength) throw new Error('truncated cookie count');
   const count = view.getUint16(pos, false);
   pos += 2;
   if (count > maxCount) throw new Error('cookie count exceeds limit');
+  const validMask = allowHttpOnly ? COOKIE_OP_RESP_VALID_MASK : COOKIE_OP_REQ_VALID_MASK;
   const cookies: CookieTLVEntry[] = new Array(count);
   for (let i = 0; i < count; i++) {
     if (pos + 2 > raw.byteLength) throw new Error('truncated cookie entry');
     const rawOp = raw[pos++];
-    if ((rawOp & ~COOKIE_OP_VALID_MASK) !== 0) {
+    if ((rawOp & ~validMask) !== 0) {
       throw new Error(`invalid cookie op flags: 0x${rawOp.toString(16)}`);
     }
     const op = rawOp & COOKIE_OP_MASK;
     const secure = (rawOp & COOKIE_OP_FLAG_SECURE) !== 0;
+    const httpOnly = (rawOp & COOKIE_OP_FLAG_HTTP_ONLY) !== 0;
     if (op !== CookieOp.SET && op !== CookieOp.DEL) throw new Error(`invalid cookie op: ${op}`);
     const nLen = raw[pos++];
     if (nLen === 0 || pos + nLen + 2 > raw.byteLength) throw new Error('truncated cookie name');
@@ -240,6 +260,9 @@ function decodeCookies(
     if (pos + vLen + 2 > raw.byteLength) throw new Error('truncated cookie value');
     const vBytes = raw.subarray(pos, pos + vLen);
     if (!isValidHeaderValueBytes(vBytes)) throw new Error('invalid cookie value');
+    if (httpOnly && vLen !== 0) {
+      throw new Error('HttpOnly cookie guard must have empty value');
+    }
     const value = textDecoder.decode(vBytes);
     pos += vLen;
 
@@ -259,6 +282,7 @@ function decodeCookies(
     pos += 8;
     const entry: CookieTLVEntry = { op: op as CookieOpValue, name, value, path, expiresMs };
     if (secure) entry.secure = true;
+    if (httpOnly) entry.httpOnly = true;
     cookies[i] = entry;
   }
   return { cookies, nextPos: pos };
@@ -287,7 +311,7 @@ export function encodeRequestHeaders(req: RequestHeaders): Uint8Array {
     throw new Error('too many headers');
   }
 
-  const preparedCookies = prepareCookies(req.cookieMutations, MAX_REQUEST_COOKIE_MUTATIONS);
+  const preparedCookies = prepareCookies(req.cookieMutations, MAX_REQUEST_COOKIE_MUTATIONS, false);
   let total = 1 + 1 + 1 + methodBytes.byteLength + 2 + targetBytes.byteLength + 2 + preparedCookies.byteSize;
   const encodedPairs: Array<[Uint8Array, Uint8Array]> = new Array(req.headers.length);
   for (let i = 0; i < req.headers.length; i++) {
@@ -383,7 +407,13 @@ export function decodeRequestHeaders(raw: Uint8Array): RequestHeaders {
   pos += tLen;
 
   const { headers, nextPos } = decodeHeaderFields(raw, view, pos);
-  const { cookies, nextPos: finalPos } = decodeCookies(raw, view, nextPos, MAX_REQUEST_COOKIE_MUTATIONS);
+  const { cookies, nextPos: finalPos } = decodeCookies(
+    raw,
+    view,
+    nextPos,
+    MAX_REQUEST_COOKIE_MUTATIONS,
+    false
+  );
   if (finalPos !== raw.byteLength) {
     throw new Error('unexpected trailing bytes in request headers');
   }
@@ -410,7 +440,7 @@ export function encodeResponseHeaders(resp: ResponseHeaders): Uint8Array {
     throw new Error('too many headers');
   }
 
-  const preparedCookies = prepareCookies(resp.cookieDeltas, MAX_RESPONSE_COOKIE_DELTAS);
+  const preparedCookies = prepareCookies(resp.cookieDeltas, MAX_RESPONSE_COOKIE_DELTAS, true);
   let total = 2 + 1 + 2 + preparedCookies.byteSize;
   const encodedPairs: Array<[Uint8Array, Uint8Array]> = new Array(resp.headers.length);
   for (let i = 0; i < resp.headers.length; i++) {
@@ -476,7 +506,13 @@ export function decodeResponseHeaders(raw: Uint8Array): ResponseHeaders {
     throw new Error(`invalid respFlags: 0x${respFlags.toString(16)}`);
   }
   const { headers, nextPos } = decodeHeaderFields(raw, view, 3);
-  const { cookies, nextPos: finalPos } = decodeCookies(raw, view, nextPos, MAX_RESPONSE_COOKIE_DELTAS);
+  const { cookies, nextPos: finalPos } = decodeCookies(
+    raw,
+    view,
+    nextPos,
+    MAX_RESPONSE_COOKIE_DELTAS,
+    true
+  );
   if (finalPos !== raw.byteLength) {
     throw new Error('unexpected trailing bytes in response headers');
   }

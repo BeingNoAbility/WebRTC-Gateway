@@ -58,6 +58,7 @@ const BASE_DEFAULTS = {
   sni: '',
   proxyUrl: '',
   enableMetrics: false,
+  crossOriginIsolated: false,
   includeShareLinkCmd: false,
   dockerDesktopHost: false,
 }
@@ -1050,6 +1051,7 @@ export function generateConfigBundle(rawInput = {}) {
         ]
       : []),
     ...(input.enableMetrics ? [['metrics_addr', '127.0.0.1:9091']] : []),
+    ...(input.crossOriginIsolated ? [['cross_origin_isolated', true]] : []),
     ...(!isLocal ? [['portal_url', portalOrigin]] : []),
   ]
 
@@ -1097,6 +1099,7 @@ export function generateConfigBundle(rawInput = {}) {
         ]
       : []),
     ...(input.enableMetrics ? [['-metrics-addr', '127.0.0.1:9091']] : []),
+    ...(input.crossOriginIsolated ? ['-cross-origin-isolated'] : []),
   ]
 
   const agentCli = buildCliCommand('./bin/agent', agentCliFlags, agentCliEnv)

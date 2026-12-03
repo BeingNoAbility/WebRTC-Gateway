@@ -952,3 +952,147 @@ func TestHTTPProxy_StackedEncoding_Partial206Gzip_AndHeaderLimit502(t *testing.T
 		t.Fatalf("GW-08 >1024 headers expected clean HTTP 502, got status=%d body=%q", hdr1030.Status, string(body1030))
 	}
 }
+
+func TestRound6_CookieDelta256DedupHttpOnlyRollbackAndHeaderLimit502(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cookies-100":
+			// 100 distinct cookies + 20 duplicate overwrites (120 Set-Cookie headers total).
+			for i := 0; i < 100; i++ {
+				w.Header().Add("Set-Cookie", fmt.Sprintf("c%03d=v%03d; Path=/", i, i))
+			}
+			for i := 0; i < 20; i++ {
+				w.Header().Add("Set-Cookie", fmt.Sprintf("c%03d=v%03d_final; Path=/", i, i))
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("cookies-ok"))
+		case "/set-ho":
+			w.Header().Add("Set-Cookie", "sid=secret_ho; Path=/; HttpOnly")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ho-set"))
+		case "/echo-cookie":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(r.Header.Get("Cookie")))
+		case "/hdr-64k":
+			val200 := strings.Repeat("v", 200)
+			for i := 0; i < 400; i++ {
+				w.Header().Add(fmt.Sprintf("X-Big-%03d", i), val200)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("too-big"))
+		case "/hdr-1030":
+			for i := 0; i < 1030; i++ {
+				w.Header().Add(fmt.Sprintf("X-Cnt-%04d", i), "1")
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("too-many"))
+		}
+	}))
+	defer upstream.Close()
+
+	policy, err := NewDestinationPolicy(upstream.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar := NewProxyCookieJar()
+	cm, sm := newTestMuxPair(t)
+	go func() {
+		for {
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			go func() {
+				reqHdr, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+				if derr != nil {
+					return
+				}
+				hp.HandleStream(st, reqHdr, "198.51.100.1", jar, nil)
+			}()
+		}
+	}()
+
+	doReq := func(target string, muts []protocol.CookieEntry) (*protocol.ResponseHeaders, []byte) {
+		t.Helper()
+		reqTLV, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:            protocol.StreamKindHTTP,
+			FetchCtx:        protocol.FetchCtxSameOriginClient,
+			Method:          http.MethodGet,
+			Target:          target,
+			CookieMutations: muts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := cm.OpenStream(reqTLV, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		rawHdr, err := st.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatalf("ReadResponseHeaders(%s): %v", target, err)
+		}
+		respHdr, err := protocol.DecodeResponseHeaders(rawHdr)
+		if err != nil {
+			t.Fatalf("DecodeResponseHeaders(%s): %v", target, err)
+		}
+		body, err := io.ReadAll(st)
+		if err != nil {
+			t.Fatalf("ReadAll(%s): %v", target, err)
+		}
+		return respHdr, body
+	}
+
+	// Ticket 2: 100 distinct cookies (after deduping 120 Set-Cookie headers) MUST all arrive intact!
+	h100, _ := doReq("/cookies-100", nil)
+	if h100.Status != http.StatusOK || len(h100.CookieDeltas) != 100 {
+		t.Fatalf("Ticket 2: expected 100 deduplicated cookie deltas, got status=%d len=%d", h100.Status, len(h100.CookieDeltas))
+	}
+	seen := make(map[string]string, len(h100.CookieDeltas))
+	for _, d := range h100.CookieDeltas {
+		seen[d.Name] = d.Value
+	}
+	if seen["c000"] != "v000_final" || seen["c099"] != "v099" {
+		t.Fatalf("Ticket 2: unexpected deduplicated values: c000=%q c099=%q", seen["c000"], seen["c099"])
+	}
+
+	// Ticket 5: HttpOnly set emits value-less guard; racing client mutation returns rollback delta + preserves HttpOnly.
+	hHO, _ := doReq("/set-ho", nil)
+	if len(hHO.CookieDeltas) != 1 || !hHO.CookieDeltas[0].HttpOnly || hHO.CookieDeltas[0].Name != "sid" || hHO.CookieDeltas[0].Value != "" {
+		t.Fatalf("Ticket 5: expected value-less HttpOnly guard in response TLV, got %+v", hHO.CookieDeltas)
+	}
+	hEcho, bEcho := doReq("/echo-cookie", []protocol.CookieEntry{
+		{Op: protocol.CookieOpSet, Name: "sid", Value: "phantom", Path: "/"},
+	})
+	if !strings.Contains(string(bEcho), "sid=secret_ho") || strings.Contains(string(bEcho), "phantom") {
+		t.Fatalf("Ticket 5: upstream cookie header corrupted: %q", string(bEcho))
+	}
+	hasRollbackDel := false
+	hasRollbackGuard := false
+	for _, d := range hEcho.CookieDeltas {
+		if d.Name == "sid" && d.Op == protocol.CookieOpDel && !d.HttpOnly {
+			hasRollbackDel = true
+		}
+		if d.Name == "sid" && d.Op == protocol.CookieOpSet && d.HttpOnly && d.Value == "" {
+			hasRollbackGuard = true
+		}
+	}
+	if !hasRollbackDel || !hasRollbackGuard {
+		t.Fatalf("Ticket 5: expected rollback del + HttpOnly guard in response TLV, got %+v", hEcho.CookieDeltas)
+	}
+
+	// Ticket 7: Differentiated 502 messages for 64 KiB total size vs 1024 header count.
+	h64k, b64k := doReq("/hdr-64k", nil)
+	if h64k.Status != http.StatusBadGateway || !strings.Contains(string(b64k), "(64 KiB)") {
+		t.Fatalf("Ticket 7: expected 502 with '(64 KiB)', got status=%d body=%q", h64k.Status, string(b64k))
+	}
+	hCnt, bCnt := doReq("/hdr-1030", nil)
+	if hCnt.Status != http.StatusBadGateway || !strings.Contains(string(bCnt), "(1024 headers)") {
+		t.Fatalf("Ticket 7: expected 502 with '(1024 headers)', got status=%d body=%q", hCnt.Status, string(bCnt))
+	}
+}

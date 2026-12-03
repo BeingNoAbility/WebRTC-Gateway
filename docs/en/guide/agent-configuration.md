@@ -20,7 +20,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | CLI Flag | Env / Secret File | YAML Key | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `-config` | `CONFIG_FILE` | — | empty | Explicit YAML/JSON config path |
-| `-id` | `NODE_ID` | `node_id` | `homeserver` | Lowercase DNS-safe node ID (`sbx-` prefix forbidden) |
+| `-id` | `NODE_ID` | `node_id` | `homeserver` | DNS-safe node ID (automatically normalized to lowercase; `sbx-` prefix forbidden) |
 | `-signal` | `SIGNAL_URL` | `signal_url` | `ws://127.0.0.1:8888/ws` | Signaling server base URL (`wss://` required on non-loopback when carrying secret) |
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Cluster or per-node admission secret (HTTP Upgrade Bearer) |
 | `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | empty | Visitor in-DTLS RFC 9383 SPAKE2+ password (required unless `-allow-public`; mutually exclusive with `-allow-public`) |
@@ -48,14 +48,15 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | Obfuscate LAN/Docker/VPN host ICE candidates via mDNS and Fail-Closed outbound scrubbing |
 | `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | Custom comma-separated `stun:`/`stuns:` URIs (set `none`/`off` to disable) |
 | `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | empty | User-run TURN relay configuration (setting `-turn-url` requires both `-turn-user` and `-turn-pass`, failing closed at startup otherwise) |
+| `-cross-origin-isolated` | `CROSS_ORIGIN_ISOLATED` | `cross_origin_isolated` | `false` | Advertise that the proxied app requires Cross-Origin Isolation (Portal switches to `/?coi=1` with `COOP` + `COEP: require-corp` before the auth prompt for `SharedArrayBuffer` / threaded WASM apps) |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | Global concurrent P2PMux V8 stream ceiling |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address |
 | `-portal-url` | `PORTAL_URL` | `portal_url` | empty | Portal base URL for printing pinned and share links |
-| `-mint-link` | — | — | empty | Mint an offline Ed25519 capability share link (e.g. `2h`, `7d`) and exit |
+| `-mint-link` | — | — | empty | Mint an offline Ed25519 capability share link (`1s` to `365d`, e.g. `2h`, `7d`) and exit; strictly mutually exclusive with `-check`, `-health`, and `-revoke-cap` |
 | `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | empty / `false` / `0` | Canonical path prefix (rejects `.`/`..`/`//`/backslashes/control chars), read-only, and concurrency limits for `-mint-link` |
-| `-revoke-cap` | — | — | empty | Revoke a capability token by JTI in the persistent state file and exit (cross-process lock safe) |
+| `-revoke-cap` | — | — | empty | Revoke a capability token by JTI in the persistent state file and exit (cross-process lock safe; strictly mutually exclusive with `-check`, `-health`, and `-mint-link`) |
 | `-version` / `-v` | — | — | `false` | Print version and exit |
-| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Run container health probe and exit |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Run container health probe and exit (strictly mutually exclusive with `-check`, `-mint-link`, and `-revoke-cap`) |
 
 ---
 

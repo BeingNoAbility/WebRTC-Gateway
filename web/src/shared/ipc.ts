@@ -13,6 +13,8 @@ export interface CookieDelta {
   path: string;
   expires?: number; // unix ms (0 or omitted = session cookie)
   secure?: boolean;
+  /** Value-less HttpOnly guard (value MUST be empty/omitted; never exposed in document.cookie). */
+  httpOnly?: boolean;
 }
 
 export interface ClientCookieMutation {
@@ -30,6 +32,7 @@ export interface BackendMeta {
   targetSubpath?: string;
   sameSiteMode: boolean;
   cookieSecureContext?: boolean;
+  portalCrossOriginIsolated?: boolean;
   pinnedPk?: string;
   initialCookies?: CookieDelta[];
 }
@@ -158,7 +161,9 @@ export function isCookieDelta(v: unknown): v is CookieDelta {
     typeof v.path === 'string' &&
     (v.value === undefined || typeof v.value === 'string') &&
     (v.expires === undefined || typeof v.expires === 'number') &&
-    (v.secure === undefined || typeof v.secure === 'boolean')
+    (v.secure === undefined || typeof v.secure === 'boolean') &&
+    (v.httpOnly === undefined || typeof v.httpOnly === 'boolean') &&
+    (v.httpOnly !== true || v.value === undefined || v.value === '')
   );
 }
 

@@ -976,13 +976,8 @@ func cookieDeltasToEntries(deltas []CookieDelta) []protocol.CookieEntry {
 	if len(deltas) == 0 {
 		return nil
 	}
-	maxN := len(deltas)
-	if maxN > protocol.MaxResponseCookieDeltas {
-		maxN = protocol.MaxResponseCookieDeltas
-	}
-	out := make([]protocol.CookieEntry, 0, maxN)
-	for i := 0; i < maxN; i++ {
-		d := deltas[i]
+	out := make([]protocol.CookieEntry, 0, len(deltas))
+	for _, d := range deltas {
 		op := protocol.CookieOpSet
 		if d.Op == "del" {
 			op = protocol.CookieOpDel
@@ -991,11 +986,16 @@ func cookieDeltasToEntries(deltas []CookieDelta) []protocol.CookieEntry {
 		if len(name) == 0 || len(name) > protocol.MaxCookieNameLen {
 			continue
 		}
+		val := ""
+		if !d.HttpOnly {
+			val = protocol.SanitizeHeaderValue(d.Value)
+		}
 		out = append(out, protocol.CookieEntry{
 			Op:        op,
 			Secure:    d.Secure,
+			HttpOnly:  d.HttpOnly,
 			Name:      name,
-			Value:     protocol.SanitizeHeaderValue(d.Value),
+			Value:     val,
 			Path:      protocol.SanitizeHeaderValue(d.Path),
 			ExpiresMs: d.Expires,
 		})

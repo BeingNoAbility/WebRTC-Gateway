@@ -110,10 +110,10 @@ export function parseDocumentCookieAssignment(
 
   const name = first.slice(0, eq).trim();
   const value = first.slice(eq + 1).trim();
-  // Match Go ProxyCookieJar.isValidCookieName (RFC 9110 tchar, <= 255 bytes).
+  // Match Go ProxyCookieJar.isValidCookieName (RFC 9110 tchar, <= 255 bytes) and RFC 6265bis §5.6 4096B name+value cap.
   if (!name || name.length > 255 || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) return null;
   const lowerName = name.toLowerCase();
-  if (textEncoder.encode(value).byteLength > 4096) return null;
+  if (textEncoder.encode(name).byteLength + textEncoder.encode(value).byteLength > 4096) return null;
   for (let i = 0; i < value.length; i++) {
     const c = value.charCodeAt(i);
     if (c < 0x20 || c === 0x7f || c === 0x3b) return null;
@@ -146,6 +146,7 @@ export function parseDocumentCookieAssignment(
         if (!matches) return null;
       }
     } else if (aName === 'path' && aVal.startsWith('/')) {
+      if (textEncoder.encode(aVal).byteLength > 1024) return null;
       path = aVal;
     } else if (aName === 'max-age') {
       if (/^-?\d+$/.test(aVal)) {
@@ -242,7 +243,7 @@ function validateCookieValueOrThrow(value: unknown): string {
 
 function validateCookiePathOrThrow(rawPath: unknown): string {
   if (rawPath === undefined || rawPath === null || rawPath === '') return '/';
-  if (typeof rawPath !== 'string' || !rawPath.startsWith('/') || rawPath.length > 1024) {
+  if (typeof rawPath !== 'string' || !rawPath.startsWith('/') || textEncoder.encode(rawPath).byteLength > 1024) {
     throw new TypeError("Failed to execute on 'CookieStore': Cookie path must start with '/'");
   }
   for (let i = 0; i < rawPath.length; i++) {
@@ -325,10 +326,6 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
   notifyDeltas: (deltas: CookieDelta[]) => void;
 } {
   const allowedHosts = deps.allowedHosts.map((h) => h.toLowerCase()).filter(Boolean);
-  const maxHostBytes = allowedHosts.reduce(
-    (acc, h) => Math.max(acc, textEncoder.encode(h).byteLength),
-    0
-  );
   const nowFn = deps.now ?? (() => Date.now());
   const sameSiteByKey = new Map<string, VirtualCookieSameSite>();
   let onchangeHandler: ((ev: Event) => unknown) | null = null;
@@ -450,15 +447,11 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
       const path = validateCookiePathOrThrow(opts.path);
       const hasDomain = validateCookieDomainOrThrow(opts.domain, allowedHosts);
 
-      // Align total entry byte ceiling with Go ProxyCookieJar (name + value + host + path + 32 <= 4096).
-      const totalEntryBytes =
-        textEncoder.encode(name).byteLength +
-        textEncoder.encode(value).byteLength +
-        maxHostBytes +
-        textEncoder.encode(path).byteLength +
-        32;
-      if (totalEntryBytes > 4096) {
-        throw new TypeError("Failed to execute 'set' on 'CookieStore': Cookie entry exceeds maximum 4096-byte budget");
+      // Align single-cookie name+value ceiling with RFC 6265bis §5.6 & Go ProxyCookieJar (<= 4096 bytes).
+      const nameValueBytes =
+        textEncoder.encode(name).byteLength + textEncoder.encode(value).byteLength;
+      if (nameValueBytes > 4096) {
+        throw new TypeError("Failed to execute 'set' on 'CookieStore': Cookie name+value exceeds 4096 bytes");
       }
 
       let sameSite: VirtualCookieSameSite = 'lax';
@@ -505,6 +498,10 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
       }
       if (lowerName.startsWith('__host-') && (hasDomain || path !== '/')) {
         throw new TypeError("Failed to execute 'set' on 'CookieStore': __Host- cookie requires path='/' and no domain");
+      }
+
+      if (deps.mirror.isHttpOnlyBlocked(name, now)) {
+        return;
       }
 
       const key = cookieEntryKey(path, name);
@@ -578,6 +575,9 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
       }
 
       const now = nowFn();
+      if (deps.mirror.isHttpOnlyBlocked(name, now)) {
+        return;
+      }
       const existing = deps.mirror.getEntry(path, name, now);
       const key = cookieEntryKey(path, name);
       const prevSameSite = sameSiteByKey.get(key) ?? 'lax';
@@ -617,6 +617,7 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
     const changed: VirtualCookieListItem[] = [];
     const deleted: VirtualCookieListItem[] = [];
     for (const d of deltas) {
+      if (d.httpOnly) continue;
       const path = d.path || '/';
       const key = cookieEntryKey(path, d.name);
       const isExpired = d.expires !== undefined && d.expires > 0 && d.expires <= now;
@@ -863,6 +864,7 @@ export function installCookiePatch(
           allowedHosts: allowedCookieHosts,
         });
         if (!mut) return;
+        if (mirror.isHttpOnlyBlocked(mut.name)) return;
         commitClientMutation(mut);
       },
     };

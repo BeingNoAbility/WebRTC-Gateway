@@ -186,6 +186,17 @@
         { "op": 2, "name": "stale", "value": "", "path": "/", "expires_ms": 0 }
       ],
       "hex": "00c8010001000c636f6e74656e742d747970650018746578742f68746d6c3b20636861727365743d7574662d38000201057468656d6500046461726b00012f000001a3185c500002057374616c65000000012f0000000000000000"
+    },
+    {
+      "name": "http_200_with_httponly_guard_delta",
+      "status": 200,
+      "resp_flags": 0,
+      "headers": [],
+      "cookie_deltas": [
+        { "op": 1, "http_only": true, "name": "sid", "value": "", "path": "/", "expires_ms": 1800000000000 },
+        { "op": 2, "http_only": true, "name": "old", "value": "", "path": "/", "expires_ms": 0 }
+      ],
+      "hex": "00c800000000024103736964000000012f000001a3185c500042036f6c64000000012f0000000000000000"
     }
   ],
   "invalid_tlv_requests": [
@@ -230,6 +241,10 @@
     {
       "name": "cookie_delta_expires_ms_msb_set",
       "hex": "00c8000000000101016100013100012f8000000000000001"
+    },
+    {
+      "name": "httponly_guard_nonempty_value",
+      "hex": "00c80000000001410373696400013100012f0000000000000000"
     },
     {
       "name": "trailing_extra_byte",

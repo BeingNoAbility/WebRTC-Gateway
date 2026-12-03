@@ -63,6 +63,9 @@ const SINGLE_VALUE_RESPONSE_HEADERS = new Set([
   'retry-after',
   'age',
   'refresh',
+  'cross-origin-opener-policy',
+  'cross-origin-embedder-policy',
+  'cross-origin-resource-policy',
 ]);
 
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
@@ -501,6 +504,44 @@ export function buildSafeResponseHeaders(
   }
 
   return { headers, preserveFileSandboxCSP, scriptNonce };
+}
+
+export function parseCoepPolicy(headers: Headers): 'require-corp' | 'credentialless' | null {
+  const raw = headers.get('cross-origin-embedder-policy');
+  if (!raw) return null;
+  const token = raw.split(';', 1)[0].trim().toLowerCase();
+  if (token === 'require-corp' || token === 'credentialless') {
+    return token;
+  }
+  return null;
+}
+
+export function isCoopSameOrigin(headers: Headers): boolean {
+  const raw = headers.get('cross-origin-opener-policy');
+  if (!raw) return false;
+  const token = raw.split(';', 1)[0].trim().toLowerCase();
+  return token === 'same-origin';
+}
+
+export function applyCoiIframeHeaders(headers: Headers): void {
+  headers.set('cross-origin-resource-policy', 'cross-origin');
+  // Portal `/?coi=1` enforces `COEP: require-corp` for Safari compatibility (WebKit does not
+  // support `COEP: credentialless`), so normalize missing or `credentialless` COEP to `require-corp`
+  // while preserving existing `require-corp; ...` parameters intact.
+  if (parseCoepPolicy(headers) !== 'require-corp') {
+    headers.set('cross-origin-embedder-policy', 'require-corp');
+  }
+}
+
+function buildGatewayErrorResponse(body: string, status: number, coiIframe: boolean): Response {
+  const headers = new Headers({
+    'content-type': 'text/plain; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  if (coiIframe) {
+    applyCoiIframeHeaders(headers);
+  }
+  return new Response(body, { status, headers });
 }
 
 export function shouldBypassGatewayRequest(url: URL, swOrigin: string): boolean {
@@ -960,7 +1001,8 @@ export function buildCrossOriginRedirectInterstitial(
   referrer: string,
   swOrigin: string,
   portalOrigin: string,
-  originAgentCluster = false
+  originAgentCluster = false,
+  coiMode = false
 ): Response | null {
   const cleaned = rawLocation.replace(/[\t\r\n]/g, '').trim();
   if (!cleaned) return null;
@@ -1033,6 +1075,9 @@ export function buildCrossOriginRedirectInterstitial(
   if (originAgentCluster) {
     headers.set('origin-agent-cluster', '?1');
   }
+  if (coiMode) {
+    applyCoiIframeHeaders(headers);
+  }
   return new Response(html, { status: 200, statusText: 'OK', headers });
 }
 
@@ -1047,6 +1092,8 @@ function buildSwEvictedResponse(isNavigate: boolean): Response {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
         'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'",
+        'cross-origin-resource-policy': 'cross-origin',
+        'cross-origin-embedder-policy': 'require-corp',
         'x-p2p-sw-evicted': '1',
       },
     });
@@ -1071,12 +1118,7 @@ export async function handleBootScriptRequest(
 ): Promise<Response> {
   const req = event.request;
   const dest = (req.destination || '').toLowerCase();
-  if (
-    req.method.toUpperCase() !== 'GET' ||
-    dest === 'serviceworker' ||
-    dest === 'worker' ||
-    dest === 'sharedworker'
-  ) {
+  if (req.method.toUpperCase() !== 'GET' || dest !== 'script') {
     return new Response('Forbidden', {
       status: 403,
       headers: {
@@ -1306,12 +1348,17 @@ export async function handleDownloadRequest(
           headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
         });
       }
+      const redirHeaders: Record<string, string> = {
+        location: `${GATEWAY_DOWNLOAD_PATH}?token=${encodeURIComponent(nextToken)}`,
+        'cache-control': 'no-store',
+      };
+      if (activeSession.meta.portalCrossOriginIsolated) {
+        redirHeaders['cross-origin-resource-policy'] = 'cross-origin';
+        redirHeaders['cross-origin-embedder-policy'] = 'require-corp';
+      }
       return new Response(null, {
         status: 302,
-        headers: {
-          location: `${GATEWAY_DOWNLOAD_PATH}?token=${encodeURIComponent(nextToken)}`,
-          'cache-control': 'no-store',
-        },
+        headers: redirHeaders,
       });
     }
 
@@ -1322,18 +1369,28 @@ export async function handleDownloadRequest(
       tunnelResp.cancel();
       if (event.clientId && registry.isBoundClient(event.clientId)) {
         // Same-frame fallback under upstream `frame-src 'none'`: 204 preserves current appFrame document intact.
+        const noContentHeaders: Record<string, string> = { 'cache-control': 'no-store' };
+        if (activeSession.meta.portalCrossOriginIsolated) {
+          noContentHeaders['cross-origin-resource-policy'] = 'cross-origin';
+          noContentHeaders['cross-origin-embedder-policy'] = 'require-corp';
+        }
         return new Response(null, {
           status: 204,
-          headers: { 'cache-control': 'no-store' },
+          headers: noContentHeaders,
         });
+      }
+      const errHeaders: Record<string, string> = {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-security-policy': `sandbox; frame-ancestors 'self' ${activeSession.portalOrigin}`,
+      };
+      if (activeSession.meta.portalCrossOriginIsolated) {
+        errHeaders['cross-origin-resource-policy'] = 'cross-origin';
+        errHeaders['cross-origin-embedder-policy'] = 'require-corp';
       }
       return new Response(`Download failed (HTTP ${status})`, {
         status,
-        headers: {
-          'content-type': 'text/plain; charset=utf-8',
-          'cache-control': 'no-store',
-          'content-security-policy': `sandbox; frame-ancestors 'self' ${activeSession.portalOrigin}`,
-        },
+        headers: errHeaders,
       });
     }
 
@@ -1357,6 +1414,9 @@ export async function handleDownloadRequest(
     });
 
     headers.set('content-disposition', buildDownloadContentDisposition(upstreamCD, filename, target));
+    if (activeSession.meta.portalCrossOriginIsolated) {
+      applyCoiIframeHeaders(headers);
+    }
 
     const statusText = standardStatusText(status);
     if (isNullBody || !tunnelResp.bodyStream) {
@@ -1606,24 +1666,29 @@ export async function handleFetchEvent(
         }
       }
       const msg = err instanceof Error ? err.message : 'Tunnel fetch failed';
-      return new Response(msg, {
-        status: 502,
-        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-      });
+      return buildGatewayErrorResponse(
+        msg,
+        502,
+        Boolean(activeSession.meta.portalCrossOriginIsolated) &&
+          req.mode === 'navigate' &&
+          req.destination === 'iframe'
+      );
     }
 
     // P1-9 (G22): Do NOT unconditionally commit mutations here — stream_bridge invokes
     // commitMutationsOnAck() strictly on REQ_ACK or RESP_START, never on synthetic 503 RESP_ERROR.
     event.waitUntil(tunnelResp.done);
 
+    const coiIframeNav =
+      Boolean(activeSession.meta.portalCrossOriginIsolated) &&
+      req.mode === 'navigate' &&
+      req.destination === 'iframe';
+
     try {
       const status = tunnelResp.status;
       if (status < 200 || status > 599) {
         tunnelResp.cancel();
-        return new Response(`Invalid upstream HTTP status: ${status}`, {
-          status: 502,
-          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-        });
+        return buildGatewayErrorResponse(`Invalid upstream HTTP status: ${status}`, 502, coiIframeNav);
       }
 
       const isNullBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
@@ -1682,6 +1747,31 @@ export async function handleFetchEvent(
         backendOrigin: activeSession.meta.backendOrigin,
       });
 
+      const coiMode = Boolean(activeSession.meta.portalCrossOriginIsolated);
+      if (
+        !coiMode &&
+        isRootNavigation &&
+        !(status >= 300 && status < 400) &&
+        isCoopSameOrigin(headers) &&
+        parseCoepPolicy(headers) !== null
+      ) {
+        try {
+          activeSession.port?.postMessage({ type: 'PORTAL_COI_REQUIRED' });
+        } catch {
+          // ignore
+        }
+      }
+      if (coiMode) {
+        if (req.mode === 'navigate' && req.destination === 'iframe') {
+          applyCoiIframeHeaders(headers);
+        } else if (
+          (req.destination === 'worker' || req.destination === 'sharedworker') &&
+          parseCoepPolicy(headers) !== 'require-corp'
+        ) {
+          headers.set('cross-origin-embedder-policy', 'require-corp');
+        }
+      }
+
       const deltas = credentialsOmit ? [] : tunnelResp.cookieDeltas;
       if (deltas.length > 0) {
         activeSession.cookieMirror.applyDeltas(deltas);
@@ -1731,7 +1821,8 @@ export async function handleFetchEvent(
             req.referrer,
             swScope.location.origin,
             activeSession.portalOrigin,
-            Boolean(activeSession.meta.sameSiteMode)
+            Boolean(activeSession.meta.sameSiteMode),
+            coiMode
           );
           if (interstitial) {
             tunnelResp.cancel();
@@ -1802,10 +1893,7 @@ export async function handleFetchEvent(
     } catch (err) {
       tunnelResp.cancel();
       const msg = err instanceof Error ? err.message : 'Failed to build gateway response';
-      return new Response(`Gateway response error: ${msg}`, {
-        status: 502,
-        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-      });
+      return buildGatewayErrorResponse(`Gateway response error: ${msg}`, 502, coiIframeNav);
     }
   } finally {
     if (inFlightNavClientId) {

@@ -15,7 +15,7 @@ const (
 	MaxHeaderCount            = 1024
 	MaxMethodLen              = 16
 	MaxRequestCookieMutations = 32
-	MaxResponseCookieDeltas   = 64
+	MaxResponseCookieDeltas   = 256
 	MaxCookieNameLen          = 255
 	// MaxSafeExpiresMs matches JavaScript Number.MAX_SAFE_INTEGER (2^53 - 1) for Go<->TS wire parity (H-6).
 	MaxSafeExpiresMs int64 = (1 << 53) - 1
@@ -37,11 +37,14 @@ const (
 
 // P2PMux V8 binary TLV cookie operation codes & attribute flags (packed in the 1-byte op field).
 const (
-	CookieOpSet        uint8 = 1
-	CookieOpDel        uint8 = 2
-	CookieOpMask       uint8 = 0x03
-	CookieOpFlagSecure uint8 = 0x80
-	CookieOpValidMask  uint8 = CookieOpMask | CookieOpFlagSecure
+	CookieOpSet           uint8 = 1
+	CookieOpDel           uint8 = 2
+	CookieOpMask          uint8 = 0x03
+	CookieOpFlagHttpOnly  uint8 = 0x40 // Response TLV only: value-less HttpOnly name guard (Value MUST be empty)
+	CookieOpFlagSecure    uint8 = 0x80
+	CookieOpReqValidMask  uint8 = CookieOpMask | CookieOpFlagSecure
+	CookieOpRespValidMask uint8 = CookieOpMask | CookieOpFlagSecure | CookieOpFlagHttpOnly
+	CookieOpValidMask     uint8 = CookieOpReqValidMask
 )
 
 var (
@@ -69,8 +72,9 @@ type HeaderField struct {
 type CookieEntry struct {
 	Op        uint8  // CookieOpSet (1) or CookieOpDel (2)
 	Secure    bool   // Wire-packed in CookieOpFlagSecure (0x80) inside the 1-byte op field
+	HttpOnly  bool   // Response TLV only: wire-packed in CookieOpFlagHttpOnly (0x40); Value MUST be ""
 	Name      string // 1..255 bytes
-	Value     string // 0..65535 bytes
+	Value     string // 0..65535 bytes (MUST be "" when HttpOnly is true)
 	Path      string // 0..65535 bytes
 	ExpiresMs int64  // unix ms (0 = session cookie)
 }
@@ -90,7 +94,7 @@ type ResponseHeaders struct {
 	Status       uint16        // HTTP status code 100..599
 	RespFlags    uint8         // RespFlag* bitfield
 	Headers      []HeaderField // Lowercase RFC 9110 tchar header names
-	CookieDeltas []CookieEntry // Up to 64 non-HttpOnly Set-Cookie deltas
+	CookieDeltas []CookieEntry // Up to 256 Set-Cookie deltas (visible updates & value-less HttpOnly guards)
 }
 
 // RFC 9110 §5.6.2 tchar lookup table.
@@ -205,9 +209,14 @@ func isValidTarget(s string) bool {
 	return true
 }
 
-func validateCookieEntry(e CookieEntry) error {
+func validateCookieEntry(e CookieEntry, allowHttpOnly bool) error {
 	if e.Op != CookieOpSet && e.Op != CookieOpDel {
 		return ErrTLVInvalidCookie
+	}
+	if e.HttpOnly {
+		if !allowHttpOnly || len(e.Value) != 0 {
+			return ErrTLVInvalidCookie
+		}
 	}
 	if len(e.Name) == 0 || len(e.Name) > MaxCookieNameLen || !isValidHeaderValue(e.Name) {
 		return ErrTLVInvalidCookie
@@ -287,7 +296,7 @@ func EncodeRequestHeaders(req *RequestHeaders) ([]byte, error) {
 		}
 	}
 	for _, c := range req.CookieMutations {
-		if err := validateCookieEntry(c); err != nil {
+		if err := validateCookieEntry(c, false); err != nil {
 			return nil, err
 		}
 		total += 1 + 1 + len(c.Name) + 2 + len(c.Value) + 2 + len(c.Path) + 8
@@ -375,7 +384,7 @@ func DecodeRequestHeaders(raw []byte) (*RequestHeaders, error) {
 	if err != nil {
 		return nil, err
 	}
-	cookies, finalPos, err := decodeCookieEntries(raw, nextPos, MaxRequestCookieMutations)
+	cookies, finalPos, err := decodeCookieEntries(raw, nextPos, MaxRequestCookieMutations, false)
 	if err != nil {
 		return nil, err
 	}
@@ -423,7 +432,7 @@ func EncodeResponseHeaders(resp *ResponseHeaders) ([]byte, error) {
 		}
 	}
 	for _, c := range resp.CookieDeltas {
-		if err := validateCookieEntry(c); err != nil {
+		if err := validateCookieEntry(c, true); err != nil {
 			return nil, err
 		}
 		total += 1 + 1 + len(c.Name) + 2 + len(c.Value) + 2 + len(c.Path) + 8
@@ -476,7 +485,7 @@ func DecodeResponseHeaders(raw []byte) (*ResponseHeaders, error) {
 	if err != nil {
 		return nil, err
 	}
-	deltas, finalPos, err := decodeCookieEntries(raw, nextPos, MaxResponseCookieDeltas)
+	deltas, finalPos, err := decodeCookieEntries(raw, nextPos, MaxResponseCookieDeltas, true)
 	if err != nil {
 		return nil, err
 	}
@@ -540,6 +549,9 @@ func encodeCookieEntries(buf []byte, pos int, entries []CookieEntry) int {
 		if c.Secure {
 			wireOp |= CookieOpFlagSecure
 		}
+		if c.HttpOnly {
+			wireOp |= CookieOpFlagHttpOnly
+		}
 		buf[pos] = wireOp
 		pos++
 		buf[pos] = boundedUint8(len(c.Name))
@@ -564,7 +576,7 @@ func encodeCookieEntries(buf []byte, pos int, entries []CookieEntry) int {
 	return pos
 }
 
-func decodeCookieEntries(raw []byte, pos, maxCount int) ([]CookieEntry, int, error) {
+func decodeCookieEntries(raw []byte, pos, maxCount int, allowHttpOnly bool) ([]CookieEntry, int, error) {
 	if pos+2 > len(raw) {
 		return nil, pos, ErrTLVTruncated
 	}
@@ -576,6 +588,10 @@ func decodeCookieEntries(raw []byte, pos, maxCount int) ([]CookieEntry, int, err
 	if count == 0 {
 		return nil, pos, nil
 	}
+	validMask := CookieOpReqValidMask
+	if allowHttpOnly {
+		validMask = CookieOpRespValidMask
+	}
 	out := make([]CookieEntry, count)
 	for i := 0; i < count; i++ {
 		if pos+2 > len(raw) {
@@ -583,11 +599,12 @@ func decodeCookieEntries(raw []byte, pos, maxCount int) ([]CookieEntry, int, err
 		}
 		rawOp := raw[pos]
 		pos++
-		if rawOp & ^CookieOpValidMask != 0 {
+		if rawOp & ^validMask != 0 {
 			return nil, pos, ErrTLVInvalidCookie
 		}
 		op := rawOp & CookieOpMask
 		secure := (rawOp & CookieOpFlagSecure) != 0
+		httpOnly := (rawOp & CookieOpFlagHttpOnly) != 0
 		nLen := int(raw[pos])
 		pos++
 		if nLen == 0 || pos+nLen+2 > len(raw) {
@@ -622,12 +639,13 @@ func decodeCookieEntries(raw []byte, pos, maxCount int) ([]CookieEntry, int, err
 		entry := CookieEntry{
 			Op:        op,
 			Secure:    secure,
+			HttpOnly:  httpOnly,
 			Name:      name,
 			Value:     val,
 			Path:      p,
 			ExpiresMs: exp,
 		}
-		if err := validateCookieEntry(entry); err != nil {
+		if err := validateCookieEntry(entry, allowHttpOnly); err != nil {
 			return nil, pos, err
 		}
 		out[i] = entry

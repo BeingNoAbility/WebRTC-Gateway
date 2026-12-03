@@ -1,6 +1,9 @@
 package proxy
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -188,5 +191,128 @@ func TestStaticFSStepwiseRootAndWindowsSymlink(t *testing.T) {
 	setStaticAttachmentDisposition(rec, "中文.pdf")
 	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="download.pdf"; filename*=UTF-8''%E4%B8%AD%E6%96%87.pdf` {
 		t.Fatalf("P3-5 unexpected Content-Disposition for non-ASCII stem: %q", got)
+	}
+}
+
+func TestRound6_InProcessTransport_ShortReadTruncationAndNullBodies(t *testing.T) {
+	// 1. Negative (Ticket 3): handler declares Content-Length: 100 but writes only 40 bytes -> io.ErrUnexpectedEOF.
+	shortHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/short":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("A"), 40))
+		case "/head":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+		case "/204":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusNoContent)
+		case "/304":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusNotModified)
+		case "/empty":
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+		case "/over":
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write(bytes.Repeat([]byte("B"), 20)); !errors.Is(err, http.ErrContentLength) {
+				t.Errorf("expected http.ErrContentLength on over-write, got %v", err)
+			}
+		}
+	})
+	rt := NewInProcessTransport(shortHandler)
+
+	resp, err := rt.RoundTrip(httptest.NewRequest(http.MethodGet, "http://static.internal/short", nil))
+	if err != nil {
+		t.Fatalf("RoundTrip /short failed: %v", err)
+	}
+	body, rerr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !errors.Is(rerr, io.ErrUnexpectedEOF) {
+		t.Fatalf("Ticket 3 negative: expected io.ErrUnexpectedEOF on short-write, got err=%v len=%d", rerr, len(body))
+	}
+
+	// Positive edge cases: HEAD, 204, 304, empty 200 MUST succeed without false ErrUnexpectedEOF.
+	for _, tc := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{http.MethodHead, "/head", http.StatusOK},
+		{http.MethodGet, "/204", http.StatusNoContent},
+		{http.MethodGet, "/304", http.StatusNotModified},
+		{http.MethodGet, "/empty", http.StatusOK},
+	} {
+		r, err := rt.RoundTrip(httptest.NewRequest(tc.method, "http://static.internal"+tc.path, nil))
+		if err != nil {
+			t.Fatalf("%s %s RoundTrip failed: %v", tc.method, tc.path, err)
+		}
+		got, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil || r.StatusCode != tc.status || len(got) != 0 {
+			t.Fatalf("%s %s unexpected result: status=%d len=%d err=%v", tc.method, tc.path, r.StatusCode, len(got), err)
+		}
+	}
+
+	// Over-write negative check.
+	overResp, err := rt.RoundTrip(httptest.NewRequest(http.MethodGet, "http://static.internal/over", nil))
+	if err != nil {
+		t.Fatalf("RoundTrip /over failed: %v", err)
+	}
+	_, overErr := io.ReadAll(overResp.Body)
+	_ = overResp.Body.Close()
+	if !errors.Is(overErr, http.ErrContentLength) {
+		t.Fatalf("expected http.ErrContentLength after over-write abort, got %v", overErr)
+	}
+
+	// 2. Real -file mid-transfer os.Truncate through NewStaticFSHandler + NewInProcessTransport!
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "blob.bin")
+	fullSize := 2 * 1024 * 1024 // 2 MiB
+	if err := os.WriteFile(fpath, bytes.Repeat([]byte("X"), fullSize), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := NewStaticFSHandler(StaticFSOptions{SingleFile: fpath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sf.Close()
+	sfRT := NewInProcessTransport(sf)
+
+	// Full 206 read succeeds cleanly.
+	req206 := httptest.NewRequest(http.MethodGet, "http://static.internal/", nil)
+	req206.Header.Set("Range", "bytes=0-1023")
+	resp206, err := sfRT.RoundTrip(req206)
+	if err != nil {
+		t.Fatalf("RoundTrip 206 failed: %v", err)
+	}
+	got206, err := io.ReadAll(resp206.Body)
+	_ = resp206.Body.Close()
+	if err != nil || resp206.StatusCode != http.StatusPartialContent || len(got206) != 1024 {
+		t.Fatalf("complete 206 failed: status=%d len=%d err=%v", resp206.StatusCode, len(got206), err)
+	}
+
+	// Mid-transfer truncate: read first chunk, truncate backing file to 64 KiB, read remainder -> ErrUnexpectedEOF.
+	reqTrunc := httptest.NewRequest(http.MethodGet, "http://static.internal/", nil)
+	reqTrunc.Header.Set("Range", "bytes=0-2097151")
+	respTrunc, err := sfRT.RoundTrip(reqTrunc)
+	if err != nil {
+		t.Fatalf("RoundTrip trunc failed: %v", err)
+	}
+	firstBuf := make([]byte, 16384)
+	if _, err := io.ReadFull(respTrunc.Body, firstBuf); err != nil {
+		_ = respTrunc.Body.Close()
+		t.Fatalf("initial read before truncate failed: %v", err)
+	}
+	if err := os.Truncate(fpath, 65536); err != nil {
+		_ = respTrunc.Body.Close()
+		t.Fatal(err)
+	}
+	_, truncErr := io.ReadAll(respTrunc.Body)
+	_ = respTrunc.Body.Close()
+	if !errors.Is(truncErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("Ticket 3 real -file truncate MUST fail with io.ErrUnexpectedEOF, got %v", truncErr)
 	}
 }

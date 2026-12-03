@@ -675,18 +675,28 @@ type pipeResponseWriter struct {
 	isHead         bool
 	status         int
 	wroteHeader    bool
+	declaredCL     int64
+	written        int64
 	hdrReady       chan struct{}
 	once           sync.Once
 }
 
 func newPipeResponseWriter(pw *io.PipeWriter, isHead bool) *pipeResponseWriter {
 	return &pipeResponseWriter{
-		header:   make(http.Header),
-		pw:       pw,
-		isHead:   isHead,
-		status:   http.StatusOK,
-		hdrReady: make(chan struct{}),
+		header:     make(http.Header),
+		pw:         pw,
+		isHead:     isHead,
+		status:     http.StatusOK,
+		declaredCL: -1,
+		hdrReady:   make(chan struct{}),
 	}
+}
+
+func statusAllowsResponseBody(code int) bool {
+	if code >= 100 && code < 200 {
+		return false
+	}
+	return code != http.StatusNoContent && code != http.StatusResetContent && code != http.StatusNotModified
 }
 
 func (w *pipeResponseWriter) Header() http.Header { return w.header }
@@ -698,6 +708,11 @@ func (w *pipeResponseWriter) WriteHeader(code int) {
 	w.wroteHeader = true
 	w.status = code
 	w.snapshotHeader = w.header.Clone()
+	if cl := strings.TrimSpace(w.snapshotHeader.Get("Content-Length")); cl != "" {
+		if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n >= 0 {
+			w.declaredCL = n
+		}
+	}
 	w.once.Do(func() { close(w.hdrReady) })
 }
 
@@ -705,15 +720,25 @@ func (w *pipeResponseWriter) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	if w.isHead {
+	if w.isHead || !statusAllowsResponseBody(w.status) {
 		return len(p), nil
 	}
-	return w.pw.Write(p)
+	if w.declaredCL >= 0 && int64(len(p)) > w.declaredCL-w.written {
+		_ = w.pw.CloseWithError(http.ErrContentLength)
+		return 0, http.ErrContentLength
+	}
+	n, err := w.pw.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 func (w *pipeResponseWriter) finish() {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
+	}
+	if !w.isHead && statusAllowsResponseBody(w.status) && w.declaredCL >= 0 && w.written != w.declaredCL {
+		_ = w.pw.CloseWithError(io.ErrUnexpectedEOF)
+		return
 	}
 	_ = w.pw.Close()
 }

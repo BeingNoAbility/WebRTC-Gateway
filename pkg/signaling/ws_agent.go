@@ -181,7 +181,7 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	// RegisterAgent atomically enqueues RegisteredDTO inside b.mu before exposing the agent or
 	// notifying waiting clients so OfferRelayDTO can never overtake RegisteredDTO.
 	pkHash = agentPKHash(pk)
-	if err := s.Broker.RegisterAgent(sess, pk, regEnv.RequireVisitorAuth, allowRekey); err != nil {
+	if err := s.Broker.RegisterAgentWithOptions(sess, pk, regEnv.RequireVisitorAuth, regEnv.CrossOriginIsolated, allowRekey); err != nil {
 		code := "REGISTER_FAILED"
 		if errors.Is(err, ErrNodeOwnershipConflict) {
 			code = "NODE_OWNERSHIP_CONFLICT"

@@ -472,6 +472,86 @@ test('Go Signal V7 Conformance: HTTP air-gap, double-decode block, exact bridge 
   assert.equal(hijackErr.type, 'error');
   assert.equal(hijackErr.code, 'NODE_OWNERSHIP_CONFLICT', 'persisted bound key must block hijack after Signal restart');
   hijackConn.ws.close();
+
+  // 7. Round 6 Ticket 1: On-demand COI headers (?coi=1) & Agent cross_origin_isolated signaling relay.
+  const portalDefault = await rawHttpRequest({ port, hostHeader: portalHost, rawPath: '/' });
+  assert.equal(portalDefault.status, 200);
+  assert.equal(portalDefault.headers['cross-origin-opener-policy'], 'same-origin');
+  assert.equal(portalDefault.headers['cross-origin-embedder-policy'], undefined, 'default portal must omit COEP');
+
+  const portalCoi = await rawHttpRequest({ port, hostHeader: portalHost, rawPath: '/?coi=1' });
+  assert.equal(portalCoi.status, 200);
+  assert.equal(portalCoi.headers['cross-origin-opener-policy'], 'same-origin');
+  assert.equal(portalCoi.headers['cross-origin-embedder-policy'], 'require-corp', '?coi=1 portal must emit COEP: require-corp');
+
+  const bridgeDefault = await rawHttpRequest({
+    port,
+    hostHeader: sandboxHost,
+    rawPath: '/__p2p_gw__/bridge.html?tab=t1',
+  });
+  assert.equal(bridgeDefault.status, 200);
+  assert.equal(bridgeDefault.headers['cross-origin-embedder-policy'], undefined);
+
+  const bridgeCoi = await rawHttpRequest({
+    port,
+    hostHeader: sandboxHost,
+    rawPath: '/__p2p_gw__/bridge.html?tab=t1&coi=1',
+  });
+  assert.equal(bridgeCoi.status, 200);
+  assert.equal(bridgeCoi.headers['cross-origin-opener-policy'], 'same-origin');
+  assert.equal(bridgeCoi.headers['cross-origin-embedder-policy'], 'require-corp');
+  assert.equal(bridgeCoi.headers['cross-origin-resource-policy'], 'cross-origin');
+
+  const coiClient1 = await connectRawWS({
+    port,
+    hostHeader: portalHost,
+    reqPath: '/ws/client/coi-app',
+    headers: { Origin: `http://${portalHost}` },
+  });
+  assert.equal(coiClient1.status, 101);
+  const initJoined = await coiClient1.ws.nextJSON();
+  assert.equal(initJoined.type, 'joined');
+  assert.ok(!initJoined.cross_origin_isolated);
+
+  const coiKey = genEd25519Keypair();
+  const coiAgent = await connectRawWS({
+    port,
+    hostHeader: portalHost,
+    reqPath: '/ws/agent/coi-app',
+    headers: { Authorization: 'Bearer cluster-fallback-secret' },
+  });
+  assert.equal(coiAgent.status, 101);
+  const coiChal = await coiAgent.ws.nextJSON();
+  coiAgent.ws.sendJSON({
+    type: 'register',
+    pk: coiKey.pkB64,
+    sig: coiKey.signRegisterV2('coi-app', coiChal.nonce),
+    require_visitor_auth: true,
+    cross_origin_isolated: true,
+  });
+  const coiRegAck = await coiAgent.ws.nextJSON();
+  assert.equal(coiRegAck.type, 'registered');
+
+  const peerStat = await coiClient1.ws.nextJSON();
+  assert.equal(peerStat.type, 'peer_status');
+  assert.equal(peerStat.online, true);
+  assert.equal(peerStat.cross_origin_isolated, true);
+
+  const coiClient2 = await connectRawWS({
+    port,
+    hostHeader: portalHost,
+    reqPath: '/ws/client/coi-app',
+    headers: { Origin: `http://${portalHost}` },
+  });
+  assert.equal(coiClient2.status, 101);
+  const joined2 = await coiClient2.ws.nextJSON();
+  assert.equal(joined2.type, 'joined');
+  assert.equal(joined2.online, true);
+  assert.equal(joined2.cross_origin_isolated, true);
+
+  coiClient1.ws.close();
+  coiClient2.ws.close();
+  coiAgent.ws.close();
 });
 
 test('Go Signal LocalDev Conformance: rejects *.localhost WebSocket CSWSH Origin', async (t) => {

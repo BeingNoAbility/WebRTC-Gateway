@@ -674,6 +674,11 @@ const agentSystemdRunCmd = computed(
             </label>
 
             <label class="wg-check wg-mt-sm">
+              <input v-model="form.crossOriginIsolated" type="checkbox" />
+              <span>{{ t.crossOriginIsolatedLabel }}</span>
+            </label>
+
+            <label class="wg-check wg-mt-sm">
               <input v-model="form.includeShareLinkCmd" type="checkbox" />
               <span>{{ t.includeShareLinkLabel }}</span>
             </label>

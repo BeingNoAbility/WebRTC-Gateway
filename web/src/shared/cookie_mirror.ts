@@ -7,6 +7,7 @@
 import { isCookieDelta, type CookieDelta } from './ipc';
 
 export const MAX_MIRROR_COOKIES = 256;
+export const MAX_HTTPONLY_GUARDS = 256;
 
 export interface MirrorCookieEntry {
   name: string;
@@ -14,6 +15,12 @@ export interface MirrorCookieEntry {
   path: string;
   expires: number; // unix ms, 0 = session cookie
   secure?: boolean;
+}
+
+interface HttpOnlyGuardEntry {
+  name: string;
+  path: string;
+  expires: number; // unix ms, 0 = session cookie
 }
 
 export function normalizeCookiePath(rawPath?: string): string {
@@ -35,9 +42,60 @@ export function cookiePathMatches(reqPath: string, cookiePath: string): boolean 
 
 export class CookieMirrorStore {
   protected readonly entries = new Map<string, MirrorCookieEntry>();
+  protected readonly httpOnlyGuards = new Map<string, HttpOnlyGuardEntry>();
 
   clear(): void {
     this.entries.clear();
+    this.httpOnlyGuards.clear();
+  }
+
+  isHttpOnlyBlocked(name: string, now = Date.now()): boolean {
+    if (!name || this.httpOnlyGuards.size === 0) return false;
+    for (const [k, g] of this.httpOnlyGuards) {
+      if (g.expires > 0 && g.expires <= now) {
+        this.httpOnlyGuards.delete(k);
+        continue;
+      }
+      if (g.name === name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  setOrDeleteHttpOnlyGuard(
+    op: 'set' | 'del',
+    name: string,
+    rawPath: string | undefined,
+    expires: number | undefined,
+    now = Date.now()
+  ): void {
+    const path = normalizeCookiePath(rawPath);
+    const key = cookieEntryKey(path, name);
+    const exp = expires && expires > 0 ? expires : 0;
+    const deleted = op === 'del' || (exp > 0 && exp <= now);
+    if (deleted) {
+      this.httpOnlyGuards.delete(key);
+      return;
+    }
+    if (!this.httpOnlyGuards.has(key) && this.httpOnlyGuards.size >= MAX_HTTPONLY_GUARDS) {
+      for (const [gk, gv] of this.httpOnlyGuards) {
+        if (gv.expires > 0 && gv.expires <= now) {
+          this.httpOnlyGuards.delete(gk);
+        }
+      }
+      if (this.httpOnlyGuards.size >= MAX_HTTPONLY_GUARDS) {
+        const oldestKey = this.httpOnlyGuards.keys().next().value;
+        if (oldestKey) this.httpOnlyGuards.delete(oldestKey);
+      }
+    }
+    this.httpOnlyGuards.set(key, { name, path, expires: exp });
+    // Defense-in-depth: an active HttpOnly cookie sweeps any visible mirror entries sharing its name.
+    for (const [ek, ev] of this.entries) {
+      if (ev.name === name) {
+        this.entries.delete(ek);
+      }
+    }
   }
 
   getEntry(rawPath: string, name: string, now = Date.now()): MirrorCookieEntry | null {
@@ -88,21 +146,50 @@ export class CookieMirrorStore {
   applyDeltas(deltas: CookieDelta[], now = Date.now()): void {
     for (const d of deltas) {
       if (!isCookieDelta(d)) continue;
-      this.setOrDelete(d.op, d.name, d.value, d.path, d.expires, now, d.secure);
+      if (d.httpOnly) {
+        this.setOrDeleteHttpOnlyGuard(d.op, d.name, d.path, d.expires, now);
+      } else {
+        this.setOrDelete(d.op, d.name, d.value, d.path, d.expires, now, d.secure);
+      }
     }
   }
 
   /**
    * Atomically replaces the in-memory store with an authoritative snapshot (such as Agent
    * `AUTH_RESULT.meta.initialCookies`) and returns the minimal CookieDelta diff (`del` for
-   * removed entries and `set` for added or changed entries).
+   * removed entries and `set` for added or changed entries, covering both HttpOnly guards
+   * and visible cookies).
    */
   replaceSnapshot(nextCookies: CookieDelta[], now = Date.now()): CookieDelta[] {
     const prev = new Map<string, MirrorCookieEntry>(this.entries);
+    const prevGuards = new Map<string, HttpOnlyGuardEntry>(this.httpOnlyGuards);
     this.entries.clear();
+    this.httpOnlyGuards.clear();
     this.applyDeltas(nextCookies, now);
 
     const deltas: CookieDelta[] = [];
+    for (const [k, oldG] of prevGuards) {
+      if (!this.httpOnlyGuards.has(k)) {
+        deltas.push({ op: 'del', name: oldG.name, path: oldG.path, httpOnly: true });
+      }
+    }
+    for (const [k, curG] of this.httpOnlyGuards) {
+      if (curG.expires > 0 && curG.expires <= now) {
+        this.httpOnlyGuards.delete(k);
+        continue;
+      }
+      const oldG = prevGuards.get(k);
+      if (oldG && oldG.expires === curG.expires) {
+        continue;
+      }
+      deltas.push({
+        op: 'set',
+        name: curG.name,
+        path: curG.path,
+        expires: curG.expires || undefined,
+        httpOnly: true,
+      });
+    }
     for (const [k, oldEntry] of prev) {
       if (!this.entries.has(k)) {
         const delDelta: CookieDelta = { op: 'del', name: oldEntry.name, path: oldEntry.path };
@@ -139,6 +226,19 @@ export class CookieMirrorStore {
 
   snapshot(now = Date.now()): CookieDelta[] {
     const out: CookieDelta[] = [];
+    for (const [k, g] of this.httpOnlyGuards) {
+      if (g.expires > 0 && g.expires <= now) {
+        this.httpOnlyGuards.delete(k);
+        continue;
+      }
+      out.push({
+        op: 'set',
+        name: g.name,
+        path: g.path,
+        expires: g.expires || undefined,
+        httpOnly: true,
+      });
+    }
     for (const [k, e] of this.entries) {
       if (e.expires > 0 && e.expires <= now) {
         this.entries.delete(k);

@@ -62,6 +62,7 @@ type agentFileConfig struct {
 	MaxStreams          int    `yaml:"max_streams"`
 	MetricsAddr         string `yaml:"metrics_addr"`
 	PortalURL           string `yaml:"portal_url"`
+	CrossOriginIsolated bool   `yaml:"cross_origin_isolated"`
 }
 
 var cliLogSanitizer = strings.NewReplacer("\r", " ", "\n", " ")
@@ -140,6 +141,7 @@ func runAgent(args []string) error {
 	maxStreams := fs.Int("max-streams", 0, "Max concurrent global streams (default 512)")
 	metricsAddr := fs.String("metrics-addr", "", "Optional Prometheus /metrics + /healthz listen address (prefer loopback)")
 	portalURL := fs.String("portal-url", "", "Portal base URL for printing pinned/share links")
+	crossOriginIsolated := fs.Bool("cross-origin-isolated", false, "Request Cross-Origin Isolation (COOP/COEP for SharedArrayBuffer apps; default false)")
 
 	mintLink := fs.String("mint-link", "", "Mint a scoped Ed25519 capability share link with duration (e.g. 2h, 7d) and exit")
 	mintPath := fs.String("mint-path", "", "Optional path prefix scope for -mint-link (e.g. /public)")
@@ -163,12 +165,31 @@ func runAgent(args []string) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
-	if *checkFlag && (*healthFlag || *mintLink != "" || strings.TrimSpace(*revokeCap) != "") {
-		return errors.New("-check cannot be combined with -health, -mint-link, or -revoke-cap (Fail-Closed)")
-	}
-
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+
+	if explicit["mint-link"] && strings.TrimSpace(*mintLink) == "" {
+		return errors.New("-mint-link requires a non-empty duration (e.g. 2h, 7d) (Fail-Closed)")
+	}
+	if explicit["revoke-cap"] && strings.TrimSpace(*revokeCap) == "" {
+		return errors.New("-revoke-cap requires a non-empty capability JTI (Fail-Closed)")
+	}
+	oneShotCount := 0
+	if *checkFlag {
+		oneShotCount++
+	}
+	if *healthFlag {
+		oneShotCount++
+	}
+	if explicit["mint-link"] || strings.TrimSpace(*mintLink) != "" {
+		oneShotCount++
+	}
+	if explicit["revoke-cap"] || strings.TrimSpace(*revokeCap) != "" {
+		oneShotCount++
+	}
+	if oneShotCount > 1 {
+		return errors.New("-check, -health, -mint-link, and -revoke-cap are mutually exclusive (Fail-Closed)")
+	}
 
 	var fileCfg agentFileConfig
 	if cfgPath := config.ResolveExplicitConfigPath(*cfgFlag); cfgPath != "" {
@@ -242,6 +263,9 @@ func runAgent(args []string) error {
 	}
 	resolveStr("metrics-addr", "METRICS_ADDR", fileCfg.MetricsAddr, "", metricsAddr)
 	resolveStr("portal-url", "PORTAL_URL", fileCfg.PortalURL, "", portalURL)
+	if err := resolveBool("cross-origin-isolated", "CROSS_ORIGIN_ISOLATED", nil, fileCfg.CrossOriginIsolated, false, crossOriginIsolated); err != nil {
+		return err
+	}
 
 	if *healthFlag {
 		probeURL, err := resolveAgentHealthURL(
@@ -277,6 +301,20 @@ func runAgent(args []string) error {
 	}
 	if *mintMaxConns < 0 {
 		return fmt.Errorf("-mint-max-conns cannot be negative (%d)", *mintMaxConns)
+	}
+
+	var mintDur time.Duration
+	var normMintPath string
+	if *mintLink != "" {
+		var err error
+		mintDur, err = parseFlexDuration(*mintLink)
+		if err != nil {
+			return fmt.Errorf("invalid -mint-link duration %q: %w", *mintLink, err)
+		}
+		normMintPath, err = normalizeMintPath(*mintPath)
+		if err != nil {
+			return fmt.Errorf("invalid -mint-path %q: %w", *mintPath, err)
+		}
 	}
 
 	var identity *agent.Identity
@@ -318,14 +356,6 @@ func runAgent(args []string) error {
 	}
 
 	if *mintLink != "" {
-		dur, err := parseFlexDuration(*mintLink)
-		if err != nil {
-			return fmt.Errorf("invalid -mint-link duration %q: %w", *mintLink, err)
-		}
-		normMintPath, err := normalizeMintPath(*mintPath)
-		if err != nil {
-			return fmt.Errorf("invalid -mint-path %q: %w", *mintPath, err)
-		}
 		var jtiBuf [12]byte
 		if _, err := rand.Read(jtiBuf[:]); err != nil {
 			return fmt.Errorf("CSPRNG failure generating capability JTI: %w", err)
@@ -335,7 +365,7 @@ func runAgent(args []string) error {
 			V:          agent.CapabilityVersion,
 			JTI:        jti,
 			Node:       normNodeID,
-			Exp:        time.Now().Add(dur).Unix(),
+			Exp:        time.Now().Add(mintDur).Unix(),
 			PathPrefix: normMintPath,
 			Readonly:   *mintReadonly,
 			MaxConns:   *mintMaxConns,
@@ -547,6 +577,7 @@ func runAgent(args []string) error {
 		TURNUser:            *turnUser,
 		TURNPass:            resolvedTurnPass,
 		MaxGlobalStream:     *maxStreams,
+		CrossOriginIsolated: *crossOriginIsolated,
 	})
 	if err != nil {
 		return fmt.Errorf("startup rejected: %w", err)
@@ -660,8 +691,8 @@ func parseFlexDuration(s string) (time.Duration, error) {
 		return time.Duration(days) * 24 * time.Hour, nil
 	}
 	d, err := time.ParseDuration(s)
-	if err != nil || d <= 0 || d > maxDur {
-		return 0, fmt.Errorf("duration must be >0 and <=365d")
+	if err != nil || d < time.Second || d > maxDur {
+		return 0, fmt.Errorf("duration must be >=1s and <=365d")
 	}
 	return d, nil
 }

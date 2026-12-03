@@ -162,10 +162,11 @@ type InboundEnvelope struct {
 	Type string `json:"type"`
 
 	// Agent register fields
-	PK                 string `json:"pk,omitempty"`
-	Sig                string `json:"sig,omitempty"`
-	RequireVisitorAuth bool   `json:"require_visitor_auth,omitempty"`
-	ForceRekey         bool   `json:"force_rekey,omitempty"`
+	PK                  string `json:"pk,omitempty"`
+	Sig                 string `json:"sig,omitempty"`
+	RequireVisitorAuth  bool   `json:"require_visitor_auth,omitempty"`
+	ForceRekey          bool   `json:"force_rekey,omitempty"`
+	CrossOriginIsolated bool   `json:"cross_origin_isolated,omitempty"`
 
 	// Offer / Answer fields (structured SessionDescriptor — zero raw SDP!)
 	SessionID string             `json:"session_id,omitempty"`
@@ -196,20 +197,22 @@ type RegisteredDTO struct {
 }
 
 type JoinedDTO struct {
-	Type               string `json:"type"`
-	NodeID             string `json:"node_id"`
-	SessionID          string `json:"session_id"`
-	Online             bool   `json:"online"`
-	RequireVisitorAuth bool   `json:"require_visitor_auth"`
-	AgentPK            string `json:"agent_pk,omitempty"`
+	Type                string `json:"type"`
+	NodeID              string `json:"node_id"`
+	SessionID           string `json:"session_id"`
+	Online              bool   `json:"online"`
+	RequireVisitorAuth  bool   `json:"require_visitor_auth"`
+	CrossOriginIsolated bool   `json:"cross_origin_isolated,omitempty"`
+	AgentPK             string `json:"agent_pk,omitempty"`
 }
 
 type PeerStatusDTO struct {
-	Type               string `json:"type"`
-	NodeID             string `json:"node_id"`
-	Online             bool   `json:"online"`
-	RequireVisitorAuth bool   `json:"require_visitor_auth"`
-	AgentPK            string `json:"agent_pk,omitempty"`
+	Type                string `json:"type"`
+	NodeID              string `json:"node_id"`
+	Online              bool   `json:"online"`
+	RequireVisitorAuth  bool   `json:"require_visitor_auth"`
+	CrossOriginIsolated bool   `json:"cross_origin_isolated,omitempty"`
+	AgentPK             string `json:"agent_pk,omitempty"`
 }
 
 type OfferRelayDTO struct {

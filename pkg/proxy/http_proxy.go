@@ -156,8 +156,9 @@ func (p *HTTPProxy) HandleStream(
 	}
 
 	credentialsOmit := (reqHdr.FetchCtx & protocol.FetchCtxCredentialsOmit) != 0
+	var rollbackDeltas []CookieDelta
 	if jar != nil && !credentialsOmit && len(reqHdr.CookieMutations) > 0 {
-		jar.ApplyClientMutations(p.policy.CookieURL(dest.URL), cookieEntriesToMutations(reqHdr.CookieMutations))
+		rollbackDeltas = jar.ApplyClientMutations(p.policy.CookieURL(dest.URL), cookieEntriesToMutations(reqHdr.CookieMutations))
 	}
 	readonly := capScope != nil && capScope.Readonly
 	upstreamHeaders := p.policy.SanitizeRequestHeaders(
@@ -220,12 +221,15 @@ func (p *HTTPProxy) HandleStream(
 		stream.SetLongLived(true)
 	}
 
-	// Save Set-Cookie in authoritative ProxyCookieJar; emit non-HttpOnly deltas for browser CookieMirror.
-	// Per Fetch standard, credentials: 'omit' must not store response cookies.
+	// Save Set-Cookie in authoritative ProxyCookieJar; emit visible deltas and value-less HttpOnly
+	// guards for browser CookieMirror. Per Fetch standard, credentials: 'omit' must not store cookies.
 	var cookieDeltas []CookieDelta
+	if len(rollbackDeltas) > 0 {
+		cookieDeltas = append(cookieDeltas, rollbackDeltas...)
+	}
 	if !credentialsOmit {
 		if setCookies := resp.Header.Values("Set-Cookie"); len(setCookies) > 0 && jar != nil {
-			cookieDeltas = jar.SaveResponseCookies(p.policy.CookieURL(dest.URL), setCookies)
+			cookieDeltas = append(cookieDeltas, jar.SaveResponseCookies(p.policy.CookieURL(dest.URL), setCookies)...)
 		}
 	}
 
@@ -342,10 +346,16 @@ func (p *HTTPProxy) HandleStream(
 		return
 	}
 	statusCode := uint16(resp.StatusCode)
-	cookieEntries := dedupCookieEntries(cookieDeltasToEntries(cookieDeltas))
+	cookieEntries := prepareResponseCookieEntries(cookieDeltas)
 	respTLV, err := encodeBoundedResponseHeaders(statusCode, respFlags, outFields, cookieEntries)
 	if err != nil {
-		p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream response headers exceed gateway limit")
+		msg := "upstream response headers exceed gateway limit"
+		if errors.Is(err, protocol.ErrTLVTooLarge) {
+			msg = "upstream response headers exceed gateway limit (64 KiB)"
+		} else if errors.Is(err, protocol.ErrTLVTooManyHeaders) {
+			msg = "upstream response headers exceed gateway limit (1024 headers)"
+		}
+		p.writeSimpleError(stream, isHead, http.StatusBadGateway, msg)
 		return
 	}
 
@@ -387,11 +397,15 @@ func dedupCookieEntries(in []protocol.CookieEntry) []protocol.CookieEntry {
 	if len(in) <= 1 {
 		return in
 	}
-	type ck struct{ name, path string }
+	type ck struct {
+		name     string
+		path     string
+		httpOnly bool
+	}
 	idx := make(map[ck]int, len(in))
 	out := make([]protocol.CookieEntry, 0, len(in))
 	for _, e := range in {
-		k := ck{name: e.Name, path: e.Path}
+		k := ck{name: e.Name, path: e.Path, httpOnly: e.HttpOnly}
 		if pos, exists := idx[k]; exists {
 			out[pos] = e
 		} else {
@@ -400,6 +414,30 @@ func dedupCookieEntries(in []protocol.CookieEntry) []protocol.CookieEntry {
 		}
 	}
 	return out
+}
+
+// prepareResponseCookieEntries converts CookieDeltas to TLV entries, deduplicates BEFORE capping
+// at MaxResponseCookieDeltas (256), and places compact HttpOnly guards & deletions ahead of normal
+// visible sets so bounded 64 KiB binary-search trimming preserves security-critical guards first.
+func prepareResponseCookieEntries(deltas []CookieDelta) []protocol.CookieEntry {
+	deduped := dedupCookieEntries(cookieDeltasToEntries(deltas))
+	if len(deduped) == 0 {
+		return nil
+	}
+	priority := make([]protocol.CookieEntry, 0, len(deduped))
+	normal := make([]protocol.CookieEntry, 0, len(deduped))
+	for _, e := range deduped {
+		if e.HttpOnly || e.Op == protocol.CookieOpDel {
+			priority = append(priority, e)
+		} else {
+			normal = append(normal, e)
+		}
+	}
+	ordered := append(priority, normal...)
+	if len(ordered) > protocol.MaxResponseCookieDeltas {
+		ordered = ordered[:protocol.MaxResponseCookieDeltas]
+	}
+	return ordered
 }
 
 func encodeBoundedResponseHeaders(status uint16, respFlags uint8, headers []protocol.HeaderField, deltas []protocol.CookieEntry) ([]byte, error) {

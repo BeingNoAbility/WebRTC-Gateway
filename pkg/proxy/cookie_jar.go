@@ -26,6 +26,8 @@ const (
 	MaxClientMutationsPerCall = 32
 	MaxCookiePathBytes        = 1024
 	MaxCookieNameBytes        = 255
+	// RFC 6265bis §5.6 single-cookie name+value ceiling (matches Chromium/Firefox 4096-octet cap).
+	MaxCookieNameValueBytes = 4096
 
 	// Bounded serialized Cookie: header budgets (prevents JS-triggered 431 DoS against 8K/16K upstreams).
 	MaxSerializedCookieHeaderBytes = 16 * 1024
@@ -38,15 +40,17 @@ const (
 	CookieSessionIdleExpiry = 2 * time.Hour
 )
 
-// CookieDelta describes one validated non-HttpOnly target cookie update sent to the browser's
-// in-memory cookie mirror.
+// CookieDelta describes one validated target cookie update sent to the browser's in-memory mirror.
+// When HttpOnly is true, Value is ALWAYS empty — the entry acts strictly as a value-less guard so
+// browser `document.cookie` / `window.cookieStore` reject colliding JS writes per RFC 6265bis §5.7.
 type CookieDelta struct {
-	Op      string `json:"op"` // "set" or "del"
-	Name    string `json:"name"`
-	Value   string `json:"value,omitempty"`
-	Path    string `json:"path"`
-	Expires int64  `json:"expires,omitempty"` // unix ms (0 = session cookie)
-	Secure  bool   `json:"secure,omitempty"`
+	Op       string `json:"op"` // "set" or "del"
+	Name     string `json:"name"`
+	Value    string `json:"value,omitempty"`
+	Path     string `json:"path"`
+	Expires  int64  `json:"expires,omitempty"` // unix ms (0 = session cookie)
+	Secure   bool   `json:"secure,omitempty"`
+	HttpOnly bool   `json:"httpOnly,omitempty"`
 }
 
 // ClientCookieMutation describes a JS `document.cookie = ...` write or deletion sent from browser.
@@ -384,6 +388,32 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 		deltas = append(deltas, CookieDelta{Op: "del", Name: name, Path: cPath})
 	}
 
+	emitHttpOnlyGuardAfterDelete := func(name, cPath string) {
+		var chosen *storedCookie
+		for _, surv := range j.httpOnly {
+			if surv.name == name && surv.path == cPath && cookieDomainMatches(reqHost, surv.domain, surv.hostOnly) {
+				if chosen == nil || !surv.hasExpiry || (chosen.hasExpiry && surv.expires.After(chosen.expires)) {
+					chosen = surv
+				}
+			}
+		}
+		if chosen != nil {
+			var expMs int64
+			if chosen.hasExpiry {
+				expMs = chosen.expires.UnixMilli()
+			}
+			deltas = append(deltas, CookieDelta{
+				Op:       "set",
+				Name:     chosen.name,
+				Path:     chosen.path,
+				Expires:  expMs,
+				HttpOnly: true,
+			})
+			return
+		}
+		deltas = append(deltas, CookieDelta{Op: "del", Name: name, Path: cPath, HttpOnly: true})
+	}
+
 	for _, c := range parsed {
 		if !isValidCookieName(c.Name) {
 			continue
@@ -397,6 +427,9 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 		cPath := explicitPath
 		if cPath == "" || !strings.HasPrefix(cPath, "/") {
 			cPath = defaultCookiePath(reqURL.Path)
+		}
+		if len(cPath) > MaxCookiePathBytes {
+			continue
 		}
 
 		lowerName := strings.ToLower(c.Name)
@@ -450,10 +483,14 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 		}
 
 		_, wasVisible := j.visible[key]
+		_, wasHttpOnly := j.httpOnly[key]
 		isDelete := hasExpiry && !expires.After(now)
 		if isDelete {
 			j.deleteEntryLocked(j.httpOnly, key)
 			j.deleteEntryLocked(j.visible, key)
+			if c.HttpOnly || wasHttpOnly {
+				emitHttpOnlyGuardAfterDelete(c.Name, cPath)
+			}
 			if !c.HttpOnly || wasVisible {
 				emitVisibleDeltaAfterDelete(c.Name, cPath)
 			}
@@ -481,7 +518,8 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 			createdAt:    now,
 			lastAccessed: now,
 		}
-		if entry.byteSize() > 8192 {
+		// RFC 6265bis §5.6: reject cookies whose name + wire value exceed 4096 octets (browser parity).
+		if len(entry.name)+len(entry.wireValue()) > MaxCookieNameValueBytes {
 			continue
 		}
 
@@ -489,16 +527,31 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 			continue
 		}
 
+		var expMs int64
+		if hasExpiry {
+			expMs = expires.UnixMilli()
+		}
 		if c.HttpOnly {
-			// Upgrading non-HttpOnly -> HttpOnly or setting HttpOnly: remove any visible entry & scrub mirror!
+			// Upgrading non-HttpOnly -> HttpOnly or setting HttpOnly: remove any visible entry,
+			// scrub mirror, and emit a value-less HttpOnly guard so JS writes fail closed synchronously.
 			if wasVisible {
 				j.deleteEntryLocked(j.visible, key)
 				deltas = append(deltas, CookieDelta{Op: "del", Name: c.Name, Path: cPath})
 			}
 			sweepVisibleCookies(c.Name, dom, hostOnly, false)
+			deltas = append(deltas, CookieDelta{
+				Op:       "set",
+				Name:     c.Name,
+				Path:     cPath,
+				Expires:  expMs,
+				HttpOnly: true,
+			})
 		} else {
-			// Downgrading HttpOnly -> non-HttpOnly on exact key removes old httpOnly record.
-			j.deleteEntryLocked(j.httpOnly, key)
+			// Downgrading HttpOnly -> non-HttpOnly on exact key removes old httpOnly record & guard.
+			if wasHttpOnly {
+				j.deleteEntryLocked(j.httpOnly, key)
+				emitHttpOnlyGuardAfterDelete(c.Name, cPath)
+			}
 			if c.Secure {
 				// Sweep any lower-privilege pre-login JS cookies shadowing this Secure server cookie on other paths.
 				for k, existing := range j.visible {
@@ -510,10 +563,6 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 						deltas = append(deltas, CookieDelta{Op: "del", Name: existing.name, Path: existing.path})
 					}
 				}
-			}
-			var expMs int64
-			if hasExpiry {
-				expMs = expires.UnixMilli()
 			}
 			deltas = append(deltas, CookieDelta{
 				Op:      "set",
@@ -530,14 +579,15 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 }
 
 // ApplyClientMutations applies browser JS `document.cookie` writes and deletions billed to the
-// isolated client quota.
+// isolated client quota and returns self-healing rollback CookieDeltas whenever a client write
+// raced with and was blocked by an authoritative HttpOnly cookie.
 //   - HttpOnly table is structurally untouchable (never mutated, shadowed, or evicted by JS).
 //   - On non-secure origins, existing Secure visible cookies are protected (RFC 6265bis §5.7).
 //   - On secure origins (HTTPS/loopback), JS may legitimately update/delete non-HttpOnly Secure
 //     cookies (e.g. csrftoken / XSRF-TOKEN), eliminating CookieMirror split-brain (H-18 / M-13).
-func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientCookieMutation) {
+func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientCookieMutation) []CookieDelta {
 	if targetURL == nil || len(muts) == 0 {
-		return
+		return nil
 	}
 	if len(muts) > MaxClientMutationsPerCall {
 		muts = muts[:MaxClientMutationsPerCall]
@@ -546,6 +596,7 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 	isSecureOrigin := isSecureCookieOrigin(targetURL)
 	now := time.Now()
 
+	var rollbackDeltas []CookieDelta
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.pruneExpiredLocked(now)
@@ -586,14 +637,25 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 		}
 
 		// Structural HttpOnly boundary: JS can NEVER shadow or mutate any HttpOnly cookie on any path.
-		blockedByHttpOnly := false
+		// Emit a self-healing rollback delta (delete visible phantom + re-assert value-less guard)
+		// so concurrent login/document.cookie races never leave phantom entries in CookieMirror.
+		var blocker *storedCookie
 		for _, existing := range j.httpOnly {
 			if existing.name == name && cookieDomainMatches(reqHost, existing.domain, existing.hostOnly) {
-				blockedByHttpOnly = true
-				break
+				if blocker == nil || !existing.hasExpiry || (blocker.hasExpiry && existing.expires.After(blocker.expires)) {
+					blocker = existing
+				}
 			}
 		}
-		if blockedByHttpOnly {
+		if blocker != nil {
+			var blockerExpMs int64
+			if blocker.hasExpiry {
+				blockerExpMs = blocker.expires.UnixMilli()
+			}
+			rollbackDeltas = append(rollbackDeltas,
+				CookieDelta{Op: "del", Name: name, Path: cPath},
+				CookieDelta{Op: "set", Name: name, Path: blocker.path, Expires: blockerExpMs, HttpOnly: true},
+			)
 			continue
 		}
 
@@ -671,9 +733,9 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 				createdAt:    now,
 				lastAccessed: now,
 			}
-			// Validate full RFC byte budget BEFORE deleting any existing visible cookie on (name, path)
-			// so a rejected oversized write never destroys an existing valid cookie.
-			if entry.byteSize() > 4096 {
+			// Validate full RFC 6265bis §5.6 name+value budget BEFORE deleting any existing visible
+			// cookie on (name, path) so a rejected oversized write never destroys an existing cookie.
+			if len(entry.name)+len(entry.wireValue()) > MaxCookieNameValueBytes {
 				continue
 			}
 
@@ -683,10 +745,12 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 			j.upsertLocked(key, entry)
 		}
 	}
+	return rollbackDeltas
 }
 
-// ExportNonHttpOnlySnapshot returns a deterministically sorted snapshot of all active non-HttpOnly
-// cookies matching targetURL for initial page sync (server cookies first, then newest accessed).
+// ExportNonHttpOnlySnapshot returns a deterministically sorted mirror snapshot for initial page
+// sync: value-less HttpOnly guards first (so browser document.cookie rejects colliding JS writes
+// synchronously without ever exposing HttpOnly values), followed by active non-HttpOnly cookies.
 func (j *ProxyCookieJar) ExportNonHttpOnlySnapshot(targetURL *url.URL) []CookieDelta {
 	if targetURL == nil {
 		return nil
@@ -704,8 +768,30 @@ func (j *ProxyCookieJar) ExportNonHttpOnlySnapshot(targetURL *url.URL) []CookieD
 		expiresMs    int64
 		secure       bool
 	}
+	type guardKey struct {
+		name string
+		path string
+	}
 
 	j.mu.RLock()
+	guardMap := make(map[guardKey]int64, len(j.httpOnly))
+	for _, c := range j.httpOnly {
+		if c.hasExpiry && !c.expires.After(now) {
+			continue
+		}
+		if !cookieDomainMatches(reqHost, c.domain, c.hostOnly) {
+			continue
+		}
+		var expMs int64
+		if c.hasExpiry {
+			expMs = c.expires.UnixMilli()
+		}
+		gk := guardKey{name: c.name, path: c.path}
+		if prev, exists := guardMap[gk]; !exists || expMs == 0 || (prev != 0 && expMs > prev) {
+			guardMap[gk] = expMs
+		}
+	}
+
 	matched := make([]snapshotItem, 0, len(j.visible))
 	for _, c := range j.visible {
 		if c.hasExpiry && !c.expires.After(now) {
@@ -733,6 +819,23 @@ func (j *ProxyCookieJar) ExportNonHttpOnlySnapshot(targetURL *url.URL) []CookieD
 	}
 	j.mu.RUnlock()
 
+	guards := make([]CookieDelta, 0, len(guardMap))
+	for gk, expMs := range guardMap {
+		guards = append(guards, CookieDelta{
+			Op:       "set",
+			Name:     gk.name,
+			Path:     gk.path,
+			Expires:  expMs,
+			HttpOnly: true,
+		})
+	}
+	sort.Slice(guards, func(i, k int) bool {
+		if guards[i].Name != guards[k].Name {
+			return guards[i].Name < guards[k].Name
+		}
+		return guards[i].Path < guards[k].Path
+	})
+
 	sort.Slice(matched, func(i, k int) bool {
 		if matched[i].fromServer != matched[k].fromServer {
 			return matched[i].fromServer
@@ -746,7 +849,8 @@ func (j *ProxyCookieJar) ExportNonHttpOnlySnapshot(targetURL *url.URL) []CookieD
 		return matched[i].path < matched[k].path
 	})
 
-	out := make([]CookieDelta, 0, len(matched))
+	out := make([]CookieDelta, 0, len(guards)+len(matched))
+	out = append(out, guards...)
 	for _, c := range matched {
 		out = append(out, CookieDelta{
 			Op:      "set",
@@ -873,16 +977,17 @@ func (j *ProxyCookieJar) BuildCookieHeaderWithContext(reqURL *url.URL, ctx Cooki
 
 	clientBytes := 0
 	for _, c := range clientMatched {
-		pairLen := len(c.name) + 1 + len(c.wireValue())
+		nvLen := len(c.name) + len(c.wireValue())
+		pairLen := nvLen + 1
 		sep := 0
 		if len(selected) > 0 {
 			sep = 2
 		}
-		if clientBytes+pairLen > MaxSerializedClientCookieBytes || totalBytes+sep+pairLen > MaxSerializedCookieHeaderBytes {
+		if clientBytes+nvLen > MaxSerializedClientCookieBytes || totalBytes+sep+pairLen > MaxSerializedCookieHeaderBytes {
 			continue
 		}
 		selected = append(selected, c)
-		clientBytes += pairLen
+		clientBytes += nvLen
 		totalBytes += sep + pairLen
 	}
 

@@ -48,7 +48,8 @@ target_url: "http://127.0.0.1:8080"
 # turn_user: "relay-user"
 # turn_pass: ""                             # Prefer TURN_PASS_FILE or TURN_PASS env
 
-# --- Limits, Monitoring & Share Links ---
+# --- Limits, Monitoring, Browser Isolation & Share Links ---
+# cross_origin_isolated: false              # Request Portal COOP+COEP for SharedArrayBuffer / threaded WASM apps
 # max_streams: 512
 # metrics_addr: "127.0.0.1:9091"
 # portal_url: "https://portal.example.com"  # Used when minting offline links with `-mint-link`

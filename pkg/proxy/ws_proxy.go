@@ -132,8 +132,9 @@ func (wp *WSProxy) HandleStream(
 	}
 
 	credentialsOmit := (reqHdr.FetchCtx & protocol.FetchCtxCredentialsOmit) != 0
+	var rollbackDeltas []CookieDelta
 	if jar != nil && !credentialsOmit && len(reqHdr.CookieMutations) > 0 {
-		jar.ApplyClientMutations(wp.policy.CookieURL(dest.URL), cookieEntriesToMutations(reqHdr.CookieMutations))
+		rollbackDeltas = jar.ApplyClientMutations(wp.policy.CookieURL(dest.URL), cookieEntriesToMutations(reqHdr.CookieMutations))
 	}
 	readonly := capScope != nil && capScope.Readonly
 	upstreamHeaders := wp.policy.SanitizeRequestHeaders(
@@ -215,9 +216,12 @@ func (wp *WSProxy) HandleStream(
 
 	var respFields []protocol.HeaderField
 	var wsDeltas []CookieDelta
+	if len(rollbackDeltas) > 0 {
+		wsDeltas = append(wsDeltas, rollbackDeltas...)
+	}
 	if resp != nil && !credentialsOmit {
 		if setCookies := resp.Header.Values("Set-Cookie"); len(setCookies) > 0 && jar != nil {
-			wsDeltas = jar.SaveResponseCookies(wp.policy.CookieURL(dest.URL), setCookies)
+			wsDeltas = append(wsDeltas, jar.SaveResponseCookies(wp.policy.CookieURL(dest.URL), setCookies)...)
 		}
 	}
 	if sp := conn.Subprotocol(); sp != "" {
@@ -227,7 +231,7 @@ func (wp *WSProxy) HandleStream(
 		http.StatusSwitchingProtocols,
 		0,
 		respFields,
-		dedupCookieEntries(cookieDeltasToEntries(wsDeltas)),
+		prepareResponseCookieEntries(wsDeltas),
 	)
 	if err != nil || stream.WriteHeaders(respTLV, false) != nil {
 		_ = conn.CloseNow()
