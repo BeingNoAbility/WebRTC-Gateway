@@ -64,6 +64,7 @@ type Session struct {
 	candidateCount      int
 	candidateTimestamps []time.Time
 	requireVisAuth      bool
+	crossOriginIsolated bool
 	agentPubKeyB64      string
 }
 
@@ -243,9 +244,11 @@ func (s *Session) SendErrorAndCloseAsync(code, msg string, wsStatus websocket.St
 	go s.SendErrorAndClose(code, msg, wsStatus)
 }
 
-func (s *Session) MarkRegistered(pk []byte, requireVisitorAuth bool) {
+func (s *Session) MarkRegistered(pk []byte, requireVisitorAuth bool, crossOriginIsolated ...bool) {
+	coi := len(crossOriginIsolated) > 0 && crossOriginIsolated[0]
 	s.stateMu.Lock()
 	s.requireVisAuth = requireVisitorAuth
+	s.crossOriginIsolated = coi
 	s.agentPubKeyB64 = base64.RawURLEncoding.EncodeToString(pk)
 	s.stateMu.Unlock()
 }
@@ -253,6 +256,13 @@ func (s *Session) MarkRegistered(pk []byte, requireVisitorAuth bool) {
 func (s *Session) RequireVisitorAuth() bool {
 	s.stateMu.Lock()
 	v := s.requireVisAuth
+	s.stateMu.Unlock()
+	return v
+}
+
+func (s *Session) CrossOriginIsolated() bool {
+	s.stateMu.Lock()
+	v := s.crossOriginIsolated
 	s.stateMu.Unlock()
 	return v
 }

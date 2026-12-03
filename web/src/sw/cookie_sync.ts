@@ -40,6 +40,27 @@ export class CookieMirror extends CookieMirrorStore {
   private mutVerSeq = 0;
   private readonly clientLastSeq = new Map<string, number>();
 
+  override setOrDeleteHttpOnlyGuard(
+    op: 'set' | 'del',
+    name: string,
+    rawPath: string | undefined,
+    expires: number | undefined,
+    now = Date.now()
+  ): void {
+    super.setOrDeleteHttpOnlyGuard(op, name, rawPath, expires, now);
+    const exp = expires && expires > 0 ? expires : 0;
+    const deleted = op === 'del' || (exp > 0 && exp <= now);
+    if (!deleted && name) {
+      // Purge any queued pre-login/client mutations sharing this name so they can neither
+      // waste outbound mutation slots nor resurrect later if the HttpOnly cookie is deleted.
+      for (const [k, entry] of this.pendingMutations) {
+        if (entry.mut.name === name) {
+          this.pendingMutations.delete(k);
+        }
+      }
+    }
+  }
+
   /**
    * Applies client JS mutations (`document.cookie = ...`) to the in-memory mirror,
    * queues them for upstream delivery, and returns normalized CookieDeltas for sibling tabs.
@@ -60,6 +81,7 @@ export class CookieMirror extends CookieMirrorStore {
     const deltas: CookieDelta[] = [];
     for (const m of mutations) {
       if (!isClientCookieMutation(m)) continue;
+      if (this.isHttpOnlyBlocked(m.name, now)) continue;
       const res = this.setOrDelete(m.op, m.name, m.value, m.path, m.expires, now, m.secure);
       if (res.deleted) {
         const delDelta: CookieDelta = { op: 'del', name: m.name, path: res.path };
@@ -212,7 +234,11 @@ export class CookieMirror extends CookieMirrorStore {
   replaceFromAuthoritative(initialCookies: CookieDelta[], now = Date.now()): CookieDelta[] {
     const base = new CookieMirrorStore();
     base.applyDeltas(initialCookies, now);
-    for (const { mut } of this.pendingMutations.values()) {
+    for (const [k, { mut }] of this.pendingMutations) {
+      if (base.isHttpOnlyBlocked(mut.name, now)) {
+        this.pendingMutations.delete(k);
+        continue;
+      }
       base.setOrDelete(mut.op, mut.name, mut.value, mut.path, mut.expires, now, mut.secure);
     }
     return this.replaceSnapshot(base.snapshot(now), now);

@@ -306,6 +306,16 @@ test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, and escapin
   )
   assert.doesNotMatch(withCustomSecrets.server.yaml, /super-secret-/)
   assert.doesNotMatch(withCustomSecrets.agent.yaml, /super-secret-/)
+  assert.doesNotMatch(withCustomSecrets.agent.yaml, /cross_origin_isolated:/)
+  assert.doesNotMatch(withCustomSecrets.agent.cli, /-cross-origin-isolated/)
+
+  // Opt-in Cross-Origin Isolation flag emits cross_origin_isolated: true in YAML and -cross-origin-isolated in CLI
+  const coiBundle = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', { crossOriginIsolated: true }),
+  )
+  assert.deepEqual(coiBundle.issues.filter((i) => i.level === 'error'), [])
+  assert.match(coiBundle.agent.yaml, /cross_origin_isolated: true/)
+  assert.match(coiBundle.agent.cli, /-cross-origin-isolated/)
 })
 
 test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes strict KnownFields & Fail-Closed validation', (t) => {
@@ -414,6 +424,15 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
         turnUser: 'relay',
         turnPass: 'turn-pass-9876543210ab',
         enableMetrics: true,
+      }),
+    },
+    {
+      name: 'cross-origin-isolated-http',
+      input: withTestSecrets('tier1-dual-domain', {
+        serverRuntime: 'systemd',
+        agentRuntime: 'systemd',
+        agentTargetKind: 'http',
+        crossOriginIsolated: true,
       }),
     },
   ]

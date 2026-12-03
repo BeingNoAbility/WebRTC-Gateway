@@ -90,6 +90,7 @@ export interface TunnelBridgeCallbacks {
   onCookieDeltas?: (deltas: CookieDelta[]) => void;
   onSwEvicted?: (path?: string) => void;
   onRootDownloadStarted?: (filename: string) => void;
+  onCoiRequired?: () => void;
   onLog?: (line: string) => void;
 }
 
@@ -133,7 +134,9 @@ function fromCookieTLVEntries(entries: CookieTLVEntry[] | undefined): CookieDelt
       name: e.name,
       path: e.path || '/',
     };
-    if (out.op === 'set') {
+    if (e.httpOnly) {
+      out.httpOnly = true;
+    } else if (out.op === 'set') {
       out.value = e.value;
     }
     if (e.expiresMs > 0) {
@@ -313,6 +316,10 @@ export class TunnelBridge {
           this.callbacks.onRootDownloadStarted?.(fname);
           break;
         }
+
+        case 'PORTAL_COI_REQUIRED':
+          this.callbacks.onCoiRequired?.();
+          break;
 
         case 'TUNNEL_FETCH_REQUEST': {
           const reqPort = ev.ports?.[0];

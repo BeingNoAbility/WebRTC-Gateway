@@ -14,6 +14,7 @@ export interface SignalJoinedMsg {
   sessionId: string;
   online: boolean;
   requireVisitorAuth: boolean;
+  crossOriginIsolated: boolean;
   agentPk: string;
 }
 
@@ -21,6 +22,7 @@ export interface SignalPeerStatusMsg {
   nodeId: string;
   online: boolean;
   requireVisitorAuth: boolean;
+  crossOriginIsolated: boolean;
   agentPk: string;
 }
 
@@ -66,6 +68,7 @@ export class SignalingClient {
   private sessionId = '';
   private online = false;
   private requireVisitorAuth = true;
+  private crossOriginIsolated = false;
   private agentPk = '';
 
   constructor(
@@ -91,6 +94,7 @@ export class SignalingClient {
         sessionId: this.sessionId,
         online: this.online,
         requireVisitorAuth: this.requireVisitorAuth,
+        crossOriginIsolated: this.crossOriginIsolated,
         agentPk: this.agentPk,
       });
     }
@@ -139,11 +143,13 @@ export class SignalingClient {
               sessionId: typeof parsed.session_id === 'string' ? parsed.session_id : '',
               online: Boolean(parsed.online),
               requireVisitorAuth: Boolean(parsed.require_visitor_auth),
+              crossOriginIsolated: Boolean(parsed.cross_origin_isolated),
               agentPk: typeof parsed.agent_pk === 'string' ? parsed.agent_pk : '',
             };
             this.sessionId = msg.sessionId;
             this.online = msg.online;
             this.requireVisitorAuth = msg.requireVisitorAuth;
+            this.crossOriginIsolated = msg.crossOriginIsolated;
             this.agentPk = msg.agentPk;
             clearTimeout(joinTimeout);
             if (!settled) {
@@ -159,10 +165,12 @@ export class SignalingClient {
               nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
               online: Boolean(parsed.online),
               requireVisitorAuth: Boolean(parsed.require_visitor_auth),
+              crossOriginIsolated: Boolean(parsed.cross_origin_isolated),
               agentPk: typeof parsed.agent_pk === 'string' ? parsed.agent_pk : '',
             };
             this.online = msg.online;
             this.requireVisitorAuth = msg.requireVisitorAuth;
+            this.crossOriginIsolated = msg.crossOriginIsolated;
             if (msg.agentPk) this.agentPk = msg.agentPk;
             this.callbacks.onPeerStatus?.(msg);
             break;

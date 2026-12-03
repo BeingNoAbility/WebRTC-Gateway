@@ -100,21 +100,21 @@ $$\text{StreamID}_{\text{next}} = \text{StreamID}_{\text{prev}} + 1 \quad (1 \le
 
 ### 1. 请求与响应 TLV 编码
 
-请求头与响应头采用二进制大端编码，内嵌 `FetchCtx`（bit 0 = `SameOriginClient`、bit 1 = `ClientDecompressGzip`、bit 2 = `CredentialsOmit`，其余保留位严格拒绝）、`RespFlags`（`DecompressGzip`）与行内 Cookie 变更/差量 TLV（在 1 字节 `op` 高位 `0x80` 复用 `Secure` 标志以原生支持安全上下文下的 `__Host-` / `__Secure-` Cookie，消除带外竞态并严格校验 `0 <= expiresMs <= Number.MAX_SAFE_INTEGER`），天然保留多值 Header（如多条 `Content-Security-Policy` 或 `Vary`）与有效 UTF-8 字符（含 BOM），并严格拒绝控制字符、CR/LF/NUL 与请求目标中的 ASCII 空格（`0x20`）：
+请求头与响应头采用二进制大端编码（单头块总长上限 `64 KiB`），内嵌 `FetchCtx`（bit 0 = `SameOriginClient`、bit 1 = `ClientDecompressGzip`、bit 2 = `CredentialsOmit`，其余保留位严格拒绝）、`RespFlags`（`DecompressGzip`）与行内 Cookie 变更/差量 TLV（1 字节 `opFlags` 复用 bit 7 `0x80` 表示 `Secure` 以支持 `__Host-`/`__Secure-` Cookie，Response TLV 另复用 bit 6 `0x40` 表示无值 `HttpOnly` 占位守卫且强制要求 `valLen == 0`，Request TLV 严格拒绝 bit 6；消除带外竞态并严格校验 `0 <= expiresMs <= Number.MAX_SAFE_INTEGER`），天然保留多值 Header（如多条 `Content-Security-Policy` 或 `Vary`）与有效 UTF-8 字符（含 BOM），并严格拒绝控制字符、CR/LF/NUL 与请求目标中的 ASCII 空格（`0x20`）：
 
 ```text
-Request TLV:
+Request TLV (<= 64 KiB total):
   [u8 kind (1=HTTP, 2=WS)] [u8 fetchCtxFlags] [u8 methodLen] [method UTF-8]
   [u16 targetLen] [target UTF-8 (no spaces/ctl)] [u16 headerCount <= 1024]
   repeat headerCount: [u16 nameLen] [lowercase name] [u16 valLen] [value UTF-8]
   [u16 cookieMutCount <= 32]
   repeat cookieMutCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]
 
-Response TLV:
+Response TLV (<= 64 KiB total):
   [u16 status (100..599)] [u8 respFlags (bit0=DecompressGzip)] [u16 headerCount <= 1024]
   repeat headerCount: [u16 nameLen] [lowercase name] [u16 valLen] [value UTF-8]
-  [u16 cookieDeltaCount <= 64]
-  repeat cookieDeltaCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]
+  [u16 cookieDeltaCount <= 256]
+  repeat cookieDeltaCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit6=HttpOnly guard [valLen=0]; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]
 ```
 
 ### 2. 同通道流式 WebSocket 分片

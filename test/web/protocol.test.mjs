@@ -119,6 +119,7 @@ test('P2PMux V8 Golden Vectors (TS codec parity with Go + H-6 BOM preservation)'
         expiresMs: c.expires_ms,
       };
       if (c.secure) e.secure = true;
+      if (c.http_only) e.httpOnly = true;
       return e;
     });
     const enc = tlvMod.encodeResponseHeaders({
@@ -536,4 +537,82 @@ test('PoolMux V8 TS Audit Regressions (P1-7, P2-7): WSStream concurrent sendMess
   ws2.reset(frameMod.ErrorCode.CANCEL);
   mux.close();
   await p1.catch(() => {});
+});
+
+test('P2PMux V8 TS Round 6: 256 cookie deltas ceiling & value-less HttpOnly guard TLV validation', async () => {
+  const tlvMod = await loadTsBundle('web/src/protocol/tlv.ts');
+
+  // Ticket 2: 256 response cookie deltas pass; 257 fail closed.
+  const deltas256 = Array.from({ length: tlvMod.MAX_RESPONSE_COOKIE_DELTAS }, (_, i) => ({
+    op: tlvMod.CookieOp.SET,
+    name: `c${i}`,
+    value: `v${i}`,
+    path: '/',
+    expiresMs: 0,
+  }));
+  const raw256 = tlvMod.encodeResponseHeaders({ status: 200, headers: [], cookieDeltas: deltas256 });
+  const dec256 = tlvMod.decodeResponseHeaders(raw256);
+  assert.equal(dec256.cookieDeltas.length, 256);
+  assert.throws(
+    () =>
+      tlvMod.encodeResponseHeaders({
+        status: 200,
+        headers: [],
+        cookieDeltas: [...deltas256, { op: tlvMod.CookieOp.SET, name: 'over', value: '1', path: '/', expiresMs: 0 }],
+      }),
+    /too many cookie/i
+  );
+
+  // Ticket 5: Response HttpOnly guard (value === '') round-trips cleanly.
+  const rawGuard = tlvMod.encodeResponseHeaders({
+    status: 200,
+    headers: [],
+    cookieDeltas: [
+      { op: tlvMod.CookieOp.SET, name: 'sid', value: '', path: '/', expiresMs: 0, httpOnly: true },
+      { op: tlvMod.CookieOp.DEL, name: 'old', value: '', path: '/app', expiresMs: 0, httpOnly: true },
+    ],
+  });
+  const decGuard = tlvMod.decodeResponseHeaders(rawGuard);
+  assert.equal(decGuard.cookieDeltas.length, 2);
+  assert.equal(decGuard.cookieDeltas[0].httpOnly, true);
+  assert.equal(decGuard.cookieDeltas[0].value, '');
+  assert.equal(decGuard.cookieDeltas[1].httpOnly, true);
+  assert.equal(decGuard.cookieDeltas[1].op, tlvMod.CookieOp.DEL);
+
+  // Negative: Response HttpOnly guard with non-empty value MUST be rejected on encode.
+  assert.throws(
+    () =>
+      tlvMod.encodeResponseHeaders({
+        status: 200,
+        headers: [],
+        cookieDeltas: [
+          { op: tlvMod.CookieOp.SET, name: 'sid', value: 'secret', path: '/', expiresMs: 0, httpOnly: true },
+        ],
+      }),
+    /HttpOnly/i
+  );
+
+  // Negative: Request TLV MUST reject HttpOnly flag on encode AND wire decode.
+  assert.throws(
+    () =>
+      tlvMod.encodeRequestHeaders({
+        kind: tlvMod.StreamKind.HTTP,
+        method: 'GET',
+        target: '/',
+        headers: [],
+        cookieMutations: [
+          { op: tlvMod.CookieOp.SET, name: 'sid', value: '', path: '/', expiresMs: 0, httpOnly: true },
+        ],
+      }),
+    /HttpOnly/i
+  );
+  const reqRaw = tlvMod.encodeRequestHeaders({
+    kind: tlvMod.StreamKind.HTTP,
+    method: 'GET',
+    target: '/',
+    headers: [],
+    cookieMutations: [{ op: tlvMod.CookieOp.SET, name: 'a', value: '', path: '/', expiresMs: 0 }],
+  });
+  reqRaw[13] |= tlvMod.COOKIE_OP_FLAG_HTTP_ONLY;
+  assert.throws(() => tlvMod.decodeRequestHeaders(reqRaw), /invalid cookie op/i);
 });

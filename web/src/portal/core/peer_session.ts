@@ -75,6 +75,7 @@ export function formatHandshakeTimeoutReason(diag: HandshakeTimeoutDiag): string
 export interface PeerSessionCallbacks {
   onStatus: (status: string, detail?: string) => void;
   onLog: (line: string) => void;
+  onCrossOriginIsolationRequired?: () => boolean;
   onAuthRequired: (nodeId: string) => void;
   onAuthFailed: (code: string, message: string, retryAfterSec?: number) => void;
   onKeyMismatch: (result: KeyVerifyResult, isPinned: boolean) => void;
@@ -214,7 +215,7 @@ export class PeerSession {
         if (msg.online) {
           if (!this.pc && !this.pcInFlight && !this.waitingForPasswordBeforePC) {
             this.cancelSilentReconnect();
-            void this.handleAgentReady(gen, msg.agentPk, msg.requireVisitorAuth);
+            void this.handleAgentReady(gen, msg.agentPk, msg.requireVisitorAuth, msg.crossOriginIsolated);
           }
         } else {
           if (this.pc) {
@@ -289,14 +290,20 @@ export class PeerSession {
     }
     if (!this.pc && !this.pcInFlight && !this.waitingForPasswordBeforePC) {
       this.cancelSilentReconnect();
-      await this.handleAgentReady(gen, joined.agentPk, joined.requireVisitorAuth);
+      await this.handleAgentReady(
+        gen,
+        joined.agentPk,
+        joined.requireVisitorAuth,
+        joined.crossOriginIsolated
+      );
     }
   }
 
   private async handleAgentReady(
     gen: number,
     agentPk: string,
-    requireVisitorAuth: boolean
+    requireVisitorAuth: boolean,
+    crossOriginIsolated: boolean
   ): Promise<void> {
     if (this.generation !== gen || this.destroyed || this.pc || this.pcInFlight) return;
     this.pcInFlight = true;
@@ -325,6 +332,16 @@ export class PeerSession {
           this.callbacks.onKeyMismatch(preCheck, preCheck.status === 'pinned_mismatch');
           return;
         }
+      }
+
+      if (
+        !this.everAuthenticated &&
+        crossOriginIsolated &&
+        this.callbacks.onCrossOriginIsolationRequired?.()
+      ) {
+        this.cancelSilentReconnect();
+        this.closeSignaling();
+        return;
       }
 
       if (requireVisitorAuth && !this.authClient.hasCachedCredentialsFor(agentPk)) {

@@ -43,16 +43,23 @@ export function resolvePatchAssetUrl(): string {
 }
 
 export function pruneAndBoundBootConfig(cfg: PatchInjectConfig, now = Date.now()): PatchInjectConfig {
-  const freshCookies = (cfg.initCookies || []).filter(
-    (c) => !(c.expires && c.expires > 0 && c.expires <= now)
-  );
+  const freshGuards: CookieDelta[] = [];
+  const freshVisible: CookieDelta[] = [];
+  for (const c of cfg.initCookies || []) {
+    if (c.expires && c.expires > 0 && c.expires <= now) continue;
+    if (c.httpOnly) {
+      freshGuards.push(c);
+    } else {
+      freshVisible.push(c);
+    }
+  }
   const out: PatchInjectConfig = {
     nodeId: cfg.nodeId,
     portalOrigin: cfg.portalOrigin,
     backendOrigin: cfg.backendOrigin,
     cookieSecureContext: cfg.cookieSecureContext,
     pinnedPk: cfg.pinnedPk,
-    initCookies: freshCookies,
+    initCookies: freshGuards.concat(freshVisible),
   };
   let encoded = textEncoder.encode(JSON.stringify(out));
   while (encoded.byteLength > MAX_BOOT_JSON_BYTES && out.initCookies.length > 0) {

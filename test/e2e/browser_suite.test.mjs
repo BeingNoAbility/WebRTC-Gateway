@@ -3914,3 +3914,470 @@ test('V7 Suite 10: Round 5 Static ?download=1, Binary -file Banner, Signal Metri
     await new Promise((resolve) => capBackend.close(resolve));
   }
 });
+
+// ============================================================================
+// Suite 11: Round 6 Black-Box Audit Regressions
+// Verifies:
+//  - Ticket 1: On-demand Cross-Origin Isolation (SharedArrayBuffer + Atomics +
+//    blob: & URL Workers) with Agent `-cross-origin-isolated` (single auth prompt),
+//    runtime auto-switch on Public nodes, and one-click Portal banner on Auth nodes;
+//  - Ticket 2: 100 visible Set-Cookie deltas in a single response;
+//  - Ticket 3: Mid-transfer static file truncate rejects fetch() instead of silent short read;
+//  - Ticket 5: Value-less HttpOnly guard sync (zero JS phantom, zero cookieStore onchange,
+//    boot.js rejects fetch() with 403);
+//  - Ticket 6: RFC 6265bis 4096-byte name+value single-cookie cap;
+//  - Ticket 7: Differentiated HTTP 502 header-limit messages ((64 KiB) vs (1024 headers)).
+// ============================================================================
+test('V8 Suite 11: Round 6 COI/SharedArrayBuffer, 100-Cookie Delta, Static Truncate, HttpOnly Zero-Phantom & 4096B Cap', async () => {
+  const sigPort = await getFreePort();
+  const coiBackendPort = await getFreePort();
+  const cookieBackendPort = await getFreePort();
+  const chromeProfile = path.join(workDir, 'suite11-profile');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+
+  // 1. COI upstream backend (COOP: same-origin + COEP: require-corp).
+  const coiSockets = new Set();
+  const coiBackend = http.createServer((req, res) => {
+    const rawUrl = req.url || '/';
+    if (rawUrl === '/') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp',
+      });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>COI App</title></head>' +
+          '<body><h1 id="coi-h1">COI APP READY</h1></body></html>'
+      );
+      return;
+    }
+    if (rawUrl === '/coi-worker.js') {
+      // Deliberately omit COEP header on worker script to verify SW injects COEP: require-corp in COI mode.
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(
+        'self.onmessage = (e) => { const view = new Int32Array(e.data); Atomics.store(view, 0, 99); self.postMessage({ coi: self.crossOriginIsolated, val: Atomics.load(view, 0) }); };'
+      );
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('NOT-FOUND');
+  });
+  coiBackend.on('connection', (s) => {
+    coiSockets.add(s);
+    s.once('close', () => coiSockets.delete(s));
+  });
+  await new Promise((resolve) => coiBackend.listen(coiBackendPort, '127.0.0.1', resolve));
+
+  // 2. Cookie & Header lab backend (Tickets 2, 5, 6, 7).
+  const cookieSockets = new Set();
+  const cookieBackend = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Cookie Lab</title></head>' +
+          '<body><h1 id="ck-h1">COOKIE LAB READY</h1></body></html>'
+      );
+      return;
+    }
+    if (u.pathname === '/cookies-100') {
+      const hdrs = [['Content-Type', 'text/plain']];
+      for (let i = 0; i < 100; i++) {
+        hdrs.push(['Set-Cookie', `c${String(i).padStart(3, '0')}=v${String(i).padStart(3, '0')}; Path=/`]);
+      }
+      res.writeHead(200, hdrs);
+      res.end('cookies-100-ok');
+      return;
+    }
+    if (u.pathname === '/set-ho') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'Set-Cookie': 'sid=secret_v1; Path=/; HttpOnly',
+      });
+      res.end('ho-set');
+      return;
+    }
+    if (u.pathname === '/del-ho') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'Set-Cookie': 'sid=; Path=/; Max-Age=0; HttpOnly',
+      });
+      res.end('ho-del');
+      return;
+    }
+    if (u.pathname === '/cookie-size') {
+      const n = Number(u.searchParams.get('n') || '0');
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'Set-Cookie': `sz=${'a'.repeat(n)}; Path=/`,
+      });
+      res.end(`set-${n}`);
+      return;
+    }
+    if (u.pathname === '/echo-cookie') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ cookie: req.headers.cookie || '' }));
+      return;
+    }
+    if (u.pathname === '/hdr-64k') {
+      const hdrs = [['Content-Type', 'text/plain']];
+      const v = 'x'.repeat(200);
+      for (let i = 0; i < 400; i++) hdrs.push([`X-Big-${i}`, v]);
+      res.writeHead(200, hdrs);
+      res.end('hdr-64k');
+      return;
+    }
+    if (u.pathname === '/hdr-1030') {
+      const hdrs = [['Content-Type', 'text/plain']];
+      for (let i = 0; i < 1030; i++) hdrs.push([`X-Cnt-${i}`, '1']);
+      res.writeHead(200, hdrs);
+      res.end('hdr-1030');
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('NOT-FOUND');
+  });
+  cookieBackend.on('connection', (s) => {
+    cookieSockets.add(s);
+    s.once('close', () => cookieSockets.delete(s));
+  });
+  await new Promise((resolve) => cookieBackend.listen(cookieBackendPort, '127.0.0.1', resolve));
+
+  // 3. Static dir for mid-transfer truncate test (Ticket 3).
+  const truncDir = path.join(workDir, 'suite11-trunc');
+  fs.mkdirSync(truncDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(truncDir, 'index.html'),
+    '<!doctype html><html><head><meta charset="utf-8"><title>Trunc Lab</title></head><body><h1 id="tr-h1">TRUNC LAB READY</h1></body></html>'
+  );
+  const bigBinPath = path.join(truncDir, 'big.bin');
+  const bigBinSize = 8 * 1024 * 1024; // 8 MiB
+  fs.writeFileSync(bigBinPath, Buffer.alloc(bigBinSize, 0x5a));
+
+  const sigSecret = 's11-secret-16bytes-ok';
+  const portalOrigin = `http://localhost:${sigPort}`;
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-dev',
+    '-signal-secret', sigSecret,
+  ]);
+  const agents = [];
+  let chrome = null;
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      await r.body?.cancel();
+      return r.ok;
+    }, 10_000, 'suite11 signal /healthz');
+
+    const startAgent = async (nodeId, extraArgs) => {
+      const proc = spawnLoggedProcess(agentBin, [
+        '-id', nodeId,
+        '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+        '-signal-secret', sigSecret,
+        '-identity-key', path.join(workDir, `${nodeId}.key`),
+        '-ice-mdns=false',
+        '-stun-servers', 'none',
+        ...extraArgs,
+      ]);
+      agents.push(proc);
+      await waitFor(() => proc.getLogs().includes(`Registered node=${nodeId}`), 10_000, `${nodeId} reg`);
+      return proc;
+    };
+
+    await startAgent('r6-coi-auth', [
+      '-access-secret', 's11-coi-pass',
+      '-target', `http://127.0.0.1:${coiBackendPort}`,
+      '-cross-origin-isolated',
+    ]);
+    await startAgent('r6-coi-public', [
+      '-allow-public',
+      '-target', `http://127.0.0.1:${coiBackendPort}`,
+    ]);
+    await startAgent('r6-coi-banner', [
+      '-access-secret', 's11-banner-pass',
+      '-target', `http://127.0.0.1:${coiBackendPort}`,
+    ]);
+    await startAgent('r6-cookies', [
+      '-allow-public',
+      '-target', `http://127.0.0.1:${cookieBackendPort}`,
+    ]);
+    await startAgent('r6-trunc', [
+      '-allow-public',
+      '-dir', truncDir,
+      '-file-inline-active',
+    ]);
+
+    chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
+    const isS11Frame = (u) => u.includes('.localhost:') && !u.includes('/__p2p_gw__/');
+
+    // --- 11A. Ticket 1 (Opt-in `-cross-origin-isolated` + Password Auth: single prompt, full COI + SAB + Workers) ---
+    {
+      const tab = await openPageTab(chrome.client, `${portalOrigin}/#r6-coi-auth`);
+      // Portal MUST redirect to /?coi=1 BEFORE showing the password modal!
+      await waitFor(
+        () => tab.eval(`location.search.includes('coi=1') && Boolean(document.querySelector('.p2p-modal-form input[type="password"]'))`).catch(() => false),
+        15_000,
+        'Ticket 1: Portal must switch to ?coi=1 before password prompt'
+      );
+      assert.equal(await tab.eval('self.crossOriginIsolated'), true, 'Portal top-level must be crossOriginIsolated');
+      await submitOwnerPassword(tab, 's11-coi-pass');
+      await waitFor(
+        () => tab.evalInChildFrame(isS11Frame, `document.getElementById('coi-h1')?.textContent === 'COI APP READY'`).catch(() => false),
+        20_000,
+        'Ticket 1: COI auth appFrame READY'
+      );
+      const coiRes = await tab.evalInChildFrame(
+        isS11Frame,
+        `(async () => {
+          const isCoi = self.crossOriginIsolated;
+          const sab = new SharedArrayBuffer(16);
+          const arr = new Int32Array(sab);
+          Atomics.store(arr, 0, 7);
+          const blobUrl = URL.createObjectURL(new Blob([
+            'self.onmessage = (e) => { const v = new Int32Array(e.data); Atomics.store(v, 0, 42); self.postMessage({ coi: self.crossOriginIsolated, val: Atomics.load(v, 0) }); };'
+          ], { type: 'application/javascript' }));
+          const blobWorkerRes = await new Promise((resolve, reject) => {
+            const w = new Worker(blobUrl);
+            w.onmessage = (ev) => { w.terminate(); URL.revokeObjectURL(blobUrl); resolve(ev.data); };
+            w.onerror = (err) => { w.terminate(); reject(new Error(err.message || 'blob worker err')); };
+            w.postMessage(sab);
+          });
+          const urlWorkerRes = await new Promise((resolve, reject) => {
+            const w = new Worker('/coi-worker.js');
+            w.onmessage = (ev) => { w.terminate(); resolve(ev.data); };
+            w.onerror = (err) => { w.terminate(); reject(new Error(err.message || 'url worker err')); };
+            w.postMessage(sab);
+          });
+          return { isCoi, blobWorkerRes, urlWorkerRes, finalVal: Atomics.load(arr, 0) };
+        })()`,
+        15_000
+      );
+      assert.equal(coiRes.isCoi, true, 'Ticket 1: appFrame must have self.crossOriginIsolated === true');
+      assert.deepEqual(coiRes.blobWorkerRes, { coi: true, val: 42 });
+      assert.deepEqual(coiRes.urlWorkerRes, { coi: true, val: 99 });
+      assert.equal(coiRes.finalVal, 99);
+      assert.deepEqual(tab.getGatewayErrors(), []);
+      assert.deepEqual(tab.getExceptions(), []);
+      await tab.close();
+    }
+
+    // --- 11B. Ticket 1 (Runtime detection WITHOUT `-cross-origin-isolated`: Public auto-switch + Auth banner) ---
+    {
+      const pubTab = await openPageTab(chrome.client, `${portalOrigin}/#r6-coi-public`);
+      await waitFor(
+        () =>
+          pubTab
+            .evalInChildFrame(
+              isS11Frame,
+              `document.getElementById('coi-h1')?.textContent === 'COI APP READY' && self.crossOriginIsolated === true`
+            )
+            .catch(() => false),
+        25_000,
+        'Ticket 1: Public node without flag must auto-switch to ?coi=1 and reach crossOriginIsolated === true'
+      );
+      assert.equal(await pubTab.eval(`location.search.includes('coi=1') && self.crossOriginIsolated === true`), true);
+      await pubTab.close();
+
+      const bannerTab = await openPageTab(chrome.client, `${portalOrigin}/#r6-coi-banner`);
+      await submitOwnerPassword(bannerTab, 's11-banner-pass');
+      await waitFor(
+        () => bannerTab.eval(`Boolean(document.getElementById('coiSwitchBtn'))`).catch(() => false),
+        20_000,
+        'Ticket 1: Auth node without flag must show #coiSwitchBtn banner'
+      );
+      assert.equal(await bannerTab.eval('self.crossOriginIsolated'), false, 'Default Portal stays non-COI before opt-in');
+      await bannerTab.eval(`document.getElementById('coiSwitchBtn').click()`);
+      await waitFor(
+        () => bannerTab.eval(`location.search.includes('coi=1') && Boolean(document.querySelector('.p2p-modal-form input[type="password"]'))`).catch(() => false),
+        15_000,
+        'Ticket 1: Clicking #coiSwitchBtn must switch to ?coi=1 and re-prompt cleanly'
+      );
+      await submitOwnerPassword(bannerTab, 's11-banner-pass');
+      await waitFor(
+        () =>
+          bannerTab
+            .evalInChildFrame(
+              isS11Frame,
+              `document.getElementById('coi-h1')?.textContent === 'COI APP READY' && self.crossOriginIsolated === true`
+            )
+            .catch(() => false),
+        20_000,
+        'Ticket 1: After banner switch, appFrame must achieve crossOriginIsolated === true'
+      );
+      await bannerTab.close();
+    }
+
+    // --- 11C. Tickets 2, 5, 6, 7 (100 cookies, HttpOnly zero-phantom, 4096B cap, boot.js 403, differentiated 502) ---
+    {
+      const ckTab = await openPageTab(chrome.client, `${portalOrigin}/#r6-cookies`);
+      await waitFor(
+        () => ckTab.evalInChildFrame(isS11Frame, `document.getElementById('ck-h1')?.textContent === 'COOKIE LAB READY'`).catch(() => false),
+        20_000,
+        'Suite 11 cookie lab READY'
+      );
+      const ckRes = await ckTab.evalInChildFrame(
+        isS11Frame,
+        `(async () => {
+          // Ticket 5 hardening: fetch('/__p2p_gw__/boot.js') must return 403.
+          const bootFetchStatus = (await fetch('/__p2p_gw__/boot.js')).status;
+
+          // Ticket 5: HttpOnly zero-phantom check.
+          await fetch('/set-ho');
+          const csChanges = [];
+          const onChange = (ev) => csChanges.push({ changed: ev.changed.map(c => c.name), deleted: ev.deleted.map(c => c.name) });
+          cookieStore.addEventListener('change', onChange);
+          document.cookie = 'sid=phantom; path=/';
+          const syncDocCookieAfterPhantom = document.cookie;
+          await cookieStore.set('sid', 'phantom_cs');
+          const csGetSid = await cookieStore.get('sid');
+          const echoWhileHo = (await fetch('/echo-cookie').then(r => r.json())).cookie;
+
+          // Delete HttpOnly sid -> JS can now set sid normally.
+          await fetch('/del-ho');
+          document.cookie = 'sid=now_vis; path=/';
+          const docCookieAfterDel = document.cookie;
+          const echoAfterDel = (await fetch('/echo-cookie').then(r => r.json())).cookie;
+          document.cookie = 'sid=; path=/; Max-Age=0';
+          cookieStore.removeEventListener('change', onChange);
+
+          // Ticket 6: 4090 accepted (len=4092 <= 4096); 4096 (len=4098 > 4096) & 5000 rejected.
+          await fetch('/cookie-size?n=4090');
+          const has4090 = document.cookie.includes('sz=' + 'a'.repeat(4090));
+          document.cookie = 'sz=; path=/; Max-Age=0';
+          await fetch('/cookie-size?n=4096');
+          const has4096 = document.cookie.includes('sz=');
+          await fetch('/cookie-size?n=5000');
+          const has5000 = document.cookie.includes('sz=');
+          const echoAfterOversize = (await fetch('/echo-cookie').then(r => r.json())).cookie;
+
+          // Ticket 2: 100 visible Set-Cookie headers in a single response.
+          await fetch('/cookies-100');
+          const pairs100 = document.cookie.split(';').map(s => s.trim()).filter(Boolean);
+          const echo100 = (await fetch('/echo-cookie').then(r => r.json())).cookie;
+
+          // Ticket 7: Differentiated 502 error messages.
+          const r64k = await fetch('/hdr-64k');
+          const b64k = await r64k.text();
+          const r1030 = await fetch('/hdr-1030');
+          const b1030 = await r1030.text();
+
+          return {
+            bootFetchStatus,
+            syncDocCookieAfterPhantom,
+            csGetSid,
+            csChanges,
+            echoWhileHo,
+            docCookieAfterDel,
+            echoAfterDel,
+            has4090,
+            has4096,
+            has5000,
+            echoAfterOversize,
+            docCookieCount100: pairs100.length,
+            hasC000: pairs100.includes('c000=v000'),
+            hasC099: pairs100.includes('c099=v099'),
+            echoHasC099: echo100.includes('c099=v099'),
+            s64k: r64k.status,
+            b64k,
+            s1030: r1030.status,
+            b1030,
+          };
+        })()`,
+        25_000
+      );
+
+      assert.equal(ckRes.bootFetchStatus, 403, 'Ticket 5 hardening: fetch(/__p2p_gw__/boot.js) must return 403');
+      assert.equal(ckRes.syncDocCookieAfterPhantom.includes('sid='), false, 'Ticket 5: synchronous document.cookie must have zero phantom entry');
+      assert.equal(ckRes.csGetSid, null, 'Ticket 5: cookieStore.get(sid) must stay null');
+      assert.equal(ckRes.echoWhileHo.includes('sid=secret_v1'), true, 'Ticket 5: upstream must still receive HttpOnly sid=secret_v1');
+      assert.equal(ckRes.echoWhileHo.includes('phantom'), false);
+      assert.ok(ckRes.docCookieAfterDel.includes('sid=now_vis'), 'Ticket 5: after HttpOnly delete, JS can set sid');
+      assert.ok(ckRes.echoAfterDel.includes('sid=now_vis'));
+
+      assert.equal(ckRes.has4090, true, 'Ticket 6: sz=<4090B> must be accepted');
+      assert.equal(ckRes.has4096, false, 'Ticket 6: sz=<4096B> (4098B total) must be rejected');
+      assert.equal(ckRes.has5000, false, 'Ticket 6: sz=<5000B> must be rejected');
+      assert.equal(ckRes.echoAfterOversize.includes('sz='), false);
+
+      assert.equal(ckRes.docCookieCount100, 100, `Ticket 2: expected all 100 cookies visible in document.cookie, got ${ckRes.docCookieCount100}`);
+      assert.equal(ckRes.hasC000, true);
+      assert.equal(ckRes.hasC099, true);
+      assert.equal(ckRes.echoHasC099, true);
+
+      assert.equal(ckRes.s64k, 502);
+      assert.ok(ckRes.b64k.includes('(64 KiB)'), `Ticket 7: expected (64 KiB) in 502 body, got ${ckRes.b64k}`);
+      assert.equal(ckRes.s1030, 502);
+      assert.ok(ckRes.b1030.includes('(1024 headers)'), `Ticket 7: expected (1024 headers) in 502 body, got ${ckRes.b1030}`);
+
+      assert.deepEqual(
+        ckTab.getGatewayErrors().filter((e) => !(e.url.endsWith('/__p2p_gw__/boot.js') && e.status === 403)),
+        []
+      );
+      assert.deepEqual(ckTab.getExceptions(), []);
+      await ckTab.close();
+    }
+
+    // --- 11D. Ticket 3 (Deterministic mid-transfer static file truncate rejects fetch() instead of silent short read) ---
+    {
+      const trTab = await openPageTab(chrome.client, `${portalOrigin}/#r6-trunc`);
+      await waitFor(
+        () => trTab.evalInChildFrame(isS11Frame, `document.getElementById('tr-h1')?.textContent === 'TRUNC LAB READY'`).catch(() => false),
+        20_000,
+        'Suite 11 trunc lab READY'
+      );
+      await trTab.evalInChildFrame(
+        isS11Frame,
+        `(() => {
+          window.__truncReady = false;
+          window.__truncDone = (async () => {
+            const resp = await fetch('/big.bin', { headers: { Range: 'bytes=0-${bigBinSize - 1}' } });
+            if (resp.status !== 206) return { rejected: false, badStatus: resp.status };
+            const reader = resp.body.getReader();
+            const first = await reader.read();
+            let total = first.value ? first.value.byteLength : 0;
+            const gate = new Promise((resolve) => { window.__resumeTrunc = resolve; });
+            window.__truncReady = true;
+            await gate;
+            while (true) {
+              const next = await reader.read();
+              if (next.done) return { rejected: false, total };
+              total += next.value.byteLength;
+            }
+          })().catch((e) => ({ rejected: true, err: String(e) }));
+          return true;
+        })()`
+      );
+      await waitFor(
+        () => trTab.evalInChildFrame(isS11Frame, `window.__truncReady === true`).catch(() => false),
+        10_000,
+        'Ticket 3: initial chunk read before truncate'
+      );
+      // Deterministically truncate backing file to 64 KiB while stream is paused on backpressure!
+      fs.truncateSync(bigBinPath, 65536);
+      const truncResult = await trTab.evalInChildFrame(
+        isS11Frame,
+        `(async () => { window.__resumeTrunc(); return await window.__truncDone; })()`,
+        15_000
+      );
+      assert.equal(
+        truncResult.rejected,
+        true,
+        `Ticket 3: mid-transfer truncated static response MUST reject fetch stream, got ${JSON.stringify(truncResult)}`
+      );
+      await trTab.close();
+    }
+  } finally {
+    if (chrome) await chrome.close();
+    for (const a of agents) await a.stop();
+    if (signalProc) await signalProc.stop();
+    for (const s of coiSockets) s.destroy();
+    for (const s of cookieSockets) s.destroy();
+    coiBackend.closeAllConnections?.();
+    cookieBackend.closeAllConnections?.();
+    await Promise.all([
+      new Promise((resolve) => coiBackend.close(resolve)),
+      new Promise((resolve) => cookieBackend.close(resolve)),
+    ]);
+  }
+});

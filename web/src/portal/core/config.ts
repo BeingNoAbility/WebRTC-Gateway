@@ -449,3 +449,11 @@ export function saveLang(lang: 'zh' | 'en'): void {
     // ignore
   }
 }
+
+/**
+ * Capability share-link guests do not hold the Owner password and their `cap=` token is wiped from
+ * RAM after authentication; offering a reload button would trap them behind the Owner auth modal.
+ */
+export function canSwitchToCoiFromBanner(role: string | undefined, isCap: boolean): boolean {
+  return !isCap && role !== 'capability';
+}

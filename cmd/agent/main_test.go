@@ -261,3 +261,107 @@ func TestAgentCheckAndStartupHints(t *testing.T) {
 		t.Fatalf("GW-16 regression: expected clean SIGNAL_SECRET_FILE with trailing LF to pass -check, got: %v", err)
 	}
 }
+
+func TestRound6_CLIMutualExclusivitySubSecondMintAndCOI(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "node.ed25519.key")
+	statePath := filepath.Join(dir, "node.state.json")
+
+	t.Setenv("SIGNAL_SECRET", "0123456789abcdef")
+	t.Setenv("ACCESS_SECRET", "visitor-secret-pass")
+
+	// 1. Ticket 4: All pairwise combinations of -check, -health, -mint-link, -revoke-cap MUST fail closed without creating state.
+	combos := [][]string{
+		{"-mint-link", "1h", "-revoke-cap", "cap-1", "-identity-key", keyPath, "-state-file", statePath},
+		{"-health", "-mint-link", "1h", "-identity-key", keyPath, "-state-file", statePath},
+		{"-health", "-revoke-cap", "cap-1", "-identity-key", keyPath, "-state-file", statePath},
+		{"-check", "-health"},
+		{"-check", "-revoke-cap", "cap-1", "-state-file", statePath},
+		{"-mint-link", ""},
+		{"-revoke-cap", "   "},
+	}
+	for _, args := range combos {
+		if err := runAgent(args); err == nil {
+			t.Fatalf("Ticket 4: expected args %v to fail closed", args)
+		}
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("Ticket 4: rejected mutually exclusive CLI invocations must not create state file (err=%v)", err)
+	}
+
+	// 2. §3#5: Sub-second -mint-link durations MUST fail closed; >= 1s succeeds.
+	for _, badDur := range []string{"1ns", "1us", "500ms", "999ms", "0s", "-5s"} {
+		if _, err := parseFlexDuration(badDur); err == nil {
+			t.Fatalf("§3#5: expected parseFlexDuration(%q) to fail closed", badDur)
+		}
+	}
+	if d, err := parseFlexDuration("1s"); err != nil || d != time.Second {
+		t.Fatalf("§3#5: expected parseFlexDuration(\"1s\") == 1s, got %v err=%v", d, err)
+	}
+	// P2-4: Rejected -mint-link duration or -mint-path MUST NOT create identity key or state file on disk.
+	freshKeyPath := filepath.Join(dir, "fresh-rejected.ed25519.key")
+	freshStatePath := filepath.Join(dir, "fresh-rejected.state.json")
+	if err := runAgent([]string{
+		"-id", "homeserver",
+		"-identity-key", freshKeyPath,
+		"-state-file", freshStatePath,
+		"-portal-url", "https://portal.example.com",
+		"-mint-link", "1ns",
+	}); err == nil {
+		t.Fatal("§3#5: expected -mint-link 1ns to fail closed")
+	}
+	if err := runAgent([]string{
+		"-id", "homeserver",
+		"-identity-key", freshKeyPath,
+		"-state-file", freshStatePath,
+		"-portal-url", "https://portal.example.com",
+		"-mint-link", "1h",
+		"-mint-path", "/a/../b",
+	}); err == nil {
+		t.Fatal("P2-4: expected invalid -mint-path to fail closed")
+	}
+	if _, err := os.Stat(freshKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("P2-4: rejected -mint-link must not create identity key file on disk (err=%v)", err)
+	}
+	if _, err := os.Stat(freshStatePath); !os.IsNotExist(err) {
+		t.Fatalf("P2-4: rejected -mint-link must not create state file on disk (err=%v)", err)
+	}
+	if err := runAgent([]string{
+		"-id", "homeserver",
+		"-identity-key", keyPath,
+		"-state-file", statePath,
+		"-portal-url", "https://portal.example.com",
+		"-mint-link", "1s",
+	}); err != nil {
+		t.Fatalf("§3#5: expected -mint-link 1s to succeed, got %v", err)
+	}
+
+	// 3. Ticket 1: -cross-origin-isolated flag, CROSS_ORIGIN_ISOLATED env, and YAML cross_origin_isolated: true pass -check.
+	if err := runAgent([]string{
+		"-id", "homeserver",
+		"-signal", "ws://127.0.0.1:8888/ws",
+		"-target", "http://127.0.0.1:8080",
+		"-ephemeral-identity",
+		"-cross-origin-isolated",
+		"-check",
+	}); err != nil {
+		t.Fatalf("Ticket 1: expected -cross-origin-isolated to pass -check, got %v", err)
+	}
+	cfgPath := filepath.Join(dir, "coi.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`
+node_id: "coi-node"
+signal_url: "ws://127.0.0.1:8888/ws"
+target_url: "http://127.0.0.1:8080"
+ephemeral_identity: true
+cross_origin_isolated: true
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAgent([]string{"-config", cfgPath, "-check"}); err != nil {
+		t.Fatalf("Ticket 1: expected YAML cross_origin_isolated: true to pass -check, got %v", err)
+	}
+	t.Setenv("CROSS_ORIGIN_ISOLATED", "not-a-bool")
+	if err := runAgent([]string{"-config", cfgPath, "-check"}); err == nil {
+		t.Fatal("Ticket 1: expected invalid CROSS_ORIGIN_ISOLATED env to fail closed")
+	}
+}

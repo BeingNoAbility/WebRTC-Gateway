@@ -20,6 +20,7 @@ import {
 } from '../shared/sandbox_origin';
 import { TunnelBridge } from './core/bridge';
 import {
+  canSwitchToCoiFromBanner,
   icePrefsEqual,
   loadIcePreferences,
   parseRouteHash,
@@ -37,7 +38,7 @@ import { SmartPill } from './ui/smart_pill';
 
 const APP_IFRAME_SANDBOX =
   'allow-scripts allow-same-origin allow-forms allow-modals allow-downloads allow-popups allow-popups-to-escape-sandbox allow-pointer-lock';
-const APP_IFRAME_ALLOW = 'clipboard-write; fullscreen';
+const APP_IFRAME_ALLOW = 'clipboard-write; fullscreen; cross-origin-isolated';
 const BRIDGE_IFRAME_SANDBOX = 'allow-scripts allow-same-origin';
 
 const metaCfg = readPortalMetaConfig();
@@ -75,12 +76,50 @@ let activeMeta: BackendMeta | null = null;
 let activeAuthInfo: AuthSuccessInfo | null = null;
 let activeIsCap = false;
 let activeNodeId = '';
+let activePinnedPk = '';
+let pendingRawRouteHash = '';
 let currentAppPath = '/';
 let mountGeneration = 0;
 let recoveringSw = false;
 let appFrameCommitted = false;
 let rootDownloadSeen = false;
 let downloadBannerFilename = '';
+let coiNoticeActive = false;
+
+function isPortalCrossOriginIsolated(): boolean {
+  return Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated);
+}
+
+function hasCoiQueryParam(): boolean {
+  try {
+    return new URLSearchParams(location.search).get('coi') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function buildCurrentRouteHash(): string {
+  if (!activeNodeId) return location.hash;
+  const params = new URLSearchParams();
+  if (activePinnedPk) params.set('pk', activePinnedPk);
+  if (currentAppPath && currentAppPath !== '/') params.set('path', currentAppPath);
+  const qs = params.toString();
+  return `#${encodeURIComponent(activeNodeId)}${qs ? `?${qs}` : ''}`;
+}
+
+function switchPortalToCoi(targetHash: string): boolean {
+  if (isPortalCrossOriginIsolated() || hasCoiQueryParam()) {
+    return false;
+  }
+  const safeHash = targetHash.startsWith('#') ? targetHash : location.hash;
+  const url = new URL(location.href);
+  url.searchParams.set('coi', '1');
+  url.hash = safeHash;
+  pill.appendLog('[Portal] Switching to Cross-Origin Isolated mode (?coi=1)');
+  teardownSession();
+  location.replace(url.toString());
+  return true;
+}
 
 // Portal-side live cookie mirror snapshot so SW sleep/wake never rolls back cookies.
 const liveCookieSnapshot = new CookieMirrorStore();
@@ -179,7 +218,9 @@ function refreshStaticText(): void {
   sameSiteBannerCloseEl.title = t('banner.dismiss');
   sameSiteBannerCloseEl.setAttribute('aria-label', t('banner.dismiss'));
   versionBadgeEl.textContent = metaCfg.version;
-  if (downloadBannerFilename) {
+  if (coiNoticeActive) {
+    renderCoiBanner();
+  } else if (downloadBannerFilename) {
     setBanner(true, t('banner.downloadStarted', { name: downloadBannerFilename }), false, true);
   }
   pill.refreshLabels();
@@ -194,7 +235,42 @@ subscribeLang(() => refreshStaticText());
 refreshStaticText();
 syncTier2BannerVisibility();
 
+function renderCoiBanner(): void {
+  downloadBannerFilename = '';
+  const allowSwitch = canSwitchToCoiFromBanner(activeAuthInfo?.role, activeIsCap);
+  statusBannerEl.className = 'p2p-status-banner p2p-status-coi';
+  statusBannerEl.replaceChildren();
+  const msgSpan = document.createElement('span');
+  msgSpan.className = 'p2p-banner-msg';
+  msgSpan.textContent = t(allowSwitch ? 'banner.coiRequired' : 'banner.coiRequiredCap');
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'p2p-coi-dismiss';
+  closeBtn.textContent = '×';
+  closeBtn.title = t('banner.dismiss');
+  closeBtn.setAttribute('aria-label', t('banner.dismiss'));
+  closeBtn.addEventListener('click', () => {
+    coiNoticeActive = false;
+    setBanner(false);
+  });
+  if (allowSwitch) {
+    const switchBtn = document.createElement('button');
+    switchBtn.id = 'coiSwitchBtn';
+    switchBtn.type = 'button';
+    switchBtn.className = 'p2p-btn p2p-btn-sm p2p-btn-primary';
+    switchBtn.textContent = t('banner.coiSwitchBtn');
+    switchBtn.addEventListener('click', () => {
+      switchPortalToCoi(buildCurrentRouteHash());
+    });
+    statusBannerEl.append(msgSpan, switchBtn, closeBtn);
+  } else {
+    statusBannerEl.append(msgSpan, closeBtn);
+  }
+  statusBannerEl.style.display = 'inline-flex';
+}
+
 function setBanner(visible: boolean, text = '', isError = false, isDownloadNotice = false): void {
+  coiNoticeActive = false;
   if (!visible || isError || !isDownloadNotice) {
     downloadBannerFilename = '';
   }
@@ -245,11 +321,14 @@ function teardownSession(): void {
   activeAuthInfo = null;
   activeIsCap = false;
   activeNodeId = '';
+  activePinnedPk = '';
+  pendingRawRouteHash = '';
   liveCookieSnapshot.clear();
   recoveringSw = false;
   appFrameCommitted = false;
   rootDownloadSeen = false;
   downloadBannerFilename = '';
+  coiNoticeActive = false;
 }
 
 async function attachEphemeralBridge(
@@ -274,7 +353,8 @@ async function attachEphemeralBridge(
   bFrame.setAttribute('aria-hidden', 'true');
   bFrame.setAttribute('sandbox', BRIDGE_IFRAME_SANDBOX);
   bFrame.setAttribute('allow', '');
-  bFrame.src = `${sandboxOrigin}/__p2p_gw__/bridge.html?tab=${encodeURIComponent(tabId)}`;
+  const coiParam = isPortalCrossOriginIsolated() ? '&coi=1' : '';
+  bFrame.src = `${sandboxOrigin}/__p2p_gw__/bridge.html?tab=${encodeURIComponent(tabId)}${coiParam}`;
   bridgeFrame = bFrame;
 
   const readyPromise = new Promise<void>((resolve, reject) => {
@@ -400,6 +480,7 @@ async function mountSandboxAndApp(
 
   activeMeta = {
     ...info.meta,
+    portalCrossOriginIsolated: isPortalCrossOriginIsolated(),
     initialCookies: exportLiveCookieSnapshot(),
   };
 
@@ -430,6 +511,16 @@ async function mountSandboxAndApp(
           downloadBannerFilename = display;
           setBanner(true, t('banner.downloadStarted', { name: display }), false, true);
         }
+      },
+      onCoiRequired: () => {
+        if (isPortalCrossOriginIsolated() || hasCoiQueryParam()) return;
+        pill.appendLog('[Portal] Upstream requested Cross-Origin Isolation (COOP + COEP)');
+        if (activeAuthInfo?.role === 'public') {
+          switchPortalToCoi(buildCurrentRouteHash());
+          return;
+        }
+        coiNoticeActive = true;
+        renderCoiBanner();
       },
       onLog: (line) => pill.appendLog(line),
     });
@@ -535,6 +626,8 @@ function startRouteConnection(): void {
   teardownSession();
   sessionAbort = new AbortController();
   activeNodeId = parsed.nodeId;
+  activePinnedPk = parsed.pinnedPk;
+  pendingRawRouteHash = isPortalCrossOriginIsolated() || hasCoiQueryParam() ? '' : rawHash;
   currentAppPath = parsed.initialPath || '/';
   landingEl.style.display = 'none';
   stageEl.style.display = 'block';
@@ -561,6 +654,7 @@ function startRouteConnection(): void {
         }
       },
       onLog: (line) => pill.appendLog(line),
+      onCrossOriginIsolationRequired: () => switchPortalToCoi(pendingRawRouteHash || buildCurrentRouteHash()),
       onAuthRequired: (nodeId) => {
         modals.showAuthModal(
           nodeId,
@@ -611,6 +705,7 @@ function startRouteConnection(): void {
         );
       },
       onAuthenticated: (info, _mux) => {
+        pendingRawRouteHash = '';
         modals.close();
         pill.setStatus('connected', activeNodeId);
         pill.setSessionInfo({

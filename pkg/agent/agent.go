@@ -72,6 +72,7 @@ type Config struct {
 	TURNPass            string
 	MaxGlobalStream     int
 	PoolSize            int
+	CrossOriginIsolated bool                // Opt-in: advertise COOP/COEP isolation preference to Portal
 	SendSignal          func(msg any) error // Injectable signaling sender for tests
 }
 

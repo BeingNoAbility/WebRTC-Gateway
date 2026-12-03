@@ -3878,7 +3878,9 @@ test('Black-box repro regressions (Bugs 2, 3, 4, 5A & Obs 4.3a): protocol-relati
     await assert.rejects(() => cs.set({ name: '__Host-x', value: '1', path: '/sub' }), TypeError);
     await assert.rejects(() => cs.set({ name: '__Secure-x', value: '1', secure: false }), TypeError);
     await assert.rejects(() => cs.set({ name: 'k', value: 'v', sameSite: 'none', secure: false }), TypeError);
-    await assert.rejects(() => cs.set({ name: 'k', value: 'x'.repeat(4060) }), TypeError);
+    await assert.rejects(() => cs.set({ name: 'k', value: 'x'.repeat(4096) }), TypeError);
+    await cs.set({ name: 'k_max', value: 'x'.repeat(4091) }); // 5 + 4091 == 4096 (RFC 6265bis §5.6)
+    await cs.delete('k_max');
 
     // P2-4: Inheriting Secure on update + no spurious delete event on missing cookie + expired set delta -> deleted + ev.target === cs!
     await cs.set({ name: 'sec_tok', value: 'old', path: '/', secure: true });
@@ -6762,5 +6764,293 @@ test('Round 5 regressions: GW-02 cross-origin 3xx interstitial, BUG-C-1 external
       ch.port2.close();
       bridge.destroy();
     }
+  }
+});
+
+test('Round 6 regressions: HttpOnly value-less guards, 4096B name+value cap, boot.js script-only gate & on-demand COI', async () => {
+  const mirrorMod = await loadTsModule('web/src/shared/cookie_mirror.ts');
+  const cookiePatchMod = await loadTsModule('web/src/patch/cookie_patch.ts');
+  const cookieSyncMod = await loadTsModule('web/src/sw/cookie_sync.ts');
+  const htmlMod = await loadTsModule('web/src/sw/html_injector.ts');
+  const fetchRouterMod = await loadTsModule('web/src/sw/fetch_router.ts');
+  const sessionRegMod = await loadTsModule('web/src/sw/session_registry.ts');
+  const portalBridgeMod = await loadTsModule('web/src/portal/core/bridge.ts');
+  const portalCfgMod = await loadTsModule('web/src/portal/core/config.ts');
+  const tlvMod = await loadTsModule('web/src/protocol/tlv.ts');
+  const ipcMod = await loadTsModule('web/src/shared/ipc.ts');
+
+  const portalOrigin = 'https://portal.example';
+  const swOrigin = 'https://sbx-r6.sandbox.example';
+  const now = 1_750_000_000_000;
+
+  // 1. Ticket 5: CookieMirrorStore isolates httpOnlyGuards from visible quota & blocks colliding JS writes synchronously.
+  assert.equal(ipcMod.isCookieDelta({ op: 'set', name: 'sid', path: '/', httpOnly: true }), true);
+  assert.equal(ipcMod.isCookieDelta({ op: 'set', name: 'sid', value: 'leak', path: '/', httpOnly: true }), false);
+
+  const mirror = new mirrorMod.CookieMirrorStore();
+  // Fill 256 visible cookies + add HttpOnly guard: guard MUST NOT evict or be evicted by visible quota.
+  const vis256 = Array.from({ length: 256 }, (_, i) => ({
+    op: 'set',
+    name: `v${i}`,
+    value: `val${i}`,
+    path: '/',
+  }));
+  mirror.applyDeltas(vis256, now);
+  mirror.applyDeltas([{ op: 'set', name: 'sid', path: '/', httpOnly: true }], now);
+  assert.equal(mirror.isHttpOnlyBlocked('sid', now), true);
+  assert.equal(mirror.serializeForPath('/', now).includes('sid='), false, 'HttpOnly guard must never leak into document.cookie');
+  assert.equal(mirror.queryForPath('/', undefined, now).length, 256, 'HttpOnly guard must use separate quota map');
+
+  // Setting HttpOnly guard sweeps colliding visible cookie.
+  mirror.applyDeltas([{ op: 'set', name: 'v0', path: '/', httpOnly: true }], now);
+  assert.equal(mirror.isHttpOnlyBlocked('v0', now), true);
+  assert.equal(mirror.serializeForPath('/', now).includes('v0='), false);
+
+  // Snapshot places HttpOnly guards FIRST so 16 KiB boot.js bound retains guards even with huge visible cookies.
+  const snap = mirror.snapshot(now);
+  assert.equal(snap[0].httpOnly, true);
+  const bootJs = htmlMod.buildBootScriptPayload({
+    nodeId: 'r6',
+    portalOrigin,
+    backendOrigin: 'http://app.local',
+    initCookies: [
+      { op: 'set', name: 'big1', value: 'x'.repeat(4000), path: '/' },
+      { op: 'set', name: 'big2', value: 'y'.repeat(4000), path: '/' },
+      { op: 'set', name: 'big3', value: 'z'.repeat(4000), path: '/' },
+      { op: 'set', name: 'big4', value: 'w'.repeat(4000), path: '/' },
+      { op: 'set', name: 'big5', value: 'q'.repeat(4000), path: '/' },
+      { op: 'set', name: 'sid_ho', path: '/', httpOnly: true },
+    ],
+  });
+  assert.ok(bootJs.includes('"sid_ho"') && bootJs.includes('"httpOnly":true'), 'boot.js 16 KiB bound must prioritize HttpOnly guards');
+
+  // VirtualCookieStore: HttpOnly collision ignores set/delete with zero onchange & zero outbound mutation;
+  // notifyDeltas ignores httpOnly guards; RFC 6265bis 4096B name+value enforced on document.cookie & cookieStore.
+  const cm = new cookiePatchMod.ClientCookieMirror();
+  cm.applyDeltas([{ op: 'set', name: 'sid', path: '/', httpOnly: true }], now);
+  const committed = [];
+  const csEvents = [];
+  const { store: cs, notifyDeltas } = cookiePatchMod.createVirtualCookieStore({
+    mirror: cm,
+    getOrigin: () => swOrigin,
+    getPathname: () => '/',
+    getHref: () => `${swOrigin}/`,
+    isSecureContext: true,
+    allowedHosts: ['sbx-r6.sandbox.example'],
+    commitMutation: (m) => committed.push(m),
+    now: () => now,
+  });
+  cs.addEventListener('change', (ev) => csEvents.push(ev));
+  await cs.set('sid', 'phantom');
+  await cs.delete('sid');
+  notifyDeltas([{ op: 'set', name: 'sid2', path: '/', httpOnly: true }]);
+  assert.equal(committed.length, 0, 'HttpOnly collision must not queue outbound mutation');
+  assert.equal(csEvents.length, 0, 'HttpOnly collision/guard delta must not dispatch CookieStore change event');
+  assert.equal(cm.serialize('/', now), '');
+
+  // Ticket 6: parseDocumentCookieAssignment enforces len(name) + len(value) <= 4096.
+  assert.ok(
+    cookiePatchMod.parseDocumentCookieAssignment(`sz=${'a'.repeat(4094)}; Path=/`, {
+      pathname: '/',
+      isSecureContext: true,
+      allowedHosts: ['sbx-r6.sandbox.example'],
+    })
+  );
+  assert.equal(
+    cookiePatchMod.parseDocumentCookieAssignment(`sz=${'a'.repeat(4095)}; Path=/`, {
+      pathname: '/',
+      isSecureContext: true,
+      allowedHosts: ['sbx-r6.sandbox.example'],
+    }),
+    null,
+    'Ticket 6: name(2) + value(4095) = 4097 > 4096 must be rejected'
+  );
+
+  // SW CookieMirror ignores client mutations targeting HttpOnly guards & purges blocked pendingMutations
+  // on both applyDeltas and replaceFromAuthoritative (P2-3: zero stale cookie resurrection after HttpOnly delete).
+  const swMirror = new cookieSyncMod.CookieMirror();
+  swMirror.applyClientMutations([{ op: 'set', name: 'sid', value: 'offline_phantom', path: '/' }], {
+    queueForUpstream: true,
+    now,
+  });
+  swMirror.replaceFromAuthoritative([{ op: 'set', name: 'sid', path: '/', httpOnly: true }], now);
+  assert.equal(swMirror.isHttpOnlyBlocked('sid', now), true);
+  assert.equal(swMirror.serializeForPath('/', now), '', 'replaceFromAuthoritative must not replay client mutation over HttpOnly guard');
+  assert.equal(swMirror.peekPendingMutations().mutations.length, 0, 'P2-3: replaceFromAuthoritative must purge blocked pendingMutations');
+  const ignoredDeltas = swMirror.applyClientMutations([{ op: 'set', name: 'sid', value: 'again', path: '/' }], {
+    queueForUpstream: true,
+    now,
+  });
+  assert.equal(ignoredDeltas.length, 0);
+
+  // P2-3 negative: queue client mutation -> apply HttpOnly guard -> delete HttpOnly guard -> peekPendingMutations MUST stay empty!
+  const swMirror2 = new cookieSyncMod.CookieMirror();
+  swMirror2.applyClientMutations([{ op: 'set', name: 'sid', value: 'pre_login', path: '/' }], {
+    queueForUpstream: true,
+    now,
+  });
+  assert.equal(swMirror2.peekPendingMutations().mutations.length, 1);
+  swMirror2.applyDeltas([{ op: 'set', name: 'sid', path: '/', httpOnly: true }], now);
+  swMirror2.applyDeltas([{ op: 'del', name: 'sid', path: '/', httpOnly: true }], now);
+  assert.equal(
+    swMirror2.peekPendingMutations().mutations.length,
+    0,
+    'P2-3: HttpOnly guard sweep must purge matching pendingMutations to prevent resurrection after delete'
+  );
+
+  // 2. Ticket 5 hardening: /__p2p_gw__/boot.js rejects non-script destinations (e.g. fetch() empty destination).
+  const reg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+  const bootCh = new MessageChannel();
+  try {
+    reg.attachPort(
+      'tab-coi',
+      portalOrigin,
+      {
+        nodeId: 'coi-app',
+        backendOrigin: 'http://app.local',
+        portalCrossOriginIsolated: true,
+      },
+      bootCh.port1
+    );
+    reg.bindClient('c-root', 'tab-coi', true);
+    const fakeSwScope = {
+      location: { origin: swOrigin },
+      clients: { async get() { return null; }, async matchAll() { return []; } },
+    };
+    const fetchDestResp = await fetchRouterMod.handleBootScriptRequest(fakeSwScope, reg, {
+      clientId: 'c-root',
+      request: { method: 'GET', destination: '' },
+    });
+    assert.equal(fetchDestResp.status, 403, 'boot.js must reject fetch() destination="" with 403');
+    const scriptDestResp = await fetchRouterMod.handleBootScriptRequest(fakeSwScope, reg, {
+      clientId: 'c-root',
+      request: { method: 'GET', destination: 'script' },
+    });
+    assert.equal(scriptDestResp.status, 200, 'boot.js must serve bound destination="script"');
+
+    // 3. Ticket 1: /__p2p_gw__/enter adds CORP: cross-origin + COEP: require-corp when portalCrossOriginIsolated === true.
+    reg.registerEnterNonce('nonce-coi-1234567890', 'tab-coi', '/');
+    const enterResp = reg.handleEnterNavigation(
+      new URL(`${swOrigin}/__p2p_gw__/enter?tab=tab-coi&nonce=nonce-coi-1234567890&next=%2F`),
+      'c-root-2',
+      '',
+      { method: 'GET', mode: 'navigate', destination: 'iframe' }
+    );
+    assert.equal(enterResp.status, 302);
+    assert.equal(enterResp.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(enterResp.headers.get('cross-origin-embedder-policy'), 'require-corp');
+
+    // Helper checks: parseCoepPolicy, isCoopSameOrigin, applyCoiIframeHeaders (P2-1 Safari require-corp normalization),
+    // buildCrossOriginRedirectInterstitial(coiMode=true), and P2-2 capability COI banner guard.
+    const credHdrs = new Headers({
+      'cross-origin-opener-policy': 'same-origin; report-to="default"',
+      'cross-origin-embedder-policy': 'credentialless; report-to="x"',
+    });
+    assert.equal(fetchRouterMod.isCoopSameOrigin(credHdrs), true);
+    assert.equal(fetchRouterMod.parseCoepPolicy(credHdrs), 'credentialless');
+    fetchRouterMod.applyCoiIframeHeaders(credHdrs);
+    assert.equal(credHdrs.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(
+      credHdrs.get('cross-origin-embedder-policy'),
+      'require-corp',
+      'P2-1: COI mode must normalize COEP: credentialless to require-corp so Safari never hard-blocks appFrame'
+    );
+
+    const reqCorpHdrs = new Headers({
+      'cross-origin-embedder-policy': 'require-corp; report-to="default"',
+    });
+    fetchRouterMod.applyCoiIframeHeaders(reqCorpHdrs);
+    assert.equal(
+      reqCorpHdrs.get('cross-origin-embedder-policy'),
+      'require-corp; report-to="default"',
+      'existing COEP: require-corp parameters must be preserved'
+    );
+
+    const plainHdrs = new Headers({ 'cross-origin-resource-policy': 'same-origin' });
+    fetchRouterMod.applyCoiIframeHeaders(plainHdrs);
+    assert.equal(plainHdrs.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(plainHdrs.get('cross-origin-embedder-policy'), 'require-corp');
+
+    // P2-2: Capability share-link guests must NOT get #coiSwitchBtn (would wipe session & trap at Owner password prompt).
+    assert.equal(portalCfgMod.canSwitchToCoiFromBanner('owner', false), true);
+    assert.equal(portalCfgMod.canSwitchToCoiFromBanner('capability', true), false);
+    assert.equal(portalCfgMod.canSwitchToCoiFromBanner('capability', false), false);
+    assert.equal(portalCfgMod.canSwitchToCoiFromBanner(undefined, true), false);
+
+    const coiInterstitial = fetchRouterMod.buildCrossOriginRedirectInterstitial(
+      'https://external.example/login',
+      `${swOrigin}/`,
+      `${swOrigin}/`,
+      swOrigin,
+      portalOrigin,
+      false,
+      true
+    );
+    assert.ok(coiInterstitial);
+    assert.equal(coiInterstitial.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(coiInterstitial.headers.get('cross-origin-embedder-policy'), 'require-corp');
+
+    // 4. TunnelBridge: propagates HttpOnly guard deltas (with undefined value) & relays PORTAL_COI_REQUIRED.
+    const gotDeltas = [];
+    let coiSignalCount = 0;
+    const bridge = new portalBridgeMod.TunnelBridge({
+      onCookieDeltas: (ds) => gotDeltas.push(...ds),
+      onCoiRequired: () => coiSignalCount++,
+    });
+    const bCh = new MessageChannel();
+    const rCh = new MessageChannel();
+    try {
+      bridge.attachBridgePort(bCh.port1);
+      bCh.port2.postMessage({ type: 'PORTAL_COI_REQUIRED' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(coiSignalCount, 1, 'TunnelBridge must invoke onCoiRequired on PORTAL_COI_REQUIRED');
+
+      const respTlv = tlvMod.encodeResponseHeaders({
+        status: 204,
+        headers: [],
+        cookieDeltas: [{ op: tlvMod.CookieOp.SET, name: 'sid', value: '', path: '/', expiresMs: 0, httpOnly: true }],
+      });
+      bridge.setContext(
+        {
+          isClosed: false,
+          async openHTTPStream() {
+            return {
+              isClosed: false,
+              hasResponseBody: false,
+              async waitResponseHeaders() { return respTlv; },
+              reset() {},
+            };
+          },
+        },
+        swOrigin,
+        { nodeId: 'coi-app', backendOrigin: 'http://app.local' },
+        null
+      );
+      await bridge.handleFetchRequest(
+        {
+          type: 'TUNNEL_FETCH_REQUEST',
+          reqId: 'r-ho',
+          method: 'GET',
+          target: '/ping',
+          headers: [],
+          fetchCtx: 1,
+          hasBody: false,
+        },
+        rCh.port2
+      );
+      assert.equal(gotDeltas.length, 1);
+      assert.equal(gotDeltas[0].name, 'sid');
+      assert.equal(gotDeltas[0].httpOnly, true);
+      assert.equal(gotDeltas[0].value, undefined);
+    } finally {
+      bCh.port1.close();
+      bCh.port2.close();
+      rCh.port1.close();
+      rCh.port2.close();
+      bridge.destroy();
+    }
+  } finally {
+    bootCh.port1.close();
+    bootCh.port2.close();
   }
 });

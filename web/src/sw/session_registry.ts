@@ -381,7 +381,8 @@ export class SessionRegistry {
     const entry = this.enterNonces.get(nonce);
     // Always consume nonce on lookup (single-use!).
     this.enterNonces.delete(nonce);
-    if (!entry || entry.tabId !== tabId || entry.expiresAt <= now || !this.sessions.has(tabId)) {
+    const sess = this.sessions.get(tabId);
+    if (!entry || entry.tabId !== tabId || entry.expiresAt <= now || !sess) {
       return new Response('Forbidden: invalid or expired enter token', {
         status: 403,
         headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
@@ -400,12 +401,17 @@ export class SessionRegistry {
     if (resultingClientId) this.bindClient(resultingClientId, tabId, true);
     if (clientId && clientId !== resultingClientId) this.bindClient(clientId, tabId, false);
 
+    const respHeaders: Record<string, string> = {
+      location: safeNext,
+      'cache-control': 'no-store',
+    };
+    if (sess.meta.portalCrossOriginIsolated) {
+      respHeaders['cross-origin-resource-policy'] = 'cross-origin';
+      respHeaders['cross-origin-embedder-policy'] = 'require-corp';
+    }
     return new Response(null, {
       status: 302,
-      headers: {
-        location: safeNext,
-        'cache-control': 'no-store',
-      },
+      headers: respHeaders,
     });
   }
 

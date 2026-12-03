@@ -379,6 +379,9 @@ func (s *SignalServer) servePortalAsset(w http.ResponseWriter, r *http.Request, 
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		if r.URL.Query().Get("coi") == "1" {
+			w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+		}
 		servePreRendered(w, r, asset)
 	case s.manifest.PortalJS:
 		servePreRendered(w, r, s.assets.portalJS)
@@ -422,6 +425,10 @@ func (s *SignalServer) serveSandboxAsset(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		if r.URL.Query().Get("coi") == "1" {
+			w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+			w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+		}
 		servePreRendered(w, r, asset)
 	case s.manifest.BridgeJS:
 		w.Header().Set("Vary", "Service-Worker, Sec-Fetch-Dest")

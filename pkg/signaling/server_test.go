@@ -602,3 +602,161 @@ func TestSignalServer_BearerSecretWhitespaceAndServeHealthz(t *testing.T) {
 		t.Fatalf("ServeHealthz POST expected 405, got %d", recPost.Code)
 	}
 }
+
+func TestRound6_CrossOriginIsolationHeadersAndSignaling(t *testing.T) {
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:         "127.0.0.1:0",
+		DevMode:      true,
+		SignalSecret: "0123456789abcdef",
+		StaticFS:     testDistFS(),
+		Version:      "v5.0.0-test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	port := strings.Split(strings.TrimPrefix(ts.URL, "http://"), ":")[1]
+
+	// 1. Default `/` MUST NOT carry COEP; `/?coi=1` MUST carry COOP + COEP: require-corp.
+	doGet := func(host, path string) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s%s failed: %v", host, path, err)
+		}
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	portalHost := "localhost:" + port
+	sbxHost := "sbx-coitest.localhost:" + port
+
+	rDefault := doGet(portalHost, "/")
+	if rDefault.StatusCode != 200 || rDefault.Header.Get("Cross-Origin-Opener-Policy") != "same-origin" || rDefault.Header.Get("Cross-Origin-Embedder-Policy") != "" {
+		t.Fatalf("default portal headers mismatch: status=%d coop=%q coep=%q",
+			rDefault.StatusCode, rDefault.Header.Get("Cross-Origin-Opener-Policy"), rDefault.Header.Get("Cross-Origin-Embedder-Policy"))
+	}
+	rCoi := doGet(portalHost, "/?coi=1")
+	if rCoi.StatusCode != 200 || rCoi.Header.Get("Cross-Origin-Opener-Policy") != "same-origin" || rCoi.Header.Get("Cross-Origin-Embedder-Policy") != "require-corp" {
+		t.Fatalf("?coi=1 portal headers mismatch: status=%d coop=%q coep=%q",
+			rCoi.StatusCode, rCoi.Header.Get("Cross-Origin-Opener-Policy"), rCoi.Header.Get("Cross-Origin-Embedder-Policy"))
+	}
+
+	bDefault := doGet(sbxHost, "/__p2p_gw__/bridge.html?tab=t1")
+	if bDefault.StatusCode != 200 || bDefault.Header.Get("Cross-Origin-Embedder-Policy") != "" || bDefault.Header.Get("Cross-Origin-Resource-Policy") != "" {
+		t.Fatalf("default bridge headers mismatch: status=%d coep=%q corp=%q",
+			bDefault.StatusCode, bDefault.Header.Get("Cross-Origin-Embedder-Policy"), bDefault.Header.Get("Cross-Origin-Resource-Policy"))
+	}
+	bCoi := doGet(sbxHost, "/__p2p_gw__/bridge.html?tab=t1&coi=1")
+	if bCoi.StatusCode != 200 ||
+		bCoi.Header.Get("Cross-Origin-Opener-Policy") != "same-origin" ||
+		bCoi.Header.Get("Cross-Origin-Embedder-Policy") != "require-corp" ||
+		bCoi.Header.Get("Cross-Origin-Resource-Policy") != "cross-origin" {
+		t.Fatalf("?coi=1 bridge headers mismatch: status=%d coop=%q coep=%q corp=%q",
+			bCoi.StatusCode,
+			bCoi.Header.Get("Cross-Origin-Opener-Policy"),
+			bCoi.Header.Get("Cross-Origin-Embedder-Policy"),
+			bCoi.Header.Get("Cross-Origin-Resource-Policy"))
+	}
+
+	// 2. Agent registering with cross_origin_isolated: true relays flag via PeerStatusDTO and JoinedDTO.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsBase := "ws://" + strings.TrimPrefix(ts.URL, "http://")
+	clientOpts := &websocket.DialOptions{
+		Host:       portalHost,
+		HTTPHeader: http.Header{"Origin": {"http://localhost:" + port}},
+	}
+	clientConn, _, err := websocket.Dial(ctx, wsBase+"/ws/client/coinode", clientOpts)
+	if err != nil {
+		t.Fatalf("client dial failed: %v", err)
+	}
+	defer clientConn.CloseNow()
+	_, rawJoined, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initJoined JoinedDTO
+	if err := json.Unmarshal(rawJoined, &initJoined); err != nil {
+		t.Fatal(err)
+	}
+	if initJoined.Online || initJoined.CrossOriginIsolated {
+		t.Fatalf("expected offline non-COI initial joined, got %+v", initJoined)
+	}
+
+	// Register COI Agent.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentConn, _, err := websocket.Dial(ctx, wsBase+"/ws/agent/coinode", &websocket.DialOptions{
+		Host:       portalHost,
+		HTTPHeader: http.Header{"Authorization": {"Bearer 0123456789abcdef"}},
+	})
+	if err != nil {
+		t.Fatalf("agent dial failed: %v", err)
+	}
+	defer agentConn.CloseNow()
+	_, rawChal, err := agentConn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chal ChallengeDTO
+	if err := json.Unmarshal(rawChal, &chal); err != nil {
+		t.Fatal(err)
+	}
+	pkB64 := base64.RawURLEncoding.EncodeToString(pub)
+	sig := ed25519.Sign(priv, RegisterSignPayload("coinode", chal.Nonce))
+	regPayload, _ := json.Marshal(map[string]any{
+		"type":                  "register",
+		"pk":                    pkB64,
+		"sig":                   base64.RawURLEncoding.EncodeToString(sig),
+		"require_visitor_auth":  true,
+		"cross_origin_isolated": true,
+	})
+	if err := agentConn.Write(ctx, websocket.MessageText, regPayload); err != nil {
+		t.Fatal(err)
+	}
+	_, rawAck, err := agentConn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var regAck RegisteredDTO
+	if err := json.Unmarshal(rawAck, &regAck); err != nil || regAck.Type != "registered" {
+		t.Fatalf("expected registered ack, got %+v err=%v", regAck, err)
+	}
+
+	_, rawStatus, err := clientConn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peerStatus PeerStatusDTO
+	if err := json.Unmarshal(rawStatus, &peerStatus); err != nil {
+		t.Fatal(err)
+	}
+	if !peerStatus.Online || !peerStatus.CrossOriginIsolated {
+		t.Fatalf("expected PeerStatusDTO online=true cross_origin_isolated=true, got %+v", peerStatus)
+	}
+
+	// Second client joining after registration sees cross_origin_isolated: true in JoinedDTO.
+	client2, _, err := websocket.Dial(ctx, wsBase+"/ws/client/coinode", clientOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client2.CloseNow()
+	_, rawJoined2, err := client2.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var joined2 JoinedDTO
+	if err := json.Unmarshal(rawJoined2, &joined2); err != nil {
+		t.Fatal(err)
+	}
+	if !joined2.Online || !joined2.CrossOriginIsolated {
+		t.Fatalf("expected JoinedDTO online=true cross_origin_isolated=true, got %+v", joined2)
+	}
+}

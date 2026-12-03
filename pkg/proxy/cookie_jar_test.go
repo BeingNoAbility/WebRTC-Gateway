@@ -15,12 +15,15 @@ func TestProxyV7_CookieJarRFC6265bisAndMutations(t *testing.T) {
 	httpURL, _ := url.Parse("http://app.example.com/dashboard")
 
 	// Target sets HttpOnly Secure + non-HttpOnly + SameSite=Strict cookies.
+	// HttpOnly emits a value-less guard delta (Value=="", HttpOnly==true); visible emits its value.
 	deltas := jar.SaveResponseCookies(httpsURL, []string{
 		"sid=admin-secret; Path=/; HttpOnly; Secure; SameSite=Strict",
 		"theme=dark; Path=/",
 	})
-	if len(deltas) != 1 || deltas[0].Name != "theme" || deltas[0].Value != "dark" || deltas[0].Op != "set" {
-		t.Fatalf("unexpected non-HttpOnly deltas: %+v", deltas)
+	if len(deltas) != 2 ||
+		!deltas[0].HttpOnly || deltas[0].Name != "sid" || deltas[0].Value != "" || deltas[0].Op != "set" ||
+		deltas[1].HttpOnly || deltas[1].Name != "theme" || deltas[1].Value != "dark" || deltas[1].Op != "set" {
+		t.Fatalf("unexpected cookie deltas: %+v", deltas)
 	}
 
 	// RFC 6265: Cookie with unrelated Domain attribute must be rejected and emit zero deltas.
@@ -106,8 +109,8 @@ func TestCookieJarSplitPoolInjectionAndEvictionBlocked(t *testing.T) {
 		"csrf_sec=real-csrf; Path=/; Secure",
 		"pref=v1; Path=/",
 	})
-	if len(deltas) != 2 {
-		t.Fatalf("expected 2 non-HttpOnly deltas, got %+v", deltas)
+	if len(deltas) != 3 || !deltas[0].HttpOnly || deltas[0].Name != "sid" || deltas[0].Value != "" {
+		t.Fatalf("expected 1 value-less HttpOnly guard + 2 visible deltas, got %+v", deltas)
 	}
 
 	// 2. Semicolon / CTL value injection via ApplyClientMutations must be rejected.
@@ -177,13 +180,16 @@ func TestCookieJarSplitPoolInjectionAndEvictionBlocked(t *testing.T) {
 		t.Fatalf("__Host- with explicit Domain= stored in jar: %q", ipHdr)
 	}
 
-	// 5. Upgrading non-HttpOnly `pref` to HttpOnly must emit a "del" delta to scrub CookieMirror.
+	// 5. Upgrading non-HttpOnly `pref` to HttpOnly must emit a "del" delta to scrub CookieMirror
+	//    plus a value-less HttpOnly guard so subsequent JS writes cannot recreate a phantom entry.
 	upgradeDeltas := jar.SaveResponseCookies(httpsURL, []string{"pref=now-secret; Path=/; HttpOnly"})
-	if len(upgradeDeltas) != 1 || upgradeDeltas[0].Op != "del" || upgradeDeltas[0].Name != "pref" {
-		t.Fatalf("upgrading non-HttpOnly -> HttpOnly must emit del delta, got: %+v", upgradeDeltas)
+	if len(upgradeDeltas) != 2 ||
+		upgradeDeltas[0].Op != "del" || upgradeDeltas[0].Name != "pref" || upgradeDeltas[0].HttpOnly ||
+		upgradeDeltas[1].Op != "set" || upgradeDeltas[1].Name != "pref" || !upgradeDeltas[1].HttpOnly || upgradeDeltas[1].Value != "" {
+		t.Fatalf("upgrading non-HttpOnly -> HttpOnly must emit del + HttpOnly guard, got: %+v", upgradeDeltas)
 	}
 
-	// 6. Failed write (oversized > 8 KiB) must never emit a "set" delta.
+	// 6. Failed write (oversized > 4096 B per RFC 6265bis §5.6) must never emit a "set" delta.
 	oversizedDeltas := jar.SaveResponseCookies(httpsURL, []string{"huge=" + strings.Repeat("x", 9000) + "; Path=/"})
 	if len(oversizedDeltas) != 0 {
 		t.Fatalf("failed oversized cookie write emitted delta: %+v", oversizedDeltas)
@@ -434,5 +440,70 @@ func TestCookieJarDeterministicSerializationOrder(t *testing.T) {
 		if got != wantUpdated {
 			t.Fatalf("Bug 11 regression after update (iter %d): got=%q want=%q", i, got, wantUpdated)
 		}
+	}
+}
+
+func TestRound6_CookieLimit4096AndHttpOnlyGuardLifecycle(t *testing.T) {
+	u, _ := url.Parse("https://app.example/")
+	jar := NewProxyCookieJar()
+
+	// Ticket 6: RFC 6265bis §5.6 4096-byte name+value ceiling on both server Set-Cookie and client mutations.
+	// len("sz") + 4094 == 4096 -> accepted; 4095 (4097 total), 5000, 8000 -> rejected.
+	val4094 := strings.Repeat("a", 4094)
+	val4095 := strings.Repeat("b", 4095)
+	val5000 := strings.Repeat("c", 5000)
+	deltas := jar.SaveResponseCookies(u, []string{
+		"sz=" + val4094 + "; Path=/",
+		"over1=" + val4095 + "; Path=/",
+		"over2=" + val5000 + "; Path=/",
+		"longpath=1; Path=/" + strings.Repeat("p", MaxCookiePathBytes+10),
+	})
+	if len(deltas) != 1 || deltas[0].Name != "sz" || len(deltas[0].Value) != 4094 {
+		t.Fatalf("Ticket 6 server 4096B ceiling failed: got %d deltas: %+v", len(deltas), deltas)
+	}
+	// Client mutation boundary: 4096 accepted, 4097 rejected.
+	jar.ApplyClientMutations(u, []ClientCookieMutation{
+		{Op: "set", Name: "ck", Value: strings.Repeat("x", 4094), Path: "/"},
+		{Op: "set", Name: "ck_bad", Value: strings.Repeat("y", 4095), Path: "/"},
+	})
+	hdr := jar.BuildCookieHeaderWithContext(u, CookieRequestContext{SameOriginClient: true, Method: "GET"})
+	if !strings.Contains(hdr, "ck=") || strings.Contains(hdr, "ck_bad=") {
+		t.Fatalf("Ticket 6 client 4096B ceiling failed: hdr len=%d hasCk=%v hasBad=%v", len(hdr), strings.Contains(hdr, "ck="), strings.Contains(hdr, "ck_bad="))
+	}
+
+	// Ticket 5: HttpOnly value-less guard emit, snapshot priority, racing client mutation rollback, delete, and downgrade.
+	dSet := jar.SaveResponseCookies(u, []string{"sid=topsecret; Path=/; HttpOnly"})
+	if len(dSet) != 1 || dSet[0].Op != "set" || dSet[0].Name != "sid" || !dSet[0].HttpOnly || dSet[0].Value != "" {
+		t.Fatalf("Ticket 5: expected value-less HttpOnly guard delta, got %+v", dSet)
+	}
+	snap := jar.ExportNonHttpOnlySnapshot(u)
+	if len(snap) < 2 || !snap[0].HttpOnly || snap[0].Name != "sid" || snap[0].Value != "" {
+		t.Fatalf("Ticket 5: expected HttpOnly guard first in snapshot, got %+v", snap[:min(len(snap), 3)])
+	}
+
+	// Racing JS mutation attempting to overwrite or delete HttpOnly 'sid' returns self-healing rollback deltas!
+	rollbacks := jar.ApplyClientMutations(u, []ClientCookieMutation{
+		{Op: "set", Name: "sid", Value: "phantom", Path: "/sub"},
+	})
+	if len(rollbacks) != 2 || rollbacks[0].Op != "del" || rollbacks[0].HttpOnly || rollbacks[0].Path != "/sub" ||
+		rollbacks[1].Op != "set" || !rollbacks[1].HttpOnly || rollbacks[1].Value != "" || rollbacks[1].Name != "sid" {
+		t.Fatalf("Ticket 5: unexpected rollback deltas on HttpOnly collision: %+v", rollbacks)
+	}
+	if got := jar.BuildCookieHeaderWithContext(u, CookieRequestContext{SameOriginClient: true, Method: "GET"}); !strings.Contains(got, "sid=topsecret") || strings.Contains(got, "phantom") {
+		t.Fatalf("Ticket 5: HttpOnly cookie corrupted by JS mutation: %q", got)
+	}
+
+	// Downgrade HttpOnly -> visible emits del(HttpOnly) + set(visible).
+	dDown := jar.SaveResponseCookies(u, []string{"sid=visible_now; Path=/"})
+	if len(dDown) != 2 || dDown[0].Op != "del" || !dDown[0].HttpOnly || dDown[0].Value != "" ||
+		dDown[1].Op != "set" || dDown[1].HttpOnly || dDown[1].Value != "visible_now" {
+		t.Fatalf("Ticket 5: expected del(HttpOnly) + set(visible) on downgrade, got %+v", dDown)
+	}
+
+	// Re-set HttpOnly then delete without HttpOnly attribute in Set-Cookie -> emits del(HttpOnly) (and defensive visible del).
+	jar.SaveResponseCookies(u, []string{"sid2=secret2; Path=/; HttpOnly"})
+	dDel := jar.SaveResponseCookies(u, []string{"sid2=; Path=/; Max-Age=0"})
+	if len(dDel) < 1 || dDel[0].Op != "del" || !dDel[0].HttpOnly || dDel[0].Value != "" {
+		t.Fatalf("Ticket 5: expected del(HttpOnly) on Max-Age=0 deletion, got %+v", dDel)
 	}
 }

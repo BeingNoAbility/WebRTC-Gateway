@@ -264,6 +264,12 @@ func (b *SignalBroker) ClientCount() int {
 // PeerStatusDTO broadcasts are enqueued inside b.mu before disk persistence so JoinedDTO
 // and online/offline transitions are strictly ordered without adding any new lock.
 func (b *SignalBroker) RegisterAgent(sess *Session, pk ed25519.PublicKey, requireVisitorAuth, allowForceRekey bool) error {
+	return b.RegisterAgentWithOptions(sess, pk, requireVisitorAuth, false, allowForceRekey)
+}
+
+// RegisterAgentWithOptions registers an authenticated Agent with an optional Cross-Origin
+// Isolation preference advertised to Portal before visitor authentication.
+func (b *SignalBroker) RegisterAgentWithOptions(sess *Session, pk ed25519.PublicKey, requireVisitorAuth, crossOriginIsolated, allowForceRekey bool) error {
 	now := time.Now()
 	b.mu.Lock()
 	if b.closed {
@@ -321,7 +327,7 @@ func (b *SignalBroker) RegisterAgent(sess *Session, pk ed25519.PublicKey, requir
 		oldAgent.MarkEvicted()
 	}
 	b.agents[sess.NodeID] = sess
-	sess.MarkRegistered(pk, requireVisitorAuth)
+	sess.MarkRegistered(pk, requireVisitorAuth, crossOriginIsolated)
 	pkB64 := sess.AgentPKBase64()
 	snapVer, snap := b.snapshotBoundKeysLocked()
 
@@ -329,11 +335,12 @@ func (b *SignalBroker) RegisterAgent(sess *Session, pk ed25519.PublicKey, requir
 	// race ahead of JoinedDTO or arrive after a subsequent offline CleanupSession!
 	if cmap := b.nodeClients[sess.NodeID]; len(cmap) > 0 {
 		statusMsg := PeerStatusDTO{
-			Type:               TypePeerStatus,
-			NodeID:             sess.NodeID,
-			Online:             true,
-			RequireVisitorAuth: requireVisitorAuth,
-			AgentPK:            pkB64,
+			Type:                TypePeerStatus,
+			NodeID:              sess.NodeID,
+			Online:              true,
+			RequireVisitorAuth:  requireVisitorAuth,
+			CrossOriginIsolated: crossOriginIsolated,
+			AgentPK:             pkB64,
 		}
 		for _, c := range cmap {
 			_ = c.TrySend(statusMsg)
@@ -397,19 +404,22 @@ func (b *SignalBroker) JoinClient(sess *Session) (online bool, requireVisitorAut
 	cmap[sess.ID] = sess
 	b.clients[sess.ID] = sess
 
+	var crossOriginIsolated bool
 	if agent != nil {
 		online = true
 		requireVisitorAuth = agent.RequireVisitorAuth()
+		crossOriginIsolated = agent.CrossOriginIsolated()
 		agentPK = agent.AgentPKBase64()
 	}
 	if sess.outCh != nil {
 		if sendErr := sess.TrySend(JoinedDTO{
-			Type:               TypeJoined,
-			NodeID:             sess.NodeID,
-			SessionID:          sess.ID,
-			Online:             online,
-			RequireVisitorAuth: requireVisitorAuth,
-			AgentPK:            agentPK,
+			Type:                TypeJoined,
+			NodeID:              sess.NodeID,
+			SessionID:           sess.ID,
+			Online:              online,
+			RequireVisitorAuth:  requireVisitorAuth,
+			CrossOriginIsolated: crossOriginIsolated,
+			AgentPK:             agentPK,
 		}); sendErr != nil {
 			delete(b.clients, sess.ID)
 			delete(cmap, sess.ID)

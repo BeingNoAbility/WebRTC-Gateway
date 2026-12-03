@@ -253,6 +253,9 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 		"require_visitor_auth": a.RequiresVisitorAuth(),
 		"force_rekey":          a.cfg.ForceRekey,
 	}
+	if a.cfg.CrossOriginIsolated {
+		regMsg["cross_origin_isolated"] = true
+	}
 	if err := enqueue(regMsg); err != nil {
 		return time.Time{}, err
 	}

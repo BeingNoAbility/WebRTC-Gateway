@@ -100,21 +100,21 @@ All multi-byte integers are big-endian (network byte order). Every DataChannel m
 
 ### 1. Request and Response TLV Encoding
 
-Request and response headers use big-endian binary TLV encoding carrying `FetchCtx` (bit 0 = `SameOriginClient`, bit 1 = `ClientDecompressGzip`, bit 2 = `CredentialsOmit`; all higher reserved bits strictly rejected), `RespFlags` (`DecompressGzip`), and inline cookie mutations/deltas (packing the `Secure` attribute into bit 7 (`0x80`) of the 1-byte `opFlags` field to support RFC 6265bis `__Host-` / `__Secure-` cookies in Secure Contexts, eliminating out-of-band ordering races, and enforcing `0 <= expiresMs <= Number.MAX_SAFE_INTEGER`), preserving multi-value headers (such as multiple `Content-Security-Policy` or `Vary` entries) and valid UTF-8 characters (including BOM), while rejecting control bytes, CR/LF/NUL, and ASCII spaces (`0x20`) in request targets:
+Request and response headers use big-endian binary TLV encoding (bounded to `64 KiB` total per header block) carrying `FetchCtx` (bit 0 = `SameOriginClient`, bit 1 = `ClientDecompressGzip`, bit 2 = `CredentialsOmit`; all higher reserved bits strictly rejected), `RespFlags` (`DecompressGzip`), and inline cookie mutations/deltas (packing `Secure` into bit 7 (`0x80`) of `opFlags` to support RFC 6265bis `__Host-` / `__Secure-` cookies in Secure Contexts, and in Response TLVs packing a value-less `HttpOnly` guard into bit 6 (`0x40`) with mandatory `valLen == 0`, while Request TLVs strictly reject bit 6; eliminating out-of-band ordering races and enforcing `0 <= expiresMs <= Number.MAX_SAFE_INTEGER`), preserving multi-value headers (such as multiple `Content-Security-Policy` or `Vary` entries) and valid UTF-8 characters (including BOM), while rejecting control bytes, CR/LF/NUL, and ASCII spaces (`0x20`) in request targets:
 
 ```text
-Request TLV:
+Request TLV (<= 64 KiB total):
   [u8 kind (1=HTTP, 2=WS)] [u8 fetchCtxFlags] [u8 methodLen] [method UTF-8]
   [u16 targetLen] [target UTF-8 (no spaces/ctl)] [u16 headerCount <= 1024]
   repeat headerCount: [u16 nameLen] [lowercase name] [u16 valLen] [value UTF-8]
   [u16 cookieMutCount <= 32]
   repeat cookieMutCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]
 
-Response TLV:
+Response TLV (<= 64 KiB total):
   [u16 status (100..599)] [u8 respFlags (bit0=DecompressGzip)] [u16 headerCount <= 1024]
   repeat headerCount: [u16 nameLen] [lowercase name] [u16 valLen] [value UTF-8]
-  [u16 cookieDeltaCount <= 64]
-  repeat cookieDeltaCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]
+  [u16 cookieDeltaCount <= 256]
+  repeat cookieDeltaCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit6=HttpOnly guard [valLen=0]; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]
 ```
 
 ### 2. In-Lane Streaming WebSocket Framing
