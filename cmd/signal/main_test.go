@@ -204,3 +204,25 @@ func TestSignalCheckBoundKeysStrictlyReadOnly(t *testing.T) {
 		t.Fatalf("trailing-slash failed -check must not create directory %q", trailingDir)
 	}
 }
+
+func TestSignalCheckRejectsTrailingSpaceSecretFile(t *testing.T) {
+	dir := t.TempDir()
+	secFile := filepath.Join(dir, "signal.secret")
+	if err := os.WriteFile(secFile, []byte("0123456789abcdef \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", secFile)
+
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check"}); err == nil {
+		t.Fatal("GW-16 regression: expected SIGNAL_SECRET_FILE with trailing space to fail closed in signal -check")
+	}
+
+	// Clean secret with trailing newline MUST pass.
+	if err := os.WriteFile(secFile, []byte("0123456789abcdef\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check"}); err != nil {
+		t.Fatalf("expected clean SIGNAL_SECRET_FILE with trailing newline to pass -check, got %v", err)
+	}
+}

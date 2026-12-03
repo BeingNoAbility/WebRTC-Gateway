@@ -105,13 +105,13 @@ Request and response headers use big-endian binary TLV encoding carrying `FetchC
 ```text
 Request TLV:
   [u8 kind (1=HTTP, 2=WS)] [u8 fetchCtxFlags] [u8 methodLen] [method UTF-8]
-  [u16 targetLen] [target UTF-8 (no spaces/ctl)] [u16 headerCount <= 256]
+  [u16 targetLen] [target UTF-8 (no spaces/ctl)] [u16 headerCount <= 1024]
   repeat headerCount: [u16 nameLen] [lowercase name] [u16 valLen] [value UTF-8]
   [u16 cookieMutCount <= 32]
   repeat cookieMutCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]
 
 Response TLV:
-  [u16 status (100..599)] [u8 respFlags (bit0=DecompressGzip)] [u16 headerCount <= 256]
+  [u16 status (100..599)] [u8 respFlags (bit0=DecompressGzip)] [u16 headerCount <= 1024]
   repeat headerCount: [u16 nameLen] [lowercase name] [u16 valLen] [value UTF-8]
   [u16 cookieDeltaCount <= 64]
   repeat cookieDeltaCount: [u8 opFlags (bits0..1: 1=set, 2=del; bit7=Secure)] [u8 nameLen] [name] [u16 valLen] [val] [u16 pathLen] [path] [i64 expiresMs]

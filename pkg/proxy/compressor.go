@@ -15,12 +15,26 @@ import (
 
 const (
 	// Keep Agent-side decompression bomb guard aligned with browser SW decompress_pipeline.ts.
-	maxDecompressionRatio    int64 = 1024
-	ratioCheckMinOutputBytes int64 = 16 * 1024 * 1024 // 16 MiB
-	decompressProbeBytes           = 4096
+	maxDecompressionRatio      int64 = 1024
+	ratioCheckMinOutputBytes   int64 = 16 * 1024 * 1024 // 16 MiB
+	decompressProbeBytes             = 4096
+	maxStackedContentEncodings       = 4
 )
 
-var ErrDecompressionBomb = errors.New("proxy: decompression bomb detected (expansion ratio exceeded)")
+var (
+	ErrDecompressionBomb     = errors.New("proxy: decompression bomb detected (expansion ratio exceeded)")
+	ErrTooManyEncodingLayers = errors.New("proxy: excessive stacked Content-Encoding layers")
+)
+
+// IsSupportedDecompressEncoding reports whether enc is handled by Agent streaming decompression.
+func IsSupportedDecompressEncoding(enc string) bool {
+	switch strings.ToLower(strings.TrimSpace(enc)) {
+	case "gzip", "x-gzip", "deflate", "br":
+		return true
+	default:
+		return false
+	}
+}
 
 type countingReader struct {
 	r io.Reader
@@ -34,10 +48,11 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 // boundedDecompressReader streams decompressed upstream bytes while enforcing the same
-// expansion-ratio bomb guard as the browser Service Worker decompression pipeline.
+// expansion-ratio bomb guard as the browser Service Worker decompression pipeline across
+// one or more stacked encodings (comparing total decoded output against raw wire input bytes).
 type boundedDecompressReader struct {
 	dec        io.Reader
-	decCloser  io.Closer
+	decClosers []io.Closer
 	cr         *countingReader
 	firstChunk []byte
 	firstEOF   bool
@@ -67,48 +82,41 @@ func (b *boundedDecompressReader) Read(p []byte) (int, error) {
 }
 
 func (b *boundedDecompressReader) Close() error {
-	if b.decCloser != nil {
-		err := b.decCloser.Close()
-		b.decCloser = nil
-		return err
+	var firstErr error
+	// Close innermost to outermost so nested readers release resources cleanly.
+	for i := len(b.decClosers) - 1; i >= 0; i-- {
+		if c := b.decClosers[i]; c != nil {
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
-	return nil
+	b.decClosers = nil
+	return firstErr
 }
 
-// NewUpstreamDecompressReader wraps a non-negotiated compressed upstream response body
-// (`br`, `deflate` [zlib RFC 1950 with raw RFC 1951 fallback], or `gzip`/`x-gzip`) with a
-// bounded streaming decompressor. It uses a single reusable bufio.Reader to peek the header
-// (never discarding bytes on 1-byte chunks or raw-deflate fallback) and decodes the first
-// chunk before headers are sent so empty chunked bodies close cleanly (`isEmpty=true`) and
-// malformed compression headers fail early with 502 instead of truncating a 200 response.
-// Ownership of closing `body` remains with the caller.
-func NewUpstreamDecompressReader(body io.Reader, encoding string) (io.ReadCloser, bool, error) {
-	br := bufio.NewReaderSize(body, decompressProbeBytes)
+func wrapSingleDecompressLayer(src io.Reader, encoding string) (io.Reader, io.Closer, bool, error) {
+	br := bufio.NewReaderSize(src, decompressProbeBytes)
 	hdr, peekErr := br.Peek(2)
 	if len(hdr) == 0 {
 		if peekErr == io.EOF {
-			return nil, true, nil
+			return nil, nil, true, nil
 		}
 		if peekErr != nil {
-			return nil, false, peekErr
+			return nil, nil, false, peekErr
 		}
 	} else if peekErr != nil && peekErr != io.EOF {
-		return nil, false, peekErr
+		return nil, nil, false, peekErr
 	}
 
 	enc := strings.ToLower(strings.TrimSpace(encoding))
-	cr := &countingReader{r: br}
-	var dec io.Reader
-	var decCloser io.Closer
-
 	switch enc {
 	case "gzip", "x-gzip":
-		gr, err := gzip.NewReader(cr)
+		gr, err := gzip.NewReader(br)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
-		dec = gr
-		decCloser = gr
+		return gr, gr, false, nil
 	case "deflate":
 		// RFC 1950 §2.2 zlib header check (CM=8, CINFO<=7, FCHECK mod 31 == 0, FDICT=0):
 		// avoids zlib.NewReader wrapping a second disposable bufio.Reader that could consume
@@ -119,48 +127,109 @@ func NewUpstreamDecompressReader(body io.Reader, encoding string) (io.ReadCloser
 			(uint16(hdr[0])<<8|uint16(hdr[1]))%31 == 0 &&
 			(hdr[1]&0x20) == 0
 		if isZlibHeader {
-			zr, err := zlib.NewReader(cr)
+			zr, err := zlib.NewReader(br)
 			if err != nil {
-				return nil, false, err
+				return nil, nil, false, err
 			}
-			dec = zr
-			decCloser = zr
-		} else {
-			fr := flate.NewReader(cr)
-			dec = fr
-			decCloser = fr
+			return zr, zr, false, nil
 		}
+		fr := flate.NewReader(br)
+		return fr, fr, false, nil
 	case "br":
-		dec = brotli.NewReader(cr)
+		return brotli.NewReader(br), nil, false, nil
 	default:
-		return nil, false, errors.New("proxy: unsupported upstream content-encoding")
+		return nil, nil, false, errors.New("proxy: unsupported upstream content-encoding")
+	}
+}
+
+// layerRatioGuardReader bounds the expanded output of each intermediate decompression layer
+// against the raw wire bytes read from the upstream body so stacked encodings (e.g. gzip, gzip
+// packing millions of empty inner gzip members) can never amplify CPU or memory without firing
+// ErrDecompressionBomb.
+type layerRatioGuardReader struct {
+	r        io.Reader
+	wire     *countingReader
+	layerOut int64
+}
+
+func (g *layerRatioGuardReader) Read(p []byte) (int, error) {
+	n, err := g.r.Read(p)
+	if n > 0 {
+		g.layerOut += int64(n)
+		if g.layerOut >= ratioCheckMinOutputBytes {
+			wireIn := g.wire.n
+			if wireIn <= 0 || g.layerOut/maxDecompressionRatio > wireIn {
+				return 0, ErrDecompressionBomb
+			}
+		}
+	}
+	return n, err
+}
+
+// NewUpstreamDecompressChain wraps a single- or multi-layer (up to 4 layers) non-negotiated
+// compressed upstream response body (`br`, `deflate`, `gzip`, `x-gzip`) in reverse RFC 9110 §8.4
+// order, enforcing a unified raw-wire 1024x decompression-bomb guard across every layer.
+// Ownership of closing `body` remains with the caller.
+func NewUpstreamDecompressChain(body io.Reader, encodings []string) (io.ReadCloser, bool, error) {
+	if len(encodings) == 0 {
+		return nil, false, errors.New("proxy: empty upstream content-encoding list")
+	}
+	if len(encodings) > maxStackedContentEncodings {
+		return nil, false, ErrTooManyEncodingLayers
+	}
+
+	cr := &countingReader{r: body}
+	var cur io.Reader = cr
+	var closers []io.Closer
+	closeAll := func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			if closers[i] != nil {
+				_ = closers[i].Close()
+			}
+		}
+	}
+
+	// RFC 9110 §8.4: encodings are listed in the order applied; decode outermost-first (reverse order).
+	for i := len(encodings) - 1; i >= 0; i-- {
+		next, cl, empty, err := wrapSingleDecompressLayer(cur, encodings[i])
+		if err != nil {
+			closeAll()
+			return nil, false, err
+		}
+		if empty {
+			closeAll()
+			return nil, true, nil
+		}
+		if cl != nil {
+			closers = append(closers, cl)
+		}
+		if i > 0 {
+			next = &layerRatioGuardReader{r: next, wire: cr}
+		}
+		cur = next
 	}
 
 	probeOut := make([]byte, decompressProbeBytes)
 	var outN int
 	var outErr error
 	for {
-		outN, outErr = dec.Read(probeOut)
+		outN, outErr = cur.Read(probeOut)
 		if outN > 0 {
 			break
 		}
 		if outErr == io.EOF {
-			if decCloser != nil {
-				_ = decCloser.Close()
-			}
+			closeAll()
 			return nil, true, nil
 		}
 		if outErr != nil {
-			if decCloser != nil {
-				_ = decCloser.Close()
-			}
+			closeAll()
 			return nil, false, outErr
 		}
 	}
 
 	bdr := &boundedDecompressReader{
-		dec:        dec,
-		decCloser:  decCloser,
+		dec:        cur,
+		decClosers: closers,
 		cr:         cr,
 		firstChunk: probeOut[:outN],
 		firstEOF:   outErr == io.EOF,
@@ -175,6 +244,11 @@ func NewUpstreamDecompressReader(body io.Reader, encoding string) (io.ReadCloser
 		return nil, false, outErr
 	}
 	return bdr, false, nil
+}
+
+// NewUpstreamDecompressReader wraps a single-layer non-negotiated compressed upstream response body.
+func NewUpstreamDecompressReader(body io.Reader, encoding string) (io.ReadCloser, bool, error) {
+	return NewUpstreamDecompressChain(body, []string{encoding})
 }
 
 var gzipWriterPool = sync.Pool{

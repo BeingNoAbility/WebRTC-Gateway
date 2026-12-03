@@ -292,12 +292,19 @@ export function installNavigationPatch(
   if (typeof HTMLAnchorElement !== 'undefined' && HTMLAnchorElement.prototype) {
     const origAnchorClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement): void {
-      if (!this.isConnected && this.hasAttribute('download') && swHandle) {
+      if (!this.isConnected && this.hasAttribute('download')) {
         const rawHref = this.getAttribute('href') || '';
-        const subTarget = toSameOriginGatewaySubTarget(rawHref, cfg);
+        const subTarget = swHandle ? toSameOriginGatewaySubTarget(rawHref, cfg) : null;
         if (subTarget) {
           triggerSwStreamingDownload(subTarget, this.getAttribute('download') || '');
           return;
+        }
+        if (isDirectAppFrame) {
+          const extHref = toExternalHttpUrl(rewriteBackendUrl(rawHref, makeRewriteCtx(cfg)));
+          if (extHref) {
+            origWindowOpen(extHref, '_blank', 'noopener,noreferrer');
+            return;
+          }
         }
       }
       return origAnchorClick.call(this);
@@ -437,15 +444,15 @@ export function installNavigationPatch(
           anchor.setAttribute('xlink:href', rewritten);
         }
       }
-      // Ticket 12-A: Portal's strict Fail-Closed CSP (`frame-src <sandboxOrigin>`) blocks navigating
-      // the root `appFrame` to any external origin. Redirect same-frame external HTTP(S) link clicks
-      // (excluding Shift/Alt modifier clicks and `<base target="childFrame">`) to a new tab with
-      // `noopener,noreferrer` so Portal CSP stays strict and the sandbox origin is never leaked in Referer.
+      // Ticket 12-A + BUG-C-1: Portal's strict Fail-Closed CSP (`frame-src <sandboxOrigin>`) blocks
+      // navigating the root `appFrame` to any external origin. Redirect same-frame external HTTP(S)
+      // link clicks (including cross-origin `<a download>`, where browsers ignore `download` and
+      // navigate instead) to a new tab with `noopener,noreferrer` so Portal CSP stays strict and
+      // `appFrame` never wedges on `chrome-error://chromewebdata/`.
       if (
         isDirectAppFrame &&
         !ev.shiftKey &&
         !ev.altKey &&
-        !anchor.hasAttribute('download') &&
         (!tgt || tgt === '_self' || tgt === '_top' || tgt === '_parent')
       ) {
         const extHref = toExternalHttpUrl(rewritten);

@@ -559,3 +559,46 @@ func TestSignal_AgentLifecycleLogsAndSanitization(t *testing.T) {
 		t.Fatalf("SIGNAL_SECRET leaked into signaling logs!")
 	}
 }
+
+func TestSignalServer_BearerSecretWhitespaceAndServeHealthz(t *testing.T) {
+	// GW-16: Trailing/leading spaces or tabs in SignalSecret or NodeSecrets MUST fail closed.
+	for _, bad := range []string{"0123456789abcdef ", " 0123456789abcdef", "0123456789abcdef\t"} {
+		if _, err := NewSignalServer(ServerOptions{
+			Addr:         "127.0.0.1:0",
+			DevMode:      true,
+			SignalSecret: bad,
+		}); err == nil {
+			t.Fatalf("GW-16: expected SignalSecret %q to fail closed", bad)
+		}
+		if _, err := NewSignalServer(ServerOptions{
+			Addr:        "127.0.0.1:0",
+			DevMode:     true,
+			NodeSecrets: map[string]string{"nas": bad},
+		}); err == nil {
+			t.Fatalf("GW-16: expected NodeSecrets entry %q to fail closed", bad)
+		}
+	}
+
+	// GW-15: ServeHealthz serves 200 JSON on GET/HEAD and 405 on POST.
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:         "127.0.0.1:0",
+		DevMode:      true,
+		SignalSecret: "0123456789abcdef",
+		Version:      "v5.0.0-test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+
+	recGet := httptest.NewRecorder()
+	srv.ServeHealthz(recGet, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recGet.Code != http.StatusOK || !strings.Contains(recGet.Body.String(), `"v5.0.0-test"`) {
+		t.Fatalf("ServeHealthz GET failed: code=%d body=%q", recGet.Code, recGet.Body.String())
+	}
+	recPost := httptest.NewRecorder()
+	srv.ServeHealthz(recPost, httptest.NewRequest(http.MethodPost, "/healthz", nil))
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("ServeHealthz POST expected 405, got %d", recPost.Code)
+	}
+}

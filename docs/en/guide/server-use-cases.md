@@ -149,7 +149,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
@@ -158,7 +158,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:8888;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
@@ -176,7 +176,7 @@ portal.example.com, *.sandbox.example.net {
 ```
 
 > [!IMPORTANT]
-> Always preserve `proxy_set_header Host $host`. `signal` enforces a strict Host allowlist; rewriting `Host` to `127.0.0.1:8888` causes every request to fail with `421 Misdirected Request`.
+> Always preserve `proxy_set_header Host $http_host` (do not use `$host`, which strips non-default ports such as `:8443`). `signal` enforces a strict Host allowlist; rewriting `Host` to `127.0.0.1:8888` or dropping a non-443 port causes every request to fail with `421 Misdirected Request`.
 
 ---
 

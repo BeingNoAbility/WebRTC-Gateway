@@ -51,15 +51,34 @@ func TestAgentCLIHelpers(t *testing.T) {
 		t.Fatal("expected 503 health check to fail")
 	}
 
-	// 3. normalizeMintPath ensures canonical leading slash.
-	if got := normalizeMintPath("docs/reports"); got != "/docs/reports" {
-		t.Fatalf("normalizeMintPath relative: got %q", got)
+	// 3. normalizeMintPath ensures canonical leading slash and rejects dot-segments / empty segments (GW-09).
+	if got, err := normalizeMintPath("docs/reports"); err != nil || got != "/docs/reports" {
+		t.Fatalf("normalizeMintPath relative: got %q err=%v", got, err)
 	}
-	if got := normalizeMintPath("/docs"); got != "/docs" {
-		t.Fatalf("normalizeMintPath absolute: got %q", got)
+	if got, err := normalizeMintPath("/docs"); err != nil || got != "/docs" {
+		t.Fatalf("normalizeMintPath absolute: got %q err=%v", got, err)
 	}
-	if got := normalizeMintPath("   "); got != "" {
-		t.Fatalf("normalizeMintPath empty: got %q", got)
+	if got, err := normalizeMintPath("/docs/"); err != nil || got != "/docs" {
+		t.Fatalf("normalizeMintPath trailing slash: got %q err=%v", got, err)
+	}
+	if got, err := normalizeMintPath("   "); err != nil || got != "" {
+		t.Fatalf("normalizeMintPath empty: got %q err=%v", got, err)
+	}
+	for _, badPath := range []string{
+		"/public/../private",
+		"//private",
+		"/public/./../private",
+		"/public/..",
+		"/public/%2e%2e/private",
+		"/public/..;a",
+		"/public\\private",
+		"/public?a=1",
+		"/public#frag",
+		"/public\x00a",
+	} {
+		if got, err := normalizeMintPath(badPath); err == nil {
+			t.Fatalf("GW-09 regression: expected -mint-path %q to fail closed, got %q", badPath, got)
+		}
 	}
 
 	// 4. parseFlexDuration & parseSTUNServers validation.
@@ -223,5 +242,22 @@ func TestAgentCheckAndStartupHints(t *testing.T) {
 	t.Setenv("HIDE_DOTFILES", "false")
 	if err := runAgent([]string{"-id", "homeserver", "-signal", "ws://127.0.0.1:8888/ws", "-dir", dir, "-ephemeral-identity", "-check"}); err != nil {
 		t.Fatalf("expected valid HIDE_DOTFILES=false to pass -check, got: %v", err)
+	}
+
+	// 9. GW-16: SIGNAL_SECRET_FILE with trailing space fails closed instead of silent HTTP header OWS mismatch.
+	t.Setenv("SIGNAL_SECRET", "")
+	badSecretFile := filepath.Join(dir, "signal.secret")
+	if err := os.WriteFile(badSecretFile, []byte("cluster-secret-with-space \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SIGNAL_SECRET_FILE", badSecretFile)
+	if err := runAgent([]string{"-id", "homeserver", "-signal", "ws://127.0.0.1:8888/ws", "-dir", dir, "-ephemeral-identity", "-check"}); err == nil {
+		t.Fatal("GW-16 regression: expected SIGNAL_SECRET_FILE with trailing space to fail closed during -check")
+	}
+	if err := os.WriteFile(badSecretFile, []byte("cluster-secret-clean\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAgent([]string{"-id", "homeserver", "-signal", "ws://127.0.0.1:8888/ws", "-dir", dir, "-ephemeral-identity", "-check"}); err != nil {
+		t.Fatalf("GW-16 regression: expected clean SIGNAL_SECRET_FILE with trailing LF to pass -check, got: %v", err)
 	}
 }

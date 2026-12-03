@@ -2,6 +2,8 @@ package agent
 
 import (
 	"log"
+	"net/http"
+	"strings"
 	"time"
 
 	"webrtc-gateway/pkg/mux"
@@ -58,8 +60,20 @@ func (a *Agent) dispatchStream(sess *VisitorSession, stream *mux.Stream) {
 
 	// Continuously enforce BOTH capability token expiry AND live revocation on every stream!
 	if (capExp > 0 && time.Now().Unix() >= capExp) || (capJTI != "" && a.capStore.IsRevoked(capJTI)) {
+		if reqHdr.Kind == protocol.StreamKindHTTP {
+			a.cfg.HTTPProxy.WriteForbidden(stream, strings.EqualFold(reqHdr.Method, http.MethodHead), "share capability expired or revoked")
+			_ = stream.Close()
+			if sess.capCloseScheduled.CompareAndSwap(false, true) {
+				time.AfterFunc(150*time.Millisecond, func() {
+					a.closeSession(sess)
+				})
+			}
+			return
+		}
 		stream.Reset(protocol.ErrCodeAuthRequired)
-		go a.closeSession(sess)
+		if sess.capCloseScheduled.CompareAndSwap(false, true) {
+			go a.closeSession(sess)
+		}
 		return
 	}
 

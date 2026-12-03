@@ -322,6 +322,10 @@ func runAgent(args []string) error {
 		if err != nil {
 			return fmt.Errorf("invalid -mint-link duration %q: %w", *mintLink, err)
 		}
+		normMintPath, err := normalizeMintPath(*mintPath)
+		if err != nil {
+			return fmt.Errorf("invalid -mint-path %q: %w", *mintPath, err)
+		}
 		var jtiBuf [12]byte
 		if _, err := rand.Read(jtiBuf[:]); err != nil {
 			return fmt.Errorf("CSPRNG failure generating capability JTI: %w", err)
@@ -332,7 +336,7 @@ func runAgent(args []string) error {
 			JTI:        jti,
 			Node:       normNodeID,
 			Exp:        time.Now().Add(dur).Unix(),
-			PathPrefix: normalizeMintPath(*mintPath),
+			PathPrefix: normMintPath,
 			Readonly:   *mintReadonly,
 			MaxConns:   *mintMaxConns,
 		}
@@ -389,6 +393,9 @@ func runAgent(args []string) error {
 		"SIGNAL_SECRET", "SIGNAL_SECRET_FILE", fileCfg.SignalSecret,
 	)
 	if err != nil {
+		return err
+	}
+	if err := config.ValidateBearerSecret("SIGNAL_SECRET", resolvedSignalSecret, 0); err != nil {
 		return err
 	}
 	resolvedAccessSecret, accFromCLI, err := config.ResolveSecret(
@@ -717,15 +724,8 @@ func runAgentHealthCheck(probeURL string) error {
 	return nil
 }
 
-func normalizeMintPath(raw string) string {
-	p := strings.TrimSpace(raw)
-	if p == "" {
-		return ""
-	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	return p
+func normalizeMintPath(raw string) (string, error) {
+	return agent.NormalizeAndValidateCapPathPrefix(raw)
 }
 
 // formatShareLink constructs a capability share URL, appending &path= for non-root path prefixes (P1-5 / G11).

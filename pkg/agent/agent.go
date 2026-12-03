@@ -15,6 +15,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 
+	"webrtc-gateway/pkg/config"
 	"webrtc-gateway/pkg/mux"
 	"webrtc-gateway/pkg/protocol"
 	"webrtc-gateway/pkg/proxy"
@@ -95,15 +96,16 @@ type VisitorSession struct {
 	role            string      // "owner", "capability", or "public"
 	authAt          time.Time
 
-	visitorFP      string
-	agentFP        string
-	visitorNonce   string
-	agentNonce     string
-	spakeSess      *SPAKE2PVerifierSession
-	challengeReady bool // True ONLY after DTLS cert FP verified and challenge state populated.
-	authAttempt    bool
-	authDispatched atomic.Bool
-	capInFlight    atomic.Int32
+	visitorFP         string
+	agentFP           string
+	visitorNonce      string
+	agentNonce        string
+	spakeSess         *SPAKE2PVerifierSession
+	challengeReady    bool // True ONLY after DTLS cert FP verified and challenge state populated.
+	authAttempt       bool
+	authDispatched    atomic.Bool
+	capInFlight       atomic.Int32
+	capCloseScheduled atomic.Bool
 
 	capScope  *proxy.CapabilityScope
 	capJTI    string
@@ -178,8 +180,10 @@ func New(cfg Config) (*Agent, error) {
 		cfg.PoolSize = protocol.DefaultPoolSize
 	}
 
-	if cfg.SignalSecret != "" && strings.TrimSpace(cfg.SignalSecret) == "" {
-		return nil, errors.New("agent: SIGNAL_SECRET cannot be whitespace-only (Fail-Closed)")
+	if cfg.SignalSecret != "" {
+		if err := config.ValidateBearerSecret("SIGNAL_SECRET", cfg.SignalSecret, 0); err != nil {
+			return nil, fmt.Errorf("agent: %w", err)
+		}
 	}
 	if cfg.AccessSecret != "" && strings.TrimSpace(cfg.AccessSecret) == "" {
 		return nil, errors.New("agent: ACCESS_SECRET cannot be whitespace-only (Fail-Closed)")
@@ -333,7 +337,7 @@ func (a *Agent) sweepCapabilitySessions(now time.Time, fullSweep bool) {
 		s.mu.Lock()
 		expired := s.state == StateAuthenticated && s.capExp > 0 && nowUnix >= s.capExp
 		revoked := s.state == StateAuthenticated && s.capJTI != "" && a.capStore.IsRevoked(s.capJTI)
-		if expired || revoked {
+		if (expired || revoked) && !s.capCloseScheduled.Load() {
 			victims = append(victims, s)
 		}
 		s.mu.Unlock()

@@ -651,6 +651,7 @@ export function collectRequestHeaders(
   let inlineMutations: ClientCookieMutation[] = [];
   let inlineMutationSeq = 0;
   let hasReferer = false;
+  let hasOrigin = false;
   let hasAcceptLanguage = false;
   let hasContentLength = false;
   let hasSecFetchSite = false;
@@ -694,6 +695,7 @@ export function collectRequestHeaders(
       }
     }
     if (lower === 'referer') hasReferer = true;
+    if (lower === 'origin') hasOrigin = true;
     if (lower === 'accept-language') hasAcceptLanguage = true;
     if (lower === 'sec-fetch-site') hasSecFetchSite = true;
     if (lower === 'sec-fetch-mode') hasSecFetchMode = true;
@@ -716,9 +718,13 @@ export function collectRequestHeaders(
     }
   }
 
-  // Synthesize W3C Fetch Metadata headers (omitted from FetchEvent.request.headers per Fetch §4.5
-  // because browsers attach them at the post-SW HTTP network layer). Never spoof `same-origin`
-  // when `sameOriginClient` is false (Fail-Closed).
+  // Synthesize W3C Fetch Metadata headers & same-origin Origin header (omitted from
+  // FetchEvent.request.headers per Fetch §4.5 because browsers attach them at the post-SW HTTP
+  // network layer). Never spoof `same-origin` or `Origin` when `sameOriginClient` is false,
+  // and never overwrite an explicit `Origin` (including opaque `Origin: null`).
+  if (!hasOrigin && sameOriginClient && !isBodylessMethod && swOrigin) {
+    out.push({ name: 'origin', value: swOrigin });
+  }
   if (!hasSecFetchSite) {
     out.push({ name: 'sec-fetch-site', value: sameOriginClient ? 'same-origin' : 'cross-site' });
   }
@@ -914,6 +920,120 @@ async function readBoundedWorkerBody(
       return { kind: 'stream', stream: passthrough };
     }
   }
+}
+
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function extractFilenameFromContentDisposition(cd: string): string {
+  if (!cd) return '';
+  const star = /filename\*\s*=\s*(?:utf-8''|UTF-8'')([^;\s]+)/i.exec(cd);
+  if (star?.[1]) {
+    try {
+      const dec = decodeURIComponent(star[1]).replace(/[\x00-\x1f\x7f/\\]/g, '').trim();
+      if (dec) return dec.slice(0, 180);
+    } catch {
+      // fall through
+    }
+  }
+  const plain = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(cd);
+  const raw = plain?.[1] ?? plain?.[2] ?? '';
+  return raw.replace(/[\x00-\x1f\x7f/\\"]/g, '').trim().slice(0, 180);
+}
+
+/**
+ * Prevents root `appFrame` cross-origin 3xx redirects from hitting Portal's Fail-Closed
+ * `CSP: frame-src <sandboxOrigin>` and wedging the iframe on `chrome-error://chromewebdata/`.
+ * Returns `null` for same-origin redirects (which the browser follows normally inside `appFrame`),
+ * or a zero-script sandbox-origin interstitial Response with safe `_blank noopener,noreferrer`
+ * external link (HTTP(S) only) and a same-origin Return link.
+ */
+export function buildCrossOriginRedirectInterstitial(
+  rawLocation: string,
+  reqUrl: string,
+  referrer: string,
+  swOrigin: string,
+  portalOrigin: string,
+  originAgentCluster = false
+): Response | null {
+  const cleaned = rawLocation.replace(/[\t\r\n]/g, '').trim();
+  if (!cleaned) return null;
+
+  let parsed: URL | null = null;
+  let isSafeExternalHttp = false;
+  try {
+    parsed = new URL(cleaned, reqUrl);
+    isSafeExternalHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    if (isSafeExternalHttp && parsed.origin === swOrigin) {
+      return null;
+    }
+  } catch {
+    // Malformed / unparseable Location — block cleanly instead of handing it to frame navigation.
+    parsed = null;
+  }
+
+  let safeBackPath = '/';
+  if (referrer && referrer !== 'about:client') {
+    try {
+      const refUrl = new URL(referrer);
+      if (
+        refUrl.origin === swOrigin &&
+        refUrl.pathname.startsWith('/') &&
+        !refUrl.pathname.startsWith('//') &&
+        !refUrl.pathname.startsWith(GATEWAY_ASSET_PREFIX)
+      ) {
+        safeBackPath = `${refUrl.pathname}${extractRawSearch(refUrl)}` || '/';
+      }
+    } catch {
+      safeBackPath = '/';
+    }
+  }
+
+  const displayTarget = parsed ? parsed.href : cleaned;
+  const escapedTarget = escapeHtmlText(displayTarget.slice(0, 2048));
+  const escapedBack = escapeHtmlText(safeBackPath);
+  const openBtn = isSafeExternalHttp && parsed
+    ? `<a class="btn primary" href="${escapeHtmlText(parsed.href)}" target="_blank" rel="noopener noreferrer">Open External URL / 在新标签页打开</a>`
+    : '';
+
+  const html =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>External Redirect Blocked — WebRTC Gateway</title>' +
+    '<style>' +
+    'body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;' +
+    'background:#0f172a;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}' +
+    '.card{max-width:560px;width:100%;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.35)}' +
+    'h1{margin:0 0 10px;font-size:18px;color:#f8fafc}' +
+    'p{margin:0 0 14px;font-size:14px;line-height:1.55;color:#cbd5e1}' +
+    '.url{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px 12px;font-family:ui-monospace,monospace;font-size:12px;word-break:break-all;color:#93c5fd;margin:0 0 18px}' +
+    '.actions{display:flex;gap:10px;flex-wrap:wrap}' +
+    '.btn{display:inline-block;padding:8px 14px;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600;border:1px solid #475569;color:#e2e8f0;background:#334155}' +
+    '.btn.primary{background:#2563eb;border-color:#3b82f6;color:#fff}' +
+    '</style></head><body><main class="card">' +
+    '<h1>External Redirect Blocked / 外部跨域跳转已拦截</h1>' +
+    '<p>The proxied app redirected to an external origin outside this sandbox. To preserve isolation, WebRTC Gateway did not navigate this frame directly.</p>' +
+    `<div class="url">${escapedTarget}</div>` +
+    `<div class="actions">${openBtn}<a class="btn" href="${escapedBack}">Return to App / 返回应用</a></div>` +
+    '</main></body></html>';
+
+  const headers = new Headers({
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self' ${portalOrigin}`,
+  });
+  if (originAgentCluster) {
+    headers.set('origin-agent-cluster', '?1');
+  }
+  return new Response(html, { status: 200, statusText: 'OK', headers });
 }
 
 function buildSwEvictedResponse(isNavigate: boolean): Response {
@@ -1593,6 +1713,57 @@ export async function handleFetchEvent(
             deltas,
             event.resultingClientId
           );
+        }
+      }
+
+      // GW-02: Intercept cross-origin 3xx redirects on root `appFrame` navigation AFTER syncing
+      // Set-Cookie deltas so Portal's strict `frame-src <sandboxOrigin>` never wedges `appFrame`
+      // on `chrome-error://chromewebdata/`. Subresource `fetch()` and nested iframes stay untouched.
+      if (
+        isRootNavigation &&
+        (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+      ) {
+        const loc = headers.get('location') || '';
+        if (loc) {
+          const interstitial = buildCrossOriginRedirectInterstitial(
+            loc,
+            req.url,
+            req.referrer,
+            swScope.location.origin,
+            activeSession.portalOrigin,
+            Boolean(activeSession.meta.sameSiteMode)
+          );
+          if (interstitial) {
+            tunnelResp.cancel();
+            const interstitialCid = event.resultingClientId || event.clientId || '';
+            if (interstitialCid) {
+              registry.markInterstitialClient(activeSession.tabId, interstitialCid);
+            }
+            return interstitial;
+          }
+        }
+      }
+
+      // GW-14: Notify Portal when a root `appFrame` navigation triggers a browser download
+      // (e.g. `-file` sharing an unrenderable `application/octet-stream` binary), so Portal can
+      // display a non-blocking download-started status banner instead of a silent blank stage.
+      const primaryMime = contentType.split(';', 1)[0].trim().toLowerCase();
+      if (
+        isRootNavigation &&
+        status === 200 &&
+        !isNullBody &&
+        (isAttachment || primaryMime === 'application/octet-stream')
+      ) {
+        const dlName =
+          extractFilenameFromContentDisposition(contentDisposition) ||
+          deriveDownloadBasename(target);
+        try {
+          activeSession.port?.postMessage({
+            type: 'PORTAL_DOWNLOAD_STARTED',
+            filename: dlName,
+          });
+        } catch {
+          // ignore
         }
       }
 

@@ -239,29 +239,41 @@ func (p *HTTPProxy) HandleStream(
 	noTransform := hasNoTransformCacheControl(resp.Header.Values("Cache-Control"))
 
 	// Native browser DecompressionStream('gzip') pipeline (zero double-transcoding, zero strong ETag loss!)
-	// plus bounded Agent-side streaming decompression for non-negotiated Content-Encoding (`br`, `deflate`,
-	// or `gzip`/`x-gzip` when the browser lacks DecompressionStream), since synthetic Service Worker
-	// Responses are never auto-decoded by browsers per the WHATWG Fetch specification.
-	passthroughGzip := !isNullBody && !isPartial && clientAcceptsGzip &&
-		resp.ContentLength != 0 && len(ceTokens) == 1 &&
-		(ceTokens[0] == "gzip" || ceTokens[0] == "x-gzip")
+	// plus bounded Agent-side streaming decompression for non-negotiated or stacked Content-Encoding
+	// (`br`, `deflate`, `gzip, gzip`, or `gzip`/`x-gzip` when the browser lacks DecompressionStream),
+	// since synthetic Service Worker Responses are never auto-decoded by browsers per WHATWG Fetch.
+	// For 206 Partial Content carrying Content-Encoding, only a single complete representation
+	// (`Content-Range: bytes 0-(N-1)/N`) contains a complete compressed stream that can be
+	// decoded without corrupting truncated byte-range slices (RFC 9110 §14.2 / §14.4).
+	crVals := resp.Header.Values("Content-Range")
+	canDecompressUpstream := !isNullBody && resp.ContentLength != 0 &&
+		(!isPartial || (len(crVals) == 1 && contentRangeIsCompleteRepresentation(crVals[0])))
 
-	var agentDecompressEnc string
-	if !isNullBody && !isPartial && resp.ContentLength != 0 && len(ceTokens) == 1 {
-		switch ceTokens[0] {
-		case "deflate", "br":
-			agentDecompressEnc = ceTokens[0]
-		case "gzip", "x-gzip":
-			if !clientAcceptsGzip {
-				agentDecompressEnc = "gzip"
+	passthroughGzip := canDecompressUpstream && clientAcceptsGzip &&
+		len(ceTokens) == 1 && (ceTokens[0] == "gzip" || ceTokens[0] == "x-gzip")
+
+	var agentDecompressEncs []string
+	if canDecompressUpstream && !passthroughGzip && len(ceTokens) > 0 {
+		allSupported := true
+		for _, tok := range ceTokens {
+			if !IsSupportedDecompressEncoding(tok) {
+				allSupported = false
+				break
 			}
+		}
+		if allSupported {
+			if len(ceTokens) > maxStackedContentEncodings {
+				p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream response has too many Content-Encoding layers")
+				return
+			}
+			agentDecompressEncs = ceTokens
 		}
 	}
 
 	var bodySrc io.Reader = resp.Body
 	var decompEmpty bool
-	if agentDecompressEnc != "" {
-		decompReader, isEmpty, derr := NewUpstreamDecompressReader(resp.Body, agentDecompressEnc)
+	if len(agentDecompressEncs) > 0 {
+		decompReader, isEmpty, derr := NewUpstreamDecompressChain(resp.Body, agentDecompressEncs)
 		if derr != nil {
 			if stream.Context().Err() != nil {
 				return
@@ -284,12 +296,12 @@ func (p *HTTPProxy) HandleStream(
 	if !isNullBody && !isPartial && !noTransform && clientAcceptsGzip && !decompEmpty {
 		if len(ceTokens) == 0 && resp.ContentLength != 0 && ShouldCompressContentType(resp.Header.Get("Content-Type"), resp.ContentLength) {
 			compressGzip = true
-		} else if agentDecompressEnc != "" && ShouldCompressContentType(resp.Header.Get("Content-Type"), -1) {
+		} else if len(agentDecompressEncs) > 0 && ShouldCompressContentType(resp.Header.Get("Content-Type"), -1) {
 			compressGzip = true
 		}
 	}
 	swDecompressGzip := passthroughGzip || compressGzip
-	stripEncodingAndLen := swDecompressGzip || agentDecompressEnc != ""
+	stripEncodingAndLen := swDecompressGzip || len(agentDecompressEncs) > 0
 
 	dropSet := StripResponseHopByHop(resp.Header)
 	var outFields []protocol.HeaderField
@@ -304,7 +316,7 @@ func (p *HTTPProxy) HandleStream(
 		for _, v := range vals {
 			if lk == "location" {
 				v = p.policy.RewriteLocationHeader(v, dest)
-			} else if lk == "etag" && agentDecompressEnc != "" {
+			} else if lk == "etag" && len(agentDecompressEncs) > 0 {
 				// RFC 9110 §8.8.3.3 / §13.1.5: weaken strong ETag when Agent permanently removes
 				// non-negotiated Content-Encoding so If-None-Match 304 still works while preventing
 				// If-Range + 206 byte-range splicing of compressed bytes onto decoded plaintext.
@@ -333,7 +345,7 @@ func (p *HTTPProxy) HandleStream(
 	cookieEntries := dedupCookieEntries(cookieDeltasToEntries(cookieDeltas))
 	respTLV, err := encodeBoundedResponseHeaders(statusCode, respFlags, outFields, cookieEntries)
 	if err != nil {
-		stream.Reset(protocol.ErrCodeFrameSizeError)
+		p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream response headers exceed gateway limit")
 		return
 	}
 
@@ -424,6 +436,11 @@ func encodeBoundedResponseHeaders(status uint16, respFlags uint8, headers []prot
 	return nil, err
 }
 
+// WriteForbidden writes a bounded HTTP 403 Forbidden response on stream (used by Agent capability gates).
+func (p *HTTPProxy) WriteForbidden(stream *mux.Stream, isHead bool, msg string) {
+	p.writeSimpleError(stream, isHead, http.StatusForbidden, msg)
+}
+
 func (p *HTTPProxy) writeSimpleError(stream *mux.Stream, isHead bool, status uint16, msg string) {
 	body := []byte(msg + "\n")
 	respTLV, err := protocol.EncodeResponseHeaders(&protocol.ResponseHeaders{
@@ -475,6 +492,34 @@ func parseContentEncodingTokens(vals []string) []string {
 		}
 	}
 	return out
+}
+
+// contentRangeIsCompleteRepresentation reports whether a Content-Range header declares
+// a valid RFC 9110 §14.4 complete byte range (`bytes 0-(N-1)/N` with N > 0).
+// Truncated ranges (`bytes 0-3/10`, `bytes 0-53/*`, or non-zero offsets) return false so
+// partial byte slices of compressed resources are never corrupted by decompression.
+func contentRangeIsCompleteRepresentation(hdr string) bool {
+	s := strings.TrimSpace(hdr)
+	if len(s) < len("bytes 0-0/1") || !strings.EqualFold(s[:6], "bytes ") {
+		return false
+	}
+	rest := strings.TrimSpace(s[6:])
+	if !strings.HasPrefix(rest, "0-") {
+		return false
+	}
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 2 || slash >= len(rest)-1 {
+		return false
+	}
+	endVal, err := parseStrictContentLength(rest[2:slash])
+	if err != nil {
+		return false
+	}
+	totalVal, err := parseStrictContentLength(rest[slash+1:])
+	if err != nil || totalVal <= 0 {
+		return false
+	}
+	return endVal+1 == totalVal
 }
 
 func hasNoTransformCacheControl(vals []string) bool {

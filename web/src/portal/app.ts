@@ -78,6 +78,9 @@ let activeNodeId = '';
 let currentAppPath = '/';
 let mountGeneration = 0;
 let recoveringSw = false;
+let appFrameCommitted = false;
+let rootDownloadSeen = false;
+let downloadBannerFilename = '';
 
 // Portal-side live cookie mirror snapshot so SW sleep/wake never rolls back cookies.
 const liveCookieSnapshot = new CookieMirrorStore();
@@ -176,6 +179,9 @@ function refreshStaticText(): void {
   sameSiteBannerCloseEl.title = t('banner.dismiss');
   sameSiteBannerCloseEl.setAttribute('aria-label', t('banner.dismiss'));
   versionBadgeEl.textContent = metaCfg.version;
+  if (downloadBannerFilename) {
+    setBanner(true, t('banner.downloadStarted', { name: downloadBannerFilename }), false, true);
+  }
   pill.refreshLabels();
 }
 
@@ -188,7 +194,10 @@ subscribeLang(() => refreshStaticText());
 refreshStaticText();
 syncTier2BannerVisibility();
 
-function setBanner(visible: boolean, text = '', isError = false): void {
+function setBanner(visible: boolean, text = '', isError = false, isDownloadNotice = false): void {
+  if (!visible || isError || !isDownloadNotice) {
+    downloadBannerFilename = '';
+  }
   statusBannerEl.style.display = visible ? 'block' : 'none';
   statusBannerEl.textContent = text;
   statusBannerEl.className = isError ? 'p2p-status-banner p2p-status-error' : 'p2p-status-banner';
@@ -238,6 +247,9 @@ function teardownSession(): void {
   activeNodeId = '';
   liveCookieSnapshot.clear();
   recoveringSw = false;
+  appFrameCommitted = false;
+  rootDownloadSeen = false;
+  downloadBannerFilename = '';
 }
 
 async function attachEphemeralBridge(
@@ -395,8 +407,13 @@ async function mountSandboxAndApp(
     activeBridge = new TunnelBridge({
       onRouteSync: (path) => {
         currentAppPath = path;
+        appFrameCommitted = true;
+        if (downloadBannerFilename) {
+          setBanner(false);
+        }
       },
       onTitleSync: (title) => {
+        appFrameCommitted = true;
         document.title = `${title} · ${t('app.title')}`;
       },
       onCookieDeltas: (deltas) => {
@@ -404,6 +421,15 @@ async function mountSandboxAndApp(
       },
       onSwEvicted: (recoveryPath) => {
         void recoverEvictedSw(recoveryPath);
+      },
+      onRootDownloadStarted: (filename) => {
+        const display = filename || activeNodeId || 'download';
+        pill.appendLog(`[Bridge] Root download started: ${display}`);
+        if (!appFrameCommitted) {
+          rootDownloadSeen = true;
+          downloadBannerFilename = display;
+          setBanner(true, t('banner.downloadStarted', { name: display }), false, true);
+        }
       },
       onLog: (line) => pill.appendLog(line),
     });
@@ -459,10 +485,21 @@ async function mountSandboxAndApp(
   }
   if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
 
+  appFrameCommitted = false;
+  rootDownloadSeen = false;
+  downloadBannerFilename = '';
   const aFrame = document.createElement('iframe');
   aFrame.className = 'p2p-app-frame';
   aFrame.setAttribute('sandbox', APP_IFRAME_SANDBOX);
   aFrame.setAttribute('allow', APP_IFRAME_ALLOW);
+  aFrame.addEventListener('load', () => {
+    if (appFrame === aFrame && !rootDownloadSeen) {
+      appFrameCommitted = true;
+      if (downloadBannerFilename) {
+        setBanner(false);
+      }
+    }
+  });
   aFrame.src =
     `${nextSandboxOrigin}/__p2p_gw__/enter` +
     `?tab=${encodeURIComponent(tabId)}` +

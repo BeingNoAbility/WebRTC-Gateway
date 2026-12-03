@@ -32,7 +32,7 @@ flowchart LR
 
 ### 1. Control Plane: Cluster Admission (`SIGNAL_SECRET` / `-node-secrets-file`)
 
-- Go Signal validates WebSocket Origin and strict Upgrade headers (rejecting body-bearing or non-GET upgrade requests under bounded static deadlines) BEFORE checking `Authorization: Bearer <secret>` and per-IP upgrade quotas;
+- Go Signal validates WebSocket Origin and strict Upgrade headers (browsers always attach an unforgeable `Origin`, and any empty, duplicate, external, or sandbox `Origin` is rejected with 403; non-browser CLI/Agent clients may omit `Origin` while remaining gated by the Host allowlist, Bearer auth or in-DTLS SPAKE2+/capability auth, and per-IP rate limits; body-bearing or non-GET upgrade requests are rejected under bounded static deadlines) BEFORE checking `Authorization: Bearer <secret>` and per-IP upgrade quotas;
 - Both cluster-wide `SIGNAL_SECRET` and per-node secrets in `-node-secrets-file` enforce a minimum length of **16 bytes** (when a node has an explicit per-node secret, global fallback is strictly rejected and auth lockouts are striped by `(IP, nodeID)` so a single misconfigured node cannot lock out siblings);
 - Missing registration secrets fail closed at startup unless `-allow-anonymous-agents` is explicitly set;
 - First registration binds node ownership via length-prefixed `p2pgw-v7:register-v2:` Ed25519 challenge-response with cross-restart atomic persistence via `-bound-keys-file` (`AtomicFileStore`); `-allow-force-rekey` defaults to `false` whenever a shared `SIGNAL_SECRET` is configured (defaulting to `true` only when isolated per-node secrets are used without `SIGNAL_SECRET`) and requires both server opt-in and Agent `-force-rekey`.

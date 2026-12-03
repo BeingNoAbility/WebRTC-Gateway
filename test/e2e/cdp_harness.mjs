@@ -442,6 +442,14 @@ export async function openPageTab(cdp, url, opts = {}) {
   };
 
   const offAttached = cdp.on('Target.attachedToTarget', (params, parentSid) => {
+    if (parentSid && attachedSessions.has(parentSid) && params.targetInfo?.type === 'service_worker') {
+      // Never leave a restarting Service Worker belonging to this tab paused on waitForDebuggerOnStart,
+      // while never interfering with top-level browser SW debugger sessions (e.g. Suite 6 Safari shim).
+      if (params.waitingForDebugger && params.sessionId) {
+        void cdp.send('Runtime.runIfWaitingForDebugger', {}, params.sessionId).catch(() => {});
+      }
+      return;
+    }
     if (parentSid && attachedSessions.has(parentSid) && params.sessionId) {
       const childSid = params.sessionId;
       attachedSessions.add(childSid);
@@ -506,6 +514,11 @@ export async function openPageTab(cdp, url, opts = {}) {
     autoAttach: true,
     waitForDebuggerOnStart: true,
     flatten: true,
+    filter: [
+      { type: 'service_worker', exclude: true },
+      { type: 'shared_worker', exclude: true },
+      {},
+    ],
   }, sessionId);
   await cdp.send('Page.navigate', { url }, sessionId);
 

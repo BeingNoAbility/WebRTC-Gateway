@@ -114,17 +114,6 @@ func marshalBoundedAuthResult(role, resumeTok, confirmVB64 string, meta BackendM
 	return build(nil)
 }
 
-func normalizeCapPathPrefix(raw string) string {
-	p := strings.TrimSpace(raw)
-	if p == "" {
-		return ""
-	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	return p
-}
-
 func (a *Agent) handleControlFrame(sess *VisitorSession, f *protocol.Frame) {
 	switch f.Type {
 	case protocol.TypeSettings:
@@ -464,6 +453,11 @@ func (a *Agent) handleCapabilityRPC(sess *VisitorSession, raw []byte) {
 		if ttlSec > maxCapTTLSec {
 			ttlSec = maxCapTTLSec
 		}
+		normPathPrefix, perr := NormalizeAndValidateCapPathPrefix(req.PathPrefix)
+		if perr != nil {
+			a.sendCapResp(sess, m, req.ReqID, false, perr.Error(), nil)
+			return
+		}
 		ttl := time.Duration(ttlSec) * time.Second
 		jti := "cap-" + randomTokenB64(12)
 		payload := CapabilityPayload{
@@ -471,7 +465,7 @@ func (a *Agent) handleCapabilityRPC(sess *VisitorSession, raw []byte) {
 			JTI:        jti,
 			Node:       a.cfg.NodeID,
 			Exp:        now.Add(ttl).Unix(),
-			PathPrefix: normalizeCapPathPrefix(req.PathPrefix),
+			PathPrefix: normPathPrefix,
 			Readonly:   req.Readonly,
 			MaxConns:   req.MaxConns,
 		}

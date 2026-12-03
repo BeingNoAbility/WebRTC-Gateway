@@ -51,6 +51,18 @@ test('ConfigGenerator: all built-in presets produce zero validation errors when 
     assert.ok(out.server.yaml.includes('addr:'), `preset "${presetKey}" missing server addr`)
     assert.ok(out.agent.yaml.includes('node_id:'), `preset "${presetKey}" missing agent node_id`)
     assert.ok(out.meta.visitorUrl.includes(`#${out.meta.nodeId}`), `preset "${presetKey}" visitorUrl mismatch`)
+    // GW-04: Public Nginx reverse-proxy template MUST preserve non-443 ports via `$http_host` (never `$host`).
+    if (out.server.nginx) {
+      assert.ok(
+        out.server.nginx.includes('proxy_set_header Host $http_host;'),
+        `preset "${presetKey}" Nginx template must use Host $http_host`
+      )
+      assert.equal(
+        out.server.nginx.includes('proxy_set_header Host $host;'),
+        false,
+        `preset "${presetKey}" Nginx template must not use port-stripping Host $host`
+      )
+    }
   }
 })
 
@@ -260,7 +272,8 @@ test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, and escapin
   // Nginx behind Docker includes Docker bridge subnet in trusted_proxies and reverse proxy snippet
   const dockerNginx = generateConfigBundle(withTestSecrets('tier1-dual-domain'))
   assert.match(dockerNginx.server.yaml, /trusted_proxies: "127\.0\.0\.0\/8,::1\/128,172\.17\.0\.0\/16"/)
-  assert.match(dockerNginx.server.reverseProxyConfig, /proxy_set_header Host \$host;/)
+  assert.match(dockerNginx.server.reverseProxyConfig, /proxy_set_header Host \$http_host;/)
+  assert.doesNotMatch(dockerNginx.server.reverseProxyConfig, /proxy_set_header Host \$host;/)
 
   // Docker Desktop flag rewrites localhost/127.0.0.1 target to host.docker.internal (including reverse_proxy mode)
   const desktop = generateConfigBundle(

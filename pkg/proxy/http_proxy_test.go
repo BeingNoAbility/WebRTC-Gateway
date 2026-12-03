@@ -215,7 +215,7 @@ func TestHTTPProxyMultiEncodingStrongETagAndContentLength(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/multi-enc":
-			w.Header().Add("Content-Encoding", "br")
+			w.Header().Add("Content-Encoding", "zstd")
 			w.Header().Add("Content-Encoding", "gzip")
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write([]byte("raw-multi-encoded"))
@@ -726,5 +726,229 @@ func TestHTTPProxyPreservesExactRequestURIOnWire(t *testing.T) {
 	stCap, _ := doReq("/public/..%2f..%2fadmin/secret", &CapabilityScope{PathPrefix: "/public", Readonly: true})
 	if stCap != http.StatusForbidden {
 		t.Fatalf("expected 403 for capability escape /public/..%%2f..%%2fadmin/secret, got %d", stCap)
+	}
+}
+
+func TestHTTPProxy_StackedEncoding_Partial206Gzip_AndHeaderLimit502(t *testing.T) {
+	plainHTML := []byte("<!DOCTYPE html><html><body><div id=m>DOUBLE-GZIP-OK</div></body></html>")
+	gzipBytes := func(in []byte) []byte {
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		_, _ = w.Write(in)
+		_ = w.Close()
+		return buf.Bytes()
+	}
+	brotliBytes := func(in []byte) []byte {
+		var buf bytes.Buffer
+		w := brotli.NewWriter(&buf)
+		_, _ = w.Write(in)
+		_ = w.Close()
+		return buf.Bytes()
+	}
+	doubleGz := gzipBytes(gzipBytes(plainHTML))
+	brThenGz := gzipBytes(brotliBytes(plainHTML))
+	payload4k := bytes.Repeat([]byte("0123456789"), 400)
+	gz4k := gzipBytes(payload4k)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/double-gzip":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Content-Encoding", "gzip, gzip")
+			w.Header().Set("ETag", `"strong-dg"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(doubleGz)
+		case "/br-gzip":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Content-Encoding", "br, gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(brThenGz)
+		case "/five-gzip":
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Encoding", "gzip, gzip, gzip, gzip, gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(doubleGz)
+		case "/r206-full":
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(gz4k)-1, len(gz4k)))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(gz4k)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(gz4k)
+		case "/r206-nonzero":
+			slice := gz4k[10:25]
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 10-24/%d", len(gz4k)))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+		case "/hdr-300":
+			w.Header().Set("Content-Type", "text/plain")
+			for i := 0; i < 300; i++ {
+				w.Header().Set(fmt.Sprintf("X-H%d", i), "1")
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok-300"))
+		case "/hdr-1030":
+			w.Header().Set("Content-Type", "text/plain")
+			for i := 0; i < 1030; i++ {
+				w.Header().Set(fmt.Sprintf("X-H%d", i), "1")
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok-1030"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer backend.Close()
+
+	pol, err := NewDestinationPolicy(backend.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, sm := newTestMuxPair(t)
+	go func() {
+		for {
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			go func() {
+				reqHdr, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+				if derr != nil {
+					return
+				}
+				hp.HandleStream(st, reqHdr, "198.51.100.1", nil, nil)
+			}()
+		}
+	}()
+
+	doReq := func(target string, fetchCtx uint8) (*protocol.ResponseHeaders, []byte) {
+		t.Helper()
+		tlv, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: fetchCtx,
+			Method:   "GET",
+			Target:   target,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := cm.OpenStream(tlv, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		rawHdr, err := st.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatalf("ReadResponseHeaders(%s) failed: %v", target, err)
+		}
+		hdr, err := protocol.DecodeResponseHeaders(rawHdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.RespFlags&protocol.RespFlagDecompressGzip != 0 {
+			gr, gerr := gzip.NewReader(bytes.NewReader(body))
+			if gerr != nil {
+				t.Fatalf("gzip decode(%s): %v", target, gerr)
+			}
+			dec, rerr := io.ReadAll(gr)
+			_ = gr.Close()
+			if rerr != nil {
+				t.Fatalf("gzip read(%s): %v", target, rerr)
+			}
+			body = dec
+		}
+		return hdr, body
+	}
+
+	// 1. GW-12: stacked `gzip, gzip` and `br, gzip` decode cleanly to plaintext and weaken strong ETag.
+	hdrDG, bodyDG := doReq("/double-gzip", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
+	if hdrDG.Status != 200 || !bytes.Equal(bodyDG, plainHTML) {
+		t.Fatalf("GW-12 double-gzip failed: status=%d body=%q", hdrDG.Status, string(bodyDG))
+	}
+	foundWeakEtag := false
+	for _, f := range hdrDG.Headers {
+		if f.Name == "content-encoding" {
+			t.Fatalf("GW-12: expected Content-Encoding stripped after stacked decompression, got %q", f.Value)
+		}
+		if f.Name == "etag" && f.Value == `W/"strong-dg"` {
+			foundWeakEtag = true
+		}
+	}
+	if !foundWeakEtag {
+		t.Fatalf("GW-12: expected strong ETag weakened to W/\"strong-dg\", headers=%v", hdrDG.Headers)
+	}
+	hdrBG, bodyBG := doReq("/br-gzip", protocol.FetchCtxSameOriginClient)
+	if hdrBG.Status != 200 || !bytes.Equal(bodyBG, plainHTML) {
+		t.Fatalf("GW-12 br,gzip failed: status=%d body=%q", hdrBG.Status, string(bodyBG))
+	}
+	// Negative: >4 stacked encodings rejected cleanly with HTTP 502.
+	hdr5, _ := doReq("/five-gzip", protocol.FetchCtxSameOriginClient)
+	if hdr5.Status != http.StatusBadGateway {
+		t.Fatalf("GW-12 negative: expected 502 for 5 stacked encodings, got %d", hdr5.Status)
+	}
+	// Negative: stacked decompression bomb (nested gzip) trips unified raw-wire 1024x bomb guard.
+	zero17MiB := make([]byte, 17*1024*1024)
+	bombGz := gzipBytes(gzipBytes(zero17MiB))
+	bdr, _, berr := NewUpstreamDecompressChain(bytes.NewReader(bombGz), []string{"gzip", "gzip"})
+	if berr == nil {
+		_, rerr := io.ReadAll(bdr)
+		_ = bdr.Close()
+		if !errors.Is(rerr, ErrDecompressionBomb) {
+			t.Fatalf("GW-12 bomb negative: expected ErrDecompressionBomb, got %v", rerr)
+		}
+	} else if !errors.Is(berr, ErrDecompressionBomb) {
+		t.Fatalf("GW-12 bomb negative: unexpected init err %v", berr)
+	}
+
+	// P1-1 Adversarial negative: zero-output intermediate-layer bomb (3-layer `gzip, gzip, gzip`
+	// packing ~17.2 MiB of repeated 20-byte empty gzip members into < 2 KiB wire bytes).
+	// Final plaintext output is 0 bytes, so ONLY per-layer ratio guards catch this!
+	emptyMember := gzipBytes(nil)
+	zeroOutInner := bytes.Repeat(emptyMember, 860_000) // ~17.2 MiB of empty gzip members
+	zeroOutBomb := gzipBytes(gzipBytes(zeroOutInner))
+	if len(zeroOutBomb) >= 4096 {
+		t.Fatalf("unexpectedly large zero-output bomb fixture: %d bytes", len(zeroOutBomb))
+	}
+	zdr, zEmpty, zerr := NewUpstreamDecompressChain(bytes.NewReader(zeroOutBomb), []string{"gzip", "gzip", "gzip"})
+	if zdr != nil {
+		_ = zdr.Close()
+	}
+	if !errors.Is(zerr, ErrDecompressionBomb) || zEmpty {
+		t.Fatalf("P1-1 regression: intermediate zero-output stacked bomb bypassed guard: isEmpty=%v err=%v", zEmpty, zerr)
+	}
+
+	// 2. GW-07: zero-offset 206+gzip decompresses to exact plaintext; non-zero-offset 206+gzip stays raw.
+	hdr206, body206 := doReq("/r206-full", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
+	if hdr206.Status != http.StatusPartialContent || !bytes.Equal(body206, payload4k) {
+		t.Fatalf("GW-07 r206-full failed: status=%d len=%d", hdr206.Status, len(body206))
+	}
+	hdr206NoGzip, body206NoGzip := doReq("/r206-full", protocol.FetchCtxSameOriginClient)
+	if hdr206NoGzip.Status != http.StatusPartialContent || !bytes.Equal(body206NoGzip, payload4k) {
+		t.Fatalf("GW-07 r206-full (agent-side decode) failed: status=%d len=%d", hdr206NoGzip.Status, len(body206NoGzip))
+	}
+	hdr206NZ, body206NZ := doReq("/r206-nonzero", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
+	if hdr206NZ.Status != http.StatusPartialContent || hdr206NZ.RespFlags != 0 || !bytes.Equal(body206NZ, gz4k[10:25]) {
+		t.Fatalf("GW-07 non-zero-offset 206 should remain raw passthrough: status=%d flags=%d len=%d", hdr206NZ.Status, hdr206NZ.RespFlags, len(body206NZ))
+	}
+
+	// 3. GW-08: 300 response headers succeed (200); >1024 response headers return clean HTTP 502 (not stream reset 6).
+	hdr300, body300 := doReq("/hdr-300", protocol.FetchCtxSameOriginClient)
+	if hdr300.Status != http.StatusOK || string(body300) != "ok-300" {
+		t.Fatalf("GW-08 300-header response failed: status=%d body=%q", hdr300.Status, string(body300))
+	}
+	hdr1030, body1030 := doReq("/hdr-1030", protocol.FetchCtxSameOriginClient)
+	if hdr1030.Status != http.StatusBadGateway || !strings.Contains(string(body1030), "exceed gateway limit") {
+		t.Fatalf("GW-08 >1024 headers expected clean HTTP 502, got status=%d body=%q", hdr1030.Status, string(body1030))
 	}
 }

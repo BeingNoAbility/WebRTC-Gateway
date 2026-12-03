@@ -373,6 +373,7 @@ export interface DownloadPipeCallbacks {
   closeBoth: (resetCode?: number, sendDone?: boolean) => void;
   failReqPort: (status: number, message: string) => void;
   setOnRespPull: (fn: ((bytes: number, chunks: number) => void) | null) => void;
+  onLog?: (line: string) => void;
 }
 
 /**
@@ -424,7 +425,8 @@ export function pipePoolStreamToPort(
 
     stream.onReset((err) => {
       if (!cb.isClosed()) {
-        cb.failReqPort(502, err.message);
+        cb.onLog?.(`[Bridge] HTTP chunked response reset: ${err.message}`);
+        cb.failReqPort(502, 'Gateway stream error');
         cb.closeBoth();
       }
     });
@@ -526,11 +528,12 @@ export function pipePoolStreamToPort(
   });
 
   stream.onReset((err) => {
+    cb.onLog?.(`[Bridge] HTTP response stream reset: ${err.message}`);
     const ctrl = streamController;
     streamController = null;
     if (ctrl) {
       try {
-        ctrl.error(err);
+        ctrl.error(new Error('Gateway stream error'));
       } catch {
         // ignore
       }

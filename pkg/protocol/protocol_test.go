@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -358,5 +359,23 @@ func TestFrameBoundariesAndV8Validation(t *testing.T) {
 	code, reason, err := DecodeWSClosePayload(cl)
 	if err != nil || code != 1000 || len(reason) > 123 {
 		t.Fatalf("unexpected decoded WS close: code=%d len=%d err=%v", code, len(reason), err)
+	}
+
+	// GW-08: MaxHeaderCount=1024 round-trips cleanly; 1025 headers fails closed with ErrTLVTooManyHeaders.
+	hdrs1024 := make([]HeaderField, MaxHeaderCount)
+	for i := range hdrs1024 {
+		hdrs1024[i] = HeaderField{Name: fmt.Sprintf("x-h%d", i), Value: "1"}
+	}
+	raw1024, err := EncodeResponseHeaders(&ResponseHeaders{Status: 200, Headers: hdrs1024})
+	if err != nil {
+		t.Fatalf("GW-08: expected %d headers to encode cleanly, got %v", MaxHeaderCount, err)
+	}
+	dec1024, err := DecodeResponseHeaders(raw1024)
+	if err != nil || len(dec1024.Headers) != MaxHeaderCount {
+		t.Fatalf("GW-08: decode %d headers failed: len=%d err=%v", MaxHeaderCount, len(dec1024.Headers), err)
+	}
+	hdrs1025 := append(hdrs1024, HeaderField{Name: "x-over", Value: "1"})
+	if _, err := EncodeResponseHeaders(&ResponseHeaders{Status: 200, Headers: hdrs1025}); err != ErrTLVTooManyHeaders {
+		t.Fatalf("GW-08: expected ErrTLVTooManyHeaders for %d headers, got %v", MaxHeaderCount+1, err)
 	}
 }

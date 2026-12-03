@@ -12,7 +12,7 @@ const (
 	StreamKindHTTP uint8 = 1
 	StreamKindWS   uint8 = 2
 
-	MaxHeaderCount            = 256
+	MaxHeaderCount            = 1024
 	MaxMethodLen              = 16
 	MaxRequestCookieMutations = 32
 	MaxResponseCookieDeltas   = 64

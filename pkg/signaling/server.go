@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"webrtc-gateway/pkg/config"
 )
 
 func newSessionID() string {
@@ -95,11 +97,8 @@ func NewSignalServer(opts ServerOptions) (*SignalServer, error) {
 		return nil, errors.New("signaling: -tls-auto cannot be combined with -tls-cert/-tls-key (Fail-Closed)")
 	}
 	if opts.SignalSecret != "" {
-		if strings.TrimSpace(opts.SignalSecret) == "" {
-			return nil, errors.New("signaling: SIGNAL_SECRET cannot be whitespace-only (Fail-Closed)")
-		}
-		if len(opts.SignalSecret) < MinSignalSecretBytes {
-			return nil, fmt.Errorf("signaling: SIGNAL_SECRET must be at least %d bytes (Fail-Closed)", MinSignalSecretBytes)
+		if err := config.ValidateBearerSecret("SIGNAL_SECRET", opts.SignalSecret, MinSignalSecretBytes); err != nil {
+			return nil, fmt.Errorf("signaling: %w", err)
 		}
 	}
 	normNodeSecrets := make(map[string]string, len(opts.NodeSecrets))
@@ -108,8 +107,8 @@ func NewSignalServer(opts ServerOptions) (*SignalServer, error) {
 		if !ok || strings.TrimSpace(v) == "" {
 			return nil, fmt.Errorf("signaling: invalid node_secrets entry for %q", k)
 		}
-		if len(v) < MinSignalSecretBytes {
-			return nil, fmt.Errorf("signaling: node_secrets entry for %q must be at least %d bytes (Fail-Closed)", nk, MinSignalSecretBytes)
+		if err := config.ValidateBearerSecret(fmt.Sprintf("node_secrets entry for %q", nk), v, MinSignalSecretBytes); err != nil {
+			return nil, fmt.Errorf("signaling: %w", err)
 		}
 		if _, dup := normNodeSecrets[nk]; dup {
 			return nil, fmt.Errorf("signaling: duplicate normalized node_secrets entry for %q (Fail-Closed)", nk)
@@ -176,6 +175,26 @@ func NewSignalServer(opts ServerOptions) (*SignalServer, error) {
 // Handler returns the root HTTP handler (usable directly with httptest.NewServer).
 func (s *SignalServer) Handler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
+}
+
+// ServeHealthz serves the JSON /healthz endpoint (GET/HEAD only) for both the main listener
+// and the optional -metrics-addr observability listener.
+func (s *SignalServer) ServeHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		ver := s.opts.Version
+		if ver == "" {
+			ver = "dev"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": ver})
+	}
 }
 
 // Shutdown closes active sessions cleanly (1001 GoingAway + single bound-key flush),
@@ -262,21 +281,7 @@ func (s *SignalServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Step 2: Health check (GET/HEAD only).
 	if canonPath == "/healthz" {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			ver := s.opts.Version
-			if ver == "" {
-				ver = "dev"
-			}
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": ver})
-		}
+		s.ServeHealthz(w, r)
 		return
 	}
 
