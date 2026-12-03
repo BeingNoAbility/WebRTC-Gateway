@@ -112,7 +112,7 @@ func runSignal(args []string) error {
 	maxIPMsgsFlag := fs.Int("max-ip-msgs", 0, "Max signaling messages per IP per 10s (default 120)")
 	trustedProxiesFlag := fs.String("trusted-proxies", "", "Comma-separated trusted proxy IPs/CIDRs (default loopback only)")
 	clientIPHeaderFlag := fs.String("client-ip-header", "", "Optional single-value client IP header from trusted proxies (e.g. CF-Connecting-IP, Fastly-Client-IP, CloudFront-Viewer-Address, X-Real-IP)")
-	metricsAddrFlag := fs.String("metrics-addr", "", "Optional Prometheus metrics listen address (prefer loopback)")
+	metricsAddrFlag := fs.String("metrics-addr", "", "Optional Prometheus /metrics + /healthz listen address (prefer loopback)")
 	healthFlag := fs.Bool("health", false, "Run health probe against /healthz and exit")
 	healthURLFlag := fs.String("health-url", "", "Optional custom URL for -health")
 	if err := fs.Parse(args); err != nil {
@@ -290,6 +290,7 @@ func runSignal(args []string) error {
 				_, _ = fmt.Fprint(w, srv.ExportMetrics())
 			}
 		})
+		mux.HandleFunc("/healthz", srv.ServeHealthz)
 		metricsSrv = &http.Server{
 			Addr:              metricsAddr,
 			Handler:           mux,

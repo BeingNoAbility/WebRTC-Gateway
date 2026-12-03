@@ -12,10 +12,12 @@
  *  Suite 7: Accept-Language Negotiation, Subpath SPA Entry (-target .../subapp) & Connection Lifecycle Logs
  *  Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes, CookieStore, <a download> & Protocol-Relative URLs
  *  Suite 9: Wire Path Preservation, Multi-Value Headers/statusText, Portal Reload Cookie Resume, WS Subprotocol/1005, SSE Last-Event-ID & External Link _blank
+ *  Suite 10: Round 5 Regressions (Static ?download=1, Binary -file Banner, Signal Metrics /healthz, -mint-path Fail-Closed & Runtime Capability Expiry HTTP 403)
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -2602,8 +2604,58 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
         `<!doctype html><html><head><meta charset="utf-8"><title>Suite9</title></head><body>` +
         `<h1 id="s9-h1">SUITE9 READY</h1>` +
         `<a id="extLink" href="http://127.0.0.1:${extPort}/ext" style="display:inline-block;padding:12px;">External Link</a>` +
+        `<a id="extDlLink" href="http://127.0.0.1:${extPort}/ext?dl=1" download="ext.bin" style="display:inline-block;padding:12px;">External Download</a>` +
         `</body></html>`
       );
+      return;
+    }
+    if (rawUrl === '/r5-origin') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ method: req.method, origin: req.headers.origin || null }));
+      return;
+    }
+    if (rawUrl === '/r5-206full') {
+      const plain = Buffer.from('0123456789'.repeat(400));
+      const gz = zlib.gzipSync(plain);
+      res.writeHead(206, {
+        'Content-Type': 'text/plain',
+        'Content-Encoding': 'gzip',
+        'Content-Range': `bytes 0-${gz.length - 1}/${gz.length}`,
+        'Content-Length': String(gz.length),
+      });
+      res.end(gz);
+      return;
+    }
+    if (rawUrl === '/r5-double-gzip') {
+      const doubleGz = zlib.gzipSync(zlib.gzipSync(Buffer.from('R5-DOUBLE-GZIP-OK')));
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        'Content-Encoding': 'gzip, gzip',
+        'Content-Length': String(doubleGz.length),
+      });
+      res.end(doubleGz);
+      return;
+    }
+    if (rawUrl === '/r5-hdr300') {
+      const hdrs = [['Content-Type', 'text/plain']];
+      for (let i = 0; i < 300; i++) hdrs.push([`X-R5-${i}`, '1']);
+      res.writeHead(200, hdrs);
+      res.end('R5-HDR300-OK');
+      return;
+    }
+    if (rawUrl === '/r5-hdr1030') {
+      const hdrs = [['Content-Type', 'text/plain']];
+      for (let i = 0; i < 1030; i++) hdrs.push([`X-R5-${i}`, '1']);
+      res.writeHead(200, hdrs);
+      res.end('R5-HDR1030');
+      return;
+    }
+    if (rawUrl === '/r5-ext-302') {
+      res.writeHead(302, {
+        Location: `http://127.0.0.1:${extPort}/ext?sso=1`,
+        'Set-Cookie': 'r5_sso=ok; Path=/',
+      });
+      res.end();
       return;
     }
     if (rawUrl === '/admin/secret') {
@@ -3085,6 +3137,19 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
     const appStillAlive = await tab.evalInChildFrame(isS9Frame, `document.getElementById('s9-h1')?.textContent === 'SUITE9 READY'`);
     assert.equal(appStillAlive, true, 'Ticket 12-A: appFrame must stay intact instead of hitting chrome-error://');
 
+    // Round 5 BUG-C-1: cross-origin `<a download>` click opens new tab instead of wedging appFrame on CSP!
+    await clickChildFrameElement(chrome.client, tab, isS9Frame, 'extDlLink');
+    const extDlUrl = `http://127.0.0.1:${extPort}/ext?dl=1`;
+    await waitFor(async () => {
+      const { targetInfos } = await chrome.client.send('Target.getTargets');
+      return targetInfos.some((t) => t.type === 'page' && t.url === extDlUrl);
+    }, 10_000, 'Round 5 BUG-C-1: cross-origin <a download> opened in new tab');
+    assert.equal(
+      await tab.evalInChildFrame(isS9Frame, `document.getElementById('s9-h1')?.textContent === 'SUITE9 READY'`),
+      true,
+      'Round 5 BUG-C-1: appFrame must remain intact after cross-origin <a download>'
+    );
+
     // Round 3 Bug #1: about:blank + document.write() AND srcdoc + document.write() MUST tunnel
     // fetch (rel + abs), XHR, shared CookieMirror, WebSocket echo, and EventSource with ZERO signal 404s!
     const r3Blank = await tab.evalInChildFrame(isS9Frame, `(async () => {
@@ -3459,6 +3524,118 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       'Round 4 Bug 14: 302 with visible Set-Cookie must redirect cleanly to /r4-dash without deadlocking'
     );
 
+    // Round 5 probes inside live appFrame: GW-06 Origin synthesis, GW-07 complete 206+gzip,
+    // GW-12 stacked gzip,gzip, GW-08 300/1030 response headers, GW-01 SW eviction recovery, GW-02 cross-origin 302 interstitial!
+    const r5 = await tab.evalInChildFrame(
+      (u) => isS9Frame(u) && u.includes('/r4-dash'),
+      `(async () => {
+        const postOrigin = await fetch('/r5-origin', { method: 'POST', body: 'x' }).then(r => r.json());
+        const getOrigin = await fetch('/r5-origin').then(r => r.json());
+        const r206 = await fetch('/r5-206full');
+        const r206Text = await r206.text();
+        const rDG = await fetch('/r5-double-gzip');
+        const rDGText = await rDG.text();
+        const r300 = await fetch('/r5-hdr300');
+        const r300Text = await r300.text();
+        const r1030 = await fetch('/r5-hdr1030');
+        const r1030Text = await r1030.text();
+        return {
+          postOrigin,
+          getOrigin,
+          r206Status: r206.status,
+          r206Len: r206Text.length,
+          r206Prefix: r206Text.slice(0, 10),
+          rDGStatus: rDG.status,
+          rDGText,
+          r300Status: r300.status,
+          r300H0: r300.headers.get('x-r5-0'),
+          r300H299: r300.headers.get('x-r5-299'),
+          r300Text,
+          r1030Status: r1030.status,
+          r1030Text,
+        };
+      })()`,
+      20_000
+    );
+    assert.equal(r5.postOrigin.origin, `http://127.0.0.1:${backendPort}`, `GW-06: POST must deliver synthesized Origin rewritten to backend origin: ${JSON.stringify(r5.postOrigin)}`);
+    assert.equal(r5.getOrigin.origin, null, `GW-06: GET must not synthesize Origin: ${JSON.stringify(r5.getOrigin)}`);
+    assert.equal(r5.r206Status, 206);
+    assert.equal(r5.r206Len, 4000, `GW-07: complete 206+gzip must deliver 4000 plaintext bytes, got ${r5.r206Len}`);
+    assert.equal(r5.r206Prefix, '0123456789');
+    assert.equal(r5.rDGStatus, 200);
+    assert.equal(r5.rDGText, 'R5-DOUBLE-GZIP-OK', 'GW-12: stacked gzip, gzip must decode cleanly');
+    assert.equal(r5.r300Status, 200);
+    assert.equal(r5.r300H0, '1');
+    assert.equal(r5.r300H299, '1');
+    assert.equal(r5.r300Text, 'R5-HDR300-OK');
+    assert.equal(r5.r1030Status, 502, 'GW-08: >1024 response headers must return clean HTTP 502');
+    assert.equal(r5.r1030Text.includes('P2P stream reset'), false, 'GW-08/GW-17: 502 body must not expose raw P2P stream reset');
+
+    // Round 5 GW-01: Evict sandbox Service Worker via CDP ServiceWorker.stopAllWorkers and verify prompt auto-recovery!
+    await chrome.client.send('ServiceWorker.enable', {}, tab.sessionId);
+    await chrome.client.send('ServiceWorker.stopAllWorkers', {}, tab.sessionId);
+    await waitFor(
+      async () => {
+        const res = await tab
+          .evalInChildFrame(
+            (u) => isS9Frame(u) && u.includes('/r4-dash'),
+            `fetch('/me').then(r => r.status).catch(() => 0)`,
+            5_000
+          )
+          .catch(() => 0);
+        return res === 200;
+      },
+      10_000,
+      'GW-01: sandbox fetch() must auto-recover to 200 after ServiceWorker eviction'
+    );
+
+    // Round 5 GW-02: Navigating root appFrame to cross-origin 302 returns zero-script interstitial + syncs Set-Cookie + Return restores appFrame!
+    await tab.evalInChildFrame(
+      (u) => isS9Frame(u) && u.includes('/r4-dash'),
+      `location.href = '/r5-ext-302'`
+    );
+    await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(
+            (u) => isS9Frame(u) && u.includes('/r5-ext-302'),
+            `Boolean(document.querySelector('a[target="_blank"][rel="noopener noreferrer"]') && document.querySelectorAll('script').length === 0)`
+          )
+          .catch(() => false),
+      10_000,
+      'GW-02: cross-origin 302 must render zero-script sandbox interstitial instead of wedging on chrome-error://'
+    );
+    const interstitialInfo = await tab.evalInChildFrame(
+      (u) => isS9Frame(u) && u.includes('/r5-ext-302'),
+      `(() => {
+        const extA = document.querySelector('a[target="_blank"]');
+        const backA = Array.from(document.querySelectorAll('a')).find(a => !a.target);
+        return {
+          extHref: extA?.getAttribute('href') || '',
+          backHref: backA?.getAttribute('href') || '',
+          scripts: document.querySelectorAll('script').length,
+        };
+      })()`
+    );
+    assert.equal(interstitialInfo.scripts, 0);
+    assert.equal(interstitialInfo.extHref, `http://127.0.0.1:${extPort}/ext?sso=1`);
+    assert.equal(interstitialInfo.backHref, '/r4-dash');
+    await tab.evalInChildFrame(
+      (u) => isS9Frame(u) && u.includes('/r5-ext-302'),
+      `Array.from(document.querySelectorAll('a')).find(a => !a.target)?.click()`
+    );
+    await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(
+            (u) => isS9Frame(u) && u.includes('/r4-dash'),
+            `document.getElementById('r4-dash-h1')?.textContent === 'R4 DASH OK' && document.cookie.includes('r5_sso=ok')`
+          )
+          .catch(() => false),
+      10_000,
+      'GW-02: Return button on interstitial must navigate cleanly back to /r4-dash with synced Set-Cookie'
+    );
+
     assert.deepEqual(tab.getGatewayErrors(), []);
     assert.deepEqual(tab.getExceptions(), []);
     await tab.close();
@@ -3472,5 +3649,268 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
     extServer.closeAllConnections?.();
     await new Promise((resolve) => labBackend.close(resolve));
     await new Promise((resolve) => extServer.close(resolve));
+  }
+});
+
+test('V7 Suite 10: Round 5 Static ?download=1, Binary -file Banner, Signal Metrics /healthz, -mint-path Fail-Closed & Capability Expiry HTTP 403', async () => {
+  const sigPort = await getFreePort();
+  const metricsPort = await getFreePort();
+  const capBackendPort = await getFreePort();
+  const chromeProfile = path.join(workDir, 'chrome-suite10');
+  const staticDir = path.join(workDir, 's10-static');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+  fs.mkdirSync(staticDir, { recursive: true });
+  const binPayload = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xde, 0xad, 0xbe, 0xef]);
+  const sampleBinPath = path.join(staticDir, 'sample.bin');
+  fs.writeFileSync(sampleBinPath, binPayload);
+
+  const capSockets = new Set();
+  const capBackend = http.createServer((req, res) => {
+    if (req.url === '/ping') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('PONG-CAP');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Cap10</title></head><body><h1 id="cap10-h1">CAP10 READY</h1></body></html>');
+  });
+  capBackend.on('connection', (s) => {
+    capSockets.add(s);
+    s.once('close', () => capSockets.delete(s));
+  });
+  await new Promise((resolve) => capBackend.listen(capBackendPort, '127.0.0.1', resolve));
+
+  const sigSecret = 's10-secret-16bytes-ok';
+  const portalOrigin = `http://localhost:${sigPort}`;
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-metrics-addr', `127.0.0.1:${metricsPort}`,
+    '-dev',
+    '-signal-secret', sigSecret,
+  ]);
+  let dirAgent = null;
+  let fileAgent = null;
+  let capAgent = null;
+  let chrome = null;
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      await r.body?.cancel();
+      return r.ok;
+    }, 10_000, 'suite10 signal /healthz');
+
+    // 1. GW-15: signal -metrics-addr serves 200 on BOTH /metrics and /healthz!
+    const metricsHealth = await fetch(`http://127.0.0.1:${metricsPort}/healthz`);
+    assert.equal(metricsHealth.status, 200, 'GW-15: signal -metrics-addr must serve /healthz');
+    await metricsHealth.body?.cancel();
+    const metricsBody = await fetch(`http://127.0.0.1:${metricsPort}/metrics`).then((r) => {
+      assert.equal(r.status, 200);
+      return r.text();
+    });
+    assert.ok(metricsBody.includes('webrtc_gateway_registered_nodes'), 'GW-15: signal -metrics-addr must still serve Prometheus metrics');
+
+    // 2. GW-09: CLI -mint-path with traversal MUST fail closed (non-zero exit)!
+    const capKey = path.join(workDir, 's10-cap.key');
+    const capState = path.join(workDir, 's10-cap.state.json');
+    assert.throws(
+      () =>
+        execFileSync(agentBin, [
+          '-id', 's10-cap',
+          '-identity-key', capKey,
+          '-state-file', capState,
+          '-portal-url', portalOrigin,
+          '-mint-link', '10m',
+          '-mint-path', '/public/../private',
+        ], { stdio: 'pipe' }),
+      'GW-09: CLI -mint-path /public/../private must exit non-zero'
+    );
+
+    // Mint a short-TTL capability token (5s) for GW-17 BEFORE starting capAgent on the same key+state.
+    const mintStartMs = Date.now();
+    const mintOut = execFileSync(agentBin, [
+      '-id', 's10-cap',
+      '-identity-key', capKey,
+      '-state-file', capState,
+      '-portal-url', portalOrigin,
+      '-mint-link', '5s',
+    ], { encoding: 'utf8' });
+    const capUrlMatch = mintOut.match(/http:\/\/localhost:\d+\/#s10-cap\?[^\s]+/);
+    assert.ok(capUrlMatch, `GW-17: failed to extract minted share URL from: ${mintOut}`);
+    const capShareUrl = capUrlMatch[0];
+
+    dirAgent = spawnLoggedProcess(agentBin, [
+      '-id', 's10-dir',
+      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret', sigSecret,
+      '-allow-public',
+      '-identity-key', path.join(workDir, 's10-dir.key'),
+      '-dir', staticDir,
+      '-ice-mdns=false',
+      '-stun-servers', 'none',
+    ]);
+    fileAgent = spawnLoggedProcess(agentBin, [
+      '-id', 's10-file',
+      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret', sigSecret,
+      '-allow-public',
+      '-identity-key', path.join(workDir, 's10-file.key'),
+      '-file', sampleBinPath,
+      '-ice-mdns=false',
+      '-stun-servers', 'none',
+    ]);
+    capAgent = spawnLoggedProcess(agentBin, [
+      '-id', 's10-cap',
+      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret', sigSecret,
+      '-access-secret', 's10-owner-pass',
+      '-identity-key', capKey,
+      '-state-file', capState,
+      '-target', `http://127.0.0.1:${capBackendPort}`,
+      '-ice-mdns=false',
+      '-stun-servers', 'none',
+    ]);
+    await waitFor(
+      () =>
+        dirAgent.getLogs().includes('Registered node=s10-dir') &&
+        fileAgent.getLogs().includes('Registered node=s10-file') &&
+        capAgent.getLogs().includes('Registered node=s10-cap'),
+      15_000,
+      'suite10 agents registered'
+    );
+
+    chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
+    const isS10Frame = (u) => u.includes('.localhost:') && !u.includes('/__p2p_gw__/');
+
+    // 3. GW-17: Short-TTL capability authenticates -> fetches 200 -> after expiry returns clean HTTP 403 (never 502 / raw reset)!
+    const capTab = await openPageTab(chrome.client, capShareUrl);
+    await waitFor(
+      () => capTab.evalInChildFrame(isS10Frame, `document.getElementById('cap10-h1')?.textContent === 'CAP10 READY'`).catch(() => false),
+      15_000,
+      'GW-17: cap10 appFrame READY before expiry'
+    );
+    const beforeExp = await capTab.evalInChildFrame(isS10Frame, `fetch('/ping').then(async r => ({ status: r.status, body: await r.text() }))`);
+    assert.deepEqual(beforeExp, { status: 200, body: 'PONG-CAP' });
+
+    // Wait until right around the 5s expiry boundary, then probe every 150ms until rejected:
+    // - If caught in dispatchStream before the 1s background sweeper closes the session -> HTTP 403.
+    // - If the 1s background sweeper already closed the session -> sanitized HTTP 503 ("Gateway tunnel unavailable").
+    // In BOTH cases it MUST NEVER return 200, MUST NEVER return 502, and MUST NEVER leak "P2P stream reset"!
+    const preWaitMs = mintStartMs + 4400 - Date.now();
+    if (preWaitMs > 0) {
+      await new Promise((r) => setTimeout(r, preWaitMs));
+    }
+    let afterExp = null;
+    await waitFor(
+      async () => {
+        const res = await capTab
+          .evalInChildFrame(
+            isS10Frame,
+            `fetch('/ping').then(async r => ({ status: r.status, body: await r.text() })).catch(e => ({ err: String(e) }))`,
+            4_000
+          )
+          .catch((e) => ({ err: String(e) }));
+        if (res && res.status && res.status !== 200) {
+          afterExp = res;
+          return true;
+        }
+        return false;
+      },
+      6_000,
+      'GW-17: expired capability session must reject subsequent requests'
+    );
+    assert.ok(
+      afterExp.status === 403 || afterExp.status === 503,
+      `GW-17: expired capability must return clean 403 or sanitized 503 (never 502), got ${JSON.stringify(afterExp)}`
+    );
+    assert.equal((afterExp.body || '').includes('P2P stream reset'), false, 'GW-17: must never leak raw P2P stream reset string');
+    await capTab.close();
+
+    // 4. GW-03: Static `-dir` listing renders script-free `[download]` link & clicking it downloads exact bytes!
+    const dlDir = path.join(workDir, 's10-downloads');
+    fs.mkdirSync(dlDir, { recursive: true });
+    const dlEvents = [];
+    chrome.client.on('Browser.downloadWillBegin', (p) => dlEvents.push({ ev: 'begin', ...p }));
+    chrome.client.on('Browser.downloadProgress', (p) => dlEvents.push({ ev: 'prog', ...p }));
+    await chrome.client.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: dlDir,
+      eventsEnabled: true,
+    });
+
+    const dirTab = await openPageTab(chrome.client, `${portalOrigin}/#s10-dir`);
+    await waitFor(
+      () =>
+        dirTab
+          .evalInChildFrame(
+            isS10Frame,
+            `Boolean(document.querySelector('a[href="./sample.bin?download=1"]'))`
+          )
+          .catch(() => false),
+      15_000,
+      'GW-03: static -dir listing must render script-free [download] link'
+    );
+    const dirCheck = await dirTab.evalInChildFrame(
+      isS10Frame,
+      `(() => {
+        const dlA = document.querySelector('a[href="./sample.bin?download=1"]');
+        return {
+          text: dlA?.textContent || '',
+          scripts: document.querySelectorAll('script').length,
+        };
+      })()`
+    );
+    assert.equal(dirCheck.text, '[download]');
+    assert.equal(dirCheck.scripts, 0, 'GW-03: static -dir listing must remain 100% script-free');
+    const dirListResp = dirTab.getCapturedResponses().find((r) => r.url.endsWith('.localhost:' + sigPort + '/'));
+    assert.ok(dirListResp?.headers, 'GW-03: must capture sandbox directory listing response');
+    const cspKey = Object.keys(dirListResp.headers).find((k) => k.toLowerCase() === 'content-security-policy');
+    assert.ok(cspKey, 'GW-03: sandbox directory listing must carry Content-Security-Policy');
+    assert.ok(
+      dirListResp.headers[cspKey].includes('sandbox') && !dirListResp.headers[cspKey].includes('allow-scripts'),
+      `GW-03: static -dir CSP must preserve script-free sandbox: ${dirListResp.headers[cspKey]}`
+    );
+    await dirTab.evalInChildFrame(isS10Frame, `document.querySelector('a[href="./sample.bin?download=1"]').click()`);
+    await waitFor(
+      () => dlEvents.some((e) => e.ev === 'prog' && e.state === 'completed'),
+      10_000,
+      'GW-03: clicking [download] in static -dir must complete browser download'
+    );
+    const dlBegin = dlEvents.find((e) => e.ev === 'begin');
+    assert.equal(dlBegin?.suggestedFilename, 'sample.bin');
+    const savedPath = path.join(dlDir, 'sample.bin');
+    assert.ok(fs.existsSync(savedPath), 'GW-03: downloaded sample.bin must exist on disk');
+    assert.deepEqual(fs.readFileSync(savedPath), binPayload, 'GW-03: downloaded bytes must match exact file');
+    await dirTab.close();
+
+    // 5. GW-14: Static `-file <binary>` triggers Portal's non-error download-started banner (never silent blank panel)!
+    dlEvents.length = 0;
+    const fileTab = await openPageTab(chrome.client, `${portalOrigin}/#s10-file`);
+    await waitFor(
+      () =>
+        fileTab
+          .eval(`(() => {
+            const b = document.getElementById('statusBanner');
+            return Boolean(b && b.style.display === 'block' && !b.classList.contains('p2p-status-error') && b.textContent.includes('sample.bin'));
+          })()`)
+          .catch(() => false),
+      20_000,
+      'GW-14: binary -file mode must show Portal info download-started banner with filename'
+    );
+    await waitFor(
+      () => dlEvents.some((e) => e.ev === 'prog' && e.state === 'completed'),
+      10_000,
+      'GW-14: binary -file mode must also complete actual file download'
+    );
+    assert.equal(dlEvents.find((e) => e.ev === 'begin')?.suggestedFilename, 'sample.bin');
+    await fileTab.close();
+  } finally {
+    if (chrome) await chrome.close();
+    if (capAgent) await capAgent.stop();
+    if (fileAgent) await fileAgent.stop();
+    if (dirAgent) await dirAgent.stop();
+    if (signalProc) await signalProc.stop();
+    for (const s of capSockets) s.destroy();
+    capBackend.closeAllConnections?.();
+    await new Promise((resolve) => capBackend.close(resolve));
   }
 });

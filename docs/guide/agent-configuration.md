@@ -52,7 +52,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址 |
 | `-portal-url` | `PORTAL_URL` | `portal_url` | 空 | 门户基地址（用于输出钉扎与分享链接） |
 | `-mint-link` | — | — | 空 | 离线签发 Ed25519 能力分享链接（如 `2h`、`7d`）并退出 |
-| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | 空 / `false` / `0` | 能力令牌路径前缀、只读与并发连接限制 |
+| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | 空 / `false` / `0` | 能力令牌路径前缀（严格拒绝 `.`/`..`/`//`/反斜杠/控制字符）、只读与并发连接限制 |
 | `-revoke-cap` | — | — | 空 | 按 JTI 离线吊销持久化状态文件中的能力令牌并退出（支持跨进程锁合并） |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
 | `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 执行容器健康检查并退出 |
@@ -69,7 +69,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-addr` | `ADDR` | `addr` | `127.0.0.1:8888` | 监听地址（非回环地址必须配显式源，禁止与 `-dev` 同用） |
 | `-portal-origin` | `PORTAL_ORIGIN` | `portal_origin` | 空 | 启动期显式 Portal 源（含协议与可选端口，如 `https://portal.example.com`） |
 | `-sandbox-origin` | `SANDBOX_ORIGIN` | `sandbox_origin` | 空 | 启动期显式沙箱源：Tier 1 跨站通配符（`https://*.sandbox.example.net`）或 Tier 2 受限固定单域（`https://app.example.net`） |
-| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | Agent 集群默认注册密钥（不少于 16 字节；未设且无 `-node-secrets-file` / `-allow-anonymous-agents` 时拒绝启动） |
+| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | Agent 集群默认注册密钥（不少于 16 字节；密钥文件仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab；未设且无 `-node-secrets-file` / `-allow-anonymous-agents` 时拒绝启动） |
 | `-allow-same-site-sandbox` | `ALLOW_SAME_SITE_SANDBOX` | `allow_same_site_sandbox` | `false` | 显式允许 Tier 2 单根域同站通配符沙箱（自动附加 `Origin-Agent-Cluster: ?1` 并展示警示条） |
 | `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | 空 | 持久化各 `node_id` Ed25519 公钥绑定表的 JSON 文件（`AtomicFileStore` 原子写入，重启防抢注） |
 | `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | 空 | 正式 TLS 证书与私钥（支持磁盘变更热重载；前置 Nginx/Caddy 时留空） |
@@ -89,6 +89,6 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | 生成仅含回环与配置域名的自签证书（不泄露局域网 IP；与 `-tls-cert`/`-tls-key` 互斥） |
 | `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | 每 IP（IPv6 按 `/64` 聚合）并发 WS 上限与每 10 秒消息上限 |
 | `-static` | `STATIC_DIR` | `static_dir` | 空 | 外部前端静态目录（未设时使用编译期内嵌 `web.DistFS`） |
-| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 监听地址 |
+| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址 |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
 | `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 探测 `/healthz` 健康状态并退出 |

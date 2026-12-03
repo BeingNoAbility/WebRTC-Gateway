@@ -147,4 +147,46 @@ func TestStaticFSStepwiseRootAndWindowsSymlink(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("P2-20 regression: trailing slash on regular file must return 404, got %d", rec.Code)
 	}
+
+	// 7. GW-03: `?download=1` serves RFC 6266 / RFC 5987 Content-Disposition: attachment while
+	//    strictly preserving default script-free `CSP: sandbox`, and directory listings include `[download]` links.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/sub/nested/ok.txt?download=1", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello-stepwise" {
+		t.Fatalf("GW-03 ?download=1 failed: %d %q", rec.Code, rec.Body.String())
+	}
+	cd := rec.Header().Get("Content-Disposition")
+	if !strings.HasPrefix(cd, `attachment; filename="ok.txt"; filename*=UTF-8''ok.txt`) {
+		t.Fatalf("GW-03 unexpected Content-Disposition: %q", cd)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "sandbox") || strings.Contains(csp, "allow-scripts") {
+		t.Fatalf("GW-03 must keep script-free sandbox CSP on ?download=1, got %q", csp)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/sub/nested/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `href="./ok.txt?download=1">[download]</a>`) {
+		t.Fatalf("GW-03 directory listing missing script-free [download] link: %q", rec.Body.String())
+	}
+
+	// Single-file default `/` sets `inline; filename=...` (preserving filename for binary downloads),
+	// while `?download=true` sets `attachment; filename=...`.
+	rec = httptest.NewRecorder()
+	sf.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Disposition"), `inline; filename=".explicit.txt"`) {
+		t.Fatalf("GW-14 single-file inline disposition failed: code=%d cd=%q", rec.Code, rec.Header().Get("Content-Disposition"))
+	}
+	rec = httptest.NewRecorder()
+	sf.ServeHTTP(rec, httptest.NewRequest("GET", "/?download=true", nil))
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("GW-03 single-file ?download=true failed: code=%d cd=%q", rec.Code, rec.Header().Get("Content-Disposition"))
+	}
+
+	// P3-5: Pure non-ASCII stem with ASCII extension ("中文.pdf") must use "download.pdf" (not hidden dotfile ".pdf").
+	rec = httptest.NewRecorder()
+	setStaticAttachmentDisposition(rec, "中文.pdf")
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="download.pdf"; filename*=UTF-8''%E4%B8%AD%E6%96%87.pdf` {
+		t.Fatalf("P3-5 unexpected Content-Disposition for non-ASCII stem: %q", got)
+	}
 }

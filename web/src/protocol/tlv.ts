@@ -12,7 +12,7 @@ export const StreamKind = {
 
 export type StreamKindValue = (typeof StreamKind)[keyof typeof StreamKind];
 
-export const MAX_HEADER_COUNT = 256;
+export const MAX_HEADER_COUNT = 1024;
 export const MAX_METHOD_LEN = 16;
 export const MAX_REQUEST_COOKIE_MUTATIONS = 32;
 export const MAX_RESPONSE_COOKIE_DELTAS = 64;

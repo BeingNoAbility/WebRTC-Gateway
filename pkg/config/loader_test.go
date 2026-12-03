@@ -171,3 +171,35 @@ func TestParseEnvStrict(t *testing.T) {
 		t.Fatalf("unexpected CSV split: %#v", got)
 	}
 }
+
+func TestValidateBearerSecret(t *testing.T) {
+	// Valid secrets (including interior UTF-8 or interior space, >=16B) pass.
+	for _, good := range []string{"", "0123456789abcdef", "secret-with-utf8-测试-0123456"} {
+		if err := ValidateBearerSecret("SIGNAL_SECRET", good, 16); err != nil {
+			t.Fatalf("expected valid secret %q to pass, got %v", good, err)
+		}
+	}
+	// Negative (GW-16): leading/trailing ASCII whitespace, control chars, whitespace-only, or short length MUST fail closed.
+	for _, bad := range []string{
+		"0123456789abcdef ",
+		" 0123456789abcdef",
+		"0123456789abcdef\t",
+		"\t0123456789abcdef",
+		"0123456789abcdef\r",
+		"0123456789abcdef\n",
+		"01234567\x0089abcdef",
+		"                ",
+		"short-15-bytes!",
+	} {
+		if err := ValidateBearerSecret("SIGNAL_SECRET", bad, 16); err == nil {
+			t.Fatalf("expected invalid bearer secret %q to fail closed", bad)
+		}
+	}
+	// Agent-side minBytes=0 still rejects trailing space while allowing <16B secrets.
+	if err := ValidateBearerSecret("SIGNAL_SECRET", "short-15-bytes!", 0); err != nil {
+		t.Fatalf("expected minBytes=0 clean secret to pass, got %v", err)
+	}
+	if err := ValidateBearerSecret("SIGNAL_SECRET", "0123456789abcdef ", 0); err == nil {
+		t.Fatal("expected minBytes=0 trailing space to fail closed")
+	}
+}

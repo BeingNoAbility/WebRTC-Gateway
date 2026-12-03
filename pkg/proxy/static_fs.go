@@ -191,6 +191,9 @@ func (h *StaticFSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
+	if wantsStaticDownload(r) {
+		setStaticAttachmentDisposition(w, fi.Name())
+	}
 
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
@@ -207,7 +210,80 @@ func (h *StaticFSHandler) serveSingleFile(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
+	// Always advertise the real basename in RFC 6266/5987 Content-Disposition so `GET /` on
+	// `-file` preserves the real filename when browsers trigger a download for binary files
+	// (while keeping `inline` unless `?download=1` is requested).
+	setStaticContentDisposition(w, fi.Name(), wantsStaticDownload(r))
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+func wantsStaticDownload(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	v := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("download")))
+	return v == "1" || v == "true"
+}
+
+func encodeRFC5987Value(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var sb strings.Builder
+	sb.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAttrChar := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '!' || c == '#' || c == '$' || c == '&' || c == '+' ||
+			c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+		if isAttrChar {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('%')
+			sb.WriteByte(hexDigits[c>>4])
+			sb.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return sb.String()
+}
+
+func setStaticAttachmentDisposition(w http.ResponseWriter, rawName string) {
+	setStaticContentDisposition(w, rawName, true)
+}
+
+func setStaticContentDisposition(w http.ResponseWriter, rawName string, attachment bool) {
+	clean := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == '"' || r == ';' {
+			return '_'
+		}
+		return r
+	}, strings.TrimSpace(rawName))
+	if clean == "" || clean == "." || clean == ".." {
+		clean = "download"
+	}
+	var asciiBuf strings.Builder
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if c >= 0x20 && c <= 0x7e && c != '"' && c != '\\' && c != ';' {
+			asciiBuf.WriteByte(c)
+		} else {
+			asciiBuf.WriteByte('_')
+		}
+	}
+	asciiFallback := strings.Trim(asciiBuf.String(), " _")
+	if asciiFallback == "" || (strings.HasPrefix(asciiFallback, ".") && !strings.HasPrefix(clean, ".")) {
+		if strings.HasPrefix(asciiFallback, ".") && len(asciiFallback) > 1 {
+			asciiFallback = "download" + asciiFallback
+		} else {
+			asciiFallback = "download"
+		}
+	}
+	encoded := encodeRFC5987Value(clean)
+	dispType := "inline"
+	if attachment {
+		dispType = "attachment"
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, dispType, asciiFallback, encoded))
 }
 
 func isWithinScopePrefix(relPath, scopePrefix string) bool {
@@ -519,7 +595,13 @@ func (h *StaticFSHandler) serveDirListing(
 		buf.WriteString(html.EscapeString(href))
 		buf.WriteString(`">`)
 		buf.WriteString(html.EscapeString(label))
-		buf.WriteString("</a></li>")
+		buf.WriteString("</a>")
+		if !it.isDir {
+			buf.WriteString(` <a href="`)
+			buf.WriteString(html.EscapeString(href + "?download=1"))
+			buf.WriteString(`">[download]</a>`)
+		}
+		buf.WriteString("</li>")
 	}
 	buf.WriteString("</ul></body></html>\n")
 

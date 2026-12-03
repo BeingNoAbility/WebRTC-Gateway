@@ -6240,3 +6240,527 @@ test('Round 4 black-box regressions (Bugs 1, 5, 7, 9, 12, 13, 14, 15): SW 3xx co
     }
   }
 });
+
+test('Round 5 regressions: GW-02 cross-origin 3xx interstitial, BUG-C-1 external <a download>, GW-06 Origin synthesis, GW-14 download banner, GW-17 sanitized errors', async () => {
+  const navPatchMod = await loadTsModule('web/src/patch/nav_patch.ts');
+  const swOrigin = 'https://sbx-r5.sandbox.example';
+  const portalOrigin = 'https://portal.example';
+
+  // 1. GW-06 residual: collectRequestHeaders synthesizes Origin on same-origin non-GET/HEAD requests,
+  //    never on GET/HEAD, never for untrusted/cross-site clients, and never overwrites explicit Origin (incl. Origin: null).
+  {
+    const toMap = (arr) => Object.fromEntries(arr.map((h) => [h.name, h.value]));
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      const req = {
+        method,
+        mode: 'cors',
+        destination: '',
+        credentials: 'same-origin',
+        referrer: `${swOrigin}/form`,
+        headers: new Headers(),
+      };
+      const m = toMap(fetchMod.collectRequestHeaders(req, swOrigin, [], true, 'en-US', false).headers);
+      assert.equal(m.origin, swOrigin, `GW-06: ${method} same-origin client must synthesize Origin`);
+    }
+    for (const method of ['GET', 'HEAD']) {
+      const req = {
+        method,
+        mode: 'cors',
+        destination: '',
+        credentials: 'same-origin',
+        referrer: `${swOrigin}/`,
+        headers: new Headers(),
+      };
+      const m = toMap(fetchMod.collectRequestHeaders(req, swOrigin, [], true, 'en-US', false).headers);
+      assert.equal(m.origin, undefined, `GW-06: ${method} must NOT synthesize Origin`);
+    }
+    const crossPost = {
+      method: 'POST',
+      mode: 'cors',
+      destination: '',
+      credentials: 'omit',
+      referrer: 'https://evil.example/',
+      headers: new Headers(),
+    };
+    const crossM = toMap(fetchMod.collectRequestHeaders(crossPost, swOrigin, [], false, 'en-US', false).headers);
+    assert.equal(crossM.origin, undefined, 'GW-06: untrusted cross-site client must NEVER synthesize same-origin Origin');
+
+    const nullOriginPost = {
+      method: 'POST',
+      mode: 'cors',
+      destination: '',
+      credentials: 'same-origin',
+      referrer: `${swOrigin}/`,
+      headers: new Headers({ Origin: 'null' }),
+    };
+    const nullM = toMap(fetchMod.collectRequestHeaders(nullOriginPost, swOrigin, [], true, 'en-US', false).headers);
+    assert.equal(nullM.origin, 'null', 'GW-06: explicit Origin: null must be preserved untouched');
+  }
+
+  // 2. GW-02: buildCrossOriginRedirectInterstitial & handleFetchEvent cross-origin 3xx anti-wedge
+  //    (zero-script CSP, HTML-escaped target, http(s) only, Set-Cookie synced, same-origin & subresource untouched).
+  {
+    const httpInterstitial = fetchMod.buildCrossOriginRedirectInterstitial(
+      "https://idp.example.com/auth?a=1&b='x'",
+      `${swOrigin}/sso`,
+      `${swOrigin}/dashboard`,
+      swOrigin,
+      portalOrigin
+    );
+    assert.ok(httpInterstitial, 'GW-02: external http(s) redirect must produce an interstitial');
+    assert.equal(httpInterstitial.status, 200);
+    assert.equal(httpInterstitial.headers.get('content-type'), 'text/html; charset=utf-8');
+    const csp = httpInterstitial.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("default-src 'none'"), 'GW-02 interstitial must enforce zero-script CSP');
+    assert.ok(csp.includes(`frame-ancestors 'self' ${portalOrigin}`));
+    const html = await httpInterstitial.text();
+    assert.equal(html.includes('<script'), false, 'GW-02 interstitial must contain zero script tags');
+    assert.ok(
+      html.includes('href="https://idp.example.com/auth?a=1&amp;b=%27x%27"'),
+      `GW-02 interstitial must escape HTML special chars in target href: ${html}`
+    );
+    assert.ok(html.includes('target="_blank"') && html.includes('noopener noreferrer'));
+    assert.ok(html.includes('href="/dashboard"'), 'GW-02 interstitial must include safe same-origin Return link');
+
+    // Same-origin Location MUST return null (normal 3xx pass-through).
+    assert.equal(
+      fetchMod.buildCrossOriginRedirectInterstitial('/local/next', `${swOrigin}/sso`, `${swOrigin}/`, swOrigin, portalOrigin),
+      null,
+      'GW-02: same-origin Location must return null'
+    );
+
+    // Negative: javascript: / data: target MUST NOT render an actionable open-link anchor and MUST HTML-escape payload!
+    const jsInterstitial = fetchMod.buildCrossOriginRedirectInterstitial(
+      'javascript:<script>alert(1)</script>',
+      `${swOrigin}/sso`,
+      `${swOrigin}/`,
+      swOrigin,
+      portalOrigin
+    );
+    assert.ok(jsInterstitial);
+    const jsHtml = await jsInterstitial.text();
+    assert.equal(jsHtml.includes('href="javascript:'), false, 'GW-02 negative: javascript: href must NEVER be rendered');
+    assert.equal(jsHtml.includes('<script>'), false, 'GW-02 negative: raw <script> must be HTML-escaped');
+    assert.ok(jsHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.ok(jsHtml.includes('href="/"'), 'non-HTTP(S) interstitial still provides safe same-origin Return link');
+
+    // P1-2 negative: protocol-relative `//evil.example/phish` referrer MUST fall back to href="/" (never open redirect)!
+    const protoRelRef = fetchMod.buildCrossOriginRedirectInterstitial(
+      'https://idp.example.com/login',
+      `${swOrigin}/sso`,
+      `${swOrigin}//evil.example/phish`,
+      swOrigin,
+      portalOrigin
+    );
+    assert.ok(protoRelRef);
+    const protoRelHtml = await protoRelRef.text();
+    assert.equal(protoRelHtml.includes('href="//evil.example'), false, 'P1-2: Return link must NEVER emit protocol-relative //evil');
+    assert.ok(protoRelHtml.includes('href="/"'), 'P1-2: protocol-relative referrer must fall back to /');
+
+    // P1-3 negative: `blob:<swOrigin>/...` MUST NOT bypass interstitial (even though URL.origin === swOrigin)!
+    const blobInterstitial = fetchMod.buildCrossOriginRedirectInterstitial(
+      `blob:${swOrigin}/550e8400-e29b-41d4-a716-446655440000`,
+      `${swOrigin}/sso`,
+      `${swOrigin}/`,
+      swOrigin,
+      portalOrigin
+    );
+    assert.ok(blobInterstitial, 'P1-3: blob:<swOrigin> redirect must return zero-script interstitial instead of null');
+    const blobHtml = await blobInterstitial.text();
+    assert.equal(blobHtml.includes('target="_blank"'), false, 'P1-3: blob: interstitial must NOT render external open button');
+
+    // Full handleFetchEvent integration: root appFrame 302 to external origin returns interstitial & syncs Set-Cookie,
+    // while same-origin 302 and subresource fetch() 302 pass through untouched!
+    const reg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const ch = new MessageChannel();
+    const portalMsgs = [];
+    let nextResp = null;
+    try {
+      reg.attachPort(
+        'tab-r5-gw02',
+        portalOrigin,
+        { nodeId: 'demo', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+        ch.port1
+      );
+      reg.bindClient('root-client-1', 'tab-r5-gw02', true);
+      ch.port2.onmessage = (ev) => {
+        if (ev.data?.type === 'TUNNEL_FETCH_REQUEST') {
+          const rp = ev.ports[0];
+          rp.postMessage({ type: 'REQ_ACK', reqId: ev.data.reqId });
+          rp.postMessage({
+            type: 'RESP_START',
+            status: nextResp.status,
+            headers: nextResp.headers,
+            cookieDeltas: nextResp.cookieDeltas || [],
+            hasBody: Boolean(nextResp.body),
+          });
+          if (nextResp.body) {
+            rp.postMessage({ type: 'RESP_CHUNK', chunk: new TextEncoder().encode(nextResp.body).buffer });
+            rp.postMessage({ type: 'RESP_END' });
+          }
+          return;
+        }
+        portalMsgs.push(ev.data);
+      };
+      const clientMsgs = [];
+      const rootClientObj = {
+        id: 'root-client-1',
+        type: 'window',
+        frameType: 'nested',
+        url: `${swOrigin}/start`,
+        postMessage(m, ports) {
+          clientMsgs.push(m);
+          if (ports?.[0]) {
+            try { ports[0].postMessage({ ack: true }); ports[0].close(); } catch {}
+          }
+        },
+      };
+      const fakeSw = {
+        location: { origin: swOrigin },
+        clients: {
+          async get(id) { return id === 'root-client-1' ? rootClientObj : undefined; },
+          async matchAll() { return [rootClientObj]; },
+        },
+      };
+
+      const makeNav = (url, dest = 'iframe') => {
+        const req = new Request(url, { method: 'GET' });
+        Object.defineProperty(req, 'mode', { value: 'navigate' });
+        Object.defineProperty(req, 'destination', { value: dest });
+        return req;
+      };
+
+      // (a) Root appFrame cross-origin 302 -> interstitial + cookie delta synced!
+      nextResp = {
+        status: 302,
+        headers: [{ name: 'location', value: 'https://external-idp.example/login' }],
+        cookieDeltas: [{ op: 'set', name: 'oauth_state', value: 'xyz', path: '/' }],
+      };
+      const extResp = await fetchMod.handleFetchEvent(fakeSw, reg, {
+        request: makeNav(`${swOrigin}/sso`),
+        clientId: 'root-client-1',
+        resultingClientId: 'root-client-2',
+        replacesClientId: 'root-client-1',
+        waitUntil() {},
+      });
+      assert.equal(extResp.status, 200, 'GW-02: root cross-origin 302 must become 200 interstitial');
+      const extHtml = await extResp.text();
+      assert.ok(extHtml.includes('https://external-idp.example/login'));
+      assert.equal(
+        reg.getSessionByTabId('tab-r5-gw02')?.cookieMirror.getEntry('/', 'oauth_state')?.value,
+        'xyz',
+        'GW-02: Set-Cookie delta on cross-origin 302 must still be applied to SW CookieMirror'
+      );
+      assert.ok(
+        clientMsgs.some((m) => m?.type === 'P2P_COOKIE_MIRROR_UPDATE' && m.deltas?.some((d) => d.name === 'oauth_state')),
+        'GW-02: Set-Cookie delta on cross-origin 302 must still broadcast to sandbox clients'
+      );
+
+      // (b) Same-origin 302 on root appFrame MUST pass through as 302!
+      nextResp = {
+        status: 302,
+        headers: [{ name: 'location', value: '/next-page' }],
+      };
+      const sameResp = await fetchMod.handleFetchEvent(fakeSw, reg, {
+        request: makeNav(`${swOrigin}/go`),
+        clientId: 'root-client-2',
+        resultingClientId: 'root-client-3',
+        replacesClientId: 'root-client-2',
+        waitUntil() {},
+      });
+      assert.equal(sameResp.status, 302, 'GW-02: same-origin 302 must pass through untouched');
+      assert.equal(sameResp.headers.get('location'), '/next-page');
+
+      // (c) Subresource fetch() 302 to external origin MUST pass through as 302 (not interstitial)!
+      nextResp = {
+        status: 302,
+        headers: [{ name: 'location', value: 'https://external-idp.example/api' }],
+      };
+      const subReq = new Request(`${swOrigin}/api/redir`, { method: 'GET' });
+      Object.defineProperty(subReq, 'mode', { value: 'cors' });
+      Object.defineProperty(subReq, 'destination', { value: '' });
+      const subResp = await fetchMod.handleFetchEvent(fakeSw, reg, {
+        request: subReq,
+        clientId: 'root-client-3',
+        resultingClientId: '',
+        replacesClientId: '',
+        waitUntil() {},
+      });
+      assert.equal(subResp.status, 302, 'GW-02: non-root fetch() 302 must stay 302');
+
+      // 3. GW-14: Root appFrame 200 attachment / application/octet-stream posts PORTAL_DOWNLOAD_STARTED!
+      portalMsgs.length = 0;
+      nextResp = {
+        status: 200,
+        headers: [
+          { name: 'content-type', value: 'application/octet-stream' },
+          { name: 'content-disposition', value: 'attachment; filename="firmware.bin"' },
+        ],
+        body: 'BIN',
+      };
+      const dlResp = await fetchMod.handleFetchEvent(fakeSw, reg, {
+        request: makeNav(`${swOrigin}/`),
+        clientId: 'root-client-3',
+        resultingClientId: 'root-client-4',
+        replacesClientId: 'root-client-3',
+        waitUntil() {},
+      });
+      assert.equal(dlResp.status, 200);
+      await new Promise((r) => setTimeout(r, 15));
+      const dlNotice = portalMsgs.find((m) => m?.type === 'PORTAL_DOWNLOAD_STARTED');
+      assert.ok(dlNotice, 'GW-14: root binary/attachment response must notify Portal with PORTAL_DOWNLOAD_STARTED');
+      assert.equal(dlNotice.filename, 'firmware.bin');
+
+      // Negative GW-14: subresource attachment fetch() must NOT trigger PORTAL_DOWNLOAD_STARTED!
+      portalMsgs.length = 0;
+      const subDlReq = new Request(`${swOrigin}/api/export`, { method: 'GET' });
+      Object.defineProperty(subDlReq, 'mode', { value: 'cors' });
+      Object.defineProperty(subDlReq, 'destination', { value: '' });
+      await fetchMod.handleFetchEvent(fakeSw, reg, {
+        request: subDlReq,
+        clientId: 'root-client-3',
+        resultingClientId: '',
+        replacesClientId: '',
+        waitUntil() {},
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(
+        portalMsgs.some((m) => m?.type === 'PORTAL_DOWNLOAD_STARTED'),
+        false,
+        'GW-14 negative: subresource attachment fetch must NOT trigger root download banner'
+      );
+    } finally {
+      ch.port1.onmessage = null;
+      ch.port1.close();
+      ch.port2.close();
+    }
+  }
+
+  // 4. BUG-C-1: nav_patch routes cross-origin `<a download>` (click + detached a.click()) to `_blank noopener,noreferrer`.
+  {
+    const docListeners = new Map();
+    const openedCalls = [];
+    const origWin = globalThis.window;
+    const origDoc = globalThis.document;
+    const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    const origHistory = globalThis.history;
+    const origAnchor = globalThis.HTMLAnchorElement;
+    const origForm = globalThis.HTMLFormElement;
+
+    class MockAnchor {
+      constructor(href, hasDownload) {
+        this.tagName = 'A';
+        this.isConnected = false;
+        this._attrs = { href };
+        if (hasDownload) this._attrs.download = 'out.bin';
+      }
+      hasAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n); }
+      getAttribute(n) { return this._attrs[n] ?? null; }
+      click() { openedCalls.push({ nativeClick: true, href: this._attrs.href }); }
+    }
+    class MockForm {
+      submit() {}
+    }
+
+    const fakeParent = {};
+    const fakeWin = {
+      parent: fakeParent,
+      top: fakeParent,
+      open: (url, target, features) => {
+        openedCalls.push({ url, target, features });
+        return null;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const fakeDoc = {
+      baseURI: `${swOrigin}/`,
+      addEventListener: (type, fn, capture) => {
+        docListeners.set(`${type}:${Boolean(capture)}`, fn);
+      },
+      removeEventListener() {},
+      querySelector: () => null,
+    };
+
+    try {
+      globalThis.window = fakeWin;
+      globalThis.document = fakeDoc;
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { origin: swOrigin, href: `${swOrigin}/`, pathname: '/', search: '', hash: '', assign() {} },
+      });
+      globalThis.history = { pushState() {}, replaceState() {} };
+      globalThis.HTMLAnchorElement = MockAnchor;
+      globalThis.HTMLFormElement = MockForm;
+
+      navPatchMod.installNavigationPatch(
+        { nodeId: 'demo', portalOrigin, backendOrigin: 'http://app.local', cookieSecureContext: true },
+        null
+      );
+
+      // (a) Click on cross-origin `<a href="https://cdn.example/f.bin" download>` in direct root appFrame
+      const clickHandler = docListeners.get('click:false');
+      assert.equal(typeof clickHandler, 'function');
+      const extLink = new MockAnchor('https://cdn.example/f.bin', true);
+      let prevented = false;
+      clickHandler({
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        target: extLink,
+        composedPath: () => [extLink],
+        preventDefault() { prevented = true; },
+      });
+      assert.equal(prevented, true, 'BUG-C-1: cross-origin <a download> click must call preventDefault()');
+      assert.deepEqual(openedCalls[0], {
+        url: 'https://cdn.example/f.bin',
+        target: '_blank',
+        features: 'noopener,noreferrer',
+      });
+
+      // (b) Detached cross-origin `a.click()` with download attribute
+      openedCalls.length = 0;
+      const detachedExt = new MockAnchor('https://cdn.example/detached.bin', true);
+      detachedExt.click();
+      assert.deepEqual(openedCalls[0], {
+        url: 'https://cdn.example/detached.bin',
+        target: '_blank',
+        features: 'noopener,noreferrer',
+      });
+    } finally {
+      globalThis.window = origWin;
+      globalThis.document = origDoc;
+      if (origLoc) Object.defineProperty(globalThis, 'location', origLoc);
+      else delete globalThis.location;
+      if (origHistory === undefined) delete globalThis.history;
+      else globalThis.history = origHistory;
+      globalThis.HTMLAnchorElement = origAnchor;
+      globalThis.HTMLFormElement = origForm;
+    }
+  }
+
+  // 5. GW-17 & GW-08: TunnelBridge sanitizes raw internal mux/reset errors to sandbox while logging raw diagnostics
+  //    to Portal onLog, and accepts >256 headers up to MAX_HEADER_COUNT (1024).
+  {
+    const logs = [];
+    const bridge = new portalBridgeMod.TunnelBridge({ onLog: (line) => logs.push(line) });
+    const fakeMux = {
+      isClosed: false,
+      async openHTTPStream() {
+        return {
+          async waitResponseHeaders() {
+            throw new Error('P2P stream reset (7)');
+          },
+          onData() {},
+          onEnd() {},
+          onReset() {},
+          reset() {},
+        };
+      },
+    };
+    bridge.setContext(
+      fakeMux,
+      swOrigin,
+      { nodeId: 'demo', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+      null
+    );
+    const ch = new MessageChannel();
+    try {
+      const errMsgP = new Promise((resolve) => {
+        ch.port1.onmessage = (ev) => {
+          if (ev.data?.type === 'RESP_ERROR') resolve(ev.data);
+        };
+      });
+      // Include 300 custom headers to also verify GW-08 >256 headers pass sanitizeSandboxHeaders!
+      const reqHeaders300 = Array.from({ length: 300 }, (_, i) => ({ name: `x-req-${i}`, value: '1' }));
+      await bridge.handleFetchRequest(
+        {
+          type: 'TUNNEL_FETCH_REQUEST',
+          reqId: 'r-gw17',
+          method: 'GET',
+          target: '/secret-check',
+          headers: reqHeaders300,
+          fetchCtx: 0,
+          hasBody: false,
+        },
+        ch.port2
+      );
+      const errMsg = await errMsgP;
+      assert.equal(errMsg.message, 'Gateway stream error', 'GW-17: sandbox must receive sanitized error, not raw reset code');
+      assert.equal(errMsg.message.includes('P2P stream reset'), false);
+      assert.ok(
+        logs.some((l) => l.includes('P2P stream reset (7)')),
+        'GW-17: Portal diagnostic log must preserve full raw mux error'
+      );
+
+      // P2-3 negative: WS waitResponseHeaders reset MUST ALSO sanitize error to sandbox while preserving Portal log!
+      logs.length = 0;
+      const wsBridge = new portalBridgeMod.TunnelBridge({ onLog: (line) => logs.push(line) });
+      wsBridge.setContext(
+        {
+          isClosed: false,
+          async openWSStream() {
+            return {
+              isClosed: false,
+              async waitResponseHeaders() {
+                throw new Error('P2P stream reset (7)');
+              },
+              onMessage() {},
+              onClose() {},
+              reset() {},
+            };
+          },
+        },
+        swOrigin,
+        { nodeId: 'demo', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+        null
+      );
+      const wsCh = new MessageChannel();
+      try {
+        const wsErrP = new Promise((resolve) => {
+          wsCh.port1.onmessage = (ev) => {
+            if (ev.data?.type === 'WS_ERROR') resolve(ev.data);
+          };
+        });
+        await wsBridge.handleWsOpen(
+          { type: 'TUNNEL_WS_OPEN', wsId: 'ws-p23', tabId: 'tab-1', target: '/ws', protocols: [] },
+          wsCh.port2
+        );
+        const wsErr = await wsErrP;
+        assert.equal(wsErr.message, 'WebSocket handshake failed', 'P2-3: WS handshake error must be sanitized');
+        assert.equal(wsErr.message.includes('P2P stream reset'), false);
+        assert.ok(logs.some((l) => l.includes('P2P stream reset (7)')), 'P2-3: raw WS error must be logged to Portal');
+      } finally {
+        wsCh.port1.onmessage = null;
+        wsCh.port1.close();
+        wsCh.port2.close();
+        wsBridge.destroy();
+      }
+
+      // P2-5: Returning from zero-script interstitial on engines without replacesClientId (Firefox/Safari)
+      // MUST preserve rootClientId inheritance!
+      const ffReg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+      const ffCh = new MessageChannel();
+      try {
+        ffReg.attachPort('tab-ff', portalOrigin, { nodeId: 'demo', backendOrigin: 'http://app.local' }, ffCh.port1);
+        ffReg.bindClient('ff-interstitial', 'tab-ff', true);
+        ffReg.markInterstitialClient('tab-ff', 'ff-interstitial');
+        const resolved = ffReg.getBoundSession('ff-interstitial', 'ff-returned-root', '', true);
+        assert.ok(resolved);
+        assert.equal(resolved.rootClientId, 'ff-returned-root', 'P2-5: returning from zero-script interstitial must inherit rootClientId');
+        assert.equal(resolved.interstitialClientId, '', 'P2-5: interstitialClientId must be cleared after single-use return');
+      } finally {
+        ffCh.port1.close();
+        ffCh.port2.close();
+      }
+    } finally {
+      ch.port1.onmessage = null;
+      ch.port1.close();
+      ch.port2.close();
+      bridge.destroy();
+    }
+  }
+});

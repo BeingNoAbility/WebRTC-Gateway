@@ -32,7 +32,7 @@ flowchart LR
 
 ### 1. 控制面：信令集群准入 (`SIGNAL_SECRET` / `-node-secrets-file`)
 
-- Go 信令在 **HTTP WebSocket Upgrade 阶段**先校验 Origin 与合法 Upgrade 请求头（拒绝携带请求体的升级请求并强制静态读写超时），再执行 `Authorization: Bearer <secret>` 校验与速率限流；
+- Go 信令在 **HTTP WebSocket Upgrade 阶段**先校验 Origin 与合法 Upgrade 请求头（浏览器始终附带不可剥离的 `Origin`，凡携带空值、多值、外域或沙箱源 `Origin` 一律 403 拒绝；非浏览器 CLI/Agent 可省略 `Origin`，并仍受 Host 白名单、Bearer 密钥或 DTLS 通道内 SPAKE2+/能力令牌认证与每 IP 限流约束；同时拒绝携带请求体的升级请求并强制静态读写超时），再执行 `Authorization: Bearer <secret>` 校验与速率限流；
 - 全局 `SIGNAL_SECRET` 与逐节点隔离文件 `-node-secrets-file` 均强制最小 **16 字节**熵长度（命中逐节点密钥时禁止回退至全局密钥，且采用 `(IP, nodeID)` 分片锁定避免单节点误配连坐其他节点）；
 - 非显式开启 `-allow-anonymous-agents` 时，未配置任何注册密钥直接 Fail-Closed 拒绝启动；
 - 节点首次注册通过长度前缀 `p2pgw-v7:register-v2:` Ed25519 挑战绑定归属，支持 `-bound-keys-file` 经 `AtomicFileStore` 跨重启原子持久化；配置了共享 `SIGNAL_SECRET` 时默认关闭 `-allow-force-rekey`（仅在单独使用逐节点密钥且未设全局 `SIGNAL_SECRET` 时默认开启），轮换密钥需服务端允许且 Agent 持合法密钥传入 `-force-rekey`。

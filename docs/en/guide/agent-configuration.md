@@ -52,7 +52,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address |
 | `-portal-url` | `PORTAL_URL` | `portal_url` | empty | Portal base URL for printing pinned and share links |
 | `-mint-link` | — | — | empty | Mint an offline Ed25519 capability share link (e.g. `2h`, `7d`) and exit |
-| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | empty / `false` / `0` | Path prefix, read-only, and concurrency limits for `-mint-link` |
+| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | empty / `false` / `0` | Canonical path prefix (rejects `.`/`..`/`//`/backslashes/control chars), read-only, and concurrency limits for `-mint-link` |
 | `-revoke-cap` | — | — | empty | Revoke a capability token by JTI in the persistent state file and exit (cross-process lock safe) |
 | `-version` / `-v` | — | — | `false` | Print version and exit |
 | `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Run container health probe and exit |
@@ -69,7 +69,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-addr` | `ADDR` | `addr` | `127.0.0.1:8888` | Listen address (non-loopback requires explicit origins; cannot combine with `-dev`) |
 | `-portal-origin` | `PORTAL_ORIGIN` | `portal_origin` | empty | Explicit startup Portal origin including scheme and optional port (e.g. `https://portal.example.com`) |
 | `-sandbox-origin` | `SANDBOX_ORIGIN` | `sandbox_origin` | empty | Explicit startup Sandbox origin: Tier 1 cross-site wildcard (`https://*.sandbox.example.net`) or Tier 2 restricted fixed host (`https://app.example.net`) |
-| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Default Agent registration secret (minimum 16 bytes; required unless `-node-secrets-file` or `-allow-anonymous-agents`) |
+| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Default Agent registration secret (minimum 16 bytes; `*_FILE` strips trailing CR/LF only and fails closed on leading/trailing spaces or tabs; required unless `-node-secrets-file` or `-allow-anonymous-agents`) |
 | `-allow-same-site-sandbox` | `ALLOW_SAME_SITE_SANDBOX` | `allow_same_site_sandbox` | `false` | Explicitly allow Tier 2 single-root same-site wildcard sandbox (adds `Origin-Agent-Cluster: ?1` and Tier 2 warning banner) |
 | `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | empty | JSON file persisting per-node Ed25519 public key bindings via `AtomicFileStore` across restarts |
 | `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | empty | TLS cert/key PEM paths (hot-reloaded on update; leave empty behind Nginx/Caddy) |
@@ -89,6 +89,6 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | Self-signed cert limited to loopback and configured domains (no LAN IP leak; mutually exclusive with `-tls-cert`/`-tls-key`) |
 | `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | Per-IP (IPv6 aggregated by `/64`) concurrent WS limit and 10 s message budget |
 | `-static` | `STATIC_DIR` | `static_dir` | empty | External web directory overriding build-time embedded `web.DistFS` |
-| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` listen address |
+| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address |
 | `-version` / `-v` | — | — | `false` | Print version and exit |
 | `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Probe `/healthz` and exit |

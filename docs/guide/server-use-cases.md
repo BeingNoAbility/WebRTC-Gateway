@@ -149,7 +149,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
@@ -158,7 +158,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:8888;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
@@ -176,7 +176,7 @@ portal.example.com, *.sandbox.example.net {
 ```
 
 > [!IMPORTANT]
-> 切勿遗漏 `proxy_set_header Host $host`。`signal` 强制执行 Host 白名单，若反代改写了 `Host` 头（例如发成 `127.0.0.1:8888`），所有请求都会收到 `421 Misdirected Request`。
+> 切勿遗漏 `proxy_set_header Host $http_host`（不要使用会剥离非标准端口的 `$host`）。`signal` 强制执行 Host 白名单，若反代改写了 `Host` 头（例如发成 `127.0.0.1:8888` 或在非 443 端口下丢失 `:8443`），所有请求都会收到 `421 Misdirected Request`。
 
 ---
 

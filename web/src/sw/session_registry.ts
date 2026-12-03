@@ -21,6 +21,7 @@ export interface TabSession {
   port: MessagePort | null;
   cookieMirror: CookieMirror;
   rootClientId: string;
+  interstitialClientId: string;
   expectRootNavUntil: number;
   clientIds: Set<string>;
   wsByClient: Map<string, Set<string>>;
@@ -260,6 +261,7 @@ export class SessionRegistry {
       port,
       cookieMirror,
       rootClientId,
+      interstitialClientId: existing?.interstitialClientId ?? '',
       expectRootNavUntil: existing?.expectRootNavUntil ?? 0,
       clientIds,
       wsByClient,
@@ -532,6 +534,12 @@ export class SessionRegistry {
     return matched;
   }
 
+  markInterstitialClient(tabId: string, clientId: string): void {
+    const s = this.sessions.get(tabId);
+    if (!s || !clientId) return;
+    s.interstitialClientId = clientId;
+  }
+
   /**
    * Resolves a session ONLY via explicit `clientId`, pre-bound `resultingClientId`
    * (from `/__p2p_gw__/enter`), or W3C `replacesClientId` (iframe Back/Forward/Reload).
@@ -552,8 +560,13 @@ export class SessionRegistry {
         const s = this.sessions.get(mapped);
         if (s) {
           const hadPendingRootNav = s.expectRootNavUntil > now;
+          const returningFromInterstitial =
+            isIframeNavigate && s.interstitialClientId !== '' && s.interstitialClientId === clientId;
           if (isIframeNavigate || replacesClientId !== '') {
             s.expectRootNavUntil = 0;
+            if (returningFromInterstitial) {
+              s.interstitialClientId = '';
+            }
           }
           if (resultingClientId) {
             let inheritsRoot = false;
@@ -562,8 +575,8 @@ export class SessionRegistry {
             } else if (
               isIframeNavigate &&
               !this.engineSupportsReplacesClientId &&
-              hadPendingRootNav &&
-              (clientId === s.rootClientId || !s.rootClientId)
+              (returningFromInterstitial ||
+                (hadPendingRootNav && (clientId === s.rootClientId || !s.rootClientId)))
             ) {
               inheritsRoot = true;
             }

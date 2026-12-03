@@ -159,6 +159,18 @@ test('P2PMux V8 Golden Vectors (TS codec parity with Go + H-6 BOM preservation)'
   assert.throws(() => cryptoMod.base64UrlDecode('AB'), /non-canonical|padding|trailing/i);
   assert.throws(() => cryptoMod.base64UrlDecode('AAB'), /non-canonical|padding|trailing/i);
   assert.deepEqual(Array.from(cryptoMod.base64UrlDecode('AA')), [0]);
+
+  // GW-08: TLV header count ceiling raised from 256 to 1024 across Go + TS; 1024 passes, 1025 fails closed.
+  assert.equal(tlvMod.MAX_HEADER_COUNT, 1024);
+  const headers1024 = Array.from({ length: 1024 }, (_, i) => ({ name: `x-h${i}`, value: '1' }));
+  const encResp1024 = tlvMod.encodeResponseHeaders({ status: 200, headers: headers1024 });
+  assert.equal(tlvMod.decodeResponseHeaders(encResp1024).headers.length, 1024);
+  const encReq1024 = tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.HTTP, method: 'GET', target: '/', headers: headers1024 });
+  assert.equal(tlvMod.decodeRequestHeaders(encReq1024).headers.length, 1024);
+
+  const headers1025 = [...headers1024, { name: 'x-overflow', value: '1' }];
+  assert.throws(() => tlvMod.encodeResponseHeaders({ status: 200, headers: headers1025 }), /too many headers|header count exceeds/i);
+  assert.throws(() => tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.HTTP, method: 'GET', target: '/', headers: headers1025 }), /too many headers|header count exceeds/i);
 });
 
 test('PoolMux V8 TS: monotonic multiplexing, C-5 10k x 13B SSE, H-5 WSStream fixes, chunked control & ping', async () => {

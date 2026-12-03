@@ -3,14 +3,18 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +22,7 @@ import (
 	"webrtc-gateway/pkg/mux"
 	"webrtc-gateway/pkg/protocol"
 	"webrtc-gateway/pkg/proxy"
+	"webrtc-gateway/pkg/signaling"
 )
 
 func TestAgentV7_IdentityPersistenceAndCapabilityRevocationPersistence(t *testing.T) {
@@ -635,4 +640,292 @@ func TestRegression_P1_3_SignalingNoRedirectDowngradeAndStrictLoopback(t *testin
 	if leakedAuth.Load() {
 		t.Fatal("P1-3 (G1) regression: signaling dial followed 302 redirect and leaked Authorization header")
 	}
+}
+
+func TestCapabilityPathPrefixValidationAndRuntimeExpiryHTTP403(t *testing.T) {
+	// 1. GW-09: NormalizeAndValidateCapPathPrefix, MintCapability, and VerifyCapability reject
+	//    dot-segments, empty segments (//), backslashes, query/fragment, control chars, and encoded traversal.
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, valid := range []struct{ in, want string }{
+		{"", ""},
+		{"/", "/"},
+		{"/public", "/public"},
+		{"public/sub", "/public/sub"},
+		{"/public/", "/public"},
+		{"/shared docs", "/shared docs"},
+		{"/文档/报告", "/文档/报告"},
+		{"/100%", "/100%"},
+	} {
+		got, verr := NormalizeAndValidateCapPathPrefix(valid.in)
+		if verr != nil || got != valid.want {
+			t.Fatalf("expected valid path_prefix %q -> %q, got %q err=%v", valid.in, valid.want, got, verr)
+		}
+	}
+	for _, bad := range []string{
+		"/public/../private",
+		"//private",
+		"/public//sub",
+		"/public/./../private",
+		"/public/.",
+		"/public/..",
+		"/public/%2e%2e/private",
+		"/public/%2E/a",
+		"/public/a%2fb",
+		"/public/..;jsessionid=1",
+		"/public\\private",
+		"/public?x=1",
+		"/public#frag",
+		"/public\r\n",
+		"/public/%2e%2e%2f%ZZ",
+		"/public/%0a%ZZ",
+		"/public/%0a",
+		"/public/%3f",
+		"/public/%23",
+		strings.Repeat("a", 512), // P2-1: 512B relative would become 513B after leading "/"
+	} {
+		if _, err := NormalizeAndValidateCapPathPrefix(bad); err == nil {
+			t.Fatalf("GW-09 regression: expected invalid path_prefix %q to fail closed", bad)
+		}
+		if _, err := id.MintCapability(CapabilityPayload{
+			V:          CapabilityVersion,
+			JTI:        "cap-bad-path",
+			Node:       "nas",
+			Exp:        time.Now().Add(time.Hour).Unix(),
+			PathPrefix: bad,
+		}); err == nil {
+			t.Fatalf("GW-09 regression: MintCapability accepted non-canonical path_prefix %q", bad)
+		}
+	}
+
+	// P2-1 boundary: 511-byte relative prefix normalizes to exact 512 bytes and round-trips cleanly.
+	rel511 := strings.Repeat("a", 511)
+	tok511, err := id.MintCapability(CapabilityPayload{
+		V:          CapabilityVersion,
+		JTI:        "cap-511-ok",
+		Node:       "nas",
+		Exp:        time.Now().Add(time.Hour).Unix(),
+		PathPrefix: rel511,
+	})
+	if err != nil {
+		t.Fatalf("P2-1: 511-byte relative prefix should mint cleanly: %v", err)
+	}
+	if verified511, verr := id.VerifyCapability(tok511, "nas", time.Now()); verr != nil || len(verified511.PathPrefix) != 512 {
+		t.Fatalf("P2-1: 512-byte canonical prefix failed verify: payload=%+v err=%v", verified511, verr)
+	}
+
+	// Defense-in-depth: even a pre-signed token with non-canonical path_prefix MUST fail VerifyCapability.
+	badPayloadJSON := []byte(`{"v":7,"jti":"cap-forged-dot","node":"nas","exp":4102444800,"path_prefix":"/public/../private"}`)
+	msg, err := signaling.AppendLenPrefixed([]byte("p2pgw-v7:cap-v2:"), string(badPayloadJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ed25519.Sign(id.PrivateKey, msg)
+	badTok := base64.RawURLEncoding.EncodeToString(badPayloadJSON) + "." + base64.RawURLEncoding.EncodeToString(sig)
+	if _, err := id.VerifyCapability(badTok, "nas", time.Now()); err == nil {
+		t.Fatal("GW-09 regression: VerifyCapability accepted signed token with /public/../private")
+	}
+
+	// P2-4 compatibility: pre-Round-5 signed legacy token with a single trailing slash ("/docs/")
+	// verifies cleanly and normalizes to "/docs", while double trailing slash ("/docs//") fails closed.
+	legacyJSON := []byte(`{"v":7,"jti":"cap-legacy-slash","node":"nas","exp":4102444800,"path_prefix":"/docs/"}`)
+	legacyMsg, _ := signaling.AppendLenPrefixed([]byte("p2pgw-v7:cap-v2:"), string(legacyJSON))
+	legacyTok := base64.RawURLEncoding.EncodeToString(legacyJSON) + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, legacyMsg))
+	if verifiedLegacy, lerr := id.VerifyCapability(legacyTok, "nas", time.Now()); lerr != nil || verifiedLegacy.PathPrefix != "/docs" {
+		t.Fatalf("P2-4 regression: legacy trailing-slash token failed verify: payload=%+v err=%v", verifiedLegacy, lerr)
+	}
+	dblSlashJSON := []byte(`{"v":7,"jti":"cap-dbl-slash","node":"nas","exp":4102444800,"path_prefix":"/docs//"}`)
+	dblMsg, _ := signaling.AppendLenPrefixed([]byte("p2pgw-v7:cap-v2:"), string(dblSlashJSON))
+	dblTok := base64.RawURLEncoding.EncodeToString(dblSlashJSON) + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(id.PrivateKey, dblMsg))
+	if _, derr := id.VerifyCapability(dblTok, "nas", time.Now()); derr == nil {
+		t.Fatal("P2-4 negative: double trailing slash token must fail closed")
+	}
+
+	// 2. GW-17: Runtime capability expiry on an HTTP stream returns clean HTTP 403 Forbidden (never Reset(7) / 502).
+	pol, err := proxy.NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Config{
+		NodeID:       "nas",
+		AccessSecret: "owner-pass",
+		Identity:     id,
+		HTTPProxy:    hp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	// Build an in-memory paired mux to observe exact HTTP response frames from dispatchStream.
+	capRespCh := make(chan []byte, 1)
+	cMux, sMux := newAgentTestMuxPair(t, func(f *protocol.Frame) {
+		if f.Type == protocol.TypeCapResp {
+			capRespCh <- append([]byte(nil), f.Payload...)
+		}
+	})
+	cMux.SetAuthenticated(true)
+	sMux.SetAuthenticated(true)
+
+	// 2a. GW-09: Portal CAP_REQ RPC mint MUST also reject dot-segment path_prefix.
+	ownerSess := &VisitorSession{
+		signalSessionID: "owner-sess-cap-check",
+		clientIP:        "198.51.100.11",
+		state:           StateAuthenticated,
+		role:            "owner",
+		mux:             sMux,
+	}
+	ownerSess.authDone.Store(true)
+	ag.handleCapabilityRPC(ownerSess, []byte(`{"req_id":"r1","action":"mint","ttl_sec":600,"path_prefix":"/public/../private"}`))
+	select {
+	case rawResp := <-capRespCh:
+		var parsed struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(rawResp, &parsed); err != nil {
+			t.Fatalf("unmarshal CAP_RESP: %v", err)
+		}
+		if parsed.OK || parsed.Error == "" {
+			t.Fatalf("GW-09 regression: CAP_REQ mint accepted /public/../private: %s", rawResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CAP_RESP rejection")
+	}
+
+	// 2b. GW-17: Expired capability stream returns clean HTTP 403 Forbidden (never Reset(7) / 502).
+	sess := &VisitorSession{
+		signalSessionID: "exp-sess-1",
+		clientIP:        "198.51.100.10",
+		state:           StateAuthenticated,
+		role:            "capability",
+		capJTI:          "cap-exp-test",
+		capExp:          time.Now().Add(-2 * time.Second).Unix(), // already expired!
+		mux:             sMux,
+	}
+	sess.authDone.Store(true)
+
+	reqTLV, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind:   protocol.StreamKindHTTP,
+		Method: "GET",
+		Target: "/public/a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneAccept := make(chan struct{})
+	go func() {
+		defer close(doneAccept)
+		st, aerr := sMux.AcceptStream(context.Background())
+		if aerr == nil {
+			ag.dispatchStream(sess, st)
+		}
+	}()
+
+	cliStream, err := cMux.OpenStream(reqTLV, false)
+	if err != nil {
+		t.Fatalf("OpenStream failed: %v", err)
+	}
+	defer cliStream.Close()
+	respRaw, err := cliStream.ReadResponseHeaders(context.Background())
+	if err != nil {
+		t.Fatalf("GW-17 regression: expired capability stream reset instead of returning HTTP 403: %v", err)
+	}
+	respHdr, err := protocol.DecodeResponseHeaders(respRaw)
+	if err != nil {
+		t.Fatalf("DecodeResponseHeaders failed: %v", err)
+	}
+	if respHdr.Status != http.StatusForbidden {
+		t.Fatalf("GW-17 regression: expected HTTP 403 on runtime capability expiry, got %d", respHdr.Status)
+	}
+	bodyBytes, _ := io.ReadAll(cliStream)
+	if !strings.Contains(string(bodyBytes), "expired or revoked") {
+		t.Fatalf("unexpected 403 body: %q", string(bodyBytes))
+	}
+	<-doneAccept
+}
+
+type agentTestPipe struct {
+	peer   *agentTestPipe
+	inbox  chan []byte
+	stopCh chan struct{}
+	closed atomic.Bool
+	once   sync.Once
+}
+
+func newAgentTestPipePair() (*agentTestPipe, *agentTestPipe) {
+	a := &agentTestPipe{inbox: make(chan []byte, 256), stopCh: make(chan struct{})}
+	b := &agentTestPipe{inbox: make(chan []byte, 256), stopCh: make(chan struct{})}
+	a.peer = b
+	b.peer = a
+	return a, b
+}
+
+func (p *agentTestPipe) start(fn func([]byte)) {
+	go func() {
+		for {
+			select {
+			case <-p.stopCh:
+				return
+			case b := <-p.inbox:
+				fn(b)
+			}
+		}
+	}()
+}
+
+func (p *agentTestPipe) Send(data []byte) error {
+	if p.closed.Load() {
+		return mux.ErrMuxClosed
+	}
+	cp := append([]byte(nil), data...)
+	select {
+	case <-p.peer.stopCh:
+		return mux.ErrMuxClosed
+	case p.peer.inbox <- cp:
+		return nil
+	}
+}
+
+func (p *agentTestPipe) BufferedAmount() uint64 { return 0 }
+
+func (p *agentTestPipe) Close() error {
+	p.closed.Store(true)
+	p.once.Do(func() { close(p.stopCh) })
+	return nil
+}
+
+func newAgentTestMuxPair(t *testing.T, onClientCtrl func(*protocol.Frame)) (*mux.Mux, *mux.Mux) {
+	t.Helper()
+	cm := mux.New(mux.Config{PoolSize: 2, OnControlFrame: onClientCtrl})
+	sm := mux.New(mux.Config{PoolSize: 2})
+	cc, sc := newAgentTestPipePair()
+	pipes := []*agentTestPipe{cc, sc}
+	cm.AttachControlDC(cc)
+	sm.AttachControlDC(sc)
+	cc.start(cm.HandleControlMessage)
+	sc.start(sm.HandleControlMessage)
+	for i := 0; i < 2; i++ {
+		idx := i
+		cDC, sDC := newAgentTestPipePair()
+		pipes = append(pipes, cDC, sDC)
+		cm.AttachLaneDC(idx, cDC)
+		sm.AttachLaneDC(idx, sDC)
+		cDC.start(func(b []byte) { cm.HandleLaneMessage(idx, b) })
+		sDC.start(func(b []byte) { sm.HandleLaneMessage(idx, b) })
+	}
+	t.Cleanup(func() {
+		cm.Close()
+		sm.Close()
+		for _, p := range pipes {
+			_ = p.Close()
+		}
+	})
+	return cm, sm
 }

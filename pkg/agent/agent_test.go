@@ -388,10 +388,11 @@ func TestCapabilityRevocationTOCTOUAndContinuousEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 1. GW-17: Revoked capability HTTP stream returns clean HTTP 403 Forbidden (instead of opaque stream reset -> 502).
 	reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 		Kind: protocol.StreamKindHTTP, Method: "GET", Target: "/check",
 	})
-	_, err = clientMux.OpenStream(reqTLV, false)
+	httpStream, err := clientMux.OpenStream(reqTLV, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,13 +402,40 @@ func TestCapabilityRevocationTOCTOUAndContinuousEnforcement(t *testing.T) {
 	}
 	ag.dispatchStream(sess, st)
 
+	respRaw, err := httpStream.ReadResponseHeaders(context.Background())
+	if err != nil {
+		t.Fatalf("GW-17: revoked capability HTTP stream failed instead of returning HTTP 403: %v", err)
+	}
+	respHdr, err := protocol.DecodeResponseHeaders(respRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respHdr.Status != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 on revoked capability HTTP stream, got %d", respHdr.Status)
+	}
+	_ = httpStream.Close()
+
+	// 2. Revoked capability WebSocket stream MUST still fail closed with RESET(ErrCodeAuthRequired).
+	wsTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind: protocol.StreamKindWS, Method: "GET", Target: "/ws",
+	})
+	_, err = clientMux.OpenStream(wsTLV, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stWS, err := serverMux.AcceptStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.dispatchStream(sess, stWS)
+
 	select {
 	case gotReset = <-resetCh:
 	case <-time.After(time.Second):
-		t.Fatal("revoked capability stream did not receive RESET")
+		t.Fatal("revoked capability WS stream did not receive RESET")
 	}
 	if gotReset != protocol.ErrCodeAuthRequired {
-		t.Fatalf("expected ErrCodeAuthRequired on revoked capability stream, got %v", gotReset)
+		t.Fatalf("expected ErrCodeAuthRequired on revoked capability WS stream, got %v", gotReset)
 	}
 }
 
@@ -889,11 +917,11 @@ func TestRegression_P1_AuthResultBoundedWithinMaxControlJSONSize(t *testing.T) {
 		t.Fatalf("unexpected decoded AUTH_RESULT: ok=%v secure=%v cookies=%d", decoded.OK, decoded.Meta.CookieSecureContext, len(decoded.Meta.InitialCookies))
 	}
 
-	if got := normalizeCapPathPrefix("api/v1"); got != "/api/v1" {
-		t.Fatalf("expected leading slash on cap path prefix, got %q", got)
+	if got, err := NormalizeAndValidateCapPathPrefix("api/v1"); err != nil || got != "/api/v1" {
+		t.Fatalf("expected leading slash on cap path prefix, got %q err=%v", got, err)
 	}
-	if got := normalizeCapPathPrefix("  "); got != "" {
-		t.Fatalf("expected empty cap path prefix, got %q", got)
+	if got, err := NormalizeAndValidateCapPathPrefix("  "); err != nil || got != "" {
+		t.Fatalf("expected empty cap path prefix, got %q err=%v", got, err)
 	}
 }
 

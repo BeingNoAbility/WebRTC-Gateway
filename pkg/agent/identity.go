@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -191,6 +192,100 @@ type CapabilityPayload struct {
 	MaxConns   int    `json:"max_conns,omitempty"`
 }
 
+// NormalizeAndValidateCapPathPrefix canonicalizes and strictly validates a capability token
+// path prefix (Fail-Closed). It rejects dot-segments (`.` / `..` / `.;` / `..;` including
+// percent-encoded forms), duplicate slashes (`//`), backslashes, query/fragment delimiters,
+// and control characters so a minted prefix can never silently widen scope during runtime
+// path normalization.
+func NormalizeAndValidateCapPathPrefix(raw string) (string, error) {
+	if len(raw) > 512 {
+		return "", errors.New("capability path_prefix exceeds 512 bytes")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c == 0x7f {
+			return "", errors.New("capability path_prefix contains forbidden control character")
+		}
+	}
+	p := strings.Trim(raw, " ")
+	if p == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(p, "\\?#") {
+		return "", errors.New("capability path_prefix contains forbidden character (\\, ?, or #)")
+	}
+	if strings.Contains(p, "//") {
+		return "", errors.New("capability path_prefix must not contain empty path segments (//)")
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if len(p) > 512 {
+		return "", errors.New("capability path_prefix exceeds 512 bytes")
+	}
+	if len(p) > 1 && strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	if p == "/" {
+		return "/", nil
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".;") || strings.HasPrefix(seg, "..;") {
+			return "", fmt.Errorf("capability path_prefix contains forbidden path segment %q", seg)
+		}
+		if strings.ContainsRune(seg, '%') {
+			unesc := decodeKnownPercentHex(seg)
+			if unesc == "." || unesc == ".." || strings.HasPrefix(unesc, ".;") || strings.HasPrefix(unesc, "..;") ||
+				strings.ContainsAny(unesc, "/\\?#") {
+				return "", fmt.Errorf("capability path_prefix contains forbidden percent-encoded segment %q", seg)
+			}
+			for i := 0; i < len(unesc); i++ {
+				if unesc[i] < 0x20 || unesc[i] == 0x7f {
+					return "", fmt.Errorf("capability path_prefix contains forbidden percent-encoded control character in %q", seg)
+				}
+			}
+		}
+	}
+	if path.Clean(p) != p {
+		return "", fmt.Errorf("capability path_prefix %q is not canonical", raw)
+	}
+	return p, nil
+}
+
+// decodeKnownPercentHex decodes every valid %XX hex pair while leaving bare/malformed `%`
+// (such as literal `/100%`) untouched, preventing mixed malformed escapes like `/%2e%2e%ZZ`
+// from bypassing percent-decoded segment validation.
+func decodeKnownPercentHex(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := fromHexNibble(s[i+1])
+			lo, ok2 := fromHexNibble(s[i+2])
+			if ok1 && ok2 {
+				sb.WriteByte((hi << 4) | lo)
+				i += 2
+				continue
+			}
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String()
+}
+
+func fromHexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
 // MintCapability signs a CapabilityPayload with Agent's Pure Ed25519 private key.
 func (id *Identity) MintCapability(p CapabilityPayload) (string, error) {
 	if p.V == 0 {
@@ -205,12 +300,14 @@ func (id *Identity) MintCapability(p CapabilityPayload) (string, error) {
 	if p.MaxConns < 0 {
 		return "", errors.New("capability max_conns cannot be negative")
 	}
-	if len(p.PathPrefix) > 512 {
-		return "", errors.New("capability path_prefix exceeds 512 bytes")
+	if strings.ContainsAny(p.JTI, "\x00\r\n\\") {
+		return "", errors.New("capability jti contains forbidden control or backslash characters")
 	}
-	if strings.ContainsAny(p.PathPrefix, "\x00\r\n\\") || strings.ContainsAny(p.JTI, "\x00\r\n\\") {
-		return "", errors.New("capability contains forbidden control or backslash characters")
+	normPrefix, err := NormalizeAndValidateCapPathPrefix(p.PathPrefix)
+	if err != nil {
+		return "", err
 	}
+	p.PathPrefix = normPrefix
 	rawJSON, err := json.Marshal(p)
 	if err != nil {
 		return "", err
@@ -253,6 +350,19 @@ func (id *Identity) VerifyCapability(token, expectedNode string, now time.Time) 
 	}
 	if p.V != CapabilityVersion || p.JTI == "" || p.Node != expectedNode {
 		return nil, errors.New("capability version or node mismatch")
+	}
+	if p.PathPrefix != "" {
+		normPrefix, perr := NormalizeAndValidateCapPathPrefix(p.PathPrefix)
+		// Accept already-signed legacy tokens carrying a single trailing slash (e.g. "/docs/")
+		// while still failing closed on traversal, double slashes, or non-canonical prefixes.
+		trimmedLegacy := p.PathPrefix
+		if len(trimmedLegacy) > 1 {
+			trimmedLegacy = strings.TrimSuffix(trimmedLegacy, "/")
+		}
+		if perr != nil || normPrefix != trimmedLegacy {
+			return nil, errors.New("capability path_prefix is invalid or non-canonical")
+		}
+		p.PathPrefix = normPrefix
 	}
 	if now.Unix() >= p.Exp {
 		return nil, errors.New("capability token expired")

@@ -13,6 +13,7 @@ import type { PoolMux, PoolStream, WSStream } from '../../protocol/mux';
 import {
   CookieOp,
   FETCH_CTX_VALID_MASK,
+  MAX_HEADER_COUNT,
   MAX_REQUEST_COOKIE_MUTATIONS,
   StreamKind,
   decodeResponseHeaders,
@@ -88,6 +89,7 @@ export interface TunnelBridgeCallbacks {
   onTitleSync?: (title: string) => void;
   onCookieDeltas?: (deltas: CookieDelta[]) => void;
   onSwEvicted?: (path?: string) => void;
+  onRootDownloadStarted?: (filename: string) => void;
   onLog?: (line: string) => void;
 }
 
@@ -99,7 +101,7 @@ export function sanitizeSandboxHeaders(raw: unknown): HeaderField[] {
     const name = item.name.trim().toLowerCase();
     if (!name || FORBIDDEN_SANDBOX_REQ_HEADERS.has(name)) continue;
     out.push({ name, value: item.value });
-    if (out.length >= 256) break;
+    if (out.length >= MAX_HEADER_COUNT) break;
   }
   return out;
 }
@@ -303,6 +305,15 @@ export class TunnelBridge {
           }
           break;
 
+        case 'PORTAL_DOWNLOAD_STARTED': {
+          const fname =
+            typeof data.filename === 'string'
+              ? data.filename.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 180)
+              : '';
+          this.callbacks.onRootDownloadStarted?.(fname);
+          break;
+        }
+
         case 'TUNNEL_FETCH_REQUEST': {
           const reqPort = ev.ports?.[0];
           if (!reqPort) return;
@@ -454,7 +465,9 @@ export class TunnelBridge {
 
     const failUpload = (status: number, reason: string, resetCode: number) => {
       if (portClosed) return;
-      this.failReqPort(reqPort, status, reason);
+      this.callbacks.onLog?.(`[Bridge] HTTP upload failed (${status}): ${reason}`);
+      const publicMsg = status === 400 ? reason : 'Gateway upload error';
+      this.failReqPort(reqPort, status, publicMsg);
       closeBoth(resetCode);
     };
 
@@ -497,8 +510,9 @@ export class TunnelBridge {
       stream = await this.mux.openHTTPStream(reqTLV, hasBody);
     } catch (err) {
       if (!portClosed) {
-        const m = err instanceof Error ? err.message : 'Unable to open P2P HTTP stream';
-        this.failReqPort(reqPort, 503, m);
+        const raw = err instanceof Error ? err.message : 'Unable to open P2P HTTP stream';
+        this.callbacks.onLog?.(`[Bridge] HTTP stream open failed: ${raw}`);
+        this.failReqPort(reqPort, 503, 'Gateway tunnel unavailable');
         closeBoth();
       }
       return;
@@ -534,8 +548,9 @@ export class TunnelBridge {
       rawRespHeaders = await stream.waitResponseHeaders();
     } catch (err) {
       if (!portClosed) {
-        const m = err instanceof Error ? err.message : 'P2P stream reset before response headers';
-        this.failReqPort(reqPort, 502, m);
+        const raw = err instanceof Error ? err.message : 'P2P stream reset before response headers';
+        this.callbacks.onLog?.(`[Bridge] HTTP response headers failed: ${raw}`);
+        this.failReqPort(reqPort, 502, 'Gateway stream error');
         closeBoth();
       }
       return;
@@ -547,8 +562,9 @@ export class TunnelBridge {
     try {
       resp = decodeResponseHeaders(rawRespHeaders);
     } catch (err) {
-      const m = err instanceof Error ? err.message : 'Malformed response headers';
-      this.failReqPort(reqPort, 502, m);
+      const raw = err instanceof Error ? err.message : 'Malformed response headers';
+      this.callbacks.onLog?.(`[Bridge] Invalid upstream response headers: ${raw}`);
+      this.failReqPort(reqPort, 502, 'Invalid upstream response headers');
       closeBoth(ErrorCode.PROTOCOL_ERROR);
       return;
     }
@@ -599,6 +615,7 @@ export class TunnelBridge {
         setOnRespPull: (fn) => {
           onRespPull = fn;
         },
+        onLog: this.callbacks.onLog,
       }
     );
   }
@@ -741,8 +758,9 @@ export class TunnelBridge {
                 wsPort.postMessage({ type: 'WS_ACK', bytes: ackLen });
               }
             } catch (err) {
-              const reason = err instanceof Error ? err.message : 'WS write failed';
-              finishWs(1006, reason, true, true);
+              const raw = err instanceof Error ? err.message : 'WS write failed';
+              this.callbacks.onLog?.(`[Bridge] WS send failed: ${raw}`);
+              finishWs(1006, '', true, true);
             } finally {
               pendingWsWriteBytes = Math.max(0, pendingWsWriteBytes - ackLen);
             }
@@ -803,9 +821,10 @@ export class TunnelBridge {
       wsStream = await this.mux.openWSStream(reqTLV);
     } catch (err) {
       if (!closed) {
-        const reason = err instanceof Error ? err.message : 'Unable to open WS stream';
-        this.rejectWsPort(wsPort, reason);
-        finishWs(1006, reason, false, false);
+        const raw = err instanceof Error ? err.message : 'Unable to open WS stream';
+        this.callbacks.onLog?.(`[Bridge] WS stream open failed: ${raw}`);
+        this.rejectWsPort(wsPort, 'Gateway WebSocket unavailable');
+        finishWs(1006, '', false, false);
       }
       return;
     }
@@ -821,9 +840,10 @@ export class TunnelBridge {
       rawRespHeaders = await activeWS.waitResponseHeaders();
     } catch (err) {
       if (!closed) {
-        const reason = err instanceof Error ? err.message : 'WebSocket handshake failed';
-        this.rejectWsPort(wsPort, reason);
-        finishWs(1006, reason, false, false);
+        const raw = err instanceof Error ? err.message : 'WebSocket handshake failed';
+        this.callbacks.onLog?.(`[Bridge] WS handshake failed: ${raw}`);
+        this.rejectWsPort(wsPort, 'WebSocket handshake failed');
+        finishWs(1006, '', false, false);
       }
       return;
     }
@@ -906,7 +926,14 @@ export class TunnelBridge {
       }
     });
 
-    activeWS.onClose((code, reason) => {
+    activeWS.onClose((code, reason, wasClean) => {
+      if (!wasClean && code === 1006) {
+        if (reason) {
+          this.callbacks.onLog?.(`[Bridge] WS stream closed abnormally: ${reason}`);
+        }
+        finishWs(1006, '', true, false);
+        return;
+      }
       finishWs(code || 1000, reason || '', true, false);
     });
 
