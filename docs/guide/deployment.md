@@ -33,7 +33,7 @@ WebRTC Gateway 以单一权威 Go 信令服务（`cmd/signal`）内嵌全部前�
 
 无论是直接运行二进制还是使用独立容器（完整配置可从 [交互式配置生成器](./config-generator) 导出，进阶场景模板见 [服务端部署用例](./server-use-cases)），上线前请核对以下 4 项：
 
-1. **反代必须透传原始 `Host`、WebSocket 与真实 IP**：使用 Nginx / Caddy 终止 HTTPS 时，保留 `Host`（Nginx 务必写 `proxy_set_header Host $http_host;`）、`X-Forwarded-For` 与 WebSocket `Upgrade` 头，并把反代网段填进 `-trusted-proxies`（宿主机反代转发到 Docker 容器时，记得把 Docker 网桥网段如 `172.17.0.0/16` 加入），否则所有访客会共享同一个 IP 限流配额。
+1. **反代必须透传原始 `Host`、WebSocket 与真实 IP**：使用 Nginx / Caddy 终止 HTTPS 时，保留 `Host`（Nginx 务必写 `proxy_set_header Host $http_host;`）、`X-Forwarded-For` 与 WebSocket `Upgrade` 头，并把反代网段填进 `-trusted-proxies`（宿主机反代转发到 Docker 容器时，记得把 Docker 网桥网段如 `172.17.0.0/16` 加入），否则所有访客会共享同一个 IP 限流配额。建议在反代端开启 TLS 1.3 与混合后量子密钥交换（如 `X25519MLKEM768`），与内置 Go 1.26 TLS 保持一致的抗截获基线。
 2. **持久化密钥与绑定状态**：公网端配置 `bound_keys_file`（如 `/var/lib/webrtc-gateway/bound-keys.json`）防止重启后节点名被抢注；内网 Agent 持久化 `identity_key` 与 `state_file` 防止重启后浏览器提示密钥变更或已撤销的分享链接失效。
 3. **非特权端口与密钥文件**：官方容器镜像默认以 `UID 10001`、只读根文件系统与 `cap_drop: [ALL]` 运行。若容器直出 HTTPS，容器内监听 `0.0.0.0:8443` 并由宿主机映射 `443:8443`。多节点集群推荐用 `-node-secrets-file` 给每个节点单独配密钥。
 4. **上线前执行 `-check` 预检**：

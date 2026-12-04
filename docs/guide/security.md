@@ -34,6 +34,7 @@ flowchart LR
 - **公钥钉扎与 Fail-Closed SSH 风格 TOFU**：
   - 带 `#node?pk=<22字符SHA256摘要>` 的链接执行强钉扎校验且不可绕过；若节点已在 `IndexedDB` 记录不同 TOFU 指纹，URL `?pk=` 不得静默覆盖既有信任；
   - 裸 `#node` 访问在完成 Ed25519 验签与通道认证后才提交 TOFU 记录；`IndexedDB` I/O 失败严格 Fail-Closed；公钥变更在建联前即弹出红屏阻断。
+- **后量子传输现状与演进边界**：内置信令 HTTPS/WSS 与上游代理 TLS 客户端基于 Go 1.26 标准库，默认启用 TLS 1.3 混合 ML-KEM 密钥交换（`X25519MLKEM768`、`SecP256r1MLKEM768`、`SecP384r1MLKEM1024`）抵御“先截获、后解密（HNDL）”；WebRTC DataChannel 当前使用 DTLS 1.2，将随上游 `pion/webrtc/v5`（`pion/dtls/v4`）稳定后平滑升级至 DTLS 1.3 + 混合 `X25519MLKEM768`。Ed25519 签名仅用于在线防伪造与能力鉴权（不涉及历史流量回溯解密），SPAKE2+ 认证全程嵌套于 DTLS 密文通道内；长期算法敏捷性路线见 [演进规划](../TODO)。
 
 ---
 
