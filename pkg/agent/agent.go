@@ -37,6 +37,24 @@ func sanitizeLogField(raw string) string {
 	return b.String()
 }
 
+// sanitizeLogMessage strips ASCII control chars while keeping printable spaces readable.
+func sanitizeLogMessage(raw string, maxLen int) string {
+	var b strings.Builder
+	for i := 0; i < len(raw) && b.Len() < maxLen; i++ {
+		c := raw[i]
+		if c >= 0x20 && c < 0x7f {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "unknown"
+	}
+	return out
+}
+
 const (
 	DefaultMaxGlobalStreams   = 512
 	MaxConcurrentSessions     = 128
@@ -107,6 +125,7 @@ type VisitorSession struct {
 	authDispatched    atomic.Bool
 	capInFlight       atomic.Int32
 	capCloseScheduled atomic.Bool
+	activeWS          atomic.Int32
 
 	capScope  *proxy.CapabilityScope
 	capJTI    string
@@ -153,6 +172,47 @@ type Agent struct {
 	// LOCK HIERARCHY: a.sessMu -> sess.mu (NEVER acquire a.sessMu while holding sess.mu!).
 	sessMu   sync.Mutex
 	sessions map[string]*VisitorSession // signalSessionID -> VisitorSession
+
+	// Lock-free rate-limited operational error log gates (zero dynamic allocations).
+	errLogOfferReject   agentLogGate
+	errLogHandshakeFail agentLogGate
+	errLogWSLimit       agentLogGate
+}
+
+const agentErrorLogInterval = 5 * time.Second
+
+// Monotonic epoch immune to wall-clock NTP backward jumps (REVIEW_GUIDELINES §4.4).
+var agentLogGateEpoch = time.Now()
+
+type agentLogGate struct {
+	lastMonoNano atomic.Int64
+	suppressed   atomic.Int64
+}
+
+func (g *agentLogGate) allow(interval time.Duration) (bool, int64) {
+	now := time.Since(agentLogGateEpoch).Nanoseconds() + 1
+	for {
+		prev := g.lastMonoNano.Load()
+		if prev != 0 && now >= prev && now-prev < interval.Nanoseconds() {
+			g.suppressed.Add(1)
+			return false, 0
+		}
+		if g.lastMonoNano.CompareAndSwap(prev, now) {
+			return true, g.suppressed.Swap(0)
+		}
+	}
+}
+
+func (s *VisitorSession) tryAcquireWSSlot() bool {
+	for {
+		cur := s.activeWS.Load()
+		if cur >= protocol.DefaultMaxWSConns {
+			return false
+		}
+		if s.activeWS.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
 }
 
 func New(cfg Config) (*Agent, error) {

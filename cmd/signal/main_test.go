@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -224,5 +225,25 @@ func TestSignalCheckRejectsTrailingSpaceSecretFile(t *testing.T) {
 	}
 	if err := runSignal([]string{"-addr", "127.0.0.1:18099", "-dev", "-check"}); err != nil {
 		t.Fatalf("expected clean SIGNAL_SECRET_FILE with trailing newline to pass -check, got %v", err)
+	}
+}
+
+func TestSignal_MetricsAddrOccupiedFailsFast(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "0123456789abcdef")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	err = runSignal([]string{
+		"-addr", "127.0.0.1:0",
+		"-dev",
+		"-metrics-addr", ln.Addr().String(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "metrics listener") {
+		t.Fatalf("expected fail-fast metrics listener error, got: %v", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -484,7 +485,7 @@ func runAgent(args []string) error {
 			if errors.Is(err, proxy.ErrInvalidUpstreamHost) {
 				return errors.New("invalid -upstream-host (must be valid RFC 9110 host[:port] without scheme, path, or userinfo)")
 			}
-			return errors.New("invalid -target URL (check scheme and host)")
+			return fmt.Errorf("invalid -target URL: %w", err)
 		}
 		httpProxy, err = proxy.NewHTTPProxy(proxy.HTTPProxyOptions{
 			Policy:             pol,
@@ -589,19 +590,20 @@ func runAgent(args []string) error {
 	resolvedAccessSecret = ""
 	*accessSecret = ""
 
-	targetDisplay := *dirPath
+	targetDisplay := cliLogSanitizer.Replace(*dirPath)
 	if *filePath != "" {
-		targetDisplay = *filePath
+		targetDisplay = cliLogSanitizer.Replace(*filePath)
 	} else if *targetURL != "" {
 		if tu, perr := url.Parse(*targetURL); perr == nil {
-			targetDisplay = tu.Redacted()
+			targetDisplay = cliLogSanitizer.Replace(tu.Redacted())
 		}
 	}
+	signalDisplay := formatSafeSignalURL(*signalURL)
 
 	if *checkFlag {
 		ag.Close()
-		log.Printf("[Agent %s] Config check OK | Node=%s | Identity=%s | Target=%s | mDNS=%v | Public=%v",
-			Version, normNodeID, identityDesc, targetDisplay, *iceMDNS, *allowPublic)
+		log.Printf("[Agent %s] Config check OK | Node=%s | Signal=%s | Identity=%s | Target=%s | mDNS=%v | Public=%v",
+			Version, normNodeID, signalDisplay, identityDesc, targetDisplay, *iceMDNS, *allowPublic)
 		return nil
 	}
 
@@ -609,6 +611,11 @@ func runAgent(args []string) error {
 	if *metricsAddr != "" {
 		if !signaling.IsLoopbackBindAddr(*metricsAddr) {
 			log.Printf("[Agent] WARNING: metrics-addr %q binds non-loopback; restrict access via firewall", *metricsAddr)
+		}
+		metricsLn, err := net.Listen("tcp", *metricsAddr)
+		if err != nil {
+			ag.Close()
+			return fmt.Errorf("metrics listener on %q failed: %w", *metricsAddr, err)
 		}
 		mmux := http.NewServeMux()
 		mmux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
@@ -631,16 +638,23 @@ func runAgent(args []string) error {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			statusStr := "ok"
+			code := http.StatusOK
 			if !ag.IsSignalingRegistered() {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				if r.Method == http.MethodGet {
-					_, _ = fmt.Fprintf(w, `{"status":"connecting","version":%q,"node":%q}`, Version, normNodeID)
-				}
-				return
+				statusStr = "connecting"
+				code = http.StatusServiceUnavailable
 			}
-			w.WriteHeader(http.StatusOK)
+			w.WriteHeader(code)
 			if r.Method == http.MethodGet {
-				_, _ = fmt.Fprintf(w, `{"status":"ok","version":%q,"node":%q}`, Version, normNodeID)
+				_ = json.NewEncoder(w).Encode(struct {
+					Status  string `json:"status"`
+					Version string `json:"version"`
+					Node    string `json:"node"`
+				}{
+					Status:  statusStr,
+					Version: Version,
+					Node:    normNodeID,
+				})
 			}
 		})
 		msrv = &http.Server{
@@ -653,15 +667,19 @@ func runAgent(args []string) error {
 			MaxHeaderBytes:    64 * 1024,
 		}
 		go func() {
-			log.Printf("[Agent] Metrics/Health listening on %s", *metricsAddr)
-			if err := msrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("[Agent] Metrics/Health listening on %s", metricsLn.Addr().String())
+			if err := msrv.Serve(metricsLn); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Agent] Metrics error: %v", err)
 			}
 		}()
 	}
 
-	log.Printf("[Agent %s] Node=%s | PK=%s | Target=%s | mDNS=%v | Public=%v",
-		Version, normNodeID, identity.PKHash(), targetDisplay, *iceMDNS, *allowPublic)
+	log.Printf("[Agent %s] Node=%s | Signal=%s | PK=%s | Target=%s | mDNS=%v | Public=%v",
+		Version, normNodeID, signalDisplay, identity.PKHash(), targetDisplay, *iceMDNS, *allowPublic)
+	if safePortalOrigin := formatSafePortalOrigin(*portalURL); safePortalOrigin != "" {
+		log.Printf("[Agent] Pinned Portal URL: %s/#%s?pk=%s",
+			safePortalOrigin, normNodeID, identity.PKHash())
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -807,4 +825,34 @@ func validateTURNConfig(turnURL, turnUser, turnPass string) error {
 		return fmt.Errorf("-turn-url requires non-empty -turn-user and -turn-pass (TURN_PASS / TURN_PASS_FILE)")
 	}
 	return nil
+}
+
+// formatSafePortalOrigin returns canonical "scheme://host" for startup Pinned Portal URL logging,
+// stripping any path, query, or fragment and rejecting URLs carrying embedded userinfo.
+func formatSafePortalOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	pu, err := url.Parse(trimmed)
+	if err != nil || pu.User != nil || pu.Hostname() == "" {
+		return ""
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return cliLogSanitizer.Replace(scheme + "://" + pu.Host)
+}
+
+// formatSafeSignalURL redacts userinfo and strips query/fragment strings before logging -signal.
+func formatSafeSignalURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	su, err := url.Parse(trimmed)
+	if err != nil {
+		return cliLogSanitizer.Replace(trimmed)
+	}
+	su.RawQuery = ""
+	su.Fragment = ""
+	return cliLogSanitizer.Replace(su.Redacted())
 }

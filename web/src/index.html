@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>WebRTC Gateway</title>
   <link rel="icon" type="image/svg+xml" href="/__p2p_gw__/favicon.svg">
   <link rel="stylesheet" href="/__p2p_gw__/portal.css">
@@ -12,24 +12,44 @@
     <span id="sameSiteBannerText" class="p2p-banner-text"></span>
     <button id="sameSiteBannerClose" class="p2p-banner-close" type="button" aria-label="Dismiss">&times;</button>
   </div>
-  <div id="statusBanner" class="p2p-status-banner"></div>
+  <div id="statusBanner" class="p2p-status-banner" role="status" aria-live="polite"></div>
 
   <main id="landingView">
     <section class="p2p-landing-card">
       <div class="p2p-landing-head">
         <h1>WebRTC Gateway</h1>
-        <span id="versionBadge" class="p2p-badge"></span>
+        <div class="p2p-landing-head-right">
+          <button id="langToggleBtn" class="p2p-lang-btn" type="button" aria-label="Switch language">EN</button>
+          <span id="versionBadge" class="p2p-badge"></span>
+        </div>
       </div>
       <p id="landingSubtitle" class="p2p-muted"></p>
-      <div id="landingError" class="p2p-modal-error"></div>
+      <div id="landingError" class="p2p-modal-error" role="alert"></div>
       <form id="landingForm">
-        <input id="nodeIdInput" class="p2p-input" type="text" autocomplete="off" spellcheck="false" required>
+        <input id="nodeIdInput" class="p2p-input" type="text" autocomplete="off" spellcheck="false" aria-label="Node ID" required>
         <button id="connectBtn" class="p2p-btn p2p-btn-primary" type="submit">Connect</button>
       </form>
     </section>
   </main>
 
-  <div id="appStage"></div>
+  <div id="appStage">
+    <section id="stageOverlay" class="p2p-stage-overlay" role="status" aria-live="polite">
+      <div class="p2p-stage-card">
+        <div id="stageIndicator" class="p2p-spinner" aria-hidden="true"></div>
+        <h2 id="stageTitle" class="p2p-stage-title"></h2>
+        <p id="stageDesc" class="p2p-stage-desc"></p>
+        <details id="stageDetailsWrap" class="p2p-stage-details">
+          <summary id="stageDetailsSummary"></summary>
+          <code id="stageDetailsText"></code>
+        </details>
+        <div id="stageActions" class="p2p-stage-actions">
+          <button id="stageRetryBtn" class="p2p-btn p2p-btn-primary" type="button"></button>
+          <button id="stageSettingsBtn" class="p2p-btn p2p-btn-secondary" type="button"></button>
+          <button id="stageHomeBtn" class="p2p-btn p2p-btn-secondary" type="button"></button>
+        </div>
+      </div>
+    </section>
+  </div>
   <div id="hudHost"></div>
   <div id="modalHost"></div>
 

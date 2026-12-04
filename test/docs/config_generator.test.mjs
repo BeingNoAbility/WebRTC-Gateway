@@ -316,6 +316,34 @@ test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, and escapin
   assert.deepEqual(coiBundle.issues.filter((i) => i.level === 'error'), [])
   assert.match(coiBundle.agent.yaml, /cross_origin_isolated: true/)
   assert.match(coiBundle.agent.cli, /-cross-origin-isolated/)
+
+  // v5.0 GA ConfigGenerator hygiene: systemd creates/chowns p2pgw & aligns /usr/local/bin paths,
+  // Tier 1 Nginx emits two independent server {} blocks with separate TLS cert paths and Host $http_host.
+  const sysdTier1 = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      serverRuntime: 'systemd',
+      agentRuntime: 'systemd',
+      nodeId: 'nas-home',
+    }),
+  )
+  assert.match(sysdTier1.server.secretSetup, /useradd -r -s \/usr\/sbin\/nologin p2pgw/)
+  assert.match(sysdTier1.server.secretSetup, /chown -R p2pgw:p2pgw \/etc\/webrtc-gateway \/var\/lib\/webrtc-gateway/)
+  assert.match(sysdTier1.server.checkCmd, /\/usr\/local\/bin\/signal -config \/etc\/webrtc-gateway\/server\.yaml -check/)
+  assert.match(sysdTier1.agent.secretSetup, /useradd -r -s \/usr\/sbin\/nologin p2pgw/)
+  assert.match(sysdTier1.agent.secretSetup, /chown -R p2pgw:p2pgw \/etc\/webrtc-gateway \/var\/lib\/webrtc-gateway/)
+  assert.match(sysdTier1.agent.systemd, /agent-nas-home\.yaml/)
+  assert.match(sysdTier1.agent.checkCmd, /\/usr\/local\/bin\/agent -config \/etc\/webrtc-gateway\/agent-nas-home\.yaml -check/)
+  const nginxBlocks = sysdTier1.server.reverseProxyConfig.match(/^server \{$/gm) || []
+  assert.equal(nginxBlocks.length, 2, 'Tier 1 cross-site Nginx config must emit 2 server blocks for independent certs')
+  assert.match(sysdTier1.server.reverseProxyConfig, /server_name portal\.example\.com;/)
+  assert.match(sysdTier1.server.reverseProxyConfig, /server_name \*\.sandbox\.example\.net;/)
+  assert.doesNotMatch(sysdTier1.server.reverseProxyConfig, /proxy_set_header Host \$host;/)
+
+  // Tier 2 same-site Nginx still uses a single server block; Caddy wildcard notes DNS plugin requirement.
+  const sameSiteNginx = generateConfigBundle(withTestSecrets('tier2-single-domain', { tlsMode: 'nginx' }))
+  assert.equal((sameSiteNginx.server.reverseProxyConfig.match(/^server \{$/gm) || []).length, 1)
+  const caddyWildcard = generateConfigBundle(withTestSecrets('tier1-dual-domain', { tlsMode: 'caddy' }))
+  assert.match(caddyWildcard.server.reverseProxyConfig, /xcaddy/)
 })
 
 test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes strict KnownFields & Fail-Closed validation', (t) => {

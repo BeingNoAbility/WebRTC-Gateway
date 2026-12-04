@@ -1,23 +1,52 @@
 # Troubleshooting and FAQ
 
-> Audience: users and operators looking up causes by symptom when connections fail, authentication is rejected, or pages misbehave.
+> Audience: users and operators diagnosing connection timeouts, auth errors, symmetric NATs, or browser issues by symptom.
 
-See [Production Deployment](./deployment) for DNS/proxy setup, [Agent & Server Configuration](./agent-configuration) for all flags, and [Security & Cryptography](./security) for trust boundaries.
+See [Production Deployment](./deployment) for DNS/proxy planning, [Agent & Server Configuration](./agent-configuration) for all flags, and [Security & Cryptography](./security) for trust boundaries.
 
 ---
 
 ## 1. Common Troubleshooting
 
-### 1. Stuck on "Connecting" or ICE Connection Failed
+### 1. Stuck on "Connecting" or P2P Connection Timed Out (Symmetric NAT / TURN)
 
-- **Cause**: Both visitor and intranet Agent sit behind Symmetric NATs where STUN direct hole-punching cannot succeed.
-- **Fix**: Configure a self-hosted TURN server (TURN forwards end-to-end DTLS ciphertext only):
+- **Cause**: Both the visitor (e.g. cellular 4G/5G or corporate firewall) and the intranet Agent sit behind strict symmetric NATs where direct STUN hole-punching cannot traverse.
+- **Fix**: Run a lightweight self-hosted `coturn` relay on your public VPS (it can live on the same VPS as `signal`). TURN only forwards end-to-end DTLS ciphertext and never sees plaintext traffic.
+
+**Step 1: Start a minimal `coturn` container on your public VPS**
+
+Open `3478/udp`, `3478/tcp`, and the relay UDP range `49152-49300/udp` in your VPS firewall (plus `5349/tcp` if enabling TLS):
+
+```yaml
+# docker-compose.turn.yml (replace 198.51.100.10 with your VPS public IP and use a strong password)
+services:
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    container_name: webrtc-coturn
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --listening-port=3478
+      - --min-port=49152
+      - --max-port=49300
+      - --realm=turn.example.com
+      - --external-ip=198.51.100.10
+      - --lt-cred-mech
+      - --user=turn_user:replace-with-strong-turn-secret
+      - --no-cli
+      - --no-multicast-peers
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=::1
+```
+
+**Step 2: Configure the TURN relay on your intranet Agent**
 
 ```bash
 SIGNAL_SECRET=replace-with-cluster-secret \
 ACCESS_SECRET=replace-with-visitor-secret \
-TURN_PASS=replace-with-turn-secret \
-./bin/agent \
+TURN_PASS=replace-with-strong-turn-secret \
+./agent \
   -id myhome \
   -signal wss://portal.example.com/ws \
   -target http://127.0.0.1:8080 \
@@ -25,80 +54,84 @@ TURN_PASS=replace-with-turn-secret \
   -turn-user turn_user
 ```
 
-Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (use `turn:host:port`, never `turn://host:port`):
+Visitors can also enter a TURN URI in the bottom-right status pill → **Network Settings** (use `turn:host:port`, never `turn://host:port`):
 
-- **TURN credential completeness and post-reload re-entry**: Providing a TURN URI requires both a non-empty username and non-whitespace password (incomplete or orphaned credentials are rejected Fail-Closed before saving). To avoid persisting secrets to disk, the TURN password stays in tab memory only and is never written to `localStorage`; if **Force TURN Relay Only** is enabled, re-enter the TURN password in ICE Settings after a full page reload (otherwise Portal fails fast with a missing-credential hint instead of waiting for the handshake timeout);
-- **Force TURN Relay Only with default `-ice-mdns=true`**: Inside isolated containers or VPCs without multicast/mDNS resolution, an Agent running with default `-ice-mdns=true` drops raw private-IP `host` candidates Fail-Closed. If only the browser enables **Force TURN Relay Only** while the Agent has no TURN server configured, the TURN server cannot install an RFC 5766 `CreatePermission` for the unknown peer IP and Portal's handshake timeout diagnostic explicitly reports receiving `0` remote candidates. Configure `-turn-url` / `-turn-user` / `TURN_PASS` on the Agent as well (recommended, preserving `-ice-mdns=true` IP privacy), or pass `-ice-mdns=false` only on fully trusted private networks.
+- **Re-entering TURN password after reload**: Browser TURN passwords stay in tab RAM only (never written to `localStorage`). If **Force TURN Relay Only** is enabled, re-enter the TURN password in Network Settings after reloading the page.
+- **"Force TURN Relay Only" fails to connect**: By default, the Agent hides LAN IPs (`-ice-mdns=true`). If TURN is configured only in the browser and not on the Agent, peers cannot establish a relay permission — **configure the same `-turn-url` / `-turn-user` / `TURN_PASS` on the Agent as well** (keeps LAN IPs private while relaying cleanly).
 
 ### 2. Signal or Agent Exits Immediately at Startup (Fail-Closed)
 
 | Error Message | Cause | Fix |
 | :--- | :--- | :--- |
-| `SIGNAL_SECRET (or node_secrets_file) is required unless -allow-anonymous-agents is explicitly enabled` / `must be at least 16 bytes` | Missing or too-short cluster/node admission secret on Signal | Set at least 16 bytes via `SIGNAL_SECRET`, `SIGNAL_SECRET_FILE`, or `-node-secrets-file`, or pass `-allow-anonymous-agents` for local dev |
-| `must not have leading or trailing whitespace` / `contains forbidden control characters` | `SIGNAL_SECRET` or `-node-secrets-file` secret contains leading/trailing whitespace or control characters | Check the secret file or env var (`*_FILE` strips only trailing `\r\n`) and remove stray spaces or invisible control characters |
-| `non-loopback bind requires explicit -portal-origin and -sandbox-origin` / `must be configured together` | Signal bound to a non-loopback `-addr` without explicit origins, or configured only one of `-portal-origin` / `-sandbox-origin` | Configure both `-portal-origin` and `-sandbox-origin` (add `-allow-same-site-sandbox` for Tier 2 single-root setups); for local dev bind a loopback `-addr` (defaults to `*.localhost`, or pass `-dev` explicitly) |
-| `ACCESS_SECRET is required` | Missing visitor secret on Agent | Set `ACCESS_SECRET` / `ACCESS_SECRET_FILE`, or pass `-allow-public` explicitly |
+| `SIGNAL_SECRET (or node_secrets_file) is required` / `must be at least 16 bytes` | Missing or too-short cluster/node admission secret | Set at least 16 bytes via `SIGNAL_SECRET`, `SIGNAL_SECRET_FILE`, or `-node-secrets-file`, or pass `-allow-anonymous-agents` for local dev |
+| `must not have leading or trailing whitespace` / `contains forbidden control characters` | Stray spaces, tabs, or control bytes in secret file/env | Rewrite the secret file with `printf '%s'` (`*_FILE` strips only trailing line breaks) |
+| `non-loopback bind requires explicit -portal-origin and -sandbox-origin` | Listening on a non-loopback address without explicit origins | Configure both `-portal-origin` and `-sandbox-origin` (add `-allow-same-site-sandbox` for single-root setups); for local dev bind `127.0.0.1` with `-dev` |
+| `ACCESS_SECRET is required` | Missing visitor password on Agent | Set `ACCESS_SECRET` / `ACCESS_SECRET_FILE`, or explicitly pass `-allow-public` |
 | `specify exactly ONE of -target, -dir, or -file` | Zero or multiple backend modes set | Specify exactly one of `-target`, `-dir`, or `-file` |
-| `unknown field ...` | Typo or invalid YAML key in config file | Check keys against `configs/*.example.yaml` (`KnownFields(true)` is enforced) |
+| `unknown field ...` | Typo or invalid YAML key in config | Check keys against `configs/*.example.yaml` (or export from the Config Generator) |
 
-### 3. Red-Screen Blocker: "Agent Identity Public Key Changed"
+### 3. Red-Screen Blocker: "Node Identity Key Changed"
 
-- **Cause**: The remote Agent's Ed25519 public key differs from the pinned `?pk=` hash or previously recorded `IndexedDB` TOFU fingerprint.
+- **Cause**: The Agent's Ed25519 public key differs from the `?pk=` pin in the URL or the fingerprint remembered from your last visit.
 - **Fix**:
-  - If you did **not** rotate the Agent key, **stop immediately** and investigate signaling or network tampering;
-  - If you intentionally rotated `-identity-key` (or restarted with `-ephemeral-identity`): for bare `#node` URLs, use the explicit TOFU reset button in the modal; for pinned `?pk=` share links, mint a fresh link from the Agent (pinned links never offer a UI bypass);
-  - If Signal rejects the rotated Agent key, pass `-force-rekey` on the Agent (note: `-allow-force-rekey` defaults to `false` whenever a shared `SIGNAL_SECRET` is configured—defaulting to `true` only when `-node-secrets-file` is used without `SIGNAL_SECRET`—otherwise pass `-allow-force-rekey=true` on Signal).
+  - If you did **not** reinstall or rotate the Agent key, **stop immediately** and check your VPS or network for tampering;
+  - If you intentionally rotated `-identity-key` (or used `-ephemeral-identity`): for bare `#node` links, click "Reset Trust & Reconnect" on the warning screen; for pinned `?pk=` share links, generate a fresh link (pinned links never offer a UI bypass);
+  - If Signal rejects the new key (`NODE_OWNERSHIP_CONFLICT`), pass `-force-rekey` on the Agent (when using shared `SIGNAL_SECRET`, also enable `-allow-force-rekey=true` on Signal).
 
-### 4. Browser WebSocket Handshake Returns `403 Forbidden` or `421 Misdirected Request`
+### 4. Browser or Agent Gets `403 Forbidden` / `421 Misdirected Request`
 
-- **`421 Misdirected Request`**: The `Host` header does not match `PORTAL_ORIGIN`, `SANDBOX_ORIGIN`, or loopback `localhost` / `*.localhost` under `-dev`. Ensure your reverse proxy preserves the original `Host` header.
-- **`403 Forbidden` (behind a reverse proxy)**: The browser's `Origin` header does not exactly match the configured startup `-portal-origin` (scheme, host, and port). Verify external scheme/port matches `-portal-origin`, and add your reverse proxy CIDR to `-trusted-proxies` for accurate per-IP rate limiting.
-- **`403 Forbidden` (direct sandbox URL visit)**: Direct visits or cross-site probes to the sandbox origin are rejected by the SW W3C Fetch anti-CSRF gate; always enter through the Portal URL (e.g. `https://portal.example.com/#node`).
+- **`421 Misdirected Request`**: Your reverse proxy is not forwarding the original `Host` header, or you connected via raw IP. In Nginx, ensure `proxy_set_header Host $http_host;`.
+- **`403 Forbidden` (behind a reverse proxy)**: The browser's scheme, domain, or port does not match `-portal-origin` on Signal; also add your proxy subnet to `-trusted-proxies`.
+- **`403 Forbidden` (visiting sandbox URL directly)**: Sandbox domains are only for embedded Portal sessions; always open the Portal URL (`https://portal.example.com/#node`).
 
 ### 5. Agent Inside Docker Cannot Reach Host `127.0.0.1:8080`
 
-- **Linux hosts**: Use `network_mode: "host"` to reach loopback services directly;
-- **macOS / Windows Docker Desktop**: Use bridge networking with `extra_hosts: ["host.docker.internal:host-gateway"]` and point `TARGET_URL` to `http://host.docker.internal:8080`.
+- **Linux hosts**: Use `network_mode: "host"` on the Agent container to reach loopback services directly;
+- **macOS / Windows Docker Desktop**: Use bridge networking with `extra_hosts: ["host.docker.internal:host-gateway"]` and point `TARGET_URL` to `http://host.docker.internal:8080` (available as a checkbox in the Config Generator).
 
-### 6. `502 Bad Gateway` Proxying Local Self-Signed HTTPS Backends
+### 6. `502 Bad Gateway` Proxying Local Self-Signed HTTPS Services (Proxmox VE, NAS Panels)
 
-- The Agent verifies upstream TLS certificates by default; pass `-insecure-target` (`INSECURE_TARGET=true`) for trusted self-signed intranet panels such as Proxmox VE or NAS UIs.
+- The Agent verifies upstream TLS certificates by default and logs a TLS verification hint when self-signed certificates fail. For trusted LAN HTTPS services, pass `-insecure-target` (`INSECURE_TARGET=true`).
 
 ### 7. Applications Requiring Virtual-Host `Host` Headers or Multi-Origin Aggregation
 
 - Each Agent proxies strictly to one exact `-target` origin (zero cross-origin proxying);
-- When targeting a local Nginx, Caddy, or Ingress virtual host, pass `-upstream-host` (paired with `-sni` for HTTPS) to override upstream `Host`, `Origin`, `Location`, and `ProxyCookieJar` matching;
-- If an application requires multi-subdomain/API aggregation or response-body URL rewriting, place a local reverse proxy (Nginx or Caddy) behind `-target` to consolidate those origins into one single local endpoint; see [Local Reverse-Proxy & Adapter Recipes](./reverse-proxy-recipes.md).
+- For local Nginx or Caddy virtual hosts, set `-upstream-host` (plus `-sni` for HTTPS) to override the upstream `Host` header;
+- If an app splits traffic across multiple subdomains or needs path/auth rewriting, put a local Nginx or Caddy proxy behind `-target` — see [Local Reverse-Proxy Recipes](./reverse-proxy-recipes.md).
 
-### 8. Tracing Disconnects and Auth Rejections with Lifecycle Logs
+### 8. Diagnosing Production Issues with Sanitized Logs
 
-Both Signal and Agent emit sanitized connection lifecycle logs (never logging passwords, raw capability tokens, or upstream query strings):
+Both Signal and Agent emit sanitized lifecycle and rate-limited diagnostic logs (never logging passwords, capability tokens, or upstream query strings):
 
-- **Signaling server (`cmd/signal`)**: Logs `[Signal] Agent online ... auth=<true|false>`, `[Signal] Agent rejected ... code=NODE_OWNERSHIP_CONFLICT|REGISTRY_FULL`, and `[Signal] Agent offline ... reason=disconnected|replaced|shutdown uptime=...` (`replaced` means a newer Agent socket for the same `node_id` evicted the prior session);
-- **Intranet Agent (`cmd/agent`)**: Logs `[Agent] Visitor connected ... role=owner|capability|public` (with `jti=...` for capabilities), `[Agent] Visitor auth rejected ... code=RATE_LIMITED|AUTH_FAILED|CAP_INVALID|CAP_REVOKED_OR_FULL`, and `[Agent] Visitor disconnected ... duration=...`, helping distinguish network drops, rate limits, and expired/revoked capabilities;
-- **Abrupt browser kill (`SIGKILL`) ICE convergence window**: Normal tab closes clean up sessions immediately; if a visitor browser process is hard-killed without sending a close notification, Pion ICE converges under its default liveness window in ~**30 seconds** (5 s disconnected + 25 s failed), after which `webrtc_agent_active_sessions` drops and Agent logs `[Agent] Visitor disconnected`.
+- **Signaling server (`cmd/signal`)**: Logs Agent online/offline events, ownership conflicts, and rate-limited `421` Host rejections, `403` Origin rejections, `401` secret mismatches, and `429` auth lockouts;
+- **Intranet Agent (`cmd/agent`)**: Prints the resolved `Signal` URL at startup (plus the pinned Portal URL when `-portal-url` is set), logs visitor connects/disconnects/auth rejections, rate-limited upstream HTTP/WS dial and TLS errors (hinting `-insecure-target` on self-signed certs), and ICE handshake failures/timeouts;
+- **Hard-killed browser (`SIGKILL`) convergence**: Normal tab closes clean up immediately; if a browser process is abruptly killed, the Agent reclaims the session in ~**30 seconds**.
 
 ---
 
 ## 2. Frequently Asked Questions (FAQ)
 
 ### Q: Do visitors need to install any software or browser extension?
-No. Visitors open the Portal URL or share link in any standard modern browser (Chrome, Edge, Safari, Firefox).
+No. Visitors simply open the Portal URL or share link in standard Chrome, Edge, Safari, or Firefox.
 
 ### Q: Does transferring large files consume signaling server bandwidth?
-No. Signaling only exchanges small JSON handshake messages; payload data travels directly peer-to-peer between browser and Agent. Bandwidth transits a relay only if both peers sit behind symmetric NATs and you configure a self-hosted TURN server.
+No. Signaling only exchanges tiny handshake messages; once connected, data flows directly peer-to-peer between browser and Agent. Relay bandwidth is used only when both sides sit behind symmetric NATs and you configure a self-hosted TURN server.
 
-### Q: How can I share a read-only subpath temporarily without giving out my main password?
-Use the Share modal inside an authenticated Owner session (or `./bin/agent -portal-url https://portal.example.com -mint-link 2h -mint-path /public -mint-readonly`) to mint a `?pk=...&cap=...&path=%2Fpublic` Ed25519 capability link. Owners can revoke active tokens immediately from the Share modal (or offline via `./bin/agent -revoke-cap <jti>`).
+### Q: How do I expose multiple intranet services (NAS, Home Assistant, Jellyfin, Proxmox)?
+The easiest approach is to **share one public signaling VPS and run one lightweight Agent per service** with distinct `-id` names (`#nas`, `#ha`, `#jellyfin`), giving every app its own isolated sandbox. If you prefer path-based routing under one entry (e.g. `/ha`, `/nas`), put a local Nginx or Caddy reverse proxy behind a single Agent.
 
-### Q: Will switching between Wi-Fi and cellular lose my current SPA route?
-Portal's unified silent reconnect automatically builds a fresh `RTCPeerConnection` and silently re-authenticates with the tab's in-memory SPAKE2+ verifier, keeping `appFrame` mounted without reloading or re-prompting for a password.
+### Q: How can I share a page or folder temporarily without giving out my main password?
+Once connected, click the bottom-right floating pill → **Share Link**, pick an expiration time, path prefix, and read-only option, and copy the link (or mint offline via `./agent -mint-link 24h -mint-path /public -mint-readonly`). You can revoke any link in one click from the same dialog.
 
-### Q: Why does `window.open(..., '_blank')` for a download or a full browser refresh prompt for the access secret again? Does reloading lose upstream app login cookies?
-To enforce Fail-Closed sandbox containment (`destination === 'document'` is unconditionally blocked on the bare sandbox origin) and keep credentials strictly RAM-only per tab (wiped on `pagehide`), `_blank` popups open a fresh Portal tab and top-level reloads still prompt for the gateway secret. However, as long as the Agent process stays running, reloading the same tab automatically restores the proxied app's `HttpOnly` and visible cookies via an opaque `sessionStorage` `cookie_resume_token` bound to `(nodeId, verifiedPkHash, role)` (clicking Reset Sandbox or restarting the Agent process clears the RAM-only `ProxyCookieJar`). Downloads triggered via same-frame navigation or `<a download>` stream directly inside the active session without opening a new tab or prompting for credentials; in addition, clicking an external HTTP(S) link inside the direct root `appFrame` automatically opens a new tab (`noopener,noreferrer`), whereas cross-origin `302` redirects and cross-origin form submissions remain blocked by Portal's strict `frame-src` CSP as part of single-target confinement.
+### Q: Will switching between Wi-Fi and cellular lose my current page?
+No. Portal silently builds a new encrypted connection in the background and re-authenticates using the tab's in-memory credentials, keeping your current app page mounted without reloading or asking for the password again.
 
-### Q: Why does a Linux distro `chromium` package time out with `Timed out waiting for sandbox Service Worker bridge to initialize`?
-Some distro-packaged Chromium builds (such as Debian `chromium` 156) deny third-party cross-site iframe Service Worker registration by default (logging `The user denied permission to use Service Worker`). Use official Google Chrome, Chrome for Testing, or Microsoft Edge, or allow site data and Service Workers for the sandbox origin in browser settings.
+### Q: Why does refreshing the browser or `window.open(..., '_blank')` ask for the gateway password again? Will my app login cookies be lost?
+- **Why the gateway password is requested again**: For safety, gateway passwords stay strictly in the current tab's memory and are cleared on reload or new tabs (prefer normal links or `<a download>` for seamless downloads without re-prompting).
+- **Your app login cookies stay intact**: As long as the intranet Agent keeps running, **reloading the same tab** automatically restores the target app's login cookies once you unlock the gateway (only clicking "Reset Sandbox" or restarting the Agent clears them).
 
-### Q: What if an upstream app needs `SharedArrayBuffer` or multi-threaded WASM and reports `crossOriginIsolated` is disabled?
-Normal/owner sessions can click "Enable Isolated Mode" on Portal's COI prompt banner to reload into `/?coi=1`, while **capability share-link guests require the Agent operator to enable it** (`-cross-origin-isolated`, `CROSS_ORIGIN_ISOLATED=true`, or `cross_origin_isolated: true`) and reopen the link. Under COI, Portal and SW inject or normalize `CORP: cross-origin` and `COEP: require-corp` (upgrading missing or `credentialless` COEP headers to `require-corp` for Safari compatibility), so unsupported external third-party subresources remain restricted by browser COEP rules.
+### Q: Why does Portal say "Browser Blocked the Isolation Sandbox" or fail on distro-packaged `chromium`?
+In-app browsers (WeChat/Telegram), Private Browsing windows, and certain Linux distro `chromium` packages block cross-site iframe Service Workers by default. Open the link in standard Google Chrome, Microsoft Edge, Safari, or Firefox, or allow site data permissions in browser settings.
+
+### Q: What if an app reports `SharedArrayBuffer` or multi-threaded WASM is unavailable?
+Owner sessions can click **Enable Isolated Mode** on the Portal banner to switch to `/?coi=1`. For automatic switching or **temporary share-link guests**, enable `-cross-origin-isolated` (`cross_origin_isolated: true` in YAML) on the Agent.

@@ -61,11 +61,12 @@ type WSProxyOptions struct {
 	ProxyURL           *url.URL
 }
 
-// WSProxy bridges dedicated "p2pws" WebSocket DataChannel streams to the Agent's single
-// configured WS backend using true O(1)-memory 16 KiB streaming WS_TEXT/WS_BINARY/WS_CONT/WS_CLOSE sub-frames.
+// WSProxy bridges P2PMux V8 streaming WebSocket lanes to the Agent's single configured WS backend
+// using O(1)-memory 16 KiB streaming WSText/WSBinary/WSClose frames.
 type WSProxy struct {
-	policy *DestinationPolicy
-	client *http.Client
+	policy     *DestinationPolicy
+	client     *http.Client
+	errLogGate errorLogGate
 }
 
 func NewWSProxy(opts WSProxyOptions) (*WSProxy, error) {
@@ -170,6 +171,9 @@ func (wp *WSProxy) HandleStream(
 		_ = resp.Body.Close()
 	}
 	if err != nil {
+		if stream.Context().Err() == nil {
+			logUpstreamFailure(&wp.errLogGate, "WSProxy", wp.policy.TargetHostPort, err)
+		}
 		status := uint16(http.StatusBadGateway)
 		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode <= 599 {
 			status = uint16(resp.StatusCode)

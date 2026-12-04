@@ -75,6 +75,10 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		unlock := s.Limiter.LockAuthScope(clientIP, authScope)
 		if s.Limiter.IsAuthLockedScoped(clientIP, authScope) {
 			unlock()
+			if ok, sup := s.errLogAgentLocked.allow(signalErrorLogInterval); ok {
+				log.Printf("[Signal] Agent auth locked (429) node=%s ip=%s (suppressed=%d)",
+					sanitizeLogField(nodeID), sanitizeLogField(clientIP), sup)
+			}
 			http.Error(w, "Too Many Requests: IP temporarily locked", http.StatusTooManyRequests)
 			return
 		}
@@ -82,6 +86,10 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		if !ok {
 			s.Limiter.RecordFailedAuthScoped(clientIP, authScope)
 			unlock()
+			if ok, sup := s.errLogAgentAuth.allow(signalErrorLogInterval); ok {
+				log.Printf("[Signal] Agent unauthorized (401) node=%s ip=%s (check SIGNAL_SECRET / -node-secrets-file; suppressed=%d)",
+					sanitizeLogField(nodeID), sanitizeLogField(clientIP), sup)
+			}
 			http.Error(w, "Unauthorized: invalid or missing Bearer secret", http.StatusUnauthorized)
 			return
 		}

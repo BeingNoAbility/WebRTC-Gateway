@@ -35,6 +35,18 @@ flowchart TD
 | **6. 严苛网络（对称 NAT / 跳板代理）** | `-turn-url` / `TURN_PASS_FILE`、`-proxy`、`-ice-mdns=true` | 与常规模式一致 | 双端对称 NAT、隔离 VLAN、企业出口限制 |
 | **7. 生产运维（YAML / 轮换 / 监控）** | `-config`、`-force-rekey`、`-metrics-addr`、`-ephemeral-identity` | 运维管理与告警 | systemd 常驻、密钥轮换、Prometheus 采集 |
 
+### 常见自托管应用按通用特征速查
+
+WebRTC Gateway 坚持应用中立（不做任何特定应用硬编码）；部署常见内网服务时，只需对照目标应用的**通用 HTTP/Web 特征**选择对应开关即可：
+
+| 应用具备的通用特征 | 典型示例 | 推荐配置 |
+| :--- | :--- | :--- |
+| 标准 HTTP + WebSocket / 媒体流 | Jellyfin、Immich、Gitea、Code-Server、WebDAV 前端 | 直接 `-target http://127.0.0.1:<port>` 开箱即用 |
+| 内网自签 HTTPS 证书 | Proxmox VE、TrueNAS、ESXi、路由器面板 | `-target https://...` + `-insecure-target` |
+| 校验反代头 `X-Forwarded-Proto: https` 或反代白名单 | Home Assistant、部分 OAuth/HTTPS 回调应用 | 在目标前加本机 Nginx/Caddy（[模式 4](./reverse-proxy-recipes.md#模式-4-上游协议头补齐与自定义鉴权头注入)）并在应用中信任 `127.0.0.1` |
+| 需要 `SharedArrayBuffer` / 多线程 WASM | 浏览器端影音转码、在线 IDE / 模拟器 | Agent 开启 `-cross-origin-isolated` |
+| 仅支持浏览器原生 HTTP Basic Auth 弹窗 | 部分老旧监控或下载器面板 | 改用应用内登录页，或通过本机反代注入 `Authorization` 头（[模式 4](./reverse-proxy-recipes.md#模式-4-上游协议头补齐与自定义鉴权头注入)） |
+
 ---
 
 ## 用例 1：个人 NAS / 自托管 Web 与 WebSocket 应用

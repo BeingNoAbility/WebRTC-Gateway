@@ -72,7 +72,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-sandbox-origin` | `SANDBOX_ORIGIN` | `sandbox_origin` | empty | Explicit startup Sandbox origin: Tier 1 cross-site wildcard (`https://*.sandbox.example.net`) or Tier 2 restricted fixed host (`https://app.example.net`) |
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Default Agent registration secret (minimum 16 bytes; `*_FILE` strips trailing CR/LF only and fails closed on leading/trailing spaces or tabs; required unless `-node-secrets-file` or `-allow-anonymous-agents`) |
 | `-allow-same-site-sandbox` | `ALLOW_SAME_SITE_SANDBOX` | `allow_same_site_sandbox` | `false` | Explicitly allow Tier 2 single-root same-site wildcard sandbox (adds `Origin-Agent-Cluster: ?1` and Tier 2 warning banner) |
-| `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | empty | JSON file persisting per-node Ed25519 public key bindings via `AtomicFileStore` across restarts |
+| `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | empty | JSON file persisting per-node Ed25519 public key bindings via `pkg/state` (`LatestFileWriter` / `WriteAtomic`) across restarts |
 | `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | empty | TLS cert/key PEM paths (hot-reloaded on update; leave empty behind Nginx/Caddy) |
 | `-dev` | `DEV_MODE` | `dev` | `false` | Explicitly enable local loopback dev mode (`localhost` + `*.localhost`; loopback `-addr` only, address-family scoped) |
 | `-check` | — | — | `false` | Validate config, origin policy, and TLS setup, print resolved summary, and exit without binding ports |

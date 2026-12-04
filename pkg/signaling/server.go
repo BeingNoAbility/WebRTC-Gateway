@@ -83,6 +83,36 @@ type SignalServer struct {
 	rootCtx         context.Context
 	rootCancel      context.CancelFunc
 	wsWG            sync.WaitGroup
+
+	// Lock-free rate-limited operational rejection log gates (zero dynamic allocations).
+	errLogHost        signalLogGate
+	errLogOrigin      signalLogGate
+	errLogAgentAuth   signalLogGate
+	errLogAgentLocked signalLogGate
+}
+
+const signalErrorLogInterval = 5 * time.Second
+
+// Monotonic epoch immune to wall-clock NTP backward jumps (REVIEW_GUIDELINES §4.4).
+var signalLogGateEpoch = time.Now()
+
+type signalLogGate struct {
+	lastMonoNano atomic.Int64
+	suppressed   atomic.Int64
+}
+
+func (g *signalLogGate) allow(interval time.Duration) (bool, int64) {
+	now := time.Since(signalLogGateEpoch).Nanoseconds() + 1
+	for {
+		prev := g.lastMonoNano.Load()
+		if prev != 0 && now >= prev && now-prev < interval.Nanoseconds() {
+			g.suppressed.Add(1)
+			return false, 0
+		}
+		if g.lastMonoNano.CompareAndSwap(prev, now) {
+			return true, g.suppressed.Swap(0)
+		}
+	}
 }
 
 // NewSignalServer validates all Fail-Closed invariants, pre-renders static assets, and builds a SignalServer.
@@ -288,6 +318,11 @@ func (s *SignalServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Step 3: Strict Host allowlist (blocks DNS rebinding, direct IP bypass, sibling subdomain bypass).
 	hostClass := s.Policy.ClassifyHost(r.Host)
 	if hostClass == HostRejected {
+		if ok, sup := s.errLogHost.allow(signalErrorLogInterval); ok {
+			ip := ExtractClientIP(r, s.trustedProxies, s.clientIPHeader)
+			log.Printf("[Signal] Rejected 421 Misdirected Request host=%s ip=%s (check reverse proxy Host forwarding and -portal-origin/-sandbox-origin; suppressed=%d)",
+				sanitizeLogField(r.Host), sanitizeLogField(ip), sup)
+		}
 		http.Error(w, "Misdirected Request: unauthorized Host header", http.StatusMisdirectedRequest)
 		return
 	}
@@ -348,6 +383,11 @@ func (s *SignalServer) handleWSRoute(w http.ResponseWriter, r *http.Request, can
 	// burning AllowUpgrade or auth lockout quotas so cross-origin no-cors fetch floods
 	// cannot exhaust a victim's NAT rate limit.
 	if !s.Policy.CheckWSOrigin(r) {
+		if ok, sup := s.errLogOrigin.allow(signalErrorLogInterval); ok {
+			ip := ExtractClientIP(r, s.trustedProxies, s.clientIPHeader)
+			log.Printf("[Signal] Rejected 403 WS Origin origin=%s host=%s ip=%s (verify -portal-origin matches browser Origin; suppressed=%d)",
+				sanitizeLogField(r.Header.Get("Origin")), sanitizeLogField(r.Host), sanitizeLogField(ip), sup)
+		}
 		http.Error(w, "Forbidden: origin rejected", http.StatusForbidden)
 		return
 	}

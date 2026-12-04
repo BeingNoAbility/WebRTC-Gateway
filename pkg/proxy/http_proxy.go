@@ -39,10 +39,11 @@ type HTTPProxyOptions struct {
 	CustomTransport    http.RoundTripper // Optional in-process RoundTripper (used by os.Root static adapter)
 }
 
-// HTTPProxy reverse-proxies V7 HTTP streams strictly to the Agent's single configured target.
+// HTTPProxy reverse-proxies P2PMux V8 HTTP streams strictly to the Agent's single configured target.
 type HTTPProxy struct {
-	policy *DestinationPolicy
-	client *http.Client
+	policy     *DestinationPolicy
+	client     *http.Client
+	errLogGate errorLogGate
 }
 
 func NewHTTPProxy(opts HTTPProxyOptions) (*HTTPProxy, error) {
@@ -211,6 +212,7 @@ func (p *HTTPProxy) HandleStream(
 		if stream.Context().Err() != nil {
 			return
 		}
+		logUpstreamFailure(&p.errLogGate, "HTTPProxy", p.policy.TargetHostPort, err)
 		p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream request failed")
 		return
 	}

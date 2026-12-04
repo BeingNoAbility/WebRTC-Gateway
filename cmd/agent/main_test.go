@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -363,5 +364,57 @@ cross_origin_isolated: true
 	t.Setenv("CROSS_ORIGIN_ISOLATED", "not-a-bool")
 	if err := runAgent([]string{"-config", cfgPath, "-check"}); err == nil {
 		t.Fatal("Ticket 1: expected invalid CROSS_ORIGIN_ISOLATED env to fail closed")
+	}
+}
+
+func TestAgent_TargetReasonNoSecretLeakAndMetricsFailFast(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("ACCESS_SECRET", "")
+
+	// 1. -target with embedded userinfo reports clear reason without echoing credentials.
+	err := runAgent([]string{
+		"-id", "t-userinfo",
+		"-allow-public",
+		"-ephemeral-identity",
+		"-target", "http://alice:my-secret-pw@127.0.0.1:8080",
+		"-check",
+	})
+	if err == nil {
+		t.Fatal("expected userinfo target to fail closed")
+	}
+	if !strings.Contains(err.Error(), "userinfo is not allowed") {
+		t.Fatalf("expected specific userinfo error reason, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "my-secret-pw") {
+		t.Fatalf("error echoed target password: %v", err)
+	}
+
+	// 2. Occupied -metrics-addr fails fast at startup rather than silently logging in background.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	err = runAgent([]string{
+		"-id", "t-metrics-busy",
+		"-allow-public",
+		"-ephemeral-identity",
+		"-target", "http://127.0.0.1:8080",
+		"-metrics-addr", ln.Addr().String(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "metrics listener") {
+		t.Fatalf("expected fail-fast metrics listener error, got: %v", err)
+	}
+
+	// 3. Startup URL formatters strip query/fragment/userinfo and neutralize CRLF.
+	if got := formatSafePortalOrigin("https://admin:topsecret@portal.example.com/sub?tok=leak#h"); got != "" {
+		t.Fatalf("formatSafePortalOrigin should reject userinfo URL, got %q", got)
+	}
+	if got := formatSafePortalOrigin("https://portal.example.com:8443/sub?tok=leak#frag"); got != "https://portal.example.com:8443" {
+		t.Fatalf("formatSafePortalOrigin = %q, want canonical origin only", got)
+	}
+	if got := formatSafeSignalURL("wss://user:sigpass@sig.example.com/ws?token=qsecret#frag"); strings.Contains(got, "sigpass") || strings.Contains(got, "qsecret") || strings.Contains(got, "frag") {
+		t.Fatalf("formatSafeSignalURL leaked sensitive components: %q", got)
 	}
 }

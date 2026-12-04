@@ -135,7 +135,18 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		return time.Time{}, fmt.Errorf("dial %s: %w", redactedURL, err)
+		hint := ""
+		if resp != nil {
+			switch resp.StatusCode {
+			case http.StatusUnauthorized:
+				hint = " (hint: verify SIGNAL_SECRET / -node-secrets-file matches the signaling server)"
+			case http.StatusForbidden, http.StatusMisdirectedRequest:
+				hint = " (hint: verify -signal URL host/scheme and reverse proxy Host forwarding match -portal-origin)"
+			case http.StatusTooManyRequests:
+				hint = " (hint: rate-limited or auth-locked by signaling server; check credentials and retry later)"
+			}
+		}
+		return time.Time{}, fmt.Errorf("dial %s: %w%s", redactedURL, err, hint)
 	}
 	conn.SetReadLimit(signaling.MaxWSMessageBytes)
 	defer func() {
@@ -269,7 +280,13 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 	touchAlive()
 	var ack signaling.InboundEnvelope
 	if err := json.Unmarshal(ackRaw, &ack); err != nil || ack.Type != signaling.TypeRegistered {
-		return time.Time{}, fmt.Errorf("registration rejected: %s (%s)", ack.Code, ack.Error)
+		code := sanitizeLogField(ack.Code)
+		msg := sanitizeLogMessage(ack.Error, 120)
+		hint := ""
+		if code == "NODE_OWNERSHIP_CONFLICT" {
+			hint = " (hint: restore the original -identity-key file, or pass -force-rekey if intentionally rotating keys and enabled on signal)"
+		}
+		return time.Time{}, fmt.Errorf("registration rejected: %s (%s)%s", code, msg, hint)
 	}
 
 	a.sigMu.Lock()
@@ -308,7 +325,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 					go func(o signaling.OfferRelayDTO, sdp string, s *VisitorSession) {
 						defer func() {
 							if rec := recover(); rec != nil {
-								log.Printf("[Agent] Recovered panic in completeOffer (session=%s): %v", o.SessionID, rec)
+								log.Printf("[Agent] Recovered panic in completeOffer (session=%s): %v", sanitizeLogField(o.SessionID), rec)
 								a.closeSession(s)
 							}
 						}()
@@ -322,7 +339,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 				a.HandleCandidate(cand)
 			}
 		case signaling.TypeError:
-			log.Printf("[Agent] Signal error (%s): %s", env.Code, env.Error)
+			log.Printf("[Agent] Signal error (%s): %s", sanitizeLogField(env.Code), sanitizeLogMessage(env.Error, 120))
 		}
 	}
 }

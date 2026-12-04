@@ -278,6 +278,11 @@ func runSignal(args []string) error {
 		if !signaling.IsLoopbackBindAddr(metricsAddr) {
 			log.Printf("[Signal] WARNING: metrics-addr %q binds non-loopback; restrict access via firewall", metricsAddr)
 		}
+		metricsLn, err := net.Listen("tcp", metricsAddr)
+		if err != nil {
+			srv.Shutdown()
+			return fmt.Errorf("metrics listener on %q failed: %w", metricsAddr, err)
+		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -301,8 +306,8 @@ func runSignal(args []string) error {
 			MaxHeaderBytes:    64 * 1024,
 		}
 		go func() {
-			log.Printf("[Signal] Metrics listening on %s", metricsAddr)
-			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("[Signal] Metrics listening on %s", metricsLn.Addr().String())
+			if err := metricsSrv.Serve(metricsLn); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Signal] Metrics server error: %v", err)
 			}
 		}()

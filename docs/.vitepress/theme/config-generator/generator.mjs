@@ -269,7 +269,69 @@ function normalizeLocalPort(raw) {
 
 // ---- Public Signaling Reverse-Proxy Templates ----
 
-function buildServerNginxSnippet({ portalHost, sandboxServerName, tlsCertPath, tlsKeyPath, upstreamAddr }) {
+function buildServerNginxSnippet({
+  portalHost,
+  sandboxServerName,
+  tlsCertPath,
+  tlsKeyPath,
+  upstreamAddr,
+  separateCerts = false,
+}) {
+  const wsLocation = [
+    '    location /ws/ {',
+    `        proxy_pass http://${upstreamAddr};`,
+    '        proxy_http_version 1.1;',
+    '        proxy_set_header Upgrade $http_upgrade;',
+    '        proxy_set_header Connection $connection_upgrade;',
+    '        proxy_set_header Host $http_host;',
+    '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    '        proxy_read_timeout 3600s;',
+    '        proxy_send_timeout 3600s;',
+    '    }',
+  ]
+  const rootLocation = [
+    '    location / {',
+    `        proxy_pass http://${upstreamAddr};`,
+    '        proxy_http_version 1.1;',
+    '        proxy_set_header Host $http_host;',
+    '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+    '    }',
+  ]
+
+  if (separateCerts) {
+    const sandboxCertHost = sandboxServerName.replace(/^\*\./, '')
+    return [
+      'map $http_upgrade $connection_upgrade {',
+      '    default upgrade;',
+      "    ''      close;",
+      '}',
+      '',
+      '# Portal domain (uses its own TLS certificate)',
+      'server {',
+      '    listen 443 ssl http2;',
+      `    server_name ${portalHost};`,
+      '',
+      `    ssl_certificate     /etc/letsencrypt/live/${portalHost}/fullchain.pem;`,
+      `    ssl_certificate_key /etc/letsencrypt/live/${portalHost}/privkey.pem;`,
+      '',
+      ...wsLocation,
+      '',
+      ...rootLocation,
+      '}',
+      '',
+      '# Sandbox domain (separate root domain — uses its own wildcard or host TLS certificate)',
+      'server {',
+      '    listen 443 ssl http2;',
+      `    server_name ${sandboxServerName};`,
+      '',
+      `    ssl_certificate     /etc/letsencrypt/live/${sandboxCertHost}/fullchain.pem;`,
+      `    ssl_certificate_key /etc/letsencrypt/live/${sandboxCertHost}/privkey.pem;`,
+      '',
+      ...rootLocation,
+      '}',
+    ].join('\n')
+  }
+
   return [
     'map $http_upgrade $connection_upgrade {',
     '    default upgrade;',
@@ -283,23 +345,9 @@ function buildServerNginxSnippet({ portalHost, sandboxServerName, tlsCertPath, t
     `    ssl_certificate     ${tlsCertPath};`,
     `    ssl_certificate_key ${tlsKeyPath};`,
     '',
-    '    location /ws/ {',
-    `        proxy_pass http://${upstreamAddr};`,
-    '        proxy_http_version 1.1;',
-    '        proxy_set_header Upgrade $http_upgrade;',
-    '        proxy_set_header Connection $connection_upgrade;',
-    '        proxy_set_header Host $http_host;',
-    '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
-    '        proxy_read_timeout 3600s;',
-    '        proxy_send_timeout 3600s;',
-    '    }',
+    ...wsLocation,
     '',
-    '    location / {',
-    `        proxy_pass http://${upstreamAddr};`,
-    '        proxy_http_version 1.1;',
-    '        proxy_set_header Host $http_host;',
-    '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
-    '    }',
+    ...rootLocation,
     '}',
   ].join('\n')
 }
@@ -308,7 +356,8 @@ function buildServerCaddySnippet({ portalHost, sandboxServerName, isWildcard, up
   const lines = [`${portalHost}, ${sandboxServerName} {`]
   if (isWildcard) {
     lines.push('    tls {')
-    lines.push('        # Replace with your DNS provider module for wildcard DNS-01 certificates')
+    lines.push('        # Note: wildcard DNS-01 requires a Caddy build with your DNS plugin')
+    lines.push('        # (e.g. `xcaddy build --with github.com/caddy-dns/cloudflare` or a custom Docker image)')
     lines.push('        dns cloudflare {env.CF_API_TOKEN}')
     lines.push('    }')
   }
@@ -873,16 +922,18 @@ export function generateConfigBundle(rawInput = {}) {
         ...(input.enableMetrics ? [['-metrics-addr', '127.0.0.1:9090']] : []),
       ]
 
-  const serverCli = buildCliCommand('./bin/signal', serverCliFlags, [['SIGNAL_SECRET', signalSecret]])
+  const serverCli = buildCliCommand('./signal', serverCliFlags, [['SIGNAL_SECRET', signalSecret]])
   const serverCheckCmd = isLocal
-    ? `SIGNAL_SECRET=${shQuote(signalSecret)} ./bin/signal -config server.yaml -check`
+    ? `SIGNAL_SECRET=${shQuote(signalSecret)} ./signal -config server.yaml -check`
     : serverIsDocker
       ? 'docker compose run --rm signal -check'
-      : 'SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret ./bin/signal -config /etc/webrtc-gateway/server.yaml -check'
+      : 'SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret /usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml -check'
 
   const serverSecretSetup = [
-    'install -d -m 0700 /etc/webrtc-gateway /var/lib/webrtc-gateway',
+    'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
+    'install -d -m 0700 -o p2pgw -g p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
     `printf '%s' ${shQuote(signalSecret)} > /etc/webrtc-gateway/signal.secret`,
+    'chown -R p2pgw:p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
     'chmod 0600 /etc/webrtc-gateway/signal.secret',
   ].join('\n')
 
@@ -896,6 +947,7 @@ export function generateConfigBundle(rawInput = {}) {
       tlsCertPath,
       tlsKeyPath,
       upstreamAddr: '127.0.0.1:8888',
+      separateCerts: !allowSameSiteSandbox,
     })
   } else if (!isLocal && input.tlsMode === 'caddy') {
     reverseProxyKind = 'caddy'
@@ -1102,7 +1154,7 @@ export function generateConfigBundle(rawInput = {}) {
     ...(input.crossOriginIsolated ? ['-cross-origin-isolated'] : []),
   ]
 
-  const agentCli = buildCliCommand('./bin/agent', agentCliFlags, agentCliEnv)
+  const agentCli = buildCliCommand('./agent', agentCliFlags, agentCliEnv)
 
   const agentCheckEnv = isLocal
     ? `SIGNAL_SECRET=${shQuote(signalSecret)}${input.accessMode === 'password' ? ` ACCESS_SECRET=${shQuote(accessSecret)}` : ''}`
@@ -1114,12 +1166,14 @@ export function generateConfigBundle(rawInput = {}) {
         ...(input.enableTurn ? ['TURN_PASS_FILE=/etc/webrtc-gateway/turn.secret'] : []),
       ].join(' ')
   const agentCheckCfgPath = isLocal ? 'agent.yaml' : `/etc/webrtc-gateway/agent-${nodeId}.yaml`
+  const agentBinPath = isLocal ? './agent' : '/usr/local/bin/agent'
   const agentCheckCmd = agentIsDocker
     ? 'docker compose run --rm agent -check'
-    : `${agentCheckEnv} ./bin/agent -config ${agentCheckCfgPath} -check`
+    : `${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
 
   const agentSecretSetupLines = [
-    'install -d -m 0700 /etc/webrtc-gateway /var/lib/webrtc-gateway',
+    'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
+    'install -d -m 0700 -o p2pgw -g p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
     `printf '%s' ${shQuote(signalSecret)} > /etc/webrtc-gateway/signal.secret`,
   ]
   if (input.accessMode === 'password') {
@@ -1130,6 +1184,7 @@ export function generateConfigBundle(rawInput = {}) {
   if (input.enableTurn) {
     agentSecretSetupLines.push(`printf '%s' ${shQuote(turnPass)} > /etc/webrtc-gateway/turn.secret`)
   }
+  agentSecretSetupLines.push('chown -R p2pgw:p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway')
   agentSecretSetupLines.push('chmod 0600 /etc/webrtc-gateway/*.secret')
   const agentSecretSetup = agentSecretSetupLines.join('\n')
 
@@ -1153,7 +1208,7 @@ export function generateConfigBundle(rawInput = {}) {
         '  -mint-link 24h \\',
         '  -mint-readonly',
       ].join('\n')
-    : buildCliCommand('./bin/agent', [
+    : buildCliCommand(agentBinPath, [
         ['-id', nodeId],
         ...(identityKeyPath ? [['-identity-key', identityKeyPath]] : []),
         ['-portal-url', portalOrigin],

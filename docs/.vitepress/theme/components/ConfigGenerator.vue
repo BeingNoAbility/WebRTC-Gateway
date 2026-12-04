@@ -204,9 +204,17 @@ const agentDockerRunCmd = computed(
     `chmod 600 .env\n${bundle.value.agent.checkCmd}\ndocker compose up -d`,
 )
 
+const agentYamlFilename = computed(() =>
+  !bundle.value.meta.isLocal && form.agentRuntime === 'systemd'
+    ? `agent-${bundle.value.meta.nodeId}.yaml`
+    : 'agent.yaml',
+)
+
+const agentSystemdUnitName = computed(() => `p2p-agent-${bundle.value.meta.nodeId}.service`)
+
 const agentSystemdRunCmd = computed(
   () =>
-    `${bundle.value.agent.checkCmd}\nsystemctl daemon-reload\nsystemctl enable --now p2p-agent`,
+    `${bundle.value.agent.checkCmd}\nsystemctl daemon-reload\nsystemctl enable --now p2p-agent-${bundle.value.meta.nodeId}`,
 )
 </script>
 
@@ -1000,7 +1008,7 @@ const agentSystemdRunCmd = computed(
           <template v-else>
             <div class="wg-code-card">
               <div class="wg-code-head">
-                <span>{{ t.blockAgentYaml }}</span>
+                <span>{{ t.blockAgentYaml }}{{ locale === 'en' ? ' (' : '（' }}{{ form.agentRuntime === 'systemd' ? `/etc/webrtc-gateway/${agentYamlFilename}` : agentYamlFilename }}{{ locale === 'en' ? ')' : '）' }}</span>
                 <div class="wg-code-actions">
                   <button
                     type="button"
@@ -1012,7 +1020,7 @@ const agentSystemdRunCmd = computed(
                   <button
                     type="button"
                     class="wg-btn-mini"
-                    @click="downloadFile('agent.yaml', bundle.agent.yaml)"
+                    @click="downloadFile(agentYamlFilename, bundle.agent.yaml)"
                   >
                     {{ t.downloadBtn }}
                   </button>
@@ -1097,7 +1105,7 @@ const agentSystemdRunCmd = computed(
 
               <div class="wg-code-card">
                 <div class="wg-code-head">
-                  <span>{{ t.blockAgentSystemd }}</span>
+                  <span>{{ t.blockAgentSystemd }}{{ locale === 'en' ? ' (' : '（' }}/etc/systemd/system/{{ agentSystemdUnitName }}{{ locale === 'en' ? ')' : '）' }}</span>
                   <div class="wg-code-actions">
                     <button
                       type="button"
@@ -1109,7 +1117,7 @@ const agentSystemdRunCmd = computed(
                     <button
                       type="button"
                       class="wg-btn-mini"
-                      @click="downloadFile(`p2p-agent-${bundle.meta.nodeId}.service`, bundle.agent.systemd)"
+                      @click="downloadFile(agentSystemdUnitName, bundle.agent.systemd)"
                     >
                       {{ t.downloadBtn }}
                     </button>

@@ -18,6 +18,7 @@ node scripts/bump-version.mjs X.Y.Z
 
 - `CHANGELOG.md`：将 `[Unreleased]` 折叠为 `## [vX.Y.Z] - YYYY-MM-DD`（保留历史条目）；
 - `docs/RELEASE_NOTES.md`：仅保留当前单一版本摘要与对应 `vX.Y.Z` 的 `docker pull` 命令；
+- `docs/TODO.md`（含 `docs/en/TODO.md`）：清理本版本已完成的演进待办条目，核对下一里程碑优先级；
 - 若在预发布与正式版之间切换，同步核对 `README.md` 与 `README_en.md` 顶部的版本状态描述。
 
 ```bash

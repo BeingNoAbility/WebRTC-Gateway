@@ -792,7 +792,7 @@ export function injectWorkerBootstrap(
     `globalThis.fetch=function(u,i){try{const isR=u instanceof Request,r=isR?u.url:String(u),p=new URL(r,location.href);` +
     `let n=r,rw=false;if(__tO&&p.origin===__tO){const s=p.search||(p.href.split('#',1)[0].endsWith('?')?'?':''),raw=p.pathname+s+p.hash;n=raw.startsWith('//')?location.origin+raw:raw;rw=true;}` +
     `const so=rw||p.origin===location.origin,dk=__gk&&so&&Boolean((i&&i.keepalive!==undefined)?i.keepalive:(isR&&u.keepalive));` +
-    `if(rw){const ni=dk?Object.assign({},i,{keepalive:false}):i;return isR?__oF(new Request(n,u),ni):__oF(n,ni);}` +
+    `if(rw){if(isR){const hb=Boolean(i&&i.body!==undefined),nm=(i&&i.method?String(i.method):u.method).toUpperCase(),fb=u.body!=null&&!hb&&nm!=='GET'&&nm!=='HEAD',bi={method:u.method,headers:u.headers,mode:u.mode==='navigate'?'same-origin':u.mode,credentials:u.credentials,cache:u.cache,redirect:u.redirect,referrer:u.referrer,referrerPolicy:u.referrerPolicy,integrity:u.integrity,keepalive:(dk||fb)?false:u.keepalive,signal:u.signal};if(fb){bi.body=u.body;bi.duplex='half';}const ni=(dk||(fb&&i&&i.keepalive))?Object.assign({},i,{keepalive:false}):i;return __oF(new Request(n,bi),ni);}const ni=dk?Object.assign({},i,{keepalive:false}):i;return __oF(n,ni);}` +
     `if(dk){return __oF(u,Object.assign({},i,{keepalive:false}));}}catch(_){}return __oF(u,i);};}\n`;
 
   // Preserve leading UTF-8 BOM, ES2023 `#!` hashbang line, and `'use strict'` directive prologue.

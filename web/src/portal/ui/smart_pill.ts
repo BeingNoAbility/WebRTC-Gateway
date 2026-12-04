@@ -104,7 +104,18 @@ export class SmartPill {
   private suppressClickUntil = 0;
   private lastStatus = 'idle';
   private lastNodeId = '';
+  private lastSessionInfo: {
+    nodeId: string;
+    role: string;
+    pkHash: string;
+    version: string;
+    sameSiteMode: boolean;
+    restrictedSandbox?: boolean;
+    canResetSandbox?: boolean;
+  } | null = null;
+  private lastStats: TunnelStatsSnapshot | null = null;
   private readonly boundOnResize: () => void;
+  private readonly boundOnKeyDown: (ev: KeyboardEvent) => void;
 
   constructor(container: HTMLElement, handlers: SmartPillHandlers) {
     this.host = container;
@@ -178,6 +189,7 @@ export class SmartPill {
     this.settingsBtn = document.createElement('button');
     this.settingsBtn.type = 'button';
     this.settingsBtn.className = 'p2p-btn p2p-btn-secondary p2p-btn-sm';
+    this.settingsBtn.dataset.action = 'settings';
 
     this.reconnectBtn = document.createElement('button');
     this.reconnectBtn.type = 'button';
@@ -255,7 +267,14 @@ export class SmartPill {
         this.updateDrawerPlacement();
       }
     };
+    this.boundOnKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && this.expanded) {
+        this.setExpanded(false);
+      }
+    };
     window.addEventListener('resize', this.boundOnResize);
+    window.addEventListener('keydown', this.boundOnKeyDown);
+    this.pillBtn.setAttribute('aria-expanded', 'false');
 
     this.refreshLabels();
     this.syncViewMode();
@@ -269,6 +288,7 @@ export class SmartPill {
     if (mode !== 'pill') {
       this.expanded = false;
       this.drawerEl.style.display = 'none';
+      this.pillBtn.setAttribute('aria-expanded', 'false');
     }
     this.viewMode = mode;
     this.syncViewMode();
@@ -291,6 +311,12 @@ export class SmartPill {
     this.drawerHideBtn.textContent = t('pill.hide');
     this.drawerHideBtn.title = t('pill.hideTitle');
     this.updateStatusText();
+    if (this.lastSessionInfo) {
+      this.renderSessionMeta(this.lastSessionInfo);
+    }
+    if (this.lastStats) {
+      this.updateStats(this.lastStats);
+    }
   }
 
   setExpanded(open: boolean): void {
@@ -300,6 +326,7 @@ export class SmartPill {
     }
     this.expanded = open;
     this.drawerEl.style.display = open ? 'flex' : 'none';
+    this.pillBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open) {
       this.updateDrawerPlacement();
     }
@@ -314,6 +341,30 @@ export class SmartPill {
     this.updateStatusText();
   }
 
+  private renderSessionMeta(info: {
+    nodeId: string;
+    role: string;
+    pkHash: string;
+    version: string;
+    sameSiteMode: boolean;
+    restrictedSandbox?: boolean;
+  }): void {
+    const roleKey = `pill.role.${info.role}`;
+    const roleLabel = t(roleKey) !== roleKey ? t(roleKey) : info.role;
+    const parts = [
+      `${t('pill.node')}: ${info.nodeId}`,
+      `${t('pill.role')}: ${roleLabel}`,
+      `${t('pill.keyVerified')}: ${info.pkHash.slice(0, 12)}…`,
+      info.version,
+    ];
+    if (info.sameSiteMode) {
+      parts.push(`⚠ ${t('pill.tier2SameSite')}`);
+    } else if (info.restrictedSandbox) {
+      parts.push(`⚠ ${t('pill.tier2Fixed')}`);
+    }
+    this.metaEl.textContent = parts.join(' | ');
+  }
+
   setSessionInfo(info: {
     nodeId: string;
     role: string;
@@ -323,25 +374,16 @@ export class SmartPill {
     restrictedSandbox?: boolean;
     canResetSandbox?: boolean;
   }): void {
-    const parts = [
-      `Node: ${info.nodeId}`,
-      `Role: ${info.role}`,
-      `${t('pill.keyVerified')}: ${info.pkHash.slice(0, 12)}…`,
-      info.version,
-    ];
-    if (info.sameSiteMode) {
-      parts.push('⚠ Tier 2 Same-Site');
-    } else if (info.restrictedSandbox) {
-      parts.push('⚠ Tier 2 Fixed Sandbox');
-    }
-    this.metaEl.textContent = parts.join(' | ');
+    this.lastSessionInfo = info;
+    this.renderSessionMeta(info);
     this.shareBtn.style.display = info.role === 'owner' ? 'inline-flex' : 'none';
     this.resetSandboxBtn.style.display = info.canResetSandbox ? 'inline-flex' : 'none';
   }
 
   updateStats(snap: TunnelStatsSnapshot): void {
+    this.lastStats = snap;
     const rtt = snap.rttMs !== null ? `${snap.rttMs} ms` : '—';
-    this.statsEl.textContent = `RTT: ${rtt} · ↑ ${formatRate(snap.txBps)} · ↓ ${formatRate(snap.rxBps)} · Streams: ${snap.activeStreams} · ${snap.poolSize} lanes (${snap.candidateType})`;
+    this.statsEl.textContent = `RTT: ${rtt} · ↑ ${formatRate(snap.txBps)} · ↓ ${formatRate(snap.rxBps)} · ${t('pill.streams')}: ${snap.activeStreams} · ${snap.poolSize} ${t('pill.lanes')} (${snap.candidateType})`;
   }
 
   appendLog(line: string): void {
@@ -365,6 +407,7 @@ export class SmartPill {
 
   destroy(): void {
     window.removeEventListener('resize', this.boundOnResize);
+    window.removeEventListener('keydown', this.boundOnKeyDown);
     document.body.classList.remove('p2p-hud-dragging');
     this.host.classList.remove('p2p-hud-dragging-host');
     this.root.remove();
