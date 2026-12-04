@@ -19,7 +19,7 @@
 [![Sponsor](https://img.shields.io/badge/Sponsor-Afdian-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
 
 > [!IMPORTANT]
-> **Release Status**: Current pre-release is **v5.0.0-rc.1** (Release Candidate). See [Release Notes](docs/RELEASE_NOTES.md) for highlights and [CHANGELOG](CHANGELOG.md) for full history.
+> **Release Status**: Current stable release is **v5.0.0** (GA). See [Release Notes](docs/RELEASE_NOTES.md) for highlights and [CHANGELOG](CHANGELOG.md) for full history.
 
 ---
 

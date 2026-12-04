@@ -57,6 +57,12 @@ interface ChildNavWaiter {
   wake: () => void;
 }
 
+interface RootNavWaiter {
+  tabId: string;
+  clientId: string;
+  resolve: (matched: boolean) => void;
+}
+
 interface BlobWorkerEntry {
   tabId: string;
   expiresAt: number;
@@ -74,6 +80,8 @@ const EXPECT_ROOT_NAV_TTL_MS = 3_000;
 const DOWNLOAD_TOKEN_TTL_MS = 30_000;
 const CHILD_NAV_EXPECT_TTL_MS = 3_000;
 const CHILD_NAV_WAIT_TIMEOUT_MS = 200;
+const ROOT_NAV_WAIT_TIMEOUT_MS = 80;
+const MAX_ROOT_NAV_WAITERS = 8;
 const BLOB_WORKER_TTL_MS = 5 * 60_000;
 const MAX_ENTER_NONCES = 64;
 const MAX_DOWNLOAD_TOKENS = 128;
@@ -243,6 +251,7 @@ export class SessionRegistry {
   private downloadTokens = new Map<string, DownloadTokenEntry>();
   private childNavExpectations: ChildNavExpectation[] = [];
   private childNavWaiters: ChildNavWaiter[] = [];
+  private rootNavWaiters: RootNavWaiter[] = [];
   private blobWorkers = new Map<string, BlobWorkerEntry>();
   private pingWaiters = new Map<
     string,
@@ -576,8 +585,75 @@ export class SessionRegistry {
     const s = this.sessions.get(mapped);
     if (!s) return false;
     if (s.rootClientId && s.rootClientId !== clientId) return false;
+    // If an in-flight same-frame root FetchEvent raced ahead of `beforeunload`'s P2P_EXPECT_NAV
+    // over a separate IPC channel, consume the single-use expectation directly and wake it now.
+    const waiterIdx = this.rootNavWaiters.findIndex(
+      (w) => w.tabId === mapped && w.clientId === clientId
+    );
+    if (waiterIdx >= 0) {
+      const [waiter] = this.rootNavWaiters.splice(waiterIdx, 1);
+      s.expectRootNavUntil = 0;
+      waiter.resolve(true);
+      return true;
+    }
     s.expectRootNavUntil = now + EXPECT_ROOT_NAV_TTL_MS;
     return true;
+  }
+
+  /**
+   * Event-driven bounded waiter for an in-flight `P2P_EXPECT_NAV` postMessage from the bound
+   * root `appFrame` (`beforeunload`) that may arrive slightly behind its navigation `FetchEvent`
+   * on engines without W3C `replacesClientId` (modern Chromium, Firefox, Safari).
+   */
+  waitForExpectedRootNav(
+    tabId: string,
+    clientId: string,
+    timeoutMs = ROOT_NAV_WAIT_TIMEOUT_MS
+  ): Promise<boolean> {
+    if (this.engineSupportsReplacesClientId || !tabId || !clientId || timeoutMs <= 0) {
+      return Promise.resolve(false);
+    }
+    const s = this.sessions.get(tabId);
+    if (!s || s.rootClientId !== clientId) {
+      return Promise.resolve(false);
+    }
+    if (s.expectRootNavUntil > Date.now()) {
+      s.expectRootNavUntil = 0;
+      return Promise.resolve(true);
+    }
+    if (this.rootNavWaiters.length >= MAX_ROOT_NAV_WAITERS) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (matched: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = this.rootNavWaiters.indexOf(waiter);
+        if (idx >= 0) {
+          this.rootNavWaiters.splice(idx, 1);
+        }
+        resolve(matched);
+      };
+      const waiter: RootNavWaiter = { tabId, clientId, resolve: finish };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      this.rootNavWaiters.push(waiter);
+    });
+  }
+
+  private cancelRootNavWaiters(tabId: string): void {
+    if (this.rootNavWaiters.length === 0) return;
+    const remaining: RootNavWaiter[] = [];
+    const toCancel: RootNavWaiter[] = [];
+    for (const w of this.rootNavWaiters) {
+      if (w.tabId === tabId) toCancel.push(w);
+      else remaining.push(w);
+    }
+    this.rootNavWaiters = remaining;
+    for (const w of toCancel) {
+      w.resolve(false);
+    }
   }
 
   /**
@@ -594,6 +670,7 @@ export class SessionRegistry {
     if (s.rootClientId && s.rootClientId !== clientId) return;
     s.expectRootNavUntil = 0;
     s.rootClientId = clientId;
+    this.cancelRootNavWaiters(mapped);
   }
 
   /**
@@ -776,6 +853,7 @@ export class SessionRegistry {
         this.downloadTokens.delete(token);
       }
     }
+    this.cancelRootNavWaiters(tabId);
     if (this.childNavExpectations.length > 0) {
       this.childNavExpectations = this.childNavExpectations.filter((e) => e.tabId !== tabId);
     }

@@ -1676,6 +1676,26 @@ export async function handleFetchEvent(
     );
     if (!replacesClientId && cleared?.isRoot && event.resultingClientId) {
       registry.bindClient(event.resultingClientId, auth.session.tabId, true);
+    } else if (
+      !replacesClientId &&
+      !cleared &&
+      event.clientId &&
+      event.resultingClientId &&
+      auth.session.rootClientId === event.clientId &&
+      event.resultingClientId !== auth.session.rootClientId
+    ) {
+      // On engines lacking W3C `FetchEvent.replacesClientId` (Chromium 118+, Firefox, Safari),
+      // `beforeunload`'s `P2P_EXPECT_NAV` postMessage can arrive ~1–5 ms after the same-frame
+      // navigation `FetchEvent` on a separate IPC channel. Wait boundedly (~80 ms, waking
+      // immediately when `P2P_EXPECT_NAV` arrives) so root navigations retain `rootClientId` and
+      // `Sec-Fetch-Dest: document` without letting child iframes hijack `rootClientId`.
+      const expectedRoot = await registry.waitForExpectedRootNav(
+        auth.session.tabId,
+        event.clientId
+      );
+      if (expectedRoot && registry.getSessionByTabId(auth.session.tabId) === auth.session) {
+        registry.bindClient(event.resultingClientId, auth.session.tabId, true);
+      }
     }
   }
   if (!auth.allowed && req.destination !== 'document') {
