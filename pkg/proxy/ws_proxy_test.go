@@ -905,6 +905,10 @@ type testWSHandle struct {
 
 func TestWSProxyRound7_Oversize1009BoundaryAndPartialDisconnectReset(t *testing.T) {
 	backendCloseStatus := make(chan websocket.StatusCode, 4)
+	partialRelease := map[string]chan struct{}{
+		"/ws/partial-close1000": make(chan struct{}),
+		"/ws/partial-eof":       make(chan struct{}),
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -956,6 +960,12 @@ func TestWSProxyRound7_Oversize1009BoundaryAndPartialDisconnectReset(t *testing.
 			hdr := []byte{0x01, 126, byte(len(payload) >> 8), byte(len(payload))}
 			_, _ = nc.Write(hdr)
 			_, _ = nc.Write(payload)
+			// Synchronize with client after it observes 101 and the first partial chunk so an immediate
+			// stream.Reset() never races ahead of ReadResponseHeaders/ReadWSChunk on loaded CI runners.
+			select {
+			case <-partialRelease[r.URL.Path]:
+			case <-time.After(5 * time.Second):
+			}
 			if r.URL.Path == "/ws/partial-close1000" {
 				// RFC 6455 allows control frames between fragments; send Close(1000) without completing the message.
 				_, _ = nc.Write([]byte{0x88, 0x02, 0x03, 0xe8})
@@ -1086,6 +1096,8 @@ func TestWSProxyRound7_Oversize1009BoundaryAndPartialDisconnectReset(t *testing.
 		h, cleanup := openTunnel(p)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		sawPartial := false
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(partialRelease[p]) }) }
 		var readErr error
 		for {
 			ch, rerr := h.stream.ReadWSChunk(ctx)
@@ -1095,13 +1107,16 @@ func TestWSProxyRound7_Oversize1009BoundaryAndPartialDisconnectReset(t *testing.
 			}
 			if ch.Op == protocol.TypeWSClose {
 				code, reason, _ := protocol.DecodeWSClosePayload(ch.Payload)
+				release()
 				cancel()
 				t.Fatalf("P1-7 regression on %s: mid-message disconnect delivered WS_CLOSE(%d, %q) instead of Reset", p, code, reason)
 			}
 			if len(ch.Payload) > 0 && !ch.Fin {
 				sawPartial = true
+				release()
 			}
 		}
+		release()
 		cancel()
 		if !sawPartial || readErr == nil {
 			t.Fatalf("P1-7 %s: expected partial chunk followed by Reset error, sawPartial=%v err=%v", p, sawPartial, readErr)
