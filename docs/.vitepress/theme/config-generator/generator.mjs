@@ -6,7 +6,7 @@
  * Zero DOM or Node.js runtime dependencies.
  */
 
-export const DEFAULT_IMAGE_TAG = 'v5.0.0-rc.1'
+export const DEFAULT_IMAGE_TAG = 'v5.0.0'
 
 const NODE_ID_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/
 const HOST_PORT_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$/

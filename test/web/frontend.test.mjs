@@ -7941,4 +7941,37 @@ test('v5.0 GA UX & correctness regressions: i18n mappers, SW nav HTML error card
     assert.equal(seen[2].u.mode, 'same-origin');
     assert.equal(seen[2].u.body, null);
   }
+
+  // 4. Event-driven waitForExpectedRootNav closes P2P_EXPECT_NAV vs FetchEvent IPC race without letting child iframes hijack rootClientId.
+  {
+    const regMod = await loadTsModule('web/src/sw/session_registry.ts');
+    const reg = new regMod.SessionRegistry(new Set(['https://portal.example.com']));
+    const ch = new MessageChannel();
+    reg.attachPort(
+      'tab-race',
+      'https://portal.example.com',
+      { nodeId: 'demo', backendOrigin: 'http://127.0.0.1:8080', isStaticMode: false, sameSiteMode: false },
+      ch.port1
+    );
+    reg.bindClient('c-root-1', 'tab-race', true);
+    reg.bindClient('c-child-1', 'tab-race', false);
+
+    // 4a: Late P2P_EXPECT_NAV wakes waiter immediately and consumes single-use expectation.
+    const waiterP = reg.waitForExpectedRootNav('tab-race', 'c-root-1', 200);
+    setTimeout(() => reg.markExpectedRootNav('c-root-1'), 5);
+    assert.equal(await waiterP, true, 'late P2P_EXPECT_NAV from root must wake waiter');
+    assert.equal(reg.consumeExpectedRootNav(), null, 'woken waiter must consume single-use expectation');
+
+    // 4b: Child client cannot wait for or arm root nav.
+    assert.equal(await reg.waitForExpectedRootNav('tab-race', 'c-child-1', 50), false);
+
+    // 4c: clearExpectedRootNav cancels pending waiter with false (no promotion).
+    const cancelP = reg.waitForExpectedRootNav('tab-race', 'c-root-1', 200);
+    setTimeout(() => reg.clearExpectedRootNav('c-root-1'), 5);
+    assert.equal(await cancelP, false, 'pageshow/clearExpectedRootNav must cancel pending waiter cleanly');
+
+    reg.removeSession('tab-race');
+    ch.port1.close();
+    ch.port2.close();
+  }
 });
