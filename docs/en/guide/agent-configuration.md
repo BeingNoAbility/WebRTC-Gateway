@@ -22,7 +22,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-config` | `CONFIG_FILE` | — | empty | Explicit YAML/JSON config path |
 | `-id` | `NODE_ID` | `node_id` | `homeserver` | DNS-safe node ID (automatically normalized to lowercase; `sbx-` prefix forbidden) |
 | `-signal` | `SIGNAL_URL` | `signal_url` | `ws://127.0.0.1:8888/ws` | Signaling server base URL (`wss://` required on non-loopback when carrying secret) |
-| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Cluster or per-node admission secret (HTTP Upgrade Bearer) |
+| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Cluster or per-node admission secret (HTTP Upgrade Bearer; `*_FILE` strips trailing CR/LF only and fails closed on leading/trailing spaces, tabs, or control characters) |
 | `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | empty | Visitor in-DTLS RFC 9383 SPAKE2+ password (required unless `-allow-public`; mutually exclusive with `-allow-public`) |
 | `-target` | `TARGET_URL` | `target_url` | empty | Local HTTP/HTTPS target URL (mutually exclusive with `-dir`/`-file`) |
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | empty | Read-only static directory or single file (`os.Root` adapter, mutually exclusive with `-target`) |
@@ -42,7 +42,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-hide-dotfiles` | `HIDE_DOTFILES` | `hide_dotfiles` | `true` | Hide dotfiles and dot-prefixed directories |
 | `-follow-symlinks` | `FOLLOW_SYMLINKS` | `follow_symlinks` | `false` | Opt-in bounded symlink traversal strictly confined to root and active capability `path_prefix` (default Fail-Closed `O_NOFOLLOW` rejects all symlinks) |
 | `-file-inline-active` | `FILE_INLINE_ACTIVE` | `file_inline_active` | `false` | Permit inline scripts in served static files (disables default all-file `CSP: sandbox`) |
-| `-upstream-host` | `UPSTREAM_HOST` | `upstream_host` | empty | Override upstream virtual-host `Host` header (RFC 9110 `host[:port]`, valid with `-target` only; also applies to `Origin`, `Location`, and CookieJar) |
+| `-upstream-host` | `UPSTREAM_HOST` | `upstream_host` | empty | Override upstream virtual-host `Host` header (RFC 9110 `host[:port]`, valid with `-target` only; also applies to `Origin`, `Referer`, `Location`, WebDAV `Destination`, and `ProxyCookieJar`) |
 | `-proxy` | `PROXY_URL` | `proxy_url` | empty | Outbound HTTP/HTTPS/SOCKS5 proxy (fails closed on invalid URL) |
 | `-sni` | `SNI` | `sni` | empty | TLS SNI override for HTTPS target |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | Obfuscate LAN/Docker/VPN host ICE candidates via mDNS and Fail-Closed outbound scrubbing |

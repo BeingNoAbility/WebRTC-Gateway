@@ -35,9 +35,10 @@ TURN_PASS=replace-with-turn-secret \
 | 报错关键词 | 原因 | 解决方法 |
 | :--- | :--- | :--- |
 | `SIGNAL_SECRET (or node_secrets_file) is required unless -allow-anonymous-agents is explicitly enabled` / `must be at least 16 bytes` | 信令端未配置准入密钥（或密钥少于 16 字节）且未开启匿名模式 | 设置不少于 16 字节的 `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` / `-node-secrets-file`，或仅限开发期显式加 `-allow-anonymous-agents` |
+| `must not have leading or trailing whitespace` / `contains forbidden control characters` | `SIGNAL_SECRET` 或 `-node-secrets-file` 密钥包含首尾空白、换行或控制字符 | 检查密钥文件或环境变量（`*_FILE` 仅剥离末尾 `\r\n`），移除多余空格或不可见控制符 |
 | `non-loopback bind requires explicit -portal-origin and -sandbox-origin` / `must be configured together` | 非回环 `-addr` 省略了显式源，或仅配置了 `-portal-origin` / `-sandbox-origin` 其中之一 | 生产环境同时配置 `-portal-origin` + `-sandbox-origin`（单根域同站需加 `-allow-same-site-sandbox`）；本地开发请绑定回环地址（默认启用 `*.localhost`，或显式传入 `-dev`） |
 | `ACCESS_SECRET is required` | Agent 未配置访客密钥 | 设置 `ACCESS_SECRET` / `ACCESS_SECRET_FILE`，或确需公开时显式加 `-allow-public` |
-| `Specify exactly ONE of -target, -dir, or -file` | 未指定或同时指定了多个工作模式 | 启动时明确传入 `-target`、`-dir`、`-file` 三者之一 |
+| `specify exactly ONE of -target, -dir, or -file` | 未指定或同时指定了多个工作模式 | 启动时明确传入 `-target`、`-dir`、`-file` 三者之一 |
 | `unknown field ...` | YAML 配置文件存在拼写错误或非法字段 | 对照 `configs/*.example.yaml` 修正字段名（配置加载启用了 `KnownFields(true)`） |
 
 ### 3. 浏览器弹出红屏阻断：“Agent 身份公钥发生变化”
@@ -98,3 +99,6 @@ Portal 的统一静默重连会在底层连接断开后自动新建 `RTCPeerConn
 
 ### Q: Linux 上使用发行版 `chromium` 包提示 `Timed out waiting for sandbox Service Worker bridge to initialize`？
 部分发行版打包的 Chromium（如 Debian `chromium` 156）默认策略会拒绝跨站 iframe 内的第三方 Service Worker 注册（控制台可见 `The user denied permission to use Service Worker`）。请改用官方 Google Chrome、Chrome for Testing 或 Microsoft Edge，或在浏览器设置中允许对应沙箱站点使用站点数据与 Service Worker。
+
+### Q: 目标应用依赖 `SharedArrayBuffer` 或多线程 WASM，提示 `crossOriginIsolated` 未开启怎么办？
+常规/持有者（Owner）访客可在 Portal 出现跨源隔离提示横幅时点击“切换至隔离模式”跳转至 `/?coi=1`；**能力分享链接访客需由 Agent 端开启**（设置 `-cross-origin-isolated`、`CROSS_ORIGIN_ISOLATED=true` 或 `cross_origin_isolated: true`）后重新打开分享链接。开启 COI 后，Portal 与 SW 会为沙箱响应强制附加 `CORP: cross-origin` 与 `COEP: require-corp`（对缺失或 `credentialless` 的 COEP 响应归一化为 `require-corp` 以兼容 Safari），任何加载不受支持外部第三方子资源的页面仍会受浏览器 COEP 策略限制。

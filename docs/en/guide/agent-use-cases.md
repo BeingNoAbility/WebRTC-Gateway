@@ -132,7 +132,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-app.secret \
 ```
 
 - **Subpath entry alignment & confinement**: When `-target` includes `/dashboard`, the Agent sends `BackendMeta.targetSubpath` so opening `/#<node_id>` aligns the initial sandbox path to `/dashboard/`, composes cleanly with capability `-mint-path` scopes, and confines proxied requests within that prefix (blocking `/../admin` and `/..;/admin` escapes).
-- **`-upstream-host` (`UPSTREAM_HOST`)**: Strictly validated as RFC 9110 `host[:port]` (Fail-Closed at startup, valid with `-target` only). Overrides the upstream HTTP and WebSocket `Host` header, `Origin`/`Referer` rewriting, `Location` header matching, and `ProxyCookieJar` virtual-host domain checks; pair with `-sni` for HTTPS virtual hosts.
+- **`-upstream-host` (`UPSTREAM_HOST`)**: Strictly validated as RFC 9110 `host[:port]` (Fail-Closed at startup, valid with `-target` only). Overrides the upstream HTTP and WebSocket `Host` header, `Origin`/`Referer`/WebDAV `Destination` rewriting, `Location` header matching, and `ProxyCookieJar` virtual-host domain checks; pair with `-sni` for HTTPS virtual hosts.
 
 > [!TIP]
 > If an application requires multi-origin API aggregation, complex path stripping, custom header mutations, or response-body rewriting (such as Nginx `sub_filter` or Caddy rules), keep Agent untouched: run a standard local reverse proxy (Nginx, Caddy, or a standalone HTTP adapter sidecar) to handle those rules and point `Agent -target` (with optional `-upstream-host`) at that local proxy. See [Local Reverse-Proxy & Adapter Recipes](./reverse-proxy-recipes.md) for copy-pasteable Nginx and Caddy patterns.
@@ -192,7 +192,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-docs.secret \
 | :--- | :--- | :--- |
 | **Best fit** | Interactive ad-hoc sharing by an operator | SSH workflows, CI notifications, scheduled scripts |
 | **Requires running Agent daemon** | Yes (uses active Owner DTLS session) | **Yes** (CLI signs, prints URL, and exits; a daemon must serve the node) |
-| **Visible in Portal & instant revoke** | **Immediate** (lists active connections, disconnects on revoke, and persists atomically to `-state-file`) | **Live auto-sync** (CLI atomically union-merges into `-state-file` under a cross-process lock; the running daemon reloads on list/auth via file-change checks and sweeps offline `-revoke-cap` revocations every ≤15 s to drop active sessions) |
+| **Visible in Portal & instant revoke** | **Immediate** (lists active connections, disconnects on revoke, and persists atomically to `-state-file`) | **Live auto-sync** (CLI atomically union-merges into `-state-file` under a cross-process lock; the running daemon reloads on list/auth via file-change checks, polls `stat` every **1 s** while any capability session is active to drop revoked sessions within ~1 s, and sweeps idle state every **15 s**) |
 | **Identity key requirement** | Uses live daemon key automatically | Must point to the same persistent `-identity-key` as the daemon (never pair with `-ephemeral-identity`) |
 
 ### 5.2 Offline Short-Lived Read-Only Share Link (With Running Daemon)

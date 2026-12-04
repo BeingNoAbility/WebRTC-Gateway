@@ -643,3 +643,155 @@ func TestDestinationPolicyWirePathPreservationAndConfinement(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testing.T) {
+	polSub, err := NewDestinationPolicy("http://192.0.2.10:8080/dav", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	polRoot, err := NewDestinationPolicy("http://192.0.2.10:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scopes := []struct {
+		name  string
+		scope *CapabilityScope
+	}{
+		{"owner_or_public_nil", nil},
+		{"empty_cap_prefix", &CapabilityScope{PathPrefix: ""}},
+		{"root_cap_prefix", &CapabilityScope{PathPrefix: "/"}},
+	}
+
+	// Negative: all escapes, traversals, parser differentials (P1-1/P1-2/P1-3), bad schemes,
+	// userinfo, fragments, CTLs, and duplicates MUST fail closed!
+	badDestinations := []string{
+		"",
+		"/secret.txt",
+		"http://192.0.2.10:8080/secret.txt",
+		"http://demo.internal/secret.txt",
+		"/dav2/escape.txt",
+		"/dav%2Fescape.txt",
+		"/dav/../secret.txt",
+		"/dav/..%2fsecret.txt",
+		"/dav/%2e%2e/secret.txt",
+		"http://192.0.2.10:8080/dav/..%2fsecret.txt",
+		"http://192.0.2.10:8080/dav/..;/secret.txt",
+		"//192.0.2.10:8080/dav/ok.txt",
+		"ftp://192.0.2.10:8080/dav/ok.txt",
+		"http://user:pass@192.0.2.10:8080/dav/ok.txt",
+		// P1-1: non-validEncoded chars ('|', space, UTF-8) must NOT discard u.RawPath & decode %2F/%64!
+		"http://192.0.2.10:8080/dav%2Fsecret|x",
+		"http://demo.internal/dav%2Fsecret|x",
+		"http://192.0.2.10:8080/%64av/ok|x",
+		"http://192.0.2.10:8080/dav%2F文档",
+		// P1-2: dot-segments must NOT trigger parseAndCleanPath collapse to bypass %2F/%64/leading-// wire checks!
+		"/dav%2Fsecret/./x",
+		"/%64av/./x",
+		"http://192.0.2.10:8080//dav/./x",
+		"http://192.0.2.10:8080//dav/ok.txt",
+		"/../dav/ok.txt",
+		"/dav/a/../../dav/ok.txt",
+		"/dav/%2e/x",
+		// P1-3: '#' fragment smuggling & raw CTL/HTAB in query/fragment
+		"http://192.0.2.10:8080/dav/ok#/../../secret",
+		"http://demo.internal/dav/ok#/../../secret",
+		"/dav/ok#frag",
+		"/dav/ok?k=\t1",
+		"http://192.0.2.10:8080/dav/ok?k=\t1",
+		// P1-4: Unicode whitespace & non-OWS ASCII CTLs must NOT be stripped before prefix/CTL validation!
+		"/dav\u00a0",
+		"http://192.0.2.10:8080/dav\u3000",
+		"\u00a0/dav",
+		"/dav\x0b",
+		"/dav\x0c",
+		"\r\n/dav",
+	}
+	goodDestinations := []string{
+		"/dav",
+		"/dav/",
+		" \t/dav/ok\t ",
+		"/dav/sub/ok.txt",
+		"/dav/a%2Fb?k=1",
+		"/dav/ok|pipe",
+		"http://192.0.2.10:8080/dav/sub/ok.txt",
+		"http://192.0.2.10:8080/dav/ok|pipe",
+		"http://demo.internal/dav/a%2Fb?k=1",
+	}
+
+	for _, sc := range scopes {
+		if !polSub.AllowsDestinationHeader(nil, sc.scope) {
+			t.Fatalf("%s: request without Destination header must be allowed", sc.name)
+		}
+		for _, bad := range badDestinations {
+			if polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: bad}}, sc.scope) {
+				t.Fatalf("%s: TargetSubpath=/dav MUST reject Destination %q", sc.name, bad)
+			}
+		}
+		if polSub.AllowsDestinationHeader([]protocol.HeaderField{
+			{Name: "Destination", Value: "/dav/a"},
+			{Name: "Destination", Value: "/dav/b"},
+		}, sc.scope) {
+			t.Fatalf("%s: TargetSubpath=/dav MUST reject duplicate Destination headers", sc.name)
+		}
+		for _, good := range goodDestinations {
+			if !polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: good}}, sc.scope) {
+				t.Fatalf("%s: TargetSubpath=/dav MUST allow valid in-subpath Destination %q", sc.name, good)
+			}
+		}
+	}
+
+	// Scoped capability under TargetSubpath enforces BOTH TargetSubpath and PathPrefix.
+	scoped := &CapabilityScope{PathPrefix: "/dav/pub"}
+	if polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/dav/private/x"}}, scoped) {
+		t.Fatal("scoped /dav/pub MUST reject /dav/private/x")
+	}
+	if !polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://demo.internal/dav/pub/ok.txt"}}, scoped) {
+		t.Fatal("scoped /dav/pub MUST allow /dav/pub/ok.txt")
+	}
+
+	// P1-1/P1-2/P1-3/P1-4 negative tests also apply when TargetSubpath == "" and ONLY CapabilityScope.PathPrefix is set!
+	pubCap := &CapabilityScope{PathPrefix: "/public"}
+	for _, capBypass := range []string{
+		"http://192.0.2.10:8080/public%2Fsecret|x",
+		"/public%2Fsecret/./x",
+		"/%70ublic/./x",
+		"http://192.0.2.10:8080//public/./x",
+		"http://192.0.2.10:8080/public/ok#/../../secret",
+		"/public\u00a0",
+		"/public\u3000",
+		"/public\x0b",
+	} {
+		if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: capBypass}}, pubCap) {
+			t.Fatalf("CapabilityScope=/public MUST reject parser-differential Destination %q", capBypass)
+		}
+	}
+
+	// Positive + negative with spaces & non-ASCII UTF-8 TargetSubpath (zero regressions on valid paths!).
+	polSpace, err := NewDestinationPolicy("http://192.0.2.10:8080/my%20dir", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, okSpace := range []string{
+		"/my%20dir/sub/a.txt",
+		"http://192.0.2.10:8080/my%20dir/文档.txt",
+		"http://demo.internal/my%20dir/a%2Fb.txt",
+	} {
+		if !polSpace.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: okSpace}}, nil) {
+			t.Fatalf("TargetSubpath='/my dir' MUST allow valid Destination %q", okSpace)
+		}
+	}
+	for _, badSpace := range []string{
+		"http://192.0.2.10:8080/my%20dir%2Fescape|x",
+		"/my%20dir%2Fescape/./x",
+	} {
+		if polSpace.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badSpace}}, nil) {
+			t.Fatalf("TargetSubpath='/my dir' MUST reject escape Destination %q", badSpace)
+		}
+	}
+
+	// Root target (TargetSubpath == "") with capScope == nil still lets cross-origin Destination reach upstream (RFC 4918 502).
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://evil.example/dav/x"}}, nil) {
+		t.Fatal("root target without cap prefix should preserve passthrough for upstream RFC 4918 rejection")
+	}
+}

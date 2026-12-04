@@ -243,7 +243,7 @@ export function rewriteSameOriginDestinationHeader(
   backendOrigin: string
 ): string {
   if (!raw || !swOrigin || !backendOrigin) return raw;
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/^[ \t]+|[ \t]+$/g, '');
   if (!trimmed) return raw;
   for (let i = 0; i < trimmed.length; i++) {
     const c = trimmed.charCodeAt(i);
