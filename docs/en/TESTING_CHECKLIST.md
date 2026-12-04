@@ -10,8 +10,11 @@ Before opening a PR or cutting a release, run the unified local machine gate [`s
 # Fast gate (hygiene, web build & unit tests, signaling conformance, doc lint/build, static analysis, Go -race, embedded build)
 scripts/gate.sh
 
-# Full gate (adds headless Chrome CDP E2E against binaries embedding web.DistFS)
+# Full gate (full CI parity: adds web/docs npm audit, govulncheck, and headless Chrome CDP E2E against embedded web.DistFS binaries)
 scripts/gate.sh --full
+
+# Offline full gate (skips network-bound npm audit and govulncheck while still running all local tests and Chrome CDP E2E)
+scripts/gate.sh --full --offline
 ```
 
 Targeted suite runs and inventory lookup:
