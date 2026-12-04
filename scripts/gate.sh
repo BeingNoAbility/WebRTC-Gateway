@@ -3,26 +3,51 @@
 # Single source of truth for the pre-PR command list referenced by AGENTS.md.
 #
 # Usage:
-#   scripts/gate.sh          # fast gate (everything except Chrome CDP E2E)
-#   scripts/gate.sh --full   # also runs unified Chrome CDP browser E2E suite (embedded DistFS)
+#   scripts/gate.sh                   # fast gate (everything except online npm audit & Chrome CDP E2E)
+#   scripts/gate.sh --full            # full CI parity: adds npm audit (web/docs) & Chrome CDP E2E
+#   scripts/gate.sh --full --offline  # full local tests without network vulnerability audits
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 FULL=0
+OFFLINE=0
 for arg in "$@"; do
   case "$arg" in
     --full)
       FULL=1
       ;;
+    --offline)
+      OFFLINE=1
+      ;;
     *)
-      echo "ERROR: unknown argument '$arg' (usage: scripts/gate.sh [--full])" >&2
+      echo "ERROR: unknown argument '$arg' (usage: scripts/gate.sh [--full] [--offline])" >&2
       exit 2
       ;;
   esac
 done
 
 step() { printf '\n==> %s\n' "$*"; }
+
+SKIPPED_TOOLS=()
+GOPATH_BIN="$(go env GOPATH)/bin"
+
+run_go_analyzer() {
+  local name="$1"
+  local install_pkg="$2"
+  local bin=""
+  if command -v "$name" >/dev/null 2>&1; then
+    bin="$name"
+  elif [ -x "${GOPATH_BIN}/${name}" ]; then
+    bin="${GOPATH_BIN}/${name}"
+  fi
+  if [ -n "$bin" ]; then
+    "$bin" ./...
+  else
+    echo "WARN: ${name} is not installed; skipping (CI enforces this — install via: go install ${install_pkg})" >&2
+    SKIPPED_TOOLS+=("$name")
+  fi
+}
 
 step "CHANGELOG drift check (warning only)"
 node scripts/check-changelog-drift.mjs
@@ -34,6 +59,14 @@ node --test test/hygiene/release_hygiene.test.mjs
 step "Web frontend typecheck & build"
 if [ ! -d web/node_modules ]; then
   npm --prefix web ci
+fi
+if [ "$FULL" -eq 1 ]; then
+  if [ "$OFFLINE" -eq 1 ]; then
+    echo "INFO: skipping web npm audit (--offline)"
+    SKIPPED_TOOLS+=("web-npm-audit")
+  else
+    npm --prefix web audit --audit-level=high
+  fi
 fi
 npm --prefix web run build
 if [ -n "$(git ls-files web/dist)" ]; then
@@ -49,6 +82,14 @@ step "Docs lint & build"
 if [ ! -d docs/node_modules ]; then
   npm --prefix docs ci
 fi
+if [ "$FULL" -eq 1 ]; then
+  if [ "$OFFLINE" -eq 1 ]; then
+    echo "INFO: skipping docs npm audit (--offline)"
+    SKIPPED_TOOLS+=("docs-npm-audit")
+  else
+    npm --prefix docs audit --audit-level=high
+  fi
+fi
 npm --prefix docs run docs:lint
 npm --prefix docs run docs:build
 
@@ -61,16 +102,14 @@ if [ -n "$unformatted" ]; then
 fi
 go vet ./...
 go vet -tags embedweb ./...
-if command -v staticcheck >/dev/null 2>&1; then
-  staticcheck ./...
-elif [ -x "$(go env GOPATH)/bin/staticcheck" ]; then
-  "$(go env GOPATH)/bin/staticcheck" ./...
+run_go_analyzer "staticcheck" "honnef.co/go/tools/cmd/staticcheck@v0.8.2"
+if [ "$OFFLINE" -eq 1 ]; then
+  echo "INFO: skipping govulncheck (--offline)"
+  SKIPPED_TOOLS+=("govulncheck")
+else
+  run_go_analyzer "govulncheck" "golang.org/x/vuln/cmd/govulncheck@v1.10.0"
 fi
-if command -v gosec >/dev/null 2>&1; then
-  gosec ./...
-elif [ -x "$(go env GOPATH)/bin/gosec" ]; then
-  "$(go env GOPATH)/bin/gosec" ./...
-fi
+run_go_analyzer "gosec" "github.com/securego/gosec/v2/cmd/gosec@v2.30.0"
 
 step "Go unit & integration tests (-race -short -tags embedweb)"
 go test -race -short -tags embedweb ./...
@@ -118,4 +157,8 @@ if [ "$FULL" -eq 1 ]; then
   SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=120000 test/e2e/browser_suite.test.mjs
 fi
 
-printf '\nAll gate checks passed.\n'
+if [ "${#SKIPPED_TOOLS[@]}" -gt 0 ]; then
+  printf '\nAll executed gate checks passed (WARN: skipped CI checks: %s).\n' "${SKIPPED_TOOLS[*]}"
+else
+  printf '\nAll gate checks passed.\n'
+fi

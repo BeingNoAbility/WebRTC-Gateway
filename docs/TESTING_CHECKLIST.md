@@ -10,8 +10,11 @@
 # 快速门禁（发版卫生、Web 构建与单测、信令黑盒一致性、文档 lint/构建、静态分析与 Go -race、内嵌构建）
 scripts/gate.sh
 
-# 完整门禁（额外运行基于内嵌 web.DistFS 的无头 Chrome CDP 端到端套件）
+# 完整门禁（与 CI 完全对齐：额外执行 web/docs npm audit、govulncheck 及内嵌 web.DistFS 的无头 Chrome CDP 端到端套件）
 scripts/gate.sh --full
+
+# 离线完整门禁（跳过需联网的 npm audit 与 govulncheck，仍运行全部本地测试与 Chrome CDP 套件）
+scripts/gate.sh --full --offline
 ```
 
 定向运行与检索单套件：
