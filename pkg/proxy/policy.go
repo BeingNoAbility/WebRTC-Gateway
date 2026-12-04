@@ -110,9 +110,11 @@ func (c *CapabilityScope) AllowsDestination(kind uint8, method string, dest *Res
 }
 
 // AllowsDestinationHeader validates RFC 4918 WebDAV Destination headers (e.g. COPY/MOVE)
-// against a capability scope's PathPrefix so writable subpath shares cannot write outside their prefix (P1-4 / G2).
+// against both TargetSubpath (unconditionally for Owner, Public, and capability sessions)
+// and any restricted CapabilityScope.PathPrefix so writes cannot escape either boundary (P1-4 / G2).
 func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderField, capScope *CapabilityScope) bool {
-	if capScope == nil || capScope.PathPrefix == "" || capScope.PathPrefix == "/" {
+	hasCapPrefix := capScope != nil && capScope.PathPrefix != "" && capScope.PathPrefix != "/"
+	if p.TargetSubpath == "" && !hasCapPrefix {
 		return true
 	}
 	seen := false
@@ -124,9 +126,17 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 			return false
 		}
 		seen = true
-		raw := strings.TrimSpace(f.Value)
-		if raw == "" {
+		// Trim ONLY RFC 9110 §5.5 OWS (SP / HTAB), matching net/textproto.TrimString.
+		// Using strings.TrimSpace would strip Unicode whitespace (\u00a0, \u3000) and ASCII
+		// \v/\f/\r/\n before the CTL and prefix checks while net/http transmits them verbatim (P1-4).
+		raw := strings.Trim(f.Value, " \t")
+		if raw == "" || strings.ContainsRune(raw, '#') {
 			return false
+		}
+		for i := 0; i < len(raw); i++ {
+			if raw[i] < 0x20 || raw[i] == 0x7f {
+				return false
+			}
 		}
 		var rawPath string
 		if strings.HasPrefix(raw, "/") {
@@ -136,30 +146,41 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 			rawPath = raw
 		} else {
 			u, err := url.Parse(raw)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 				return false
 			}
-			ep := u.EscapedPath()
-			if ep == "" {
-				ep = "/"
+			// Preserve exact un-collapsed wire path (u.RawPath) before u.EscapedPath() fallback:
+			// Go's EscapedPath() silently discards u.RawPath whenever any byte such as '|', space,
+			// or non-ASCII fails validEncoded(), which would turn `%2F` into '/' (P1-1).
+			rawPath = u.RawPath
+			if rawPath == "" {
+				rawPath = u.EscapedPath()
 			}
-			rawPath = ep
+			if rawPath == "" {
+				rawPath = "/"
+			}
 		}
-		// If TargetSubpath is configured, the literal upstream Destination header is NOT rewritten,
-		// so require BOTH canonical decoded and wire paths to stay inside TargetSubpath instead of
-		// relying on Resolve auto-prefixing.
+		// Because the proxy forwards Destination headers verbatim without path normalization,
+		// reject any literal or percent-encoded dot-segments (`.`/`..`/`%2e`/`%2e%2e`) before
+		// parseAndCleanPath can collapse them and mask wire-boundary bypasses such as
+		// `/dav%2Fsecret/./x`, `/%64av/./x`, or `http://host//dav/./x` (P1-2).
+		destReqPath, _, _ := splitPathQuery(rawPath)
+		if hasRawDotSegment(destReqPath) {
+			return false
+		}
+		parsedDest, perr := parseAndCleanPath(rawPath)
+		if perr != nil {
+			return false
+		}
+		// If TargetSubpath is configured, require BOTH canonical decoded and un-collapsed wire
+		// paths to stay inside TargetSubpath instead of relying on Resolve auto-prefixing.
 		if p.TargetSubpath != "" {
-			parsedDest, perr := parseAndCleanPath(rawPath)
-			if perr != nil {
-				return false
-			}
 			rawCheck := parsedDest.wireRawPath
 			if rawCheck == "" {
 				rawCheck = (&url.URL{Path: parsedDest.wirePath}).EscapedPath()
 			}
-			underSub := isUnderSubpath(parsedDest.canonicalPath, p.TargetSubpath) &&
-				isWireUnderPrefix(rawCheck, p.TargetSubpath)
-			if !underSub {
+			if !isUnderSubpath(parsedDest.canonicalPath, p.TargetSubpath) ||
+				!isWireUnderPrefix(rawCheck, p.TargetSubpath) {
 				return false
 			}
 		}
@@ -167,7 +188,7 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 		if err != nil {
 			return false
 		}
-		if !capScope.AllowsPath(resolved) {
+		if hasCapPrefix && !capScope.AllowsPath(resolved) {
 			return false
 		}
 	}
@@ -227,7 +248,8 @@ func (p *DestinationPolicy) rewriteVirtualDestinationHeader(raw string) string {
 		return raw
 	}
 	virtualOrigin := *vp
-	trimmed := strings.TrimSpace(raw)
+	// Trim ONLY RFC 9110 §5.5 OWS (SP / HTAB) to stay consistent with net/http and AllowsDestinationHeader (P1-4).
+	trimmed := strings.Trim(raw, " \t")
 	if trimmed == "" {
 		return raw
 	}

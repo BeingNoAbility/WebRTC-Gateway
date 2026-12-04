@@ -1208,3 +1208,99 @@ func TestRound7_SuppressGoDefaultUserAgentHTTPAndWS(t *testing.T) {
 		t.Fatalf("BUG-02 WS absent UA leaked %q (must NOT leak Go-http-client/1.1)", seenUA["/ws-absent"])
 	}
 }
+
+func TestHTTPProxy_TargetSubpathBlocksDestinationEscapeForOwnerAndRootCap(t *testing.T) {
+	var upstreamHits int
+	var lastDest string
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamHits++
+		lastDest = r.Header.Get("Destination")
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("moved"))
+	}))
+	defer upstream.Close()
+
+	pol, err := NewDestinationPolicy(upstream.URL+"/dav", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.SetVirtualOrigin("http://davnode.internal")
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doMove := func(destHdr string, scope *CapabilityScope) (*protocol.ResponseHeaders, string) {
+		t.Helper()
+		cm, sm := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			rh, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			if derr != nil {
+				return
+			}
+			hp.HandleStream(st, rh, "198.51.100.1", nil, scope)
+		}()
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: protocol.FetchCtxSameOriginClient,
+			Method:   "MOVE",
+			Target:   "/dav/src.txt",
+			Headers:  []protocol.HeaderField{{Name: "destination", Value: destHdr}},
+		})
+		st, err := cm.OpenStream(tlv, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		rawHdr, err := st.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := protocol.DecodeResponseHeaders(rawHdr)
+		body, _ := io.ReadAll(st)
+		<-done
+		return resp, string(body)
+	}
+
+	// 1. Owner / Public (capScope == nil): escape outside /dav MUST return 403 and NEVER dial upstream!
+	for _, bad := range []string{"http://davnode.internal/secret.txt", "/secret.txt", "/dav/..%2fsecret.txt"} {
+		resp, body := doMove(bad, nil)
+		if resp.Status != http.StatusForbidden || !strings.Contains(body, "destination not allowed") {
+			t.Fatalf("nil capScope escape %q expected 403 'destination not allowed', got status=%d body=%q", bad, resp.Status, body)
+		}
+	}
+
+	// 2. Root-path capability (PathPrefix == "/"): escape outside /dav MUST return 403 and NEVER dial upstream!
+	rootCap := &CapabilityScope{PathPrefix: "/"}
+	respRootCap, bodyRootCap := doMove("http://davnode.internal/secret.txt", rootCap)
+	if respRootCap.Status != http.StatusForbidden || !strings.Contains(bodyRootCap, "forbidden by share capability scope") {
+		t.Fatalf("root cap escape expected 403 'forbidden by share capability scope', got status=%d body=%q", respRootCap.Status, bodyRootCap)
+	}
+
+	mu.Lock()
+	if upstreamHits != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 upstream hits on blocked TargetSubpath Destination escapes, got %d", upstreamHits)
+	}
+	mu.Unlock()
+
+	// 3. Valid in-subpath Destination succeeds with 201 and translates virtualOrigin to EffectiveOrigin().
+	respOk, _ := doMove("http://davnode.internal/dav/dst.txt", nil)
+	if respOk.Status != http.StatusCreated {
+		t.Fatalf("valid in-subpath MOVE expected 201, got %d", respOk.Status)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if upstreamHits != 1 || lastDest != upstream.URL+"/dav/dst.txt" {
+		t.Fatalf("expected 1 upstream hit with Destination=%q, got hits=%d dest=%q", upstream.URL+"/dav/dst.txt", upstreamHits, lastDest)
+	}
+}

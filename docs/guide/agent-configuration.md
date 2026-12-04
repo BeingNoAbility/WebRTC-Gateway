@@ -22,7 +22,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-config` | `CONFIG_FILE` | — | 空 | 显式 YAML/JSON 配置文件路径 |
 | `-id` | `NODE_ID` | `node_id` | `homeserver` | 节点代号（自动按 DNS 规范转为小写；仅允许小写字母、数字、点、连字符，禁止 `sbx-` 前缀） |
 | `-signal` | `SIGNAL_URL` | `signal_url` | `ws://127.0.0.1:8888/ws` | 信令服务基地址（携带密钥连非回环地址时默认要求 `wss://`） |
-| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | 信令集群或节点专属准入密钥（HTTP Upgrade Bearer） |
+| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | 信令集群或节点专属准入密钥（HTTP Upgrade Bearer；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
 | `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | 空 | 访客 DTLS 通道内 RFC 9383 SPAKE2+ 口令（未设且无 `-allow-public` 时拒绝启动；与 `-allow-public` 互斥） |
 | `-target` | `TARGET_URL` | `target_url` | 空 | 本地 HTTP/HTTPS 反代目标（与 `-dir`/`-file` 三选一） |
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | 空 | 只读静态目录或单文件分享（`os.Root` 适配器，与 `-target` 互斥） |
@@ -42,7 +42,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-hide-dotfiles` | `HIDE_DOTFILES` | `hide_dotfiles` | `true` | 隐藏点文件与点目录 |
 | `-follow-symlinks` | `FOLLOW_SYMLINKS` | `follow_symlinks` | `false` | 显式允许在根目录与当前能力 `path_prefix` 边界内解析有限跳数符号链接（默认 Fail-Closed `O_NOFOLLOW` 拒绝一切软链） |
 | `-file-inline-active` | `FILE_INLINE_ACTIVE` | `file_inline_active` | `false` | 允许静态文件内联执行脚本（关闭默认全文件 `CSP: sandbox`） |
-| `-upstream-host` | `UPSTREAM_HOST` | `upstream_host` | 空 | 覆写上游虚拟主机 `Host` 头（RFC 9110 `host[:port]`，仅 `-target` 有效，同步作用于 `Origin`/`Location`/CookieJar） |
+| `-upstream-host` | `UPSTREAM_HOST` | `upstream_host` | 空 | 覆写上游虚拟主机 `Host` 头（RFC 9110 `host[:port]`，仅 `-target` 有效，同步作用于 `Origin`/`Referer`/`Location`/WebDAV `Destination` 与 `ProxyCookieJar`） |
 | `-proxy` | `PROXY_URL` | `proxy_url` | 空 | 出站 HTTP/HTTPS/SOCKS5 代理（无效 URL 启动即拒） |
 | `-sni` | `SNI` | `sni` | 空 | HTTPS 目标服务的 TLS SNI 覆盖 |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | 通过 mDNS 与 Fail-Closed 出站候选清洗隐藏内网 LAN/Docker/VPN 宿主 ICE IP |

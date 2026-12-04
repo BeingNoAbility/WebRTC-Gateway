@@ -35,9 +35,10 @@ Visitors can also enter an RFC 7065 TURN URI in the SmartPill Settings modal (us
 | Error Message | Cause | Fix |
 | :--- | :--- | :--- |
 | `SIGNAL_SECRET (or node_secrets_file) is required unless -allow-anonymous-agents is explicitly enabled` / `must be at least 16 bytes` | Missing or too-short cluster/node admission secret on Signal | Set at least 16 bytes via `SIGNAL_SECRET`, `SIGNAL_SECRET_FILE`, or `-node-secrets-file`, or pass `-allow-anonymous-agents` for local dev |
+| `must not have leading or trailing whitespace` / `contains forbidden control characters` | `SIGNAL_SECRET` or `-node-secrets-file` secret contains leading/trailing whitespace or control characters | Check the secret file or env var (`*_FILE` strips only trailing `\r\n`) and remove stray spaces or invisible control characters |
 | `non-loopback bind requires explicit -portal-origin and -sandbox-origin` / `must be configured together` | Signal bound to a non-loopback `-addr` without explicit origins, or configured only one of `-portal-origin` / `-sandbox-origin` | Configure both `-portal-origin` and `-sandbox-origin` (add `-allow-same-site-sandbox` for Tier 2 single-root setups); for local dev bind a loopback `-addr` (defaults to `*.localhost`, or pass `-dev` explicitly) |
 | `ACCESS_SECRET is required` | Missing visitor secret on Agent | Set `ACCESS_SECRET` / `ACCESS_SECRET_FILE`, or pass `-allow-public` explicitly |
-| `Specify exactly ONE of -target, -dir, or -file` | Zero or multiple backend modes set | Specify exactly one of `-target`, `-dir`, or `-file` |
+| `specify exactly ONE of -target, -dir, or -file` | Zero or multiple backend modes set | Specify exactly one of `-target`, `-dir`, or `-file` |
 | `unknown field ...` | Typo or invalid YAML key in config file | Check keys against `configs/*.example.yaml` (`KnownFields(true)` is enforced) |
 
 ### 3. Red-Screen Blocker: "Agent Identity Public Key Changed"
@@ -98,3 +99,6 @@ To enforce Fail-Closed sandbox containment (`destination === 'document'` is unco
 
 ### Q: Why does a Linux distro `chromium` package time out with `Timed out waiting for sandbox Service Worker bridge to initialize`?
 Some distro-packaged Chromium builds (such as Debian `chromium` 156) deny third-party cross-site iframe Service Worker registration by default (logging `The user denied permission to use Service Worker`). Use official Google Chrome, Chrome for Testing, or Microsoft Edge, or allow site data and Service Workers for the sandbox origin in browser settings.
+
+### Q: What if an upstream app needs `SharedArrayBuffer` or multi-threaded WASM and reports `crossOriginIsolated` is disabled?
+Normal/owner sessions can click "Enable Isolated Mode" on Portal's COI prompt banner to reload into `/?coi=1`, while **capability share-link guests require the Agent operator to enable it** (`-cross-origin-isolated`, `CROSS_ORIGIN_ISOLATED=true`, or `cross_origin_isolated: true`) and reopen the link. Under COI, Portal and SW inject or normalize `CORP: cross-origin` and `COEP: require-corp` (upgrading missing or `credentialless` COEP headers to `require-corp` for Safari compatibility), so unsupported external third-party subresources remain restricted by browser COEP rules.
