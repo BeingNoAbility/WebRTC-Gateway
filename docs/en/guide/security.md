@@ -34,6 +34,7 @@ flowchart LR
 - **Key Pinning and Fail-Closed SSH-Style TOFU**:
   - Links carrying `#node?pk=<22-char-sha256>` enforce non-bypassable pinning, and a mismatched `?pk=` cannot silently override an already-trusted `IndexedDB` TOFU entry;
   - Bare `#node` visits commit TOFU only after Ed25519 verification and channel authentication succeed; `IndexedDB` I/O failures fail closed, and key mismatches trigger a hard red-screen block before password entry.
+- **Post-Quantum Transport Posture and Roadmap**: Built-in signaling HTTPS/WSS and upstream proxy TLS clients use Go 1.26 stdlib defaults, automatically enabling TLS 1.3 hybrid ML-KEM key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) against Harvest-Now-Decrypt-Later (HNDL) capture; WebRTC DataChannels currently use DTLS 1.2 and will upgrade smoothly to DTLS 1.3 + hybrid `X25519MLKEM768` once upstream `pion/webrtc/v5` (`pion/dtls/v4`) reaches GA. Ed25519 signatures protect online anti-MITM verification and capability tokens (never decrypting archived traffic), while SPAKE2+ runs strictly inside DTLS ciphertext; see the [Roadmap](../TODO) for long-term algorithm-agility plans.
 
 ---
 

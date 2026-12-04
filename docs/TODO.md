@@ -47,8 +47,9 @@
 
 ---
 
-## Track C：`v5.1` / `v5.2` 运维打包与访客体验增强
+## Track C：`v5.1` / `v5.2` 传输安全演进、运维打包与访客体验增强
 
+- **`TD-SEC-01` P2P 数据面升级至 DTLS 1.3 与混合后量子密钥交换（触发条件：`pion/webrtc/v5` 正式 GA）**：升级 `go.mod` 至 `pion/webrtc/v5`（引入 `pion/dtls/v4`），在保持线协议零变更、前端零改动及向后兼容 DTLS 1.2 自动回退的前提下，与现代浏览器协商 **DTLS 1.3 + 混合 `X25519MLKEM768`**，消除数据面“先截获、后解密（HNDL）”暴露面；补充 Chrome CDP E2E 与 `coturn` 中继场景测试，验证较大后量子握手分片在受限 MTU 下的建联稳定性；新增 DTLS 协商版本监控指标，并评估为 `signal` 内置 HTTPS 增加可选 `-tls-min-version` 硬化开关（同时保持 Go 默认混合 ML-KEM `CurvePreferences` 不被覆写）。
 - **`TD-OPS-01` 版本化 `deploy/` 模板、Compose Profiles 与二进制制品溯源**：新增 `deploy/` 目录存放可校验的硬化 `systemd` 单元与 Nginx / Caddy 模板并随 Release 归档打包；为根目录 `docker-compose.yml` 增加 `profiles: [server]` / `profiles: [agent]` 与 Docker `secrets`（`*_FILE`）示例，消除单机强耦合；修复 `Dockerfile.server` `HEALTHCHECK` 无法感知 CLI 覆写 `-addr`/`-tls-auto` 的问题；为 `.github/workflows/release.yml` 二进制归档增加 `actions/attest-build-provenance`，并避免打标签时 `release.yml` 与 `docker.yml` 重复跑两遍全量门禁。
 - **`TD-UX-01` 面向非技术访客的渐进式界面细节**：在能力分享访客模式下默认折叠 SmartPill 原始 RTT/信道与开发者日志（提供“诊断详情”开关按需展开）；在分享链接弹窗内置零依赖 SVG 二维码方便手机扫码；当能力分享访客按 F5 或新标签打开导致 `cap=` 已剥离时，在认证弹窗给出温和提示（说明“若你使用的是临时分享链接，请重新点击原链接打开”）。
 
@@ -59,3 +60,4 @@
 > 任何进入本轨道的事项必须遵循 [核心原则第二节](./CONSTITUTION.md#二、变更尺度与演进机制) 与 [RFC 提案流程](./rfcs/index.md)，并在启动规划前全仓清查源码中的 `TODO(major):` 标记。
 
 - **`TD-RFC-01` 传输层与重连重评候选**：依据 [设计边界与架构权衡](./DESIGN_TRADEOFFS.md#二、当前架构权衡与重评条件)，持续跟踪三项重评前提：① 浏览器标准化原生 P2P WebTransport / QUIC Streams 替代单 PC 12 条 SCTP 信道池；② 纯标准 RFC 8839 极简 ICE Restart 方案（无自研加密棘轮）在蜂窝/Wi-Fi 漫游下稳定保活长连接 WS 与大文件上传；③ 无需手工易错配置、可密码学验证的前端静态分发方案以进一步缩减信令 TCB。
+- **`TD-RFC-02` 后量子身份签名与算法敏捷性候选（触发条件：Chrome / Firefox / Safari 全三大浏览器原生 WebCrypto `ML-DSA` 稳定发布且 Go 标准库就绪）**：面向 NSA PP-26-4956 / CNSA 2.0 长期演进趋势，在严守 [核心原则](./CONSTITUTION.md#原则二-零客户端)（零客户端、零实验 Flag）前提下通过 RFC 设计协议级算法敏捷性：① 规划节点身份与转录签名的 `Ed25519` 至混合/后量子签名平滑迁移；② 重构能力分享令牌载荷形态，避免数 KB 级后量子签名撑爆分享链接 URL 与二维码容量；③ 扩展 `pkg/agent/sdp.go` 支持 `sha-384` DTLS 证书指纹协商；④ 持续跟踪 IETF PQ-PAKE 标准化进展，评估未来升级通道内 RFC 9383 SPAKE2+。
