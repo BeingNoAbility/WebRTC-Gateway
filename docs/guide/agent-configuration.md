@@ -72,7 +72,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-sandbox-origin` | `SANDBOX_ORIGIN` | `sandbox_origin` | 空 | 启动期显式沙箱源：Tier 1 跨站通配符（`https://*.sandbox.example.net`）或 Tier 2 受限固定单域（`https://app.example.net`） |
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | Agent 集群默认注册密钥（不少于 16 字节；密钥文件仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab；未设且无 `-node-secrets-file` / `-allow-anonymous-agents` 时拒绝启动） |
 | `-allow-same-site-sandbox` | `ALLOW_SAME_SITE_SANDBOX` | `allow_same_site_sandbox` | `false` | 显式允许 Tier 2 单根域同站通配符沙箱（自动附加 `Origin-Agent-Cluster: ?1` 并展示警示条） |
-| `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | 空 | 持久化各 `node_id` Ed25519 公钥绑定表的 JSON 文件（`AtomicFileStore` 原子写入，重启防抢注） |
+| `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | 空 | 持久化各 `node_id` Ed25519 公钥绑定表的 JSON 文件（经 `pkg/state` `LatestFileWriter` / `WriteAtomic` 原子写入，重启防抢注） |
 | `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | 空 | 正式 TLS 证书与私钥（支持磁盘变更热重载；前置 Nginx/Caddy 时留空） |
 | `-dev` | `DEV_MODE` | `dev` | `false` | 显式启用本地回环开发模式（`localhost` + `*.localhost`，仅限回环 `-addr` 且按 IPv4/IPv6 地址族隔离） |
 | `-check` | — | — | `false` | 校验配置、域名策略与 TLS 证书，打印生效摘要后退出（不绑定端口） |

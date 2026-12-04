@@ -212,6 +212,26 @@ function initBridgeRuntime(): void {
       } catch {
         // ignore
       }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      let code = 'SW_ATTACH_FAILED';
+      if (!('serviceWorker' in navigator)) {
+        code = 'SW_UNSUPPORTED';
+      } else if (/denied|SecurityError|permission|storage|blocked/i.test(rawMsg)) {
+        code = 'SW_DENIED';
+      }
+      try {
+        window.parent.postMessage(
+          {
+            type: 'P2P_BRIDGE_ERROR',
+            tabId: data.tabId,
+            code,
+            message: rawMsg.slice(0, 240),
+          },
+          ev.origin
+        );
+      } catch {
+        // ignore
+      }
       console.error('[P2P Bridge] Failed to attach Service Worker port:', err);
     }
   });

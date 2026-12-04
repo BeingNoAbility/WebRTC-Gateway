@@ -7755,3 +7755,190 @@ test('Round 7 regressions: WebDAV Destination, User-Agent synthesis, Firefox/Web
     }
   }
 });
+
+test('v5.0 GA UX & correctness regressions: i18n mappers, SW nav HTML error cards (XSS-safe), and ESM Worker duplex rewrite', async () => {
+  const i18nMod = await loadTsModule('web/src/portal/i18n.ts');
+  const fetchRouterMod = await loadTsModule('web/src/sw/fetch_router.ts');
+  const htmlInjMod = await loadTsModule('web/src/sw/html_injector.ts');
+
+  // 1. i18n mappers localize technical English statuses/errors cleanly in both ZH and EN.
+  const prevLang = i18nMod.getLang();
+  try {
+    i18nMod.setLang('zh');
+    const zhNat = i18nMod.localizeStatusNotice('error', 'nas', 'WebRTC handshake timed out (received 0 ICE candidates from Agent)');
+    assert.equal(zhNat.isError, true);
+    assert.equal(zhNat.showSettings, true);
+    assert.equal(zhNat.showRetry, true);
+    assert.match(zhNat.desc, /NAT|TURN/);
+    assert.match(zhNat.techDetail || '', /WebRTC handshake timed out/);
+
+    const zhWrongPw = i18nMod.localizeAuthError('AUTH_FAILED', 'invalid access password', undefined, false);
+    assert.match(zhWrongPw.summary, /密码不正确/);
+    const zhRevoked = i18nMod.localizeAuthError('CAP_REVOKED_OR_FULL', 'capability token revoked or connection limit reached', undefined, true);
+    assert.match(zhRevoked.summary, /撤销/);
+    assert.match(zhRevoked.summary, /上限/);
+    const zhExpired = i18nMod.localizeAuthError('CAP_INVALID', 'capability token expired', undefined, true);
+    assert.match(zhExpired.summary, /已过期/);
+    const zhSwDenied = i18nMod.localizeBridgeError('SW_DENIED', 'SecurityError: denied');
+    assert.match(zhSwDenied.title, /隔离沙箱/);
+    const zhSwAttach = i18nMod.localizeBridgeError('SW_ATTACH_FAILED', 'boom');
+    const zhSwTimeout = i18nMod.localizeBridgeError('SW_TIMEOUT', 'timeout');
+    assert.notEqual(zhSwAttach.title, zhSwTimeout.title, 'SW_ATTACH_FAILED should have distinct title from SW_TIMEOUT');
+
+    i18nMod.setLang('en');
+    const enRevoked = i18nMod.localizeAuthError('CAP_REVOKED_OR_FULL', 'capability token revoked or connection limit reached', undefined, true);
+    assert.match(enRevoked.summary, /revoked/i);
+    assert.match(enRevoked.summary, /limit/i);
+    const enTurnRelogin = i18nMod.localizeStatusNotice('error', 'nas', 'TURN Relay Only requires re-entering the TURN password in ICE Settings');
+    assert.equal(enTurnRelogin.showSettings, true);
+    assert.match(enTurnRelogin.desc, /TURN password/i);
+  } finally {
+    i18nMod.setLang(prevLang);
+  }
+
+  // 2. SW navigation error card is zero-script HTML, escapes XSS, blocks unsafe retry hrefs (incl. /\), and preserves strict CSP.
+  {
+    const resp502 = fetchRouterMod.buildGatewayNavErrorResponse(
+      502,
+      '<script>alert(1)</script> upstream failed',
+      true,
+      'https://portal.example.com',
+      '/app/page?x=1'
+    );
+    assert.equal(resp502.status, 502);
+    assert.match(resp502.headers.get('content-type') || '', /^text\/html/i);
+    const csp502 = resp502.headers.get('content-security-policy') || '';
+    assert.match(csp502, /default-src 'none'/);
+    assert.match(csp502, /script-src 'none'/);
+    assert.match(csp502, /base-uri 'none'/);
+    assert.match(csp502, /form-action 'none'/);
+    assert.match(csp502, /frame-ancestors 'self' https:\/\/portal\.example\.com/);
+    assert.equal(resp502.headers.get('cross-origin-embedder-policy'), 'require-corp');
+    const html502 = await resp502.text();
+    assert.equal(html502.includes('<script>alert(1)</script>'), false, 'must HTML-escape techDetail');
+    assert.ok(html502.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.ok(html502.includes('href="/app/page?x=1"'), '502 nav card includes safe same-origin retry link');
+
+    const respBackslash = fetchRouterMod.buildGatewayNavErrorResponse(
+      502,
+      'upstream err',
+      false,
+      'https://portal.example.com',
+      '/\\evil.example/steal'
+    );
+    const htmlBackslash = await respBackslash.text();
+    assert.equal(htmlBackslash.includes('evil.example'), false, 'must reject /\\ backslash open-redirect retryPath');
+
+    const resp403 = fetchRouterMod.buildGatewayNavErrorResponse(
+      403,
+      'Forbidden: unbound',
+      false,
+      undefined,
+      '//evil.example/steal'
+    );
+    assert.equal(resp403.status, 403);
+    const html403 = await resp403.text();
+    assert.equal(html403.includes('evil.example'), false, '403 nav card must never emit retry link or protocol-relative href');
+    assert.equal(html403.includes('<script'), false, 'nav error card must be strictly zero-script');
+  }
+
+  // 3. ESM Worker inline patch rewrites streaming Request(backendOrigin) with duplex:'half', keepalive:false, and init.body overrides.
+  {
+    const swOrigin = 'https://sbx-11223344556677889900aabb.sandbox.example.net';
+    const backendOrigin = 'http://127.0.0.1:8080';
+    const injected = htmlInjMod.injectWorkerBootstrap('export const ok = 1;', swOrigin, { backendOrigin });
+    const preamble = injected.split('export const ok = 1;')[0];
+    assert.ok(preamble.includes("duplex='half'"), 'ESM Worker rewrite must pass duplex=half for streaming Request bodies');
+
+    const seen = [];
+    const fakeGlobal = {
+      location: { href: `${swOrigin}/worker.mjs`, origin: swOrigin },
+      navigator: { userAgent: 'Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36' },
+      URL,
+      Request: class FakeRequest {
+        constructor(input, init) {
+          this.url = typeof input === 'string' ? input : input.url;
+          this.method = init?.method || 'POST';
+          this.headers = init?.headers || new Headers();
+          this.mode = init?.mode || 'cors';
+          this.body = init?.body ?? null;
+          this.keepalive = Boolean(init?.keepalive);
+          this.duplex = init?.duplex;
+          if (this.mode === 'navigate') {
+            throw new TypeError('Request mode cannot be navigate');
+          }
+          if (this.body != null && this.duplex !== 'half') {
+            throw new TypeError('RequestInit: duplex option is required when sending a body.');
+          }
+          if (this.body != null && this.keepalive) {
+            throw new TypeError('RequestInit: keepalive is not supported with ReadableStream body.');
+          }
+        }
+      },
+      importScripts() {
+        throw new TypeError('Module scripts do not support importScripts');
+      },
+      fetch(u, init) {
+        if (u instanceof fakeGlobal.Request && u.body != null && init?.keepalive) {
+          throw new TypeError('fetch: keepalive is not supported with ReadableStream body.');
+        }
+        seen.push({ u, init });
+        return Promise.resolve('ok');
+      },
+    };
+    const runner = new Function(
+      'globalThis',
+      'location',
+      'navigator',
+      'URL',
+      'Request',
+      'importScripts',
+      preamble
+    );
+    runner(
+      fakeGlobal,
+      fakeGlobal.location,
+      fakeGlobal.navigator,
+      fakeGlobal.URL,
+      fakeGlobal.Request,
+      fakeGlobal.importScripts
+    );
+    const mkStream = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); c.close(); } });
+
+    // 3a: Streaming POST with keepalive:true on Request + init.keepalive:true (must drop keepalive & stay rewritten!)
+    const kaReq = new fakeGlobal.Request(`${backendOrigin}/beacon`, {
+      method: 'POST',
+      body: mkStream(),
+      duplex: 'half',
+    });
+    kaReq.keepalive = true;
+    await fakeGlobal.fetch(kaReq, { keepalive: true });
+    assert.equal(seen[0].u.url, '/beacon');
+    assert.equal(seen[0].u.duplex, 'half');
+    assert.equal(seen[0].u.keepalive, false);
+    assert.equal(seen[0].init?.keepalive, false);
+
+    // 3b: Request with body overridden by init.body (must omit u.body/duplex on base Request & stay rewritten!)
+    const overrideReq = new fakeGlobal.Request(`${backendOrigin}/override`, {
+      method: 'POST',
+      body: mkStream(),
+      duplex: 'half',
+    });
+    await fakeGlobal.fetch(overrideReq, { body: 'replacement-body' });
+    assert.equal(seen[1].u.url, '/override');
+    assert.equal(seen[1].u.body, null);
+    assert.equal(seen[1].init?.body, 'replacement-body');
+
+    // 3c: Request with mode:'navigate' clamped to same-origin and method override to GET drops stream body
+    const navReq = new fakeGlobal.Request(`${backendOrigin}/to-get`, {
+      method: 'POST',
+      body: mkStream(),
+      duplex: 'half',
+    });
+    navReq.mode = 'navigate';
+    await fakeGlobal.fetch(navReq, { method: 'GET' });
+    assert.equal(seen[2].u.url, '/to-get');
+    assert.equal(seen[2].u.mode, 'same-origin');
+    assert.equal(seen[2].u.body, null);
+  }
+});

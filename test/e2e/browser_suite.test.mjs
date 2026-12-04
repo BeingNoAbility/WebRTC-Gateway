@@ -3360,7 +3360,7 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       localStorage.removeItem('p2p_gw_ice_prefs');
       const pillBtn = document.querySelector('.p2p-pill-btn');
       if (pillBtn) pillBtn.click();
-      const settingsBtn = [...document.querySelectorAll('button')].find(b => /ICE Settings|网络设置/.test(b.textContent || ''));
+      const settingsBtn = document.querySelector('button[data-action="settings"]') || [...document.querySelectorAll('button')].find(b => /Network Settings|ICE Settings|网络设置/.test(b.textContent || ''));
       if (!settingsBtn) return { noSettingsBtn: true };
       settingsBtn.click();
       const card = document.querySelector('.p2p-modal-card');

@@ -83,6 +83,20 @@ func (a *Agent) dispatchStream(sess *VisitorSession, stream *mux.Stream) {
 			stream.Reset(protocol.ErrCodeForbidden)
 			return
 		}
+		if !sess.tryAcquireWSSlot() {
+			if ok, sup := a.errLogWSLimit.allow(agentErrorLogInterval); ok {
+				if sup > 0 {
+					log.Printf("[Agent] Rejected WebSocket stream: per-session limit (%d) reached (session=%s suppressed=%d)",
+						protocol.DefaultMaxWSConns, sanitizeLogField(sess.signalSessionID), sup)
+				} else {
+					log.Printf("[Agent] Rejected WebSocket stream: per-session limit (%d) reached (session=%s)",
+						protocol.DefaultMaxWSConns, sanitizeLogField(sess.signalSessionID))
+				}
+			}
+			stream.Reset(protocol.ErrCodeRefusedStream)
+			return
+		}
+		defer sess.activeWS.Add(-1)
 		a.cfg.WSProxy.HandleStream(stream, reqHdr, clientIP, jar, capScope)
 	case protocol.StreamKindHTTP:
 		a.cfg.HTTPProxy.HandleStream(stream, reqHdr, clientIP, jar, capScope)

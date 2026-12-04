@@ -1,0 +1,61 @@
+# 演进规划与技术债待办 (Roadmap & Tech-Debt Backlog)
+
+> **定位**：本文档是 `v5.0.0` 契约冻结后的**活待办清单（Living Backlog）**，集中登记已识别但刻意延后至 `v5.1+` 的结构拆解、类型/测试治理、可观测性升级、运维打包与访客体验增强事项，防止在日常迭代中遗忘或演变为失控的技术债。
+>
+> **维护纪律（随改随增、做完即删）**：
+> - **新增**：在审计、代码审查或功能权衡中决定延后的非阻塞重构、运维项或体验项，**必须**在同一 PR 中按下方格式追加条目（编号、目标里程碑、涉及模块与验收口径），并在中英文镜像 `docs/TODO.md` 与 `docs/en/TODO.md` 保持同步；
+> - **删减 / 收敛**：条目在某次 PR 中完成后，**必须**在同一 PR 中从本文移除（已完成里程碑变更统一沉淀到 `CHANGELOG.md`，避免本文沦为“打勾墓地”）；若仅完成其中一部分，只保留未完成的子项；
+> - **与 `TODO(major):` 的分工**：涉及破坏线协议/配置契约或跨层不变量的源码妥协，仍须按 [核心原则第二节](./CONSTITUTION.md#二、变更尺度与演进机制) 在源码中标注可检索的 `TODO(major):`，并同步登记到下方 Track D；
+> - **联动卡点**：本清单的增删检查已接入 `AGENTS.md`、[审查清单](./REVIEW_GUIDELINES.md)、[正式发版核对清单](./RELEASE_CHECKLIST.md) 与 PR 模板。
+
+---
+
+## Track A：`v5.1` 前端结构拆解、契约类型与测试模块化
+
+> 目标：在**零协议变更、零行为回归**前提下，拆解经多轮黑盒修复后膨胀的核心前端文件，消除未入契约的隐性 IPC 与字符串内联补丁，并将单测拆分为按域可独立运行的模块。
+
+### 1. Service Worker 与补丁巨石拆解
+
+- **`TD-FE-01` 拆解 `web/src/sw/fetch_router.ts`（约 2,000+ 行）**：按职责拆分为 `csp_rewriter.ts`（CSP 解析与 nonce 改写）、`response_headers.ts`（状态码表 / 头净化 / RFC 5987）、`request_headers.ts`（请求头与 Fetch Metadata / WebDAV 改写）、`fetch_auth.ts`（抗 CSRF 门禁）、`gateway_pages.ts`（网关合成错误与跨源提示页）、`download_handler.ts`（复主路由通用隧道辅助，消除重复逻辑），使 `fetch_router.ts` 收敛至 ~350–400 行纯编排层。
+- **`TD-FE-02` 拆解 `web/src/sw/session_registry.ts`（约 1,590 行）**：抽离 `enter_nonce_store.ts`、`download_token_store.ts`、`child_nav_queue.ts` 与 `client_pruner.ts`，统一泛型有界 TTL 集合淘汰逻辑，让 `SessionRegistry` 专注 `TabSession` 生命周期与 `clientId ↔ tabId` 绑定。
+- **`TD-FE-03` 拆解 `web/src/patch/cookie_patch.ts`（约 1,084 行）与 `nav_patch.ts`（约 635 行）**：将 `cookie_patch.ts` 按 3 层拆为 `cookie_parser.ts`、`cookie_store.ts`（W3C CookieStore Polyfill）与 `cookie_patch.ts`；将 `nav_patch.ts` 单一 553 行闭包拆分为 `download_patch.ts`、`form_iframe_patch.ts`、`worker_patch.ts`、`route_sync_patch.ts`；并将 `child_iframe_patch.ts` 中的 358 行 `patchChildWindow` 闭包提炼为 `ChildRealmBridge` 类。
+- **`TD-FE-04` 拆解 `web/src/portal/core/bridge.ts`（约 1,026 行）、`sw/stream_bridge.ts`（约 804 行）与 `portal/ui/modals.ts`（约 492 行）**：`TunnelBridge` 拆出 `http_bridge.ts` 与 `ws_bridge.ts`；`stream_bridge.ts` 拆出 `request_body.ts`；`modals.ts` 按认证 / TOFU / 分享 / 网络设置四个弹窗独立拆分。
+- **`TD-FE-05` 抽离可单测的 `PortalController`（`web/src/portal/app.ts`，约 768+ 行）**：消除顶层 22 个模块级可变 `let` 与 import 即执行副作用，抽离 `PortalController` 与 `SandboxMountManager`，并为 `app.ts`、`signaling_client.ts`、`stats_collector.ts` 与 `sw.ts` 补齐单元测试。
+
+### 2. 跨边界类型契约、构建产物与测试治理
+
+- **`TD-FE-06` 统一前端 IPC 契约与全局声明**：将 Portal ↔ Bridge ↔ SW ↔ Patch 之间 25+ 种未入契约的 `postMessage` 载荷纳入 `web/src/shared/ipc.ts` 的可辨识联合类型与运行期守卫（移除 `bridge.ts` 中的 `as unknown as` 强转）；在 `web/src/env.d.ts` 中显式声明全部 7 个 `__P2P_GW_*` 运行期全局变量；提取重复工具（`MessageChannel` 带超时 RPC、RFC 9110 `tchar` 正则、属性描述符保存恢复、`setIdlHandler`、内部 `x-p2p-*` 头常量以及 `RealmWindow` 类型以消除 30+ 处 `as unknown as` 强转）。
+- **`TD-FE-07` 用真实打包产物替代 ESM Worker 字符串补丁并加固前端构建**：在 `web/esbuild.config.mjs` 中新增独立 ESM Worker 补丁入口，替代 `web/src/sw/html_injector.ts` 内联压缩 JS 字符串，彻底杜绝与 `fetch_xhr_patch.ts` 的漂移；开启 `portal.css` 压缩并修复 `npm run watch` 下 HTML/CSS 变更不复制的问题；补充 `tsconfig.worker.json` 校验 Worker 路径零 DOM 误引用，并评估开启 `noUnusedLocals` / `noUncheckedIndexedAccess`。
+- **`TD-FE-08` 按领域拆分前端测试并加速执行**：将编年体追加至 7,700+ 行的 `test/web/frontend.test.mjs` 与 4,800+ 行的 `test/e2e/browser_suite.test.mjs` 按模块拆分；在 `test/web/_loader.mjs` 中为 `loadTsModule()` 增加构建缓存（避免单次运行重复执行 75 次 `esbuild.build`）；补充移动端视口（390px）与键盘无障碍 CDP 自动化断言。
+
+---
+
+## Track B：`v5.1` Go 后端重构、解耦与结构化可观测性
+
+> 目标：在保持 `pkg/` 无环 DAG 与既有锁序不变量的前提下，拆分过长的入口/代理函数，解除 Agent 对信令 HTTP 服务包的传递链接，并升级生产级结构化日志与监控指标。
+
+### 1. 入口与代理模块拆解及包解耦
+
+- **`TD-GO-01` 拆解 `cmd/agent/main.go`（约 810 行）与 `cmd/signal/main.go`（约 350 行）**：将 571 行的 `runAgent` 与 261 行的 `runSignal` 拆分为 `config.go`、`commands.go`（`-check` / `-health` / `-mint-link` / `-revoke-cap`）、`metrics_server.go` 与轻量 `main.go`，并抽取共享的 CLI 脱敏错误与指标服务初始化代码。
+- **`TD-GO-02` 拆解 `pkg/proxy/` 高复杂度文件**：将 `ws_proxy.go` 中 490 行的 `HandleStream` 重构为 `wsBridge` 结构体方法（`dialUpstream` / `pumpBackendToMux` / `pumpMuxToBackend` / `closeBackend`）；拆解 `http_proxy.go` 310 行 `HandleStream` 中的请求准备与编码协商；将 `policy.go`（1,131 行）按能力范围、URL/WebDAV 策略、请求头净化、Cookie TLV 适配 4 个关注点拆文件；将 `SessionCookieManager` 从 `cookie_jar.go` 独立为 `cookie_sessions.go`。
+- **`TD-GO-03` 解除 `pkg/agent` / `cmd/agent` 对 `pkg/signaling` HTTP 服务包的耦合**：将共享线 DTO、转录辅助函数、`AuthLockoutTable`、`RateLimitKey` 与 `IsLoopbackBindAddr` 下沉至轻量共享包（如 `pkg/sigproto` / 内部包），避免 Agent 二进制链接信令 HTTP 服务、自签证书生成器与前端资源预渲染器；合并 `CapabilityStore.Track` 与 `applyRevokeAndPersist` 重复锁盘流程，统一 `sanitizeLogField`，清理源码中残留的过时 `V7` / `p2pws` / `WS_CONT` 注释。
+
+### 2. 结构化日志、运维指标与 CLI 体验
+
+- **`TD-GO-04` 迁移至 `log/slog` 结构化日志并完善 Prometheus 指标**：为 `signal` 与 `agent` 引入标准库 `log/slog`（支持 `-log-level debug|info|warn|error` 与 `-log-format text|json`）；统一监控指标前缀并补齐 `signaling_connected`、`signaling_reconnects_total`、`ice_failed_total`、`upstream_errors_total`、信令拒绝码细分计数与 `build_info`。
+- **`TD-GO-05` CLI 帮助分组与配置校验一致性**：为 `cmd/agent` 与 `cmd/signal` 实现按“核心 / 进阶 / 一次性命令”分组的自定义 `-h` 输出；对齐 Agent 与 Signal 的 `SIGNAL_SECRET` 16 字节最小长度预检（兼容既有测试）；将 YAML `max_streams` 改为 `*int` 使 `max_streams: 0` 与 CLI `-max-streams 0` 保持一致的 Fail-Closed 行为。
+
+---
+
+## Track C：`v5.1` / `v5.2` 运维打包与访客体验增强
+
+- **`TD-OPS-01` 版本化 `deploy/` 模板、Compose Profiles 与二进制制品溯源**：新增 `deploy/` 目录存放可校验的硬化 `systemd` 单元与 Nginx / Caddy 模板并随 Release 归档打包；为根目录 `docker-compose.yml` 增加 `profiles: [server]` / `profiles: [agent]` 与 Docker `secrets`（`*_FILE`）示例，消除单机强耦合；修复 `Dockerfile.server` `HEALTHCHECK` 无法感知 CLI 覆写 `-addr`/`-tls-auto` 的问题；为 `.github/workflows/release.yml` 二进制归档增加 `actions/attest-build-provenance`，并避免打标签时 `release.yml` 与 `docker.yml` 重复跑两遍全量门禁。
+- **`TD-UX-01` 面向非技术访客的渐进式界面细节**：在能力分享访客模式下默认折叠 SmartPill 原始 RTT/信道与开发者日志（提供“诊断详情”开关按需展开）；在分享链接弹窗内置零依赖 SVG 二维码方便手机扫码；当能力分享访客按 F5 或新标签打开导致 `cap=` 已剥离时，在认证弹窗给出温和提示（说明“若你使用的是临时分享链接，请重新点击原链接打开”）。
+
+---
+
+## Track D：`v6.0+` 重大架构重评候选（需 RFC）
+
+> 任何进入本轨道的事项必须遵循 [核心原则第二节](./CONSTITUTION.md#二、变更尺度与演进机制) 与 [RFC 提案流程](./rfcs/index.md)，并在启动规划前全仓清查源码中的 `TODO(major):` 标记。
+
+- **`TD-RFC-01` 传输层与重连重评候选**：依据 [设计边界与架构权衡](./DESIGN_TRADEOFFS.md#二、当前架构权衡与重评条件)，持续跟踪三项重评前提：① 浏览器标准化原生 P2P WebTransport / QUIC Streams 替代单 PC 12 条 SCTP 信道池；② 纯标准 RFC 8839 极简 ICE Restart 方案（无自研加密棘轮）在蜂窝/Wi-Fi 漫游下稳定保活长连接 WS 与大文件上传；③ 无需手工易错配置、可密码学验证的前端静态分发方案以进一步缩减信令 TCB。

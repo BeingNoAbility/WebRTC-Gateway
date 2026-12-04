@@ -66,3 +66,4 @@ Documentation is organized into five sections matching the top navigation bar an
 | **[Documentation Style Guide](../STYLE_GUIDE)** | Objective technical tone, banned phrases, formatting, Mermaid rules, and bilingual parity checks. | Docs Contributors |
 | **[Testing Strategy & Checklist](../TESTING_CHECKLIST)** | Unit, race, fuzz, signaling conformance, and Chrome CDP E2E test matrix. | Developers / QA |
 | **[Release Checklist](../RELEASE_CHECKLIST)** | Automated version bumping, dependency audits, full gate checks, and release tagging steps. | Maintainers |
+| **[Roadmap & Backlog](../TODO)** | Living `v5.1+` backlog for structural refactoring, observability, packaging, UX polish, and `v6.0` RFC candidates (add as deferred, prune as shipped). | Maintainers / Contributors |

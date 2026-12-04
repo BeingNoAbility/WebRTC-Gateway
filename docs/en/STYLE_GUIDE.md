@@ -1,7 +1,10 @@
 # WebRTC Gateway Documentation Style Guide
 
-> **Scope**: All Markdown documentation (`docs/`, `docs/en/`, `README.md`, `README_en.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`), user-facing text in VitePress config, PR templates, and release notes.
-> Target readers are systems architects, DevOps engineers, and security auditors. Documentation SHOULD be **objective, written in greenfield present tense, bottom-line up front, verifiable, and structurally mirrored between Chinese and English**.
+> **Scope**: All Markdown documentation (`docs/`, `docs/en/`, `README.md`, `README_en.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`), VitePress site labels, browser Portal user-facing strings, PR templates, and release notes.
+> Documentation uses **two distinct audience layers**:
+> - **Layer 1 — User & Onboarding** (`README*.md`, `docs/en/index.md`, `quickstart.md`, `config-generator`, top sections of `deployment.md` / `browser-compatibility.md` / `troubleshooting.md`, `security.md` summary, and Portal UI copy): written for self-hosters, beginners, and visitors in **plain, direct language with short 3–5 line paragraphs and practical impact up front**, keeping RFC numbers and internal symbols out of first-read prose;
+> - **Layer 2 — Engineering Specs & Governance** (`architecture.md`, `protocol-specification.md`, `security.md` deep mechanisms, `CONSTITUTION.md`, `DESIGN_TRADEOFFS.md`, `REVIEW_GUIDELINES.md`, `TODO.md`): written for contributors, architects, and security auditors with **exact RFC references, status codes, lock orders, timeouts, and symbol names**.
+> Both layers MUST be **objective, written in greenfield present tense, bottom-line up front, verifiable, and structurally mirrored between Chinese and English**.
 > Normative keywords (MUST / SHOULD / MAY) follow RFC 2119.
 
 ---
@@ -25,7 +28,7 @@ flowchart LR
 
 - **Bottom Line Up Front**: Lead every section and troubleshooting entry with the concrete action, flag, or root cause before explaining background details.
 - **Layering and Single Source of Truth**: Governance documents (Constitution, Review Guidelines, Design Boundaries and Trade-offs) state domain invariants, abstract mechanisms, and revisit criteria without duplicating version-specific protocol constants, internal symbol names, CLI flag lists, or test inventories; current implementation details live authoritatively in `docs/en/guide/`. Omit filler transitions ("as we all know", "obviously", "it is worth noting").
-- **Tight Paragraphs and Page Cap**: Keep paragraphs to 3–5 lines and individual pages under the soft cap of **500 lines / 40 KB**; cut rhetoric, never RFC numbers, timeouts, status codes, or security limits.
+- **Tight Paragraphs and Page Cap**: Keep paragraphs to 3–5 lines (avoid semicolon-chained walls of text) and individual pages under the soft cap of **500 lines / 40 KB**; Layer 1 explains real-world impact in plain language, while Layer 2 never strips RFC numbers, timeouts, status codes, or security limits.
 
 ---
 
@@ -91,7 +94,7 @@ flowchart LR
 
 ### 1. `docs/RELEASE_NOTES.md` vs `CHANGELOG.md`
 
-- **`docs/RELEASE_NOTES.md`**: Single-version snapshot for the upcoming release (used as GitHub Release body by `release.yml`), kept under 35 lines with summary, key changes, and versioned `docker pull` commands (Chinese with link to English `CHANGELOG.md`).
+- **`docs/RELEASE_NOTES.md`**: Single-version snapshot containing exactly one `## [vX.Y.Z]` section (used directly as the GitHub Release body by `release.yml`), kept under 60 lines with a **user-facing bilingual (CN + EN) summary**, key highlights, versioned `docker pull` commands, and a link to `CHANGELOG.md` for full engineering diffs.
 - **`CHANGELOG.md`**: Full chronological history following Keep a Changelog.
 
 ### 2. Naming and Bilingual Synchronization

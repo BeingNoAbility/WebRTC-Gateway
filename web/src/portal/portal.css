@@ -17,6 +17,7 @@ html, body {
   padding: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -39,7 +40,7 @@ body {
   font-size: 12px;
   line-height: 1.4;
   text-align: center;
-  padding: 6px 36px 6px 12px;
+  padding: calc(6px + env(safe-area-inset-top, 0px)) 36px 6px 12px;
   border-bottom: 1px solid #f59e0b;
 }
 .p2p-banner-text {
@@ -149,7 +150,26 @@ body.p2p-has-tier2-banner .p2p-status-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-bottom: 8px;
+}
+.p2p-landing-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.p2p-lang-btn {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.p2p-lang-btn:hover {
+  border-color: var(--primary);
 }
 .p2p-landing-head h1 {
   margin: 0;
@@ -172,7 +192,7 @@ body.p2p-has-tier2-banner .p2p-status-banner {
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 14px;
+  font-size: 16px;
 }
 .p2p-input:focus { outline: 2px solid var(--primary); border-color: transparent; }
 .p2p-btn {
@@ -186,6 +206,16 @@ body.p2p-has-tier2-banner .p2p-status-banner {
   font-weight: 600;
   cursor: pointer;
   color: #fff;
+}
+.p2p-btn:focus-visible,
+.p2p-lang-btn:focus-visible,
+.p2p-pill-btn:focus-visible,
+.p2p-pill-min-btn:focus-visible,
+.p2p-pill-dot-btn:focus-visible,
+.p2p-pill-ctrl-btn:focus-visible,
+.p2p-coi-dismiss:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 .p2p-btn-sm { padding: 5px 10px; font-size: 12px; }
 .p2p-btn-primary { background: var(--primary); }
@@ -221,9 +251,104 @@ body.p2p-hud-dragging #appStage {
 }
 #hudHost {
   position: fixed;
-  right: 16px;
-  bottom: 16px;
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   z-index: 60;
+}
+.p2p-stage-overlay {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: calc(20px + env(safe-area-inset-top, 0px)) 20px calc(20px + env(safe-area-inset-bottom, 0px));
+  background: var(--bg);
+  z-index: 20;
+  overflow-y: auto;
+}
+.p2p-stage-card {
+  width: 100%;
+  max-width: 460px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 26px 24px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+.p2p-stage-card-error {
+  border-color: var(--danger);
+}
+@keyframes p2p-spin {
+  to { transform: rotate(360deg); }
+}
+.p2p-spinner {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--primary);
+  animation: p2p-spin 0.85s linear infinite;
+}
+.p2p-stage-icon-error {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid var(--danger);
+  color: #fecaca;
+  font-size: 18px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.p2p-stage-title {
+  margin: 4px 0 0;
+  font-size: 17px;
+  color: var(--text);
+}
+.p2p-stage-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.p2p-stage-details {
+  display: none;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.p2p-stage-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+.p2p-stage-details code {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #93c5fd;
+  word-break: break-word;
+}
+.p2p-stage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
 }
 .p2p-pill-wrap {
   position: relative;
@@ -435,9 +560,11 @@ body.p2p-hud-dragging #appStage {
   flex-direction: column;
   gap: 4px;
 }
-.p2p-share-result { display: flex; gap: 8px; }
+.p2p-share-result { display: flex; gap: 8px; align-items: stretch; }
+.p2p-share-result .p2p-input { flex: 1 1 auto; min-width: 0; }
+.p2p-share-result .p2p-btn { flex-shrink: 0; white-space: nowrap; }
 .p2p-section-title { margin: 6px 0 0 0; font-size: 13px; color: var(--text); }
-.p2p-cap-list { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; }
+.p2p-cap-list { display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow-y: auto; flex-shrink: 0; }
 .p2p-cap-row {
   display: flex;
   align-items: center;
@@ -448,4 +575,38 @@ body.p2p-hud-dragging #appStage {
   border-radius: 8px;
   padding: 8px 10px;
 }
+.p2p-cap-row .p2p-btn { flex-shrink: 0; white-space: nowrap; }
 .p2p-cap-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+@media (max-width: 520px) {
+  .p2p-landing-card,
+  .p2p-stage-card,
+  .p2p-modal-card {
+    padding: 20px 16px;
+  }
+  .p2p-banner-close,
+  .p2p-coi-dismiss {
+    width: 32px;
+    height: 32px;
+  }
+  .p2p-pill-min-btn {
+    width: 34px;
+  }
+  .p2p-pill-dot-btn {
+    width: 36px;
+    height: 36px;
+  }
+  .p2p-pill-drawer {
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    width: auto;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    top: auto;
+    max-height: 60vh;
+    max-height: 60dvh;
+  }
+  .p2p-share-result {
+    flex-direction: column;
+  }
+}

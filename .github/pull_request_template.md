@@ -19,6 +19,7 @@
 - [ ] **Fail-Closed 安全边界 / Security Invariants**：未放宽安全默认行为；兼容/降级开关默认关闭并写明边界。/ No weakened defaults; opt-in downgrade flags default off and are documented.
 - [ ] **资源与并发 / Resources & Concurrency**：有明确上限与清理路径；无跨阻塞 I/O 持锁；不对非幂等请求盲目重试。/ Bounded resources & cleanup; no lock across blocking I/O; no blind non-idempotent retries.
 - [ ] **跨端与文档同步 / Parity & Docs**：协议/配置/文档变更已同步双端、示例配置及中英文镜像；无私密数据、`file://` 或 `web/dist`。/ Cross-runtime, example configs, and CN/EN docs in sync; no secrets, `file://`, or `web/dist`.
+- [ ] **演进待办同步 / Living Backlog Sync**：若本 PR 完成或延后了结构拆解、运维或体验待办，已在 `docs/TODO.md` 与 `docs/en/TODO.md` 中同步删减或新增。/ If this PR completes or defers tracked refactoring/ops/UX work, `docs/TODO.md` and `docs/en/TODO.md` have been pruned or updated accordingly.
 
 ## AI 辅助声明 / AI-Assisted Disclosure
 - [ ] 纯人工或低风险文档/小改动 / Human-authored or low-risk docs/minor change

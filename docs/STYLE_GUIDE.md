@@ -1,7 +1,10 @@
 # WebRTC Gateway 文档与文案工程规范 (Documentation Style Guide)
 
-> **适用范围**：仓库内全部 Markdown 文档（`docs/`、`docs/en/`、`README.md`、`README_en.md`、`CONTRIBUTING.md`、`AGENTS.md`、`CHANGELOG.md`）、VitePress 站点配置中的用户可见文本，以及 PR 模板与发布说明。
-> 读者面向系统架构师、DevOps 工程师与安全审计人员。文档应当做到：**中性克制、全新项目视角、结论先行、技术事实可验证、标题纯净、双语对称**。
+> **适用范围**：仓库内全部 Markdown 文档（`docs/`、`docs/en/`、`README.md`、`README_en.md`、`CONTRIBUTING.md`、`AGENTS.md`、`CHANGELOG.md`）、VitePress 站点配置与浏览器 Portal 的用户可见文本，以及 PR 模板与发布说明。
+> 文档按目标读者分为**两层语境**：
+> - **用户与上手层**（`README*.md`、`docs/index.md`、`quickstart.md`、`config-generator`、`deployment.md`/`browser-compatibility.md`/`troubleshooting.md` 上半部、`security.md` 速览与 Portal UI 文案）：面向自建用户、运维新手与普通访客，**说人话、结论与做法先行、段落简短（3 ~ 5 行）**，不把 RFC 编号与内部函数名直接砸向普通使用者；
+> - **工程规范与治理层**（`architecture.md`、`protocol-specification.md`、`security.md` 深度机制、`CONSTITUTION.md`、`DESIGN_TRADEOFFS.md`、`REVIEW_GUIDELINES.md`、`TODO.md`）：面向贡献者、架构师与安全审计人员，**保留精确 RFC 编号、状态码、锁序、超时阈值与代码符号**。
+> 两层文档均须做到：**中性克制、全新项目视角、结论先行、技术事实可验证、标题纯净、双语对称**。
 > 规范用语遵循第三章第 3 节（必须 / 应当 / 可以，对应 RFC 2119 的 MUST / SHOULD / MAY）。
 
 ---
@@ -25,7 +28,7 @@ flowchart LR
 
 - **结论先行**：章节与排障段落首句直接给出结论、命令或触发条件，再展开机制说明。
 - **分层去重与单一事实源**：治理文档（核心原则、审查清单、设计边界与架构权衡）只陈述领域不变量、抽象机制与权衡条件，不重复抄录当前版本的具体协议常量、内部符号名、CLI 参数或测试函数名；具体实现参数统一在 `docs/guide/` 对应规范中单点维护。删除“众所周知”“显而易见”“如前所述”等无增量套话。
-- **控制段落与篇幅**：自然段控制在 3 ~ 5 行；单页软上限为 **500 行 / 40 KB**，超出时按专题拆分；简洁只删修辞，不删减 RFC 编号、超时阈值、状态码与安全边界。
+- **控制段落与篇幅**：自然段控制在 3 ~ 5 行（避免 200 字以上长句堆叠多个分号子句）；单页软上限为 **500 行 / 40 KB**，超出时按专题拆分；用户层用大白话表达实质影响，规范层不删减 RFC 编号、超时阈值、状态码与安全边界。
 
 ---
 
@@ -91,7 +94,7 @@ flowchart LR
 
 ### 1. `docs/RELEASE_NOTES.md` 与 `CHANGELOG.md` 分工
 
-- **`docs/RELEASE_NOTES.md`**：单版本快照，只包含当前待发布的单一版本（由 `release.yml` 作为 GitHub Release 正文），控制在 35 行以内，含版本定性、核心变更与对应版本的 `docker pull` 命令（仅中文，通过头部提示链接至英文 `CHANGELOG.md`）。
+- **`docs/RELEASE_NOTES.md`**：单版本快照，只包含当前待发布的单一 `## [vX.Y.Z]` 章节（由 `release.yml` 作为 GitHub Release 正文），控制在 60 行以内，含面向用户的**中英双语摘要**、核心亮点与对应版本的 `docker pull` 命令（并链接至 `CHANGELOG.md` 查看完整工程变更）。
 - **`CHANGELOG.md`**：按 Keep a Changelog 记录全生命周期历史演进。
 
 ### 2. 文件命名与中英文同步

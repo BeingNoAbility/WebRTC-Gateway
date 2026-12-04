@@ -156,17 +156,20 @@ jobs:
           RELEASE_TAG: ${{ needs.verify-release-readiness.outputs.tag }}
           TARGET_OS: ${{ matrix.goos }}
           TARGET_ARCH: ${{ matrix.goarch }}
+          BIN_EXT: ${{ matrix.binary_ext }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
         run: |
           ARCHIVE_NAME="webrtc-gateway_${RELEASE_TAG}_${TARGET_OS}_${TARGET_ARCH}"
-          cp README.md README_en.md LICENSE build_output/
-          mkdir -p build_output/configs
-          cp configs/*.example.yaml build_output/configs/
+          STAGE_DIR="stage_output/${ARCHIVE_NAME}"
+          mkdir -p "${STAGE_DIR}/configs"
+          cp "build_output/agent${BIN_EXT}" "build_output/signal${BIN_EXT}" "${STAGE_DIR}/"
+          cp README.md README_en.md LICENSE "${STAGE_DIR}/"
+          cp configs/*.example.yaml "${STAGE_DIR}/configs/"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
-            (cd build_output && zip -9 -r "../${ARCHIVE_NAME}.zip" .)
+            (cd stage_output && zip -9 -r "../${ARCHIVE_NAME}.zip" "${ARCHIVE_NAME}")
             echo "filename=${ARCHIVE_NAME}.zip" >> "$GITHUB_OUTPUT"
           else
-            (cd build_output && tar -czvf "../${ARCHIVE_NAME}.tar.gz" .)
+            (cd stage_output && tar -czvf "../${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}")
             echo "filename=${ARCHIVE_NAME}.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 

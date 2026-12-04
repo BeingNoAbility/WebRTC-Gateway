@@ -32,9 +32,28 @@ import {
 } from './core/config';
 import { PeerSession, type AuthSuccessInfo } from './core/peer_session';
 import { StatsCollector } from './core/stats_collector';
-import { subscribeLang, t } from './i18n';
+import {
+  getLang,
+  localizeAuthError,
+  localizeBridgeError,
+  localizeDisconnectReason,
+  localizeStatusNotice,
+  setLang,
+  subscribeLang,
+  t,
+  type LocalizedNotice,
+} from './i18n';
 import { PortalModals } from './ui/modals';
 import { SmartPill } from './ui/smart_pill';
+
+class BridgeInitError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'BridgeInitError';
+    this.code = code;
+  }
+}
 
 const APP_IFRAME_SANDBOX =
   'allow-scripts allow-same-origin allow-forms allow-modals allow-downloads allow-popups allow-popups-to-escape-sandbox allow-pointer-lock';
@@ -51,12 +70,24 @@ const nodeInputEl = document.getElementById('nodeIdInput') as HTMLInputElement;
 const connectBtnEl = document.getElementById('connectBtn') as HTMLButtonElement;
 const landingErrEl = document.getElementById('landingError') as HTMLElement;
 const landingFormEl = document.getElementById('landingForm') as HTMLFormElement;
+const langToggleBtnEl = document.getElementById('langToggleBtn') as HTMLButtonElement | null;
 const versionBadgeEl = document.getElementById('versionBadge') as HTMLElement;
 const statusBannerEl = document.getElementById('statusBanner') as HTMLElement;
 const sameSiteBannerEl = document.getElementById('sameSiteBanner') as HTMLElement;
 const sameSiteBannerTextEl = document.getElementById('sameSiteBannerText') as HTMLElement;
 const sameSiteBannerCloseEl = document.getElementById('sameSiteBannerClose') as HTMLButtonElement;
 const stageEl = document.getElementById('appStage') as HTMLElement;
+const stageOverlayEl = document.getElementById('stageOverlay') as HTMLElement | null;
+const stageCardEl = stageOverlayEl?.querySelector('.p2p-stage-card') as HTMLElement | null;
+const stageIndicatorEl = document.getElementById('stageIndicator') as HTMLElement | null;
+const stageTitleEl = document.getElementById('stageTitle') as HTMLElement | null;
+const stageDescEl = document.getElementById('stageDesc') as HTMLElement | null;
+const stageDetailsWrapEl = document.getElementById('stageDetailsWrap') as HTMLDetailsElement | null;
+const stageDetailsSummaryEl = document.getElementById('stageDetailsSummary') as HTMLElement | null;
+const stageDetailsTextEl = document.getElementById('stageDetailsText') as HTMLElement | null;
+const stageRetryBtnEl = document.getElementById('stageRetryBtn') as HTMLButtonElement | null;
+const stageSettingsBtnEl = document.getElementById('stageSettingsBtn') as HTMLButtonElement | null;
+const stageHomeBtnEl = document.getElementById('stageHomeBtn') as HTMLButtonElement | null;
 const modalHostEl = document.getElementById('modalHost') as HTMLElement;
 const hudHostEl = document.getElementById('hudHost') as HTMLElement;
 
@@ -85,6 +116,87 @@ let appFrameCommitted = false;
 let rootDownloadSeen = false;
 let downloadBannerFilename = '';
 let coiNoticeActive = false;
+let lastStageRender: (() => void) | null = null;
+
+function openSettingsDialog(): void {
+  modals.showSettingsModal(icePrefs, (next) => {
+    const changed = !icePrefsEqual(icePrefs, next);
+    icePrefs = next;
+    // Do NOT tear down and reconnect the active tunnel when only the UI language changed!
+    if (changed && transport) {
+      transport.updateIcePreferences(next);
+      void transport.connect();
+    }
+  });
+}
+
+function showStageOverlay(notice: LocalizedNotice): void {
+  if (!stageOverlayEl) return;
+  if (stageCardEl) {
+    stageCardEl.classList.toggle('p2p-stage-card-error', Boolean(notice.isError));
+  }
+  if (stageIndicatorEl) {
+    stageIndicatorEl.className = notice.isError ? 'p2p-stage-icon-error' : 'p2p-spinner';
+    stageIndicatorEl.textContent = notice.isError ? '!' : '';
+  }
+  if (stageTitleEl) stageTitleEl.textContent = notice.title;
+  if (stageDescEl) stageDescEl.textContent = notice.desc;
+  if (stageDetailsWrapEl && stageDetailsSummaryEl && stageDetailsTextEl) {
+    stageDetailsSummaryEl.textContent = t('stage.techDetails');
+    if (notice.techDetail) {
+      stageDetailsTextEl.textContent = notice.techDetail;
+      stageDetailsWrapEl.style.display = 'block';
+    } else {
+      stageDetailsTextEl.textContent = '';
+      stageDetailsWrapEl.style.display = 'none';
+      stageDetailsWrapEl.open = false;
+    }
+  }
+  if (stageRetryBtnEl) {
+    stageRetryBtnEl.textContent = t('stage.retry');
+    stageRetryBtnEl.style.display = notice.showRetry ? 'inline-flex' : 'none';
+  }
+  if (stageSettingsBtnEl) {
+    stageSettingsBtnEl.textContent = t('stage.settings');
+    stageSettingsBtnEl.style.display = notice.showSettings ? 'inline-flex' : 'none';
+  }
+  if (stageHomeBtnEl) {
+    stageHomeBtnEl.textContent = t('stage.backHome');
+    stageHomeBtnEl.style.display = 'inline-flex';
+  }
+  stageOverlayEl.style.display = 'flex';
+}
+
+function hideStageOverlay(): void {
+  lastStageRender = null;
+  if (stageOverlayEl) {
+    stageOverlayEl.style.display = 'none';
+  }
+}
+
+function renderStageNotice(builder: () => LocalizedNotice): void {
+  lastStageRender = () => {
+    if (!appFrame) {
+      showStageOverlay(builder());
+    }
+  };
+  if (!appFrame) {
+    showStageOverlay(builder());
+  }
+}
+
+function checkBrowserCapabilities(): string | null {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return 'window.isSecureContext === false (HTTPS or localhost required)';
+  }
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    return 'WebCrypto crypto.subtle unavailable (HTTPS required)';
+  }
+  if (typeof RTCPeerConnection !== 'function') {
+    return 'WebRTC RTCPeerConnection unavailable in this browser';
+  }
+  return null;
+}
 
 function isPortalCrossOriginIsolated(): boolean {
   return Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated);
@@ -159,15 +271,7 @@ const pill = new SmartPill(hudHostEl, {
     });
   },
   onSettings: () => {
-    modals.showSettingsModal(icePrefs, (next) => {
-      const changed = !icePrefsEqual(icePrefs, next);
-      icePrefs = next;
-      // Do NOT tear down and reconnect the active tunnel when only the UI language changed!
-      if (changed && transport) {
-        transport.updateIcePreferences(next);
-        void transport.connect();
-      }
-    });
+    openSettingsDialog();
   },
   onReconnect: () => {
     if (transport) {
@@ -211,7 +315,11 @@ function syncTier2BannerVisibility(): void {
 function refreshStaticText(): void {
   landingSubEl.textContent = t('landing.subtitle');
   nodeInputEl.placeholder = t('landing.nodePlaceholder');
+  nodeInputEl.setAttribute('aria-label', t('landing.nodeAria'));
   connectBtnEl.textContent = t('landing.connect');
+  if (langToggleBtnEl) {
+    langToggleBtnEl.textContent = t('landing.langToggle');
+  }
   sameSiteBannerTextEl.textContent = metaCfg.sameSiteMode
     ? t('banner.sameSite')
     : t('banner.fixedSandbox');
@@ -223,8 +331,28 @@ function refreshStaticText(): void {
   } else if (downloadBannerFilename) {
     setBanner(true, t('banner.downloadStarted', { name: downloadBannerFilename }), false, true);
   }
+  if (lastStageRender && !appFrame) {
+    lastStageRender();
+  }
   pill.refreshLabels();
 }
+
+langToggleBtnEl?.addEventListener('click', () => {
+  setLang(getLang() === 'zh' ? 'en' : 'zh');
+});
+stageRetryBtnEl?.addEventListener('click', () => {
+  if (transport) {
+    void transport.connect();
+  } else {
+    startRouteConnection();
+  }
+});
+stageSettingsBtnEl?.addEventListener('click', () => {
+  openSettingsDialog();
+});
+stageHomeBtnEl?.addEventListener('click', () => {
+  location.hash = '';
+});
 
 sameSiteBannerCloseEl.addEventListener('click', () => {
   tier2BannerDismissed = true;
@@ -281,6 +409,7 @@ function setBanner(visible: boolean, text = '', isError = false, isDownloadNotic
 
 function showLanding(): void {
   teardownSession();
+  hideStageOverlay();
   landingEl.style.display = 'flex';
   stageEl.style.display = 'none';
   setBanner(false);
@@ -368,15 +497,25 @@ async function attachEphemeralBridge(
     };
     const onMessage = (ev: MessageEvent) => {
       if (ev.isTrusted === false) return;
-      if (ev.origin !== sandboxOrigin || ev.source !== bFrame.contentWindow) return;
+      if (!bFrame.contentWindow || ev.origin !== sandboxOrigin || ev.source !== bFrame.contentWindow) return;
       const data = ev.data;
-      if (!isRecord(data) || data.type !== 'P2P_BRIDGE_READY' || data.tabId !== tabId) return;
-      cleanup();
-      resolve();
+      if (!isRecord(data) || data.tabId !== tabId) return;
+      if (data.type === 'P2P_BRIDGE_READY') {
+        cleanup();
+        resolve();
+      } else if (data.type === 'P2P_BRIDGE_ERROR') {
+        cleanup();
+        const code = typeof data.code === 'string' ? data.code : 'SW_ATTACH_FAILED';
+        const message =
+          typeof data.message === 'string' && data.message
+            ? data.message
+            : 'Sandbox Service Worker bridge failed to initialize';
+        reject(new BridgeInitError(code, message));
+      }
     };
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error('Timed out waiting for sandbox Service Worker bridge to initialize'));
+      reject(new BridgeInitError('SW_TIMEOUT', 'Timed out waiting for sandbox Service Worker bridge to initialize'));
     }, 15_000);
     const cleanup = () => {
       clearTimeout(timer);
@@ -556,8 +695,12 @@ async function mountSandboxAndApp(
   } catch (err) {
     if (signal.aborted || myMountGen !== mountGeneration) return;
     const msg = err instanceof Error ? err.message : 'Bridge initialization failed';
-    setBanner(true, msg, true);
-    pill.appendLog(`[Bridge] Error: ${msg}`);
+    const code = err instanceof BridgeInitError ? err.code : 'SW_ATTACH_FAILED';
+    const notice = localizeBridgeError(code, msg);
+    setBanner(true, notice.title, true);
+    renderStageNotice(() => localizeBridgeError(code, msg));
+    pill.setStatus('error', activeNodeId);
+    pill.appendLog(`[Bridge] Error (${code}): ${msg}`);
     return;
   }
   if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
@@ -570,7 +713,10 @@ async function mountSandboxAndApp(
   } catch (err) {
     if (signal.aborted || myMountGen !== mountGeneration) return;
     const msg = err instanceof Error ? err.message : 'Failed to register enter nonce';
-    setBanner(true, msg, true);
+    const notice = localizeBridgeError('SW_ATTACH_FAILED', msg);
+    setBanner(true, notice.title, true);
+    renderStageNotice(() => localizeBridgeError('SW_ATTACH_FAILED', msg));
+    pill.setStatus('error', activeNodeId);
     pill.appendLog(`[Bridge] Error: ${msg}`);
     return;
   }
@@ -598,6 +744,7 @@ async function mountSandboxAndApp(
     `&next=${encodeURIComponent(safePath)}`;
   appFrame = aFrame;
   activeBridge.setAppFrame(aFrame);
+  hideStageOverlay();
   stageEl.appendChild(aFrame);
   stageEl.style.display = 'block';
   landingEl.style.display = 'none';
@@ -631,7 +778,31 @@ function startRouteConnection(): void {
   currentAppPath = parsed.initialPath || '/';
   landingEl.style.display = 'none';
   stageEl.style.display = 'block';
+
+  const capErr = checkBrowserCapabilities();
+  if (capErr) {
+    const notice: LocalizedNotice = {
+      title: t('stage.capabilityUnsupportedTitle'),
+      desc: t('stage.capabilityUnsupportedDesc'),
+      techDetail: capErr,
+      showRetry: false,
+      isError: true,
+    };
+    setBanner(true, notice.title, true);
+    renderStageNotice(() => ({
+      title: t('stage.capabilityUnsupportedTitle'),
+      desc: t('stage.capabilityUnsupportedDesc'),
+      techDetail: capErr,
+      showRetry: false,
+      isError: true,
+    }));
+    pill.setStatus('error', activeNodeId);
+    pill.appendLog(`[Portal] Browser capability check failed: ${capErr}`);
+    return;
+  }
+
   setBanner(true, t('status.connecting'));
+  renderStageNotice(() => localizeStatusNotice('connecting', activeNodeId));
   pill.setStatus('connecting', activeNodeId);
 
   const isCap = Boolean(parsed.capToken);
@@ -648,14 +819,18 @@ function startRouteConnection(): void {
         pill.setStatus(status, activeNodeId);
         if (status === 'error') {
           modals.closeAuthModal();
-          setBanner(true, detail || t('status.error'), true);
+          const notice = localizeStatusNotice('error', activeNodeId, detail);
+          setBanner(true, notice.desc || notice.title, true);
+          renderStageNotice(() => localizeStatusNotice('error', activeNodeId, detail));
         } else if (status !== 'connected') {
-          setBanner(true, detail || t(`status.${status}`));
+          setBanner(true, t(`status.${status}`));
+          renderStageNotice(() => localizeStatusNotice(status, activeNodeId, detail));
         }
       },
       onLog: (line) => pill.appendLog(line),
       onCrossOriginIsolationRequired: () => switchPortalToCoi(pendingRawRouteHash || buildCurrentRouteHash()),
       onAuthRequired: (nodeId) => {
+        renderStageNotice(() => localizeStatusNotice('auth_required', nodeId));
         modals.showAuthModal(
           nodeId,
           null,
@@ -668,17 +843,24 @@ function startRouteConnection(): void {
         );
       },
       onAuthFailed: (code, message, retryAfterSec) => {
-        const display =
-          code === 'RATE_LIMITED' && retryAfterSec
-            ? t('auth.rateLimited', { sec: retryAfterSec })
-            : message;
+        const localized = localizeAuthError(code, message, retryAfterSec, isCap);
         if (isCap) {
-          setBanner(true, display, true);
+          setBanner(true, localized.summary, true);
+          renderStageNotice(() => {
+            const loc = localizeAuthError(code, message, retryAfterSec, true);
+            return {
+              title: t('stage.capErrorTitle'),
+              desc: loc.summary,
+              techDetail: loc.detail,
+              showRetry: false,
+              isError: true,
+            };
+          });
           pill.setStatus('error', activeNodeId);
         } else {
           modals.showAuthModal(
             activeNodeId,
-            display,
+            localized.summary,
             async (secret) => {
               if (!transport) return;
               await transport.submitOwnerPassword(secret);
@@ -692,6 +874,11 @@ function startRouteConnection(): void {
       onKeyMismatch: (result, isPinned) => {
         pill.setStatus('error', activeNodeId);
         setBanner(true, t('tofu.title'), true);
+        renderStageNotice(() => ({
+          title: t('tofu.title'),
+          desc: isPinned ? t('tofu.pinnedDesc') : t('tofu.tofuDesc'),
+          isError: true,
+        }));
         modals.showKeyMismatchModal(
           result,
           isPinned,
@@ -728,7 +915,9 @@ function startRouteConnection(): void {
       onDisconnected: (reason, willReconnect) => {
         pill.setStatus(willReconnect ? 'connecting' : 'disconnected', activeNodeId);
         if (!willReconnect) {
-          setBanner(true, `${t('status.disconnected')}: ${reason}`, true);
+          const notice = localizeDisconnectReason(reason);
+          setBanner(true, `${notice.title}: ${notice.desc}`, true);
+          renderStageNotice(() => localizeDisconnectReason(reason));
         }
       },
     }

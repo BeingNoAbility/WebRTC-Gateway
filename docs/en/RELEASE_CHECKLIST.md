@@ -18,6 +18,7 @@ Then update the human-authored release notes and verify full parity:
 
 - `CHANGELOG.md`: fold `[Unreleased]` into `## [vX.Y.Z] - YYYY-MM-DD` above prior entries;
 - `docs/RELEASE_NOTES.md`: keep only the current single-version summary and `vX.Y.Z` `docker pull` commands;
+- `docs/TODO.md` (and `docs/en/TODO.md`): prune items shipped in this release and review next-milestone priorities;
 - When transitioning between pre-release and stable, verify the release-status banner wording in `README.md` and `README_en.md`.
 
 ```bash

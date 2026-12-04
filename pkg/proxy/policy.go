@@ -309,18 +309,30 @@ func (p *DestinationPolicy) rewriteVirtualDestinationHeader(raw string) string {
 func NewDestinationPolicy(targetRaw string, upstreamHostRaw string) (*DestinationPolicy, error) {
 	u, err := url.Parse(strings.TrimSpace(targetRaw))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidTargetURL, err)
+		return nil, fmt.Errorf("%w: malformed URL", ErrInvalidTargetURL)
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, ErrInvalidTargetURL
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("%w: scheme must be http or https", ErrInvalidTargetURL)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("%w: host is required", ErrInvalidTargetURL)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: embedded userinfo is not allowed", ErrInvalidTargetURL)
+	}
+	if u.RawQuery != "" {
+		return nil, fmt.Errorf("%w: query string is not allowed", ErrInvalidTargetURL)
+	}
+	if u.Fragment != "" {
+		return nil, fmt.Errorf("%w: fragment is not allowed", ErrInvalidTargetURL)
 	}
 	host := strings.ToLower(u.Hostname())
 	port := u.Port()
 	if port != "" {
 		pNum, aerr := strconv.Atoi(port)
 		if aerr != nil || pNum < 1 || pNum > 65535 {
-			return nil, ErrInvalidTargetURL
+			return nil, fmt.Errorf("%w: port must be between 1 and 65535", ErrInvalidTargetURL)
 		}
 	} else {
 		port = defaultSchemePort(scheme)

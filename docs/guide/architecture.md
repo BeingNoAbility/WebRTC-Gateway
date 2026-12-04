@@ -90,8 +90,8 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **基础原语层** | `pkg/protocol`、`pkg/config`、`pkg/state` | 零业务依赖：`pkg/protocol`（仅标准库，帧与 TLV 编解码）、`pkg/config`（严格 YAML/环境配置）、`pkg/state`（单写者原子持久化与跨平台文件锁）。 |
 | **传输与代理层** | `pkg/mux`、`pkg/proxy` | 仅依赖基础层：`pkg/mux` 依赖 `pkg/protocol` 实现 P2PMux V8 多路复用与多层内存预算；`pkg/proxy` 依赖 `pkg/mux` 与 `pkg/protocol` 实现单目标 HTTP / 流式 WS / `os.Root` 静态代理与双池 `ProxyCookieJar`。 |
-| **控制与编排层** | `pkg/signaling`、`pkg/agent` | `pkg/signaling` 仅依赖 `pkg/state` 承担信令撮合、Origin/CSP/限流与内嵌资产分发；`pkg/agent` 组合 `pkg/mux`、`pkg/protocol`、`pkg/proxy`、`pkg/signaling` 与 `pkg/state` 完成 Ed25519 身份、WebRTC 握手、DTLS 通道认证与流路由。 |
-| **二进制入口层** | `cmd/signal`、`cmd/agent` | 仅负责 CLI/配置装配、预检 (`-check`)、优雅停机与内嵌 `web.DistFS` 注入（`cmd/signal`）。 |
+| **控制与编排层** | `pkg/signaling`、`pkg/agent` | `pkg/signaling` 依赖 `pkg/config` 与 `pkg/state` 承担信令撮合、Origin/CSP/限流与内嵌资产分发；`pkg/agent` 组合 `pkg/config`、`pkg/mux`、`pkg/protocol`、`pkg/proxy`、`pkg/signaling` 与 `pkg/state` 完成 Ed25519 身份、WebRTC 握手、DTLS 通道认证与流路由。 |
+| **二进制入口层** | `cmd/signal`、`cmd/agent` | 仅负责 CLI/配置装配、预检 (`-check`)、优雅停机与内嵌 `web.DistFS` 注入（`cmd/signal`）；`cmd/agent` 复用了 `pkg/signaling` 中的共享校验与 DTO 原语。 |
 
 ### 2. 并发锁层级与无锁取消不变量
 
@@ -99,7 +99,7 @@ sequenceDiagram
 
 | 模块 | 强制锁获取顺序 | 无锁取消与 I/O 边界 |
 | :--- | :--- | :--- |
-| **`pkg/agent`** | `Agent.sessMu` → `VisitorSession.mu`（严禁持 `sess.mu` 回取 `a.sessMu`） | 信令发送（`sigMu.RLock`）、`PeerConnection`/`Mux` 关闭与日志输出均在释放 `sessMu`/`sess.mu` 后执行。 |
-| **`pkg/mux`** | `dataLane.openMu` → `dataLane.mu`；本地开流发头顺序 `dataLane.openMu` → `Stream.writeMu` → `dataLane.sendMu` | `Stream.Reset()` / `abortLocal()` 必须先调用 `s.cancel()` 再获取 `s.writeMu`，无锁唤醒阻塞中的 `Write()` 与 SCTP 背压等待；`hdrMu`、`inMu`、`winMu` 与 `dataLane.mu` 为叶锁，绝不跨 `dc.Send()` 持有。 |
+| **`pkg/agent`** | `Agent.sessMu` → `VisitorSession.mu`（严禁持 `sess.mu` 回取 `a.sessMu`）；`VisitorAuthLimiter` 分片锁（`LockKey`）→ `CapabilityStore.mu`（仅作内存叶锁，严禁反转；`CapabilityStore.MaybeReload()` 必须运行于 `LockKey`/`sessMu` 之外）；`SessionCookieManager.mu` 与上述锁互不嵌套 | 信令发送（`sigMu.RLock`）、`PeerConnection`/`Mux` 关闭与日志输出均在释放 `sessMu`/`sess.mu` 后执行；每会话 WS 并发上限（`activeWS`）采用无锁原子 CAS 计数。 |
+| **`pkg/mux`** | `dataLane.openMu` → `dataLane.mu` → `Stream.hdrMu`（`idleReaperLoop` 持 `lane.mu` 检查 `st.isStale()`）；本地开流发头顺序 `dataLane.openMu` → `Stream.writeMu` → `dataLane.sendMu`；双向关闭回收顺序 `Stream.writeMu` → `dataLane.mu`（`maybeDetachIfBothClosed()`） | `Stream.Reset()` / `abortLocal()` 必须先调用 `s.cancel()` 再获取 `s.writeMu`，无锁唤醒阻塞中的 `Write()` 与 SCTP 背压等待；`hdrMu`、`inMu`、`winMu` 为叶锁，且 `dataLane.mu` 与叶锁绝不跨 `dc.Send()` 持有。 |
 | **`pkg/signaling`** | `SignalBroker.mu` → `Session.stateMu`；TLS 热重载遵循 `reloadMu` → `mu` | `Session.Close()`、WebSocket 写操作与 `boundKeysStore.Save()` 必须在释放 `SignalBroker.mu` 后执行。 |
 | **`pkg/state`** | `LatestFileWriter.writeMu` → `LatestFileWriter.mu` | 磁盘写入、`fsync` 与原子重命名仅在 `writeMu` 下执行，绝不持有 `mu`。 |

@@ -49,13 +49,26 @@ export class PortalModals {
   private readonly host: HTMLElement;
   private activeOverlay: HTMLElement | null = null;
   private activeKind: 'auth' | 'key-mismatch' | 'share' | 'settings' | null = null;
+  private activeDismissible = false;
+  private previousFocus: HTMLElement | null = null;
+  private authErrBox: HTMLElement | null = null;
+  private authSubmitBtn: HTMLButtonElement | null = null;
+  private authInput: HTMLInputElement | null = null;
+  private readonly boundOnKeyDown: (ev: KeyboardEvent) => void;
 
   constructor(host: HTMLElement) {
     this.host = host;
+    this.boundOnKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && this.activeOverlay && this.activeDismissible) {
+        ev.preventDefault();
+        this.close();
+      }
+    };
   }
 
   close(): void {
     if (this.activeOverlay) {
+      window.removeEventListener('keydown', this.boundOnKeyDown);
       // Clear any password inputs before detaching from DOM.
       const pwInputs = this.activeOverlay.querySelectorAll('input[type="password"]');
       pwInputs.forEach((inp) => {
@@ -64,6 +77,18 @@ export class PortalModals {
       this.activeOverlay.remove();
       this.activeOverlay = null;
       this.activeKind = null;
+      this.activeDismissible = false;
+      this.authErrBox = null;
+      this.authSubmitBtn = null;
+      this.authInput = null;
+      if (this.previousFocus && typeof this.previousFocus.focus === 'function' && this.previousFocus.isConnected) {
+        try {
+          this.previousFocus.focus();
+        } catch {
+          // ignore
+        }
+      }
+      this.previousFocus = null;
     }
   }
 
@@ -79,7 +104,17 @@ export class PortalModals {
     kind: 'auth' | 'key-mismatch' | 'share' | 'settings',
     danger = false
   ): void {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.close();
+    this.previousFocus = prev;
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    const titleEl = card.querySelector('.p2p-modal-title');
+    if (titleEl) {
+      const titleId = `p2p-modal-title-${kind}`;
+      titleEl.id = titleId;
+      card.setAttribute('aria-labelledby', titleId);
+    }
     const overlay = createEl('div', danger ? 'p2p-modal-overlay p2p-modal-danger' : 'p2p-modal-overlay');
     if (dismissible) {
       overlay.addEventListener('click', (ev) => {
@@ -90,6 +125,10 @@ export class PortalModals {
     this.host.appendChild(overlay);
     this.activeOverlay = overlay;
     this.activeKind = kind;
+    this.activeDismissible = dismissible;
+    if (dismissible) {
+      window.addEventListener('keydown', this.boundOnKeyDown);
+    }
   }
 
   showAuthModal(
@@ -98,11 +137,23 @@ export class PortalModals {
     onSubmit: (secret: string) => Promise<void>,
     onCancel: () => void
   ): void {
+    // Update error in-place when auth modal is already open to prevent jarring DOM flash.
+    if (this.activeKind === 'auth' && this.authErrBox && this.authSubmitBtn && this.authInput) {
+      this.authErrBox.textContent = errorMsg || '';
+      this.authErrBox.style.display = errorMsg ? 'block' : 'none';
+      this.authSubmitBtn.disabled = false;
+      this.authSubmitBtn.textContent = t('auth.submit');
+      this.authInput.value = '';
+      setTimeout(() => this.authInput?.focus(), 10);
+      return;
+    }
+
     const card = createEl('div', 'p2p-modal-card');
     card.appendChild(createEl('h3', 'p2p-modal-title', t('auth.title')));
     card.appendChild(createEl('p', 'p2p-modal-desc', t('auth.desc', { node: nodeId })));
 
     const errBox = createEl('div', 'p2p-modal-error', errorMsg || '');
+    errBox.setAttribute('role', 'alert');
     errBox.style.display = errorMsg ? 'block' : 'none';
     card.appendChild(errBox);
 
@@ -111,6 +162,7 @@ export class PortalModals {
     input.type = 'password';
     input.autocomplete = 'current-password';
     input.placeholder = t('auth.placeholder');
+    input.setAttribute('aria-label', t('auth.placeholder'));
     input.required = true;
     form.appendChild(input);
 
@@ -134,18 +186,24 @@ export class PortalModals {
       // Scrub plaintext secret from DOM input immediately!
       input.value = '';
       if (!secret) return;
+      errBox.style.display = 'none';
       submitBtn.disabled = true;
+      submitBtn.textContent = t('auth.verifying');
       try {
         await onSubmit(secret);
       } catch (err) {
         errBox.textContent = err instanceof Error ? err.message : String(err);
         errBox.style.display = 'block';
         submitBtn.disabled = false;
+        submitBtn.textContent = t('auth.submit');
       }
     };
 
     card.appendChild(form);
     this.openOverlay(card, false, 'auth');
+    this.authErrBox = errBox;
+    this.authSubmitBtn = submitBtn;
+    this.authInput = input;
     setTimeout(() => input.focus(), 10);
   }
 
@@ -223,13 +281,13 @@ export class PortalModals {
 
     const ttlLabel = createEl('label', 'p2p-label', t('share.ttl'));
     const ttlSelect = createEl('select', 'p2p-input');
-    for (const [sec, label] of [
-      ['900', '15 min'],
-      ['3600', '1 hour'],
-      ['86400', '24 hours'],
-      ['604800', '7 days'],
+    for (const [sec, key] of [
+      ['900', 'share.ttl15m'],
+      ['3600', 'share.ttl1h'],
+      ['86400', 'share.ttl24h'],
+      ['604800', 'share.ttl7d'],
     ]) {
-      const opt = createEl('option', undefined, label);
+      const opt = createEl('option', undefined, t(key));
       opt.value = sec;
       if (sec === '3600') opt.selected = true;
       ttlSelect.appendChild(opt);
@@ -302,9 +360,9 @@ export class PortalModals {
         const expStr = new Date(r.payload.exp * 1000).toLocaleString();
         const flags = [
           r.payload.path_prefix || '/',
-          r.payload.readonly ? 'RO' : 'RW',
-          `active=${r.active_conns}/${r.payload.max_conns || '∞'}`,
-          `exp=${expStr}`,
+          r.payload.readonly ? t('share.permReadonly') : t('share.permReadWrite'),
+          t('share.activeConns', { cur: r.active_conns, max: r.payload.max_conns || '∞' }),
+          t('share.expiresAt', { time: expStr }),
         ].join(' · ');
         info.appendChild(createEl('div', 'p2p-cap-id', r.payload.jti.slice(0, 12)));
         info.appendChild(createEl('div', 'p2p-muted', flags));
