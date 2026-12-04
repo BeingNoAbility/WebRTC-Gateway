@@ -580,4 +580,66 @@ func TestDestinationPolicyWirePathPreservationAndConfinement(t *testing.T) {
 	if san.Get("Sec-Fetch-Site") != "same-origin" {
 		t.Fatalf("Sec-Fetch-Site must pass through SanitizeRequestHeaders, got %q", san.Get("Sec-Fetch-Site"))
 	}
+	// 7. Round 7 BUG-02: absent User-Agent sets explicit empty User-Agent key so Go net/http never emits Go-http-client/1.1;
+	//    explicit User-Agent is preserved verbatim.
+	if vals, exists := san["User-Agent"]; !exists || len(vals) != 1 || vals[0] != "" {
+		t.Fatalf("BUG-02: expected explicit empty User-Agent entry when absent, got exists=%v vals=%q", exists, vals)
+	}
+	sanWithUA := polRoot.SanitizeRequestHeaders(
+		[]protocol.HeaderField{{Name: "user-agent", Value: "Mozilla/5.0 (TestEngine)"}},
+		protocol.FetchCtxSameOriginClient,
+		"GET",
+		curDest,
+		"198.51.100.7",
+		nil,
+		false,
+		false,
+	)
+	if got := sanWithUA.Get("User-Agent"); got != "Mozilla/5.0 (TestEngine)" {
+		t.Fatalf("BUG-02: expected explicit User-Agent preserved verbatim, got %q", got)
+	}
+
+	// 8. Round 7 BUG-01: non-owner virtualOrigin ("http://<nodeID>.internal") WebDAV Destination translates to
+	//    EffectiveOrigin() ONLY for same-origin clients, preserving raw path/query and leaving foreign hosts untouched.
+	polRoot.SetVirtualOrigin("http://demo-node.internal")
+	sanDav := polRoot.SanitizeRequestHeaders(
+		[]protocol.HeaderField{{Name: "destination", Value: "http://demo-node.internal/dav/a%2Fb?k=1"}},
+		protocol.FetchCtxSameOriginClient,
+		"MOVE",
+		curDest,
+		"198.51.100.7",
+		nil,
+		false,
+		false,
+	)
+	if got := sanDav.Get("Destination"); got != "http://192.0.2.10:8080/dav/a%2Fb?k=1" {
+		t.Fatalf("BUG-01: expected virtualOrigin Destination translated to EffectiveOrigin, got %q", got)
+	}
+	// Negative: foreign host, wrong scheme/port, userinfo, and cross-site FetchCtx=0 MUST NOT be rewritten!
+	for _, tc := range []struct {
+		fetchCtx uint8
+		val      string
+	}{
+		{0, "http://demo-node.internal/dav/cross-site"},
+		{protocol.FetchCtxSameOriginClient, "https://evil.example/dav/x"},
+		{protocol.FetchCtxSameOriginClient, "https://demo-node.internal/dav/wrong-scheme"},
+		{protocol.FetchCtxSameOriginClient, "http://demo-node.internal:8080/dav/wrong-port"},
+		{protocol.FetchCtxSameOriginClient, "http://user@demo-node.internal/dav/userinfo"},
+		{protocol.FetchCtxSameOriginClient, "http://demo-node.internal.evil/dav/prefix"},
+		{protocol.FetchCtxSameOriginClient, "/dav/relative"},
+	} {
+		h := polRoot.SanitizeRequestHeaders(
+			[]protocol.HeaderField{{Name: "destination", Value: tc.val}},
+			tc.fetchCtx,
+			"MOVE",
+			curDest,
+			"198.51.100.7",
+			nil,
+			false,
+			false,
+		)
+		if got := h.Get("Destination"); got != tc.val {
+			t.Fatalf("BUG-01 negative: fetchCtx=%d Destination %q unexpectedly rewritten to %q", tc.fetchCtx, tc.val, got)
+		}
+	}
 }

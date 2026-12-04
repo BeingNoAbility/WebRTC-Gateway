@@ -13,6 +13,8 @@
  *  Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes, CookieStore, <a download> & Protocol-Relative URLs
  *  Suite 9: Wire Path Preservation, Multi-Value Headers/statusText, Portal Reload Cookie Resume, WS Subprotocol/1005, SSE Last-Event-ID & External Link _blank
  *  Suite 10: Round 5 Regressions (Static ?download=1, Binary -file Banner, Signal Metrics /healthz, -mint-path Fail-Closed & Runtime Capability Expiry HTTP 403)
+ *  Suite 11: Round 6 Regressions (On-Demand COI/SharedArrayBuffer, 100 Cookies, HttpOnly Zero-Phantom, 4096B Cap, boot.js 403, Differentiated 502 & Static Truncation)
+ *  Suite 12: Round 7 Regressions (WebDAV Destination, Worker/WS User-Agent, RFC 5987 Fallback & rootClientId, WS 17MiB 1009 & Native Form POST)
  */
 
 import test from 'node:test';
@@ -4379,5 +4381,436 @@ test('V8 Suite 11: Round 6 COI/SharedArrayBuffer, 100-Cookie Delta, Static Trunc
       new Promise((resolve) => coiBackend.close(resolve)),
       new Promise((resolve) => cookieBackend.close(resolve)),
     ]);
+  }
+});
+
+// ============================================================================
+// Suite 12: Round 7 Black-Box Regressions
+//   12A (BUG-01): WebDAV MOVE/COPY same-origin absolute & protocol-relative Destination rewrite (+ cross-origin 502)
+//   12B (BUG-02): Chrome URL Worker script & WebSocket handshake carry real Chrome User-Agent (never Go-http-client/1.1)
+//   12C (BUG-05): RFC 5987-only Content-Disposition ASCII fallback + root download preserves rootClientId / Sec-Fetch-Dest: document
+//   12D (BUG-07): WS inbound 17 MiB -> clean CloseEvent(1009, "frame exceeds 16 MiB") vs 8 MiB control pass
+//   12E (BUG-03): Native <form method="POST"> (named-iframe, same-frame with disabled submit button, multipart/form-data, form.submit())
+// ============================================================================
+test('V8 Suite 12: Round 7 Regressions (WebDAV Destination, Worker/WS UA, RFC 5987 Fallback, WS 17MiB 1009 & Native Form POST)', async () => {
+  const sigPort = await getFreePort();
+  const backendPort = await getFreePort();
+  const chromeProfile = path.join(workDir, 'suite12-profile');
+  const dlDir = path.join(workDir, 'suite12-downloads');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+  fs.mkdirSync(dlDir, { recursive: true });
+
+  const recorded = {
+    davDestinations: [],
+    workerScriptUa: '',
+    wsHandshakeUa: '',
+    dlHits: 0,
+    afterDlSecFetchDest: '',
+  };
+
+  const r7Sockets = new Set();
+  const r7Backend = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Round 7 Lab</title></head><body>' +
+          '<h1 id="r7-h1">ROUND7 LAB READY</h1>' +
+          '</body></html>'
+      );
+      return;
+    }
+    if (u.pathname === '/dav/src.txt' && (req.method === 'MOVE' || req.method === 'COPY')) {
+      const dest = String(req.headers.destination || '');
+      recorded.davDestinations.push({ method: req.method, dest });
+      const expectedOriginPrefix = `http://127.0.0.1:${backendPort}/dav/`;
+      if (dest.startsWith('/dav/') || dest.startsWith(expectedOriginPrefix)) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, destination: dest }));
+      } else {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, destination: dest }));
+      }
+      return;
+    }
+    if (u.pathname === '/ua-worker.js') {
+      recorded.workerScriptUa = String(req.headers['user-agent'] || '');
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(`self.postMessage({ ok: true });`);
+      return;
+    }
+    if (u.pathname === '/dl-rfc5987') {
+      recorded.dlHits++;
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': "attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt",
+      });
+      res.end('hello-rfc5987');
+      return;
+    }
+    if (u.pathname === '/after-dl') {
+      recorded.afterDlSecFetchDest = String(req.headers['sec-fetch-dest'] || '');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body><div id="after-dl-ok">AFTER_DL_OK</div></body></html>');
+      return;
+    }
+    if (u.pathname === '/forms') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Forms</title></head><body>' +
+          '<h1 id="forms-ready">FORMS READY</h1>' +
+          '<iframe id="postSink" name="postSink"></iframe>' +
+          '<form id="namedForm" method="POST" action="/form-echo" target="postSink"><input name="who" value="named-ok"></form>' +
+          '<form id="sameForm" method="POST" action="/form-echo">' +
+          '<input name="field" value="same-ok">' +
+          '<button id="subBtn" type="submit" name="btn" value="go">Submit</button>' +
+          '</form>' +
+          '<form id="mpForm" method="POST" enctype="multipart/form-data" action="/form-echo">' +
+          '<input name="mp" value="mp-ok">' +
+          '<button id="mpBtn" type="submit" name="btn" value="go">Go</button>' +
+          '</form>' +
+          '<form id="progForm" method="POST" action="/form-echo">' +
+          '<input name="prog" value="direct-ok">' +
+          '</form>' +
+          '<script>' +
+          'document.getElementById("sameForm").addEventListener("submit", () => { document.getElementById("subBtn").disabled = true; });' +
+          '</script>' +
+          '</body></html>'
+      );
+      return;
+    }
+    if (u.pathname === '/form-echo' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        const ct = String(req.headers['content-type'] || '');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(
+          `<!doctype html><html><body><pre id="form-result" data-ct="${ct.replace(/"/g, '&quot;')}">${body.replace(/</g, '&lt;')}</pre></body></html>`
+        );
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  r7Backend.on('connection', (sock) => {
+    r7Sockets.add(sock);
+    sock.on('close', () => r7Sockets.delete(sock));
+  });
+
+  r7Backend.on('upgrade', (req, socket) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const key = String(req.headers['sec-websocket-key'] || '').trim();
+    const accept = crypto
+      .createHash('sha1')
+      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    if (u.pathname === '/ws-ua') {
+      recorded.wsHandshakeUa = String(req.headers['user-agent'] || '');
+      socket.write(encodeServerWsFrame(1, Buffer.from('ua-ok', 'utf8')));
+      socket.write(encodeServerWsClose(1000, 'ua-done'));
+      socket.end();
+      return;
+    }
+    if (u.pathname === '/ws-8m') {
+      const payload = Buffer.alloc(8 * 1024 * 1024, 0x61);
+      socket.write(encodeServerWsFrame(1, payload));
+      socket.write(encodeServerWsClose(1000, 'ok-8m'));
+      socket.end();
+      return;
+    }
+    if (u.pathname === '/ws-17m') {
+      const payload = Buffer.alloc(17 * 1024 * 1024, 0x62);
+      socket.write(encodeServerWsFrame(1, payload), () => {
+        // Keep socket open briefly so WSProxy can read and respond with RFC 6455 Close(1009).
+        setTimeout(() => {
+          try { socket.end(); } catch { /* ignore */ }
+        }, 2000);
+      });
+      return;
+    }
+    socket.destroy();
+  });
+
+  await new Promise((resolve) => r7Backend.listen(backendPort, '127.0.0.1', resolve));
+
+  const sigSecret = 's12-secret-16bytes-ok';
+  const portalOrigin = `http://localhost:${sigPort}`;
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-dev',
+    '-signal-secret', sigSecret,
+  ]);
+  let agentProc = null;
+  let chrome = null;
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      await r.body?.cancel();
+      return r.ok;
+    }, 10_000, 'suite12 signal /healthz');
+
+    agentProc = spawnLoggedProcess(agentBin, [
+      '-id', 'r7-node',
+      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret', sigSecret,
+      '-allow-public',
+      '-identity-key', path.join(workDir, 'r7-node.key'),
+      '-target', `http://127.0.0.1:${backendPort}`,
+      '-ice-mdns=false',
+      '-stun-servers', 'none',
+    ]);
+    await waitFor(() => agentProc.getLogs().includes('Registered node=r7-node'), 10_000, 'suite12 agent reg');
+
+    chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
+    await chrome.client.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: dlDir,
+    });
+
+    const tab = await openPageTab(chrome.client, `${portalOrigin}/#r7-node`);
+    const sbxSrc = await waitFor(
+      () => tab.eval(`document.querySelector('iframe.p2p-app-frame')?.src || null`),
+      20_000,
+      'suite12 appFrame src'
+    );
+    const sbxOrigin = new URL(sbxSrc).origin;
+    const isRootApp = (u) => u.startsWith(sbxOrigin) && !u.includes('/__p2p_gw__/');
+
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `document.getElementById('r7-h1')?.textContent === 'ROUND7 LAB READY'`).catch(() => false),
+      15_000,
+      'suite12 root READY'
+    );
+
+    // --- 12A (BUG-01) & 12B (BUG-02) & 12C header check & 12D (BUG-07) ---
+    const probeRes = await tab.evalInChildFrame(
+      isRootApp,
+      `(async () => {
+        // 12A: WebDAV MOVE/COPY Destination matrix
+        const rAbs = await fetch('/dav/src.txt', {
+          method: 'MOVE',
+          headers: { Destination: location.origin + '/dav/abs%2Ftarget.txt?k=1' },
+        });
+        const jAbs = await rAbs.json();
+
+        const rProtoRel = await fetch('/dav/src.txt', {
+          method: 'COPY',
+          headers: { Destination: '//' + location.host + '/dav/proto-rel.txt' },
+        });
+        const jProtoRel = await rProtoRel.json();
+
+        const rRel = await fetch('/dav/src.txt', {
+          method: 'COPY',
+          headers: { Destination: '/dav/rel.txt' },
+        });
+        const jRel = await rRel.json();
+
+        const rCross = await fetch('/dav/src.txt', {
+          method: 'MOVE',
+          headers: { Destination: 'https://evil.example/dav/evil.txt' },
+        });
+        const jCross = await rCross.json();
+
+        // 12B: Dedicated Worker script UA + WebSocket handshake UA
+        const workerOk = await new Promise((resolve, reject) => {
+          const w = new Worker('/ua-worker.js');
+          const t = setTimeout(() => { w.terminate(); reject(new Error('worker timeout')); }, 10000);
+          w.onmessage = (ev) => { clearTimeout(t); w.terminate(); resolve(ev.data); };
+          w.onerror = (err) => { clearTimeout(t); w.terminate(); reject(new Error(err.message || 'worker err')); };
+        });
+        const wsUaMsg = await new Promise((resolve, reject) => {
+          const ws = new WebSocket('/ws-ua');
+          let msg = '';
+          const t = setTimeout(() => reject(new Error('ws-ua timeout')), 10000);
+          ws.onmessage = (e) => { msg = String(e.data); };
+          ws.onclose = (e) => { clearTimeout(t); resolve({ msg, code: e.code }); };
+          ws.onerror = () => {};
+        });
+
+        // 12C: RFC 5987-only Content-Disposition dual-write check
+        const dlResp = await fetch('/dl-rfc5987');
+        const dlCd = dlResp.headers.get('content-disposition');
+        await dlResp.arrayBuffer();
+
+        // 12D: WebSocket 8 MiB control + 17 MiB oversize -> 1009
+        const ws8m = await new Promise((resolve, reject) => {
+          const ws = new WebSocket('/ws-8m');
+          let msgs = 0;
+          let lastLen = 0;
+          const t = setTimeout(() => reject(new Error('ws-8m timeout')), 20000);
+          ws.onmessage = (e) => { msgs++; lastLen = typeof e.data === 'string' ? e.data.length : e.data.byteLength; };
+          ws.onclose = (e) => { clearTimeout(t); resolve({ msgs, lastLen, code: e.code, wasClean: e.wasClean, reason: e.reason }); };
+          ws.onerror = () => {};
+        });
+        const ws17m = await new Promise((resolve, reject) => {
+          const ws = new WebSocket('/ws-17m');
+          let msgs = 0;
+          const t = setTimeout(() => reject(new Error('ws-17m timeout')), 20000);
+          ws.onmessage = () => { msgs++; };
+          ws.onclose = (e) => { clearTimeout(t); resolve({ msgs, code: e.code, wasClean: e.wasClean, reason: e.reason }); };
+          ws.onerror = () => {};
+        });
+
+        return {
+          dav: {
+            abs: { status: rAbs.status, dest: jAbs.destination },
+            protoRel: { status: rProtoRel.status, dest: jProtoRel.destination },
+            rel: { status: rRel.status, dest: jRel.destination },
+            cross: { status: rCross.status, dest: jCross.destination },
+          },
+          workerOk,
+          wsUaMsg,
+          dlCd,
+          ws8m,
+          ws17m,
+        };
+      })()`,
+      45_000
+    );
+
+    // Assert 12A (BUG-01)
+    assert.equal(probeRes.dav.abs.status, 201);
+    assert.equal(probeRes.dav.abs.dest, `http://127.0.0.1:${backendPort}/dav/abs%2Ftarget.txt?k=1`);
+    assert.equal(probeRes.dav.protoRel.status, 201);
+    assert.equal(probeRes.dav.protoRel.dest, `http://127.0.0.1:${backendPort}/dav/proto-rel.txt`);
+    assert.equal(probeRes.dav.rel.status, 201);
+    assert.equal(probeRes.dav.rel.dest, '/dav/rel.txt');
+    assert.equal(probeRes.dav.cross.status, 502);
+    assert.equal(probeRes.dav.cross.dest, 'https://evil.example/dav/evil.txt');
+
+    // Assert 12B (BUG-02)
+    assert.deepEqual(probeRes.workerOk, { ok: true });
+    assert.equal(probeRes.wsUaMsg.msg, 'ua-ok');
+    assert.match(recorded.workerScriptUa, /Chrome\//, `BUG-02: Worker script UA must be real Chrome UA, got ${JSON.stringify(recorded.workerScriptUa)}`);
+    assert.ok(!recorded.workerScriptUa.includes('Go-http-client'), `BUG-02: Worker UA leaked Go-http-client: ${recorded.workerScriptUa}`);
+    assert.match(recorded.wsHandshakeUa, /Chrome\//, `BUG-02: WS handshake UA must be real Chrome UA, got ${JSON.stringify(recorded.wsHandshakeUa)}`);
+    assert.ok(!recorded.wsHandshakeUa.includes('Go-http-client'), `BUG-02: WS UA leaked Go-http-client: ${recorded.wsHandshakeUa}`);
+
+    // Assert 12C header synthesis (BUG-05)
+    assert.equal(
+      probeRes.dlCd,
+      `attachment; filename="download.txt"; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt`,
+      'BUG-05: RFC 5987-only Content-Disposition must gain ASCII filename="download.txt"'
+    );
+
+    // Assert 12D (BUG-07)
+    assert.equal(probeRes.ws8m.msgs, 1);
+    assert.equal(probeRes.ws8m.lastLen, 8 * 1024 * 1024);
+    assert.equal(probeRes.ws8m.code, 1000);
+    assert.equal(probeRes.ws17m.msgs, 0, 'BUG-07: 17 MiB oversize WS must never deliver partial message');
+    assert.equal(probeRes.ws17m.code, 1009, `BUG-07: expected close 1009, got ${JSON.stringify(probeRes.ws17m)}`);
+    assert.equal(probeRes.ws17m.wasClean, true);
+    assert.equal(probeRes.ws17m.reason, 'frame exceeds 16 MiB');
+
+    // --- 12C secondary (BUG-05): non-committing root download preserves rootClientId -> subsequent nav has Sec-Fetch-Dest: document ---
+    const hitsBefore = recorded.dlHits;
+    await tab.evalInChildFrame(isRootApp, `location.assign('/dl-rfc5987'); true;`);
+    await waitFor(() => recorded.dlHits > hitsBefore, 10_000, 'suite12 root download hit');
+    await waitFor(
+      () => fs.readdirSync(dlDir).some((f) => !f.endsWith('.crdownload') && !f.endsWith('.tmp')),
+      10_000,
+      'suite12 root download file committed'
+    );
+    await tab.evalInChildFrame(isRootApp, `location.assign('/after-dl'); true;`);
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `document.getElementById('after-dl-ok')?.textContent === 'AFTER_DL_OK'`).catch(() => false),
+      15_000,
+      'suite12 /after-dl loaded'
+    );
+    assert.equal(
+      recorded.afterDlSecFetchDest,
+      'document',
+      `BUG-05 secondary: post-download root navigation must retain Sec-Fetch-Dest: document, got ${JSON.stringify(recorded.afterDlSecFetchDest)}`
+    );
+
+    // --- 12E (BUG-03): Native <form method="POST"> (named-iframe, same-frame with disabled submit button, multipart, programmatic form.submit()) ---
+    const goForms = async () => {
+      await tab.evalInChildFrame(isRootApp, `location.assign('/forms'); true;`);
+      await waitFor(
+        () => tab.evalInChildFrame(isRootApp, `document.getElementById('forms-ready')?.textContent === 'FORMS READY'`).catch(() => false),
+        15_000,
+        'suite12 /forms READY'
+      );
+    };
+
+    // 1. Named-iframe POST
+    await goForms();
+    await tab.evalInChildFrame(isRootApp, `document.getElementById('namedForm').requestSubmit(); true;`);
+    await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(
+            isRootApp,
+            `document.getElementById('postSink')?.contentDocument?.getElementById('form-result')?.textContent || ''`
+          )
+          .then((t) => t === 'who=named-ok')
+          .catch(() => false),
+      15_000,
+      'suite12 named-iframe POST result'
+    );
+
+    // 2. Same-frame POST with submitter button that disables itself inside `submit` handler
+    //    (HTML excludes disabled submitter from entry list -> body is `field=same-ok`, while still navigating;
+    //     old preventDefault + requestSubmit(submitter) would fail to submit a disabled button!)
+    await tab.evalInChildFrame(isRootApp, `document.getElementById('subBtn').click(); true;`);
+    await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(isRootApp, `document.getElementById('form-result')?.textContent || ''`)
+          .then((t) => t === 'field=same-ok')
+          .catch(() => false),
+      15_000,
+      'suite12 same-frame POST with submitter disable'
+    );
+
+    // 3. Same-frame multipart/form-data POST via clicked submitter button (preserves submitter name=value)
+    await goForms();
+    await tab.evalInChildFrame(isRootApp, `document.getElementById('mpBtn').click(); true;`);
+    await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(
+            isRootApp,
+            `(() => { const el = document.getElementById('form-result'); return el ? (el.dataset.ct || '') + '|' + el.textContent : ''; })()`
+          )
+          .then((s) => s.includes('multipart/form-data') && s.includes('mp-ok') && s.includes('name="btn"') && s.includes('go'))
+          .catch(() => false),
+      15_000,
+      'suite12 multipart/form-data POST with submitter field'
+    );
+
+    // 4. Programmatic form.submit()
+    await goForms();
+    await tab.evalInChildFrame(isRootApp, `document.getElementById('progForm').submit(); true;`);
+    await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(isRootApp, `document.getElementById('form-result')?.textContent || ''`)
+          .then((t) => t === 'prog=direct-ok')
+          .catch(() => false),
+      15_000,
+      'suite12 programmatic form.submit() POST'
+    );
+
+    assert.deepEqual(tab.getGatewayErrors(), []);
+    assert.deepEqual(tab.getExceptions(), []);
+    await tab.close();
+  } finally {
+    if (chrome) await chrome.close();
+    if (agentProc) await agentProc.stop();
+    await signalProc.stop();
+    for (const s of r7Sockets) s.destroy();
+    r7Backend.closeAllConnections?.();
+    await new Promise((resolve) => r7Backend.close(resolve));
   }
 });

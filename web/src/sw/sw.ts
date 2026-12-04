@@ -267,7 +267,8 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
     const replyPort = event.ports?.[0];
     const target = typeof data.target === 'string' ? data.target : '';
     const method = typeof data.method === 'string' ? data.method : 'GET';
-    const ok = registry.registerChildNavExpectation(clientId, target, method);
+    const sameFrame = data.sameFrame === true;
+    const ok = registry.registerChildNavExpectation(clientId, target, method, sameFrame);
     if (replyPort) {
       try {
         replyPort.postMessage({ ok });

@@ -7054,3 +7054,704 @@ test('Round 6 regressions: HttpOnly value-less guards, 4096B name+value cap, boo
     bootCh.port2.close();
   }
 });
+
+test('Round 7 regressions: WebDAV Destination, User-Agent synthesis, Firefox/WebKit form POST, Gecko keepalive & RFC 5987 download fallback', async () => {
+  const urlMod = await loadTsModule('web/src/shared/url_rewrite.ts');
+  const langMod = await loadTsModule('web/src/shared/accept_language.ts');
+  const htmlMod = await loadTsModule('web/src/sw/html_injector.ts');
+  const fetchRouterMod = await loadTsModule('web/src/sw/fetch_router.ts');
+  const sessionRegMod = await loadTsModule('web/src/sw/session_registry.ts');
+  const navPatchMod = await loadTsModule('web/src/patch/nav_patch.ts');
+  const fetchXhrMod = await loadTsModule('web/src/patch/fetch_xhr_patch.ts');
+  const portalBridgeMod = await loadTsModule('web/src/portal/core/bridge.ts');
+  const tlvMod = await loadTsModule('web/src/protocol/tlv.ts');
+
+  const portalOrigin = 'https://portal.example';
+  const swOrigin = 'https://sbx-r7.sandbox.example';
+  const backendOrigin = 'http://192.0.2.25:8080';
+
+  // --- 1. BUG-01: RFC 4918 WebDAV Destination rewriting (positive + negative) ---
+  {
+    assert.equal(
+      urlMod.rewriteSameOriginDestinationHeader(
+        `${swOrigin}/dav/a%2Fb/c..d?keep=1&raw=%2f`,
+        swOrigin,
+        backendOrigin
+      ),
+      `${backendOrigin}/dav/a%2Fb/c..d?keep=1&raw=%2f`,
+      'BUG-01: exact swOrigin absolute Destination must rewrite authority while preserving raw path & query'
+    );
+    assert.equal(
+      urlMod.rewriteSameOriginDestinationHeader(`${swOrigin}/dav/lone?`, swOrigin, backendOrigin),
+      `${backendOrigin}/dav/lone?`,
+      'BUG-01: must preserve lone trailing ?'
+    );
+    assert.equal(
+      urlMod.rewriteSameOriginDestinationHeader(swOrigin, swOrigin, backendOrigin),
+      `${backendOrigin}/`,
+      'BUG-01: bare swOrigin Destination normalizes empty path to /'
+    );
+    assert.equal(
+      urlMod.rewriteSameOriginDestinationHeader(
+        '//sbx-r7.sandbox.example/dav/proto-rel%2Ffile',
+        swOrigin,
+        backendOrigin
+      ),
+      `${backendOrigin}/dav/proto-rel%2Ffile`,
+      'BUG-01: protocol-relative exact swOrigin Destination must rewrite authority'
+    );
+    // Relative & adversarial/cross-origin destinations MUST stay verbatim (never rewritten!).
+    for (const unchanged of [
+      '/dav/relative/path',
+      'https://evil.example/dav/target',
+      'https://sbx-r7.sandbox.example.evil/dav/prefix-spoof',
+      'http://sbx-r7.sandbox.example/dav/wrong-scheme',
+      'https://sbx-r7.sandbox.example:8443/dav/wrong-port',
+      'https://user:pass@sbx-r7.sandbox.example/dav/userinfo',
+      'https://sbx-r7.sandbox.example\\@evil.example/dav/bs',
+      '///sbx-r7.sandbox.example/dav/triple-slash',
+      '//\\sbx-r7.sandbox.example/dav/bs-rel',
+      `${swOrigin}/dav/ctl\r\nX-Inject: 1`,
+      'ftp://sbx-r7.sandbox.example/dav/ftp',
+    ]) {
+      assert.equal(
+        urlMod.rewriteSameOriginDestinationHeader(unchanged, swOrigin, backendOrigin),
+        unchanged,
+        `BUG-01 negative: must NOT rewrite ${JSON.stringify(unchanged)}`
+      );
+    }
+
+    // collectRequestHeaders rewrites Destination ONLY when sameOriginClient === true && backendOrigin is set.
+    const davReq = {
+      method: 'MOVE',
+      mode: 'cors',
+      destination: '',
+      credentials: 'same-origin',
+      referrer: `${swOrigin}/dav/`,
+      headers: new Headers({ Destination: `${swOrigin}/dav/dest%2F1.txt` }),
+    };
+    const sameCol = fetchRouterMod.collectRequestHeaders(
+      davReq,
+      swOrigin,
+      [],
+      true,
+      'en-US',
+      false,
+      backendOrigin,
+      'TestUA/1.0'
+    );
+    const sameMap = Object.fromEntries(sameCol.headers.map((h) => [h.name, h.value]));
+    assert.equal(sameMap.destination, `${backendOrigin}/dav/dest%2F1.txt`);
+
+    const crossCol = fetchRouterMod.collectRequestHeaders(
+      davReq,
+      swOrigin,
+      [],
+      false,
+      'en-US',
+      false,
+      backendOrigin,
+      'TestUA/1.0'
+    );
+    const crossMap = Object.fromEntries(crossCol.headers.map((h) => [h.name, h.value]));
+    assert.equal(
+      crossMap.destination,
+      `${swOrigin}/dav/dest%2F1.txt`,
+      'BUG-01 negative: cross-origin client must NOT rewrite Destination'
+    );
+  }
+
+  // --- 2. BUG-02: User-Agent synthesis across SW HTTP/Worker & Portal WS handshake ---
+  {
+    assert.equal(
+      langMod.buildUserAgentHeader('  Mozilla/5.0\r\n\x00(Gecko)\x7f  '),
+      'Mozilla/5.0(Gecko)',
+      'BUG-02: buildUserAgentHeader must strip ASCII CTLs and trim'
+    );
+    assert.equal(
+      langMod.buildUserAgentHeader('Mozilla/5.0 (设备\u0085😀) Gecko/20100101'),
+      'Mozilla/5.0 () Gecko/20100101',
+      'P2-2: buildUserAgentHeader must strip non-ASCII, C1 controls, and UTF-16 surrogates'
+    );
+    assert.equal(langMod.buildUserAgentHeader('A'.repeat(2000)).length, 1024);
+    assert.equal(langMod.buildUserAgentHeader('   \r\n\t  '), '');
+
+    const noUaReq = {
+      method: 'GET',
+      mode: 'same-origin',
+      destination: 'worker',
+      credentials: 'same-origin',
+      referrer: `${swOrigin}/`,
+      headers: new Headers(),
+    };
+    const synthMap = Object.fromEntries(
+      fetchRouterMod
+        .collectRequestHeaders(
+          noUaReq,
+          swOrigin,
+          [],
+          true,
+          'en-US',
+          false,
+          backendOrigin,
+          'Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0'
+        )
+        .headers.map((h) => [h.name, h.value])
+    );
+    assert.equal(
+      synthMap['user-agent'],
+      'Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0'
+    );
+
+    const explicitUaReq = {
+      ...noUaReq,
+      headers: new Headers({ 'User-Agent': 'CustomApp/2.0' }),
+    };
+    const explicitMap = Object.fromEntries(
+      fetchRouterMod
+        .collectRequestHeaders(
+          explicitUaReq,
+          swOrigin,
+          [],
+          true,
+          'en-US',
+          false,
+          backendOrigin,
+          'Mozilla/5.0 Fallback'
+        )
+        .headers.map((h) => [h.name, h.value])
+    );
+    assert.equal(explicitMap['user-agent'], 'CustomApp/2.0', 'BUG-02: must never overwrite explicit User-Agent');
+
+    // TunnelBridge.handleWsOpen attaches sanitized user-agent from navigator.userAgent.
+    const capturedWsTlvs = [];
+    const bridge = new portalBridgeMod.TunnelBridge({});
+    const wsPortCh = new MessageChannel();
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15 Safari/605.1.15',
+        languages: ['en-US'],
+        language: 'en-US',
+      },
+    });
+    try {
+      const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+      bridge.setContext(
+        {
+          isClosed: false,
+          async openWSStream(rawTlv) {
+            capturedWsTlvs.push(tlvMod.decodeRequestHeaders(rawTlv));
+            return {
+              isClosed: false,
+              async waitResponseHeaders() { return resp101; },
+              onMessage() {},
+              onClose() {},
+              onReset() {},
+              sendMessage() {},
+              close() {},
+              reset() {},
+            };
+          },
+        },
+        swOrigin,
+        { nodeId: 'r7', backendOrigin },
+        null
+      );
+      await bridge.handleWsOpen(
+        { type: 'TUNNEL_WS_OPEN', wsId: 'ws-ua-1', target: '/ws', protocols: [] },
+        wsPortCh.port2
+      );
+      assert.equal(capturedWsTlvs.length, 1);
+      const wsUa = capturedWsTlvs[0].headers.find((h) => h.name === 'user-agent')?.value;
+      assert.equal(wsUa, 'Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15 Safari/605.1.15');
+    } finally {
+      if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+      wsPortCh.port1.close();
+      wsPortCh.port2.close();
+      bridge.destroy();
+    }
+  }
+
+  // --- 3. BUG-03: Firefox/WebKit native <form method="POST"> + anti-CSRF gate + nav_patch ---
+  {
+    const reg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const ch = new MessageChannel();
+    try {
+      reg.attachPort('tab-r7', portalOrigin, { nodeId: 'r7', backendOrigin }, ch.port1);
+      reg.bindClient('root-1', 'tab-r7', true);
+      reg.bindClient('child-1', 'tab-r7', false);
+
+      // (a) Negative (P1-1 Fail-Closed intact): missing Origin + Sec-Fetch-Site + referrer => 0ms null!
+      reg.registerChildNavExpectation('root-1', '/submit', 'POST', true);
+      const t0 = Date.now();
+      const noProof = await reg.waitForChildNavExpectation('/submit', 'POST', '', swOrigin, '', '', 120);
+      assert.equal(noProof, null, 'BUG-03 negative: POST with zero same-origin proof MUST fail closed');
+      assert.ok(Date.now() - t0 < 50, 'BUG-03 negative: proof-less POST must reject in 0ms without waiting');
+
+      // (b) Negative: cross-site / same-site / Origin: null / foreign or gateway referrer => 0ms null!
+      for (const [ref, site, orig] of [
+        [`${swOrigin}/form`, 'cross-site', ''],
+        [`${swOrigin}/form`, 'same-site', ''],
+        [`${swOrigin}/form`, '', 'null'],
+        [`${swOrigin}/form`, '', 'https://evil.example'],
+        ['https://evil.example/csrf', '', ''],
+        [`${swOrigin}/__p2p_gw__/bridge.html`, '', ''],
+      ]) {
+        const res = await reg.waitForChildNavExpectation('/submit', 'POST', ref, swOrigin, site, orig, 120);
+        assert.equal(res, null, `BUG-03 negative: must reject (${ref}, ${site}, ${orig})`);
+      }
+
+      // (c) Positive: Firefox/WebKit same-frame POST (empty Origin & Sec-Fetch-Site, valid same-origin referrer)
+      //     consumes the expectation with isRoot === true!
+      const ffSameFrame = reg.consumeChildNavExpectationWithMeta('/submit', 'POST', `${swOrigin}/login`, swOrigin, '', '');
+      assert.ok(ffSameFrame, 'BUG-03: Firefox/WebKit same-frame POST with same-origin referrer must succeed');
+      assert.equal(ffSameFrame.session.tabId, 'tab-r7');
+      assert.equal(ffSameFrame.isRoot, true, 'same-frame POST from rootClientId must preserve isRoot = true');
+
+      // (d) Negative (Root-hijack prevention): nested child iframe spoofing sameFrame: true gets isRoot === false!
+      reg.registerChildNavExpectation('child-1', '/nested-post', 'POST', true);
+      const childSpoof = reg.consumeChildNavExpectationWithMeta('/nested-post', 'POST', `${swOrigin}/frame`, swOrigin, '', '');
+      assert.ok(childSpoof);
+      assert.equal(childSpoof.isRoot, false, 'BUG-03 security: nested child iframe MUST NEVER gain isRoot = true');
+
+      // (e) Positive: Async IPC race — FetchEvent arrives BEFORE SW_EXPECT_CHILD_NAV; waiter wakes on registration!
+      const waiterPromise = reg.waitForChildNavExpectation('/race-post', 'POST', `${swOrigin}/form`, swOrigin, '', '', 200);
+      setTimeout(() => {
+        reg.registerChildNavExpectation('root-1', '/race-post', 'POST', true);
+      }, 20);
+      const raceMatch = await waiterPromise;
+      assert.ok(raceMatch, 'BUG-03: waiter must wake when SW_EXPECT_CHILD_NAV arrives 20ms later');
+      assert.equal(raceMatch.isRoot, true);
+
+      // (e2) Positive & Negative (CI #91): no-referrer dynamic child iframe GET FetchEvent racing ahead of
+      //      SW_EXPECT_CHILD_NAV wakes cleanly with isRoot: false, while cross-site/same-site GET rejects in 0ms!
+      const getRacePromise = reg.waitForChildNavExpectation('/inner.html?dyn=1', 'GET', '', swOrigin, '', '', 200);
+      setTimeout(() => {
+        reg.registerChildNavExpectation('root-1', '/inner.html?dyn=1', 'GET', false);
+      }, 20);
+      const getRaceMatch = await getRacePromise;
+      assert.ok(getRaceMatch, 'CI #91: GET no-referrer waiter must wake when SW_EXPECT_CHILD_NAV arrives 20ms later');
+      assert.equal(getRaceMatch.isRoot, false);
+      const tCrossGet = Date.now();
+      assert.equal(
+        await reg.waitForChildNavExpectation('/inner.html?dyn=1', 'GET', '', swOrigin, 'cross-site', '', 200),
+        null,
+        'CI #91 negative: cross-site GET must reject immediately'
+      );
+      assert.equal(
+        await reg.waitForChildNavExpectation('/inner.html?dyn=1', 'GET', '', swOrigin, 'same-site', '', 200),
+        null,
+        'CI #91 negative: same-site GET must reject immediately'
+      );
+      assert.ok(Date.now() - tCrossGet < 50, 'CI #91 negative: cross-site/same-site GET must reject in 0ms without waiting');
+
+      // (e3) Adversarial P2: saturating GET no-referrer read waiter bucket (16) MUST NOT starve a proven same-origin POST waiter!
+      const readFlood = [];
+      for (let i = 0; i < 18; i++) {
+        readFlood.push(reg.waitForChildNavExpectation(`/probe-${i}`, 'GET', '', swOrigin, '', '', 80));
+      }
+      const postUnderFlood = reg.waitForChildNavExpectation('/post-under-flood', 'POST', `${swOrigin}/form`, swOrigin, '', '', 200);
+      setTimeout(() => {
+        reg.registerChildNavExpectation('root-1', '/post-under-flood', 'POST', true);
+      }, 15);
+      const postFloodMatch = await postUnderFlood;
+      assert.ok(postFloodMatch && postFloodMatch.isRoot === true, 'P2: proof-less GET waiters must NEVER starve proven POST waiters');
+      // 17th/18th GET probes above cap (16) must fail closed immediately as null; remaining time out cleanly to null.
+      const floodResults = await Promise.all(readFlood);
+      assert.ok(floodResults.every((r) => r === null));
+
+      // (f) Negative: Valid same-origin referrer with NO matching expectation times out cleanly to null!
+      const miss = await reg.waitForChildNavExpectation('/unregistered', 'POST', `${swOrigin}/form`, swOrigin, '', '', 35);
+      assert.equal(miss, null, 'BUG-03 negative: unregistered POST must fail closed after timeout');
+
+      // (g) Post-redirect root nav arming on engines without replacesClientId (Firefox/WebKit):
+      //     P2-1: Hop 1 binds 'hop1-302' as root (moving 'root-2' into prevRootClientId) and arms post-redirect nav;
+      //     Hop 2 arriving with departing clientId='root-2' and rotated resultingClientId='root-3' MUST still promote rootClientId!
+      reg.bindClient('root-2', 'tab-r7', true);
+      reg.bindClient('hop1-302', 'tab-r7', true);
+      reg.armPostRedirectRootNav('tab-r7');
+      const postRedirSess = reg.getBoundSession('root-2', 'root-3', '', true);
+      assert.ok(postRedirSess, 'P2-1: departing prevRootClientId must promote rotated resultingClientId after 3xx');
+      assert.equal(postRedirSess.rootClientId, 'root-3');
+      // Path 2: engine passes empty clientId on redirect hop -> consumeExpectedRootNav resolves tab!
+      reg.armPostRedirectRootNav('tab-r7');
+      const consumedRedir = reg.consumeExpectedRootNav();
+      assert.ok(consumedRedir && consumedRedir.tabId === 'tab-r7', 'BUG-03: consumeExpectedRootNav must resolve empty-clientId redirect hop');
+
+      // P2-1: clearChildNavExpectation returns `{ isRoot }` so bound-clientId same-frame POST promotes resultingClientId
+      //       on engines without replacesClientId (while child iframe returns `{ isRoot: false }`).
+      reg.registerChildNavExpectation('root-3', '/bound-root-post', 'POST', true);
+      const clearedRoot = reg.clearChildNavExpectation('tab-r7', '/bound-root-post', 'POST');
+      assert.deepEqual(clearedRoot, { isRoot: true });
+      reg.registerChildNavExpectation('child-1', '/bound-child-post', 'POST', true);
+      const clearedChild = reg.clearChildNavExpectation('tab-r7', '/bound-child-post', 'POST');
+      assert.deepEqual(clearedChild, { isRoot: false });
+
+      // On Chromium (engineSupportsReplacesClientId === true), armPostRedirectRootNav is a no-op.
+      reg.getBoundSession('root-3', 'root-4', 'root-3', true); // flips engineSupportsReplacesClientId = true
+      reg.armPostRedirectRootNav('tab-r7');
+      assert.equal(reg.consumeExpectedRootNav(), null);
+    } finally {
+      ch.port1.close();
+      ch.port2.close();
+    }
+
+    // (h) nav_patch.ts: window bubble-phase submit, preventDefault respected, no double-submit, form.submit() hooked!
+    const winListeners = new Map();
+    const postedToSw = [];
+    const origWin = globalThis.window;
+    const origDoc = globalThis.document;
+    const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    const origHistory = globalThis.history;
+    const origAnchor = globalThis.HTMLAnchorElement;
+    const origForm = globalThis.HTMLFormElement;
+
+    class MockForm {
+      constructor(attrs) {
+        this.tagName = 'FORM';
+        this._attrs = { ...attrs };
+        this.nativeSubmitted = 0;
+      }
+      getAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n) ? this._attrs[n] : null; }
+      setAttribute(n, v) { this._attrs[n] = String(v); }
+      submit() { this.nativeSubmitted++; }
+    }
+    let mockBaseTarget = '';
+    const fakeParent = {};
+    const fakeWin = {
+      parent: fakeParent,
+      top: fakeParent,
+      open: () => null,
+      addEventListener: (type, fn, capture) => {
+        winListeners.set(`${type}:${Boolean(capture)}`, fn);
+      },
+      removeEventListener() {},
+    };
+    const fakeDoc = {
+      baseURI: `${swOrigin}/`,
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector: (sel) => (sel === 'base[target]' && mockBaseTarget ? { getAttribute: () => mockBaseTarget } : null),
+    };
+    try {
+      globalThis.window = fakeWin;
+      globalThis.document = fakeDoc;
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { origin: swOrigin, href: `${swOrigin}/app`, pathname: '/app', search: '', hash: '', assign() {} },
+      });
+      globalThis.history = { pushState() {}, replaceState() {} };
+      globalThis.HTMLAnchorElement = undefined;
+      globalThis.HTMLFormElement = MockForm;
+
+      navPatchMod.installNavigationPatch(
+        { nodeId: 'r7', portalOrigin, backendOrigin, cookieSecureContext: true },
+        {
+          getController: () => ({ postMessage: (msg) => postedToSw.push(msg) }),
+          getReady: async () => ({ active: null }),
+          addMessageListener() {},
+        }
+      );
+
+      const submitHandler = winListeners.get('submit:false');
+      assert.equal(typeof submitHandler, 'function', 'BUG-03: submit listener must be registered on window bubble phase');
+
+      // Respects defaultPrevented (app form/document validation blocked submission):
+      const cancelledForm = new MockForm({ method: 'POST', action: '/login' });
+      submitHandler({ defaultPrevented: true, target: cancelledForm, submitter: null, preventDefault() { throw new Error('must not preventDefault'); } });
+      assert.equal(postedToSw.length, 0);
+
+      // Same-frame POST: posts sameFrame: true synchronously WITHOUT calling preventDefault()!
+      const sfForm = new MockForm({ method: 'POST', action: `${backendOrigin}/login?next=1` });
+      let preventCalled = false;
+      submitHandler({ defaultPrevented: false, target: sfForm, submitter: null, preventDefault() { preventCalled = true; } });
+      assert.equal(preventCalled, false, 'BUG-03: must NOT call ev.preventDefault() / requestSubmit()');
+      assert.equal(sfForm.getAttribute('action'), '/login?next=1');
+      assert.deepEqual(postedToSw.shift(), {
+        type: 'SW_EXPECT_CHILD_NAV',
+        target: '/login?next=1',
+        method: 'POST',
+        sameFrame: true,
+      });
+
+      // Named-iframe POST (and `<base target="sink">`): posts without sameFrame: true!
+      mockBaseTarget = 'sink';
+      const namedForm = new MockForm({ method: 'POST', action: '/frame-post' });
+      submitHandler({ defaultPrevented: false, target: namedForm, submitter: null, preventDefault() { preventCalled = true; } });
+      mockBaseTarget = '';
+      assert.equal(preventCalled, false);
+      assert.deepEqual(postedToSw.shift(), {
+        type: 'SW_EXPECT_CHILD_NAV',
+        target: '/frame-post',
+        method: 'POST',
+      });
+
+      // Programmatic form.submit() normalizes _top -> _self, rewrites backend action, and registers expectation!
+      const progForm = new MockForm({ method: 'POST', action: `${backendOrigin}/prog`, target: '_top' });
+      progForm.submit();
+      assert.equal(progForm.nativeSubmitted, 1);
+      assert.equal(progForm.getAttribute('target'), '_self');
+      assert.equal(progForm.getAttribute('action'), '/prog');
+      assert.deepEqual(postedToSw.shift(), {
+        type: 'SW_EXPECT_CHILD_NAV',
+        target: '/prog',
+        method: 'POST',
+        sameFrame: true,
+      });
+
+      // P3-1: `<form method="POST" action="#section">` resolves against `document.baseURI` (`/`),
+      //       and explicit empty `<button formaction="">` resolves to `location.href` (`/app`),
+      //       both registering SW_EXPECT_CHILD_NAV!
+      const hashForm = new MockForm({ method: 'POST', action: '#section' });
+      submitHandler({ defaultPrevented: false, target: hashForm, submitter: null, preventDefault() {} });
+      assert.deepEqual(postedToSw.shift(), {
+        type: 'SW_EXPECT_CHILD_NAV',
+        target: '/',
+        method: 'POST',
+        sameFrame: true,
+      });
+      const emptyFormActionForm = new MockForm({ method: 'POST', action: '/ignored' });
+      const emptyActionBtn = { getAttribute: (n) => (n === 'formaction' ? '' : null), setAttribute() {} };
+      submitHandler({ defaultPrevented: false, target: emptyFormActionForm, submitter: emptyActionBtn, preventDefault() {} });
+      assert.deepEqual(postedToSw.shift(), {
+        type: 'SW_EXPECT_CHILD_NAV',
+        target: '/app',
+        method: 'POST',
+        sameFrame: true,
+      });
+    } finally {
+      globalThis.window = origWin;
+      globalThis.document = origDoc;
+      if (origLoc) Object.defineProperty(globalThis, 'location', origLoc);
+      else delete globalThis.location;
+      if (origHistory === undefined) delete globalThis.history;
+      else globalThis.history = origHistory;
+      globalThis.HTMLAnchorElement = origAnchor;
+      globalThis.HTMLFormElement = origForm;
+    }
+  }
+
+  // --- 4. BUG-04: Gecko/Firefox same-origin fetch keepalive downgrade (Window + Worker) ---
+  {
+    assert.equal(
+      fetchXhrMod.isGeckoFetchKeepaliveSwBypass('Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0'),
+      true
+    );
+    assert.equal(
+      fetchXhrMod.isGeckoFetchKeepaliveSwBypass('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36'),
+      false
+    );
+    assert.equal(
+      fetchXhrMod.isGeckoFetchKeepaliveSwBypass('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15'),
+      false
+    );
+
+    const origWin = globalThis.window;
+    const origDoc = globalThis.document;
+    const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    const origGlobalFetch = globalThis.fetch;
+    const noopCookieState = {
+      getUnsyncedMutationsPayload: () => ({ b64: '', maxSeq: 0, list: [] }),
+      pruneUnsyncedUpTo() {},
+    };
+    try {
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { origin: swOrigin, href: `${swOrigin}/`, pathname: '/', search: '', hash: '' },
+      });
+      globalThis.document = { baseURI: `${swOrigin}/` };
+
+      // (a) Window fetch with stripSameOriginKeepalive = true (Gecko):
+      const geckoCalls = [];
+      globalThis.window = {
+        fetch: async (input, init) => {
+          geckoCalls.push({ input, init });
+          return new Response('ok');
+        },
+      };
+      fetchXhrMod.installFetchAndXhrPatch(
+        { nodeId: 'r7', portalOrigin, backendOrigin, cookieSecureContext: true },
+        noopCookieState,
+        () => {},
+        { stripSameOriginKeepalive: true }
+      );
+      await globalThis.window.fetch('/beacon-str', { method: 'POST', keepalive: true, body: 'hi' });
+      await globalThis.window.fetch(new Request(`${swOrigin}/beacon-req`, { method: 'POST', keepalive: true, body: 'hi' }));
+      await globalThis.window.fetch('https://external.example/telemetry', { method: 'POST', keepalive: true, body: 'hi' });
+
+      assert.equal(geckoCalls[0].init.keepalive, false, 'BUG-04: Gecko same-origin string fetch must force keepalive: false');
+      assert.equal(geckoCalls[1].init.keepalive, false, 'BUG-04: Gecko same-origin Request fetch must force keepalive: false');
+      assert.equal(geckoCalls[2].init.keepalive, true, 'BUG-04: cross-origin fetch must preserve keepalive: true');
+
+      // Rewritten Request path (`buildPatchedRequestInit`): stripKeepalive=true forces false, false preserves true.
+      const rewGet = new Request(`${backendOrigin}/beacon-rew`, { method: 'GET', keepalive: true });
+      assert.equal(fetchXhrMod.buildPatchedRequestInit(rewGet, undefined, undefined, true).keepalive, false);
+      assert.equal(fetchXhrMod.buildPatchedRequestInit(rewGet, undefined, undefined, false).keepalive, true);
+      const rewPost = new Request(`${backendOrigin}/beacon-rew`, { method: 'POST', keepalive: true });
+      assert.equal(fetchXhrMod.buildPatchedRequestInit(rewPost, { body: 'hi' }, undefined, true).keepalive, false);
+      assert.equal(fetchXhrMod.buildPatchedRequestInit(rewPost, { body: 'hi' }, undefined, false).keepalive, true);
+
+      // (b) Window fetch with stripSameOriginKeepalive = false (Chrome/Safari): preserves keepalive: true!
+      const chromeCalls = [];
+      globalThis.window = {
+        fetch: async (input, init) => {
+          chromeCalls.push({ input, init });
+          return new Response('ok');
+        },
+      };
+      fetchXhrMod.installFetchAndXhrPatch(
+        { nodeId: 'r7', portalOrigin, backendOrigin, cookieSecureContext: true },
+        noopCookieState,
+        () => {},
+        { stripSameOriginKeepalive: false }
+      );
+      await globalThis.window.fetch('/beacon-chrome', { method: 'POST', keepalive: true, body: 'hi' });
+      assert.equal(chromeCalls[0].init.keepalive, true, 'Chrome/Safari same-origin fetch must keep keepalive: true');
+
+      // (c) Worker fetch with stripSameOriginKeepalive = true (Gecko):
+      const workerCalls = [];
+      globalThis.fetch = async (input, init) => {
+        workerCalls.push({ input, init });
+        return new Response('ok');
+      };
+      fetchXhrMod.installWorkerFetchPatch(
+        { nodeId: 'r7', portalOrigin, backendOrigin, cookieSecureContext: true },
+        { stripSameOriginKeepalive: true }
+      );
+      await globalThis.fetch('/w-beacon', { method: 'POST', keepalive: true, body: 'hi' });
+      await globalThis.fetch(new Request(`${swOrigin}/w-req`, { method: 'POST', keepalive: true, body: 'hi' }));
+      await globalThis.fetch('https://external.example/w-ext', { method: 'POST', keepalive: true, body: 'hi' });
+      assert.equal(workerCalls[0].init.keepalive, false, 'BUG-04: Gecko Worker string fetch must force keepalive: false');
+      assert.equal(workerCalls[1].init.keepalive, false, 'BUG-04: Gecko Worker Request fetch must force keepalive: false');
+      assert.equal(workerCalls[2].init.keepalive, true, 'BUG-04: Gecko Worker cross-origin fetch preserves keepalive: true');
+
+      // (d) Adversarial P1-2: ES Module Worker inline bootstrap (`injectWorkerBootstrap`) on Gecko MUST ALSO
+      //     force keepalive: false for same-origin string, Request, and rewritten backendOrigin fetches!
+      for (const [ua, expectDrop] of [
+        ['Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0', true],
+        ['Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36', false],
+      ]) {
+        const esmCalls = [];
+        const esmCode = htmlMod.injectWorkerBootstrap('', swOrigin, { backendOrigin });
+        const fakeGlobal = {
+          fetch: async (input, init) => {
+            esmCalls.push({ input, init });
+            return new Response('ok');
+          },
+        };
+        const fakeImportScripts = () => {
+          throw new TypeError('importScripts is not allowed in module workers');
+        };
+        const fakeNav = { userAgent: ua };
+        const fakeLoc = { origin: swOrigin, href: `${swOrigin}/worker.mjs` };
+        const runEsm = new Function('globalThis', 'importScripts', 'navigator', 'location', 'Request', 'URL', esmCode);
+        runEsm(fakeGlobal, fakeImportScripts, fakeNav, fakeLoc, Request, URL);
+
+        await fakeGlobal.fetch('/esm-beacon', { method: 'POST', keepalive: true, body: 's' });
+        await fakeGlobal.fetch(new Request(`${swOrigin}/esm-req`, { method: 'GET', keepalive: true }));
+        await fakeGlobal.fetch(`${backendOrigin}/esm-rew`, { method: 'POST', keepalive: true, body: 's' });
+        await fakeGlobal.fetch('https://external.example/esm-ext', { method: 'POST', keepalive: true, body: 's' });
+
+        if (expectDrop) {
+          assert.equal(esmCalls[0].init.keepalive, false, 'P1-2: Gecko ESM Worker string fetch must force keepalive: false');
+          assert.equal(esmCalls[1].init.keepalive, false, 'P1-2: Gecko ESM Worker Request fetch must force keepalive: false');
+          assert.equal(esmCalls[2].input, '/esm-rew');
+          assert.equal(esmCalls[2].init.keepalive, false, 'P1-2: Gecko ESM Worker rewritten backendOrigin fetch must force keepalive: false');
+        } else {
+          assert.equal(esmCalls[0].init.keepalive, true, 'P1-2: Chrome ESM Worker preserves keepalive: true');
+          assert.equal(esmCalls[2].init.keepalive, true);
+        }
+        assert.equal(esmCalls[3].init.keepalive, true, 'P1-2: ESM Worker cross-origin fetch always preserves keepalive: true');
+      }
+    } finally {
+      globalThis.window = origWin;
+      globalThis.document = origDoc;
+      globalThis.fetch = origGlobalFetch;
+      if (origLoc) Object.defineProperty(globalThis, 'location', origLoc);
+      else delete globalThis.location;
+    }
+  }
+
+  // --- 5. BUG-05: RFC 5987 Content-Disposition ASCII fallback + non-committing download rootClientId protection ---
+  {
+    assert.equal(
+      fetchRouterMod.sanitizeContentDisposition("attachment; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt"),
+      `attachment; filename="download.txt"; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt`,
+      'BUG-05: RFC 5987-only filename*= must gain RFC 6266 ASCII fallback retaining .txt extension'
+    );
+    assert.equal(
+      fetchRouterMod.sanitizeContentDisposition("attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95%20report%20v2.pdf"),
+      `attachment; filename="report v2.pdf"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%20report%20v2.pdf`
+    );
+    assert.equal(
+      fetchRouterMod.sanitizeContentDisposition(`attachment; filename="keep.bin"; filename*=UTF-8''%E4%B8%AD%E6%96%87.bin`),
+      `attachment; filename="keep.bin"; filename*=UTF-8''%E4%B8%AD%E6%96%87.bin`,
+      'BUG-05: existing dual-write header must remain unchanged without duplicating filename='
+    );
+    const rawUtf8 = fetchRouterMod.sanitizeContentDisposition("attachment; filename*=UTF-8''中文.txt");
+    assert.equal(
+      rawUtf8,
+      `attachment; filename="download.txt"; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt`,
+      'BUG-05: raw non-ASCII filename*= must be percent-encoded and paired with ASCII filename='
+    );
+    const malformed = fetchRouterMod.sanitizeContentDisposition("attachment; filename*=UTF-8''%ZZbad.tar.gz");
+    assert.ok(malformed.includes('filename="') && malformed.includes('.gz"'), `BUG-05 malformed %ZZ fallback: ${malformed}`);
+
+    // Adversarial P1-1: `$` replacement-pattern injection (`$1`, `$'`, `$&`) & unanchored `x-filename*=` collision!
+    assert.equal(
+      fetchRouterMod.sanitizeContentDisposition("attachment; filename*=UTF-8''price%24100.pdf"),
+      `attachment; filename="price$100.pdf"; filename*=UTF-8''price%24100.pdf`,
+      'P1-1: $1 in decoded filename must NEVER be interpreted as regex capture substitution'
+    );
+    assert.equal(
+      fetchRouterMod.sanitizeContentDisposition(`attachment; filename*=UTF-8''a%24%27.txt; note="evil"`),
+      `attachment; filename="a$'.txt"; filename*=UTF-8''a%24%27.txt; note="evil"`,
+      "P1-1: $' in decoded filename must NEVER expand trailing suffix / break out of quotes"
+    );
+    assert.equal(
+      fetchRouterMod.sanitizeContentDisposition("attachment; x-filename*=ignored; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt"),
+      `attachment; x-filename*=ignored; filename="download.txt"; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt`,
+      'P1-1: must anchor replacement to real filename*= parameter, not x-filename*='
+    );
+    // P3-2: dot-only stem & pathological long filename bounded cleanly
+    assert.equal(
+      fetchRouterMod.sanitizeContentDisposition("attachment; filename*=UTF-8''.."),
+      `attachment; filename="download"; filename*=UTF-8''..`
+    );
+    const longCd = fetchRouterMod.sanitizeContentDisposition(`attachment; filename*=UTF-8''${'x'.repeat(500)}.txt`);
+    const longMatch = /filename="([^"]+)"/.exec(longCd);
+    assert.ok(longMatch && longMatch[1].length <= 216 && longMatch[1].endsWith('.txt'));
+
+    // Non-committing root download / 204 must restore previous rootClientId (even under child-iframe flood, P3-2),
+    // and never clobber a newer root!
+    const reg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const ch = new MessageChannel();
+    try {
+      reg.attachPort('tab-dl', portalOrigin, { nodeId: 'r7', backendOrigin }, ch.port1);
+      reg.bindClient('root-page', 'tab-dl', true);
+      // Simulate non-committing download navigation grabbing rootClientId during request dispatch:
+      reg.bindClient('dl-ephemeral', 'tab-dl', true);
+      // P3-2: Flood 70 child iframes while download is in-flight; prevRootClientId MUST NOT be evicted!
+      for (let i = 0; i < 70; i++) {
+        reg.bindClient(`flood-child-${i}`, 'tab-dl', false);
+      }
+      assert.equal(reg.getBoundSession('root-page')?.rootClientId, 'dl-ephemeral');
+      reg.restoreRootClientIfUncommitted('tab-dl', 'dl-ephemeral');
+      assert.equal(
+        reg.getBoundSession('root-page')?.rootClientId,
+        'root-page',
+        'BUG-05: non-committing download must restore rootClientId to surviving document client even after child flood'
+      );
+
+      // Negative: if another navigation already promoted a newer rootClientId, restoring the old one MUST be a no-op!
+      reg.bindClient('root-newer', 'tab-dl', true);
+      reg.restoreRootClientIfUncommitted('tab-dl', 'dl-ephemeral');
+      assert.equal(reg.getBoundSession('root-newer')?.rootClientId, 'root-newer');
+    } finally {
+      ch.port1.close();
+      ch.port2.close();
+    }
+  }
+});

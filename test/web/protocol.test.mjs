@@ -616,3 +616,153 @@ test('P2PMux V8 TS Round 6: 256 cookie deltas ceiling & value-less HttpOnly guar
   reqRaw[13] |= tlvMod.COOKIE_OP_FLAG_HTTP_ONLY;
   assert.throws(() => tlvMod.decodeRequestHeaders(reqRaw), /invalid cookie op/i);
 });
+
+test('P2PMux V8 TS Round 7: WSStream mid-message 1009 close & >16MiB self-check emit clean 1009 and release memory', async () => {
+  const frameMod = await loadTsBundle('web/src/protocol/frame.ts');
+  const tlvMod = await loadTsBundle('web/src/protocol/tlv.ts');
+  const muxMod = await loadTsBundle('web/src/protocol/mux.ts');
+
+  const makeMux = () => {
+    const sent = [];
+    const dc = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      binaryType: 'arraybuffer',
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      onbufferedamountlow: null,
+      send(data) {
+        sent.push(frameMod.decodeFrame(new Uint8Array(data)));
+      },
+      close() {
+        this.readyState = 'closed';
+      },
+    };
+    const ctrl = { ...dc, send() {}, close() {} };
+    const mux = new muxMod.PoolMux(1, {});
+    mux.attachControlDC(ctrl);
+    mux.attachLaneDC(0, dc);
+    return { mux, dc, sent };
+  };
+
+  // 1. Mid-message peer WS_CLOSE(1009, "frame exceeds 16 MiB") discards partial buffer, releases session memory,
+  //    and invokes onClose(1009, "frame exceeds 16 MiB", true) cleanly (BUG-07).
+  {
+    const { mux, dc } = makeMux();
+    const wsReq = tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.WS, method: 'GET', target: '/ws', headers: [] });
+    const ws = await mux.openWSStream(wsReq);
+    const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+    dc.onmessage({
+      data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer,
+    });
+    await ws.waitResponseHeaders();
+
+    const msgs = [];
+    const closes = [];
+    ws.onMessage((d) => msgs.push(d));
+    ws.onClose((code, reason, wasClean) => closes.push({ code, reason, wasClean }));
+
+    // Deliver partial WS_TEXT chunk (no MSG_FIN) so asmChunks holds reserved session memory.
+    const partial32k = new Uint8Array(32 * 1024).fill(0x41);
+    dc.onmessage({
+      data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.WS_TEXT, frameMod.FrameFlag.NONE, partial32k).buffer,
+    });
+    assert.ok(mux.sessionMemUsed >= 32 * 1024, 'partial WS chunk must reserve session memory');
+
+    // Peer immediately emits WS_CLOSE(1009, "frame exceeds 16 MiB") instead of completing message.
+    const closePl = frameMod.encodeWSClosePayload(1009, 'frame exceeds 16 MiB');
+    dc.onmessage({
+      data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.WS_CLOSE, frameMod.FrameFlag.NONE, closePl).buffer,
+    });
+
+    assert.equal(msgs.length, 0, 'truncated partial message must never fire onMessage');
+    assert.deepEqual(closes, [{ code: 1009, reason: 'frame exceeds 16 MiB', wasClean: true }]);
+    assert.equal(ws.isClosed, true);
+    assert.equal(mux.sessionMemUsed, 0, 'WS_CLOSE(1009) must release all reserved partial-message session memory');
+    mux.close();
+  }
+
+  // 2. Local WSStream >16 MiB defense-in-depth self-check emits WS_CLOSE(1009) and fires onClose(1009, ..., true),
+  //    both with pre-attached onClose and deferred onClose!
+  for (const attachBefore of [true, false]) {
+    const { mux, dc, sent } = makeMux();
+    const wsReq = tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.WS, method: 'GET', target: '/ws', headers: [] });
+    const ws = await mux.openWSStream(wsReq);
+    const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+    dc.onmessage({
+      data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer,
+    });
+    await ws.waitResponseHeaders();
+
+    const closes = [];
+    if (attachBefore) {
+      ws.onClose((code, reason, wasClean) => closes.push({ code, reason, wasClean }));
+    }
+
+    const chunk32k = new Uint8Array(32 * 1024).fill(0x42);
+    const frameBytes = frameMod.encodeFrame(
+      ws.streamId,
+      frameMod.FrameType.WS_BINARY,
+      frameMod.FrameFlag.NONE,
+      chunk32k
+    );
+    // 512 * 32 KiB = 16 MiB; chunk 513 triggers > MAX_WS_MESSAGE_BYTES.
+    for (let i = 0; i < 513; i++) {
+      if (ws.isClosed) break;
+      dc.onmessage({ data: frameBytes.buffer.slice(frameBytes.byteOffset, frameBytes.byteOffset + frameBytes.byteLength) });
+    }
+    if (!attachBefore) {
+      ws.onClose((code, reason, wasClean) => closes.push({ code, reason, wasClean }));
+    }
+    assert.equal(ws.isClosed, true);
+    assert.equal(mux.sessionMemUsed, 0, 'local >16 MiB breach must release all session memory');
+    assert.deepEqual(closes, [{ code: 1009, reason: 'message exceeds 16 MiB', wasClean: true }]);
+    const sentClose = sent.find((f) => f.type === frameMod.FrameType.WS_CLOSE);
+    assert.ok(sentClose, 'local >16 MiB breach must emit WS_CLOSE(1009) frame to peer');
+    const dec = frameMod.decodeWSClosePayload(sentClose.payload);
+    assert.equal(dec.code, 1009);
+    mux.close();
+  }
+
+  // 3. Adversarial P2-3: Window-blocked sendMessage() rejects IMMEDIATELY on >16 MiB inbound 1009
+  //    (zero 30s winWaiters timer leak, and queued 1009 is never clobbered to 1006!).
+  {
+    const { mux, dc } = makeMux();
+    const wsReq = tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.WS, method: 'GET', target: '/ws', headers: [] });
+    const ws = await mux.openWSStream(wsReq);
+    const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+    dc.onmessage({
+      data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer,
+    });
+    await ws.waitResponseHeaders();
+
+    // Exhaust initial 2 MiB send window so sendMessage blocks waiting for CREDIT in winWaiters!
+    const t0 = Date.now();
+    const blockedSend = ws.sendMessage(new Uint8Array(2 * 1024 * 1024 + 4096));
+    // Wait one tick so blockedSend enters acquireSendWindow -> winWaiters.
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Trigger local >16 MiB inbound breach with deferred onClose (so pendingClose queues 1009).
+    const chunk32k = new Uint8Array(32 * 1024).fill(0x43);
+    const frameBytes = frameMod.encodeFrame(
+      ws.streamId,
+      frameMod.FrameType.WS_BINARY,
+      frameMod.FrameFlag.NONE,
+      chunk32k
+    );
+    for (let i = 0; i < 513; i++) {
+      if (ws.isClosed) break;
+      dc.onmessage({ data: frameBytes.buffer.slice(frameBytes.byteOffset, frameBytes.byteOffset + frameBytes.byteLength) });
+    }
+
+    await assert.rejects(() => blockedSend, /WebSocket stream closed/i);
+    assert.ok(Date.now() - t0 < 500, 'P2-3: blocked sendMessage must reject immediately without waiting 30s timeout');
+    const deferredCloses = [];
+    ws.onClose((code, reason, wasClean) => deferredCloses.push({ code, reason, wasClean }));
+    assert.deepEqual(deferredCloses, [{ code: 1009, reason: 'message exceeds 16 MiB', wasClean: true }]);
+    assert.equal(mux.sessionMemUsed, 0);
+    mux.close();
+  }
+});

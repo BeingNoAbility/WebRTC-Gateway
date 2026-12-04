@@ -10,6 +10,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"webrtc-gateway/pkg/protocol"
@@ -189,6 +190,97 @@ type DestinationPolicy struct {
 	UpstreamHost     string // "" or canonical host[:port]
 	UpstreamHostName string // "" or lowercase hostname without port
 	UpstreamPort     string // "" or canonical port
+
+	// Optional synthetic non-owner backend origin (e.g. "http://<nodeID>.internal") advertised to
+	// public/capability visitors so same-origin WebDAV Destination headers translate to EffectiveOrigin()
+	// without exposing internal hosts/ports to untrusted visitors.
+	virtualOrigin atomic.Pointer[string]
+}
+
+// SetVirtualOrigin sets the synthetic non-owner origin (e.g. "http://<nodeID>.internal")
+// used to translate SW-rewritten same-origin WebDAV Destination headers to EffectiveOrigin().
+func (p *DestinationPolicy) SetVirtualOrigin(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		p.virtualOrigin.Store(nil)
+		return
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return
+	}
+	sch := strings.ToLower(u.Scheme)
+	if sch != "http" && sch != "https" {
+		return
+	}
+	port := u.Port()
+	if port == "" {
+		port = defaultSchemePort(sch)
+	}
+	norm := sch + "://" + canonicalHostPort(sch, strings.ToLower(u.Hostname()), port)
+	p.virtualOrigin.Store(&norm)
+}
+
+func (p *DestinationPolicy) rewriteVirtualDestinationHeader(raw string) string {
+	vp := p.virtualOrigin.Load()
+	if vp == nil || *vp == "" {
+		return raw
+	}
+	virtualOrigin := *vp
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return raw
+		}
+	}
+	sep := strings.Index(trimmed, "://")
+	if sep <= 0 {
+		return raw
+	}
+	sch := strings.ToLower(trimmed[:sep])
+	if sch != "http" && sch != "https" {
+		return raw
+	}
+	restStart := sep + 3
+	restIdx := -1
+	for i := restStart; i < len(trimmed); i++ {
+		if trimmed[i] == '/' || trimmed[i] == '?' || trimmed[i] == '#' {
+			restIdx = i
+			break
+		}
+	}
+	var authority string
+	if restIdx == -1 {
+		authority = trimmed[restStart:]
+	} else {
+		authority = trimmed[restStart:restIdx]
+	}
+	if authority == "" || strings.ContainsAny(authority, "@\\ \t") {
+		return raw
+	}
+	u, err := url.Parse(sch + "://" + authority)
+	if err != nil || u.User != nil || u.Hostname() == "" {
+		return raw
+	}
+	port := u.Port()
+	if port == "" {
+		port = defaultSchemePort(sch)
+	}
+	if sch+"://"+canonicalHostPort(sch, strings.ToLower(u.Hostname()), port) != virtualOrigin {
+		return raw
+	}
+	var rawSuffix string
+	if restIdx == -1 {
+		rawSuffix = "/"
+	} else if trimmed[restIdx] == '/' {
+		rawSuffix = trimmed[restIdx:]
+	} else {
+		rawSuffix = "/" + trimmed[restIdx:]
+	}
+	return p.EffectiveOrigin() + rawSuffix
 }
 
 // NewDestinationPolicy validates targetRaw and an optional upstreamHostRaw override.
@@ -883,6 +975,14 @@ func (p *DestinationPolicy) SanitizeRequestHeaders(
 			}
 			continue
 		}
+		if k == "destination" {
+			val := f.Value
+			if sameOriginClient {
+				val = p.rewriteVirtualDestinationHeader(val)
+			}
+			out.Add(f.Name, val)
+			continue
+		}
 		out.Add(f.Name, f.Value)
 	}
 
@@ -906,6 +1006,11 @@ func (p *DestinationPolicy) SanitizeRequestHeaders(
 		if cookieVal := jar.BuildCookieHeaderWithContext(cookieURL, ctx); cookieVal != "" {
 			out.Set("Cookie", cookieVal)
 		}
+	}
+
+	// Suppress Go net/http's default "Go-http-client/1.1" fallback if the client omitted User-Agent.
+	if _, hasUA := out["User-Agent"]; !hasUA {
+		out["User-Agent"] = []string{""}
 	}
 
 	return out

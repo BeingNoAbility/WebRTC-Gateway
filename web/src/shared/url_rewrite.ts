@@ -228,3 +228,83 @@ export function resolvePortalPopupUrl(rawUrl: string, ctx: UrlRewriteContext): s
   }
   return `${ctx.portalOrigin}/#${encodeURIComponent(ctx.nodeId)}?${params.join('&')}`;
 }
+
+/**
+ * Rewrites an RFC 4918 WebDAV `Destination` request header targeting the exact sandbox origin
+ * (either `http(s)://<swOrigin>/...` or protocol-relative `//<swHost>/...`) to `backendOrigin`
+ * while preserving the raw path/query suffix verbatim (no `%2F`/`..`/`//` normalization) so the
+ * Agent's single-pass `AllowsDestinationHeader` check validates the exact wire path and compliant
+ * WebDAV upstreams see matching `Host` and `Destination` authorities. Cross-origin, relative-path,
+ * wrong-scheme, userinfo-bearing, or malformed values are returned unchanged.
+ */
+export function rewriteSameOriginDestinationHeader(
+  raw: string,
+  swOrigin: string,
+  backendOrigin: string
+): string {
+  if (!raw || !swOrigin || !backendOrigin) return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return raw;
+  }
+  const isProtoRel = trimmed.startsWith('//');
+  if (trimmed.startsWith('/') && !isProtoRel) return raw;
+  if (isProtoRel && (trimmed.startsWith('///') || trimmed.startsWith('//\\'))) return raw;
+
+  let swUrl: URL;
+  let backendUrl: URL;
+  try {
+    swUrl = new URL(swOrigin);
+    backendUrl = new URL(backendOrigin);
+  } catch {
+    return raw;
+  }
+  if (
+    (swUrl.protocol !== 'http:' && swUrl.protocol !== 'https:') ||
+    (backendUrl.protocol !== 'http:' && backendUrl.protocol !== 'https:')
+  ) {
+    return raw;
+  }
+
+  let schemeEnd: number;
+  if (isProtoRel) {
+    schemeEnd = 2;
+  } else {
+    const sep = trimmed.indexOf('://');
+    if (sep <= 0) return raw;
+    const scheme = trimmed.slice(0, sep).toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') return raw;
+    schemeEnd = sep + 3;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = isProtoRel ? new URL(trimmed, swUrl.origin) : new URL(trimmed);
+  } catch {
+    return raw;
+  }
+  if (parsed.origin !== swUrl.origin || parsed.username !== '' || parsed.password !== '') {
+    return raw;
+  }
+
+  let restIdx = -1;
+  for (let i = schemeEnd; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '/' || ch === '?' || ch === '#') {
+      restIdx = i;
+      break;
+    }
+  }
+  const authority = restIdx === -1 ? trimmed.slice(schemeEnd) : trimmed.slice(schemeEnd, restIdx);
+  if (!authority || /[@\\\s]/.test(authority)) return raw;
+
+  const rawSuffix =
+    restIdx === -1
+      ? '/'
+      : trimmed[restIdx] === '/'
+        ? trimmed.slice(restIdx)
+        : `/${trimmed.slice(restIdx)}`;
+  return `${backendUrl.origin}${rawSuffix}`;
+}

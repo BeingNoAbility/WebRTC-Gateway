@@ -259,13 +259,13 @@ func (wp *WSProxy) HandleStream(
 		wsPartialMsgSent = !fin
 		return nil
 	}
-	sendWSClose := func(code uint16, reason string) {
+	sendWSClose := func(code uint16, reason string, allowPartial bool) {
 		wsCloseSentOnce.Do(func() {
 			wsTxMu.Lock()
 			wsCloseSent.Store(true)
 			partial := wsPartialMsgSent
 			wsTxMu.Unlock()
-			if partial {
+			if partial && !allowPartial {
 				// Never emit a clean WS_CLOSE on top of an unterminated half-message (P1-7).
 				stream.Reset(protocol.ErrCodeCancel)
 				return
@@ -357,12 +357,14 @@ func (wp *WSProxy) HandleStream(
 				if peerCode == uint16(websocket.StatusNoStatusRcvd) {
 					peerReason = ""
 				}
-				sendWSClose(peerCode, peerReason)
+				sendWSClose(peerCode, peerReason, false)
 				return
 			}
 			if isWSMessageTooBigErr(err) {
+				// Emit WS_CLOSE(1009) immediately even when streaming chunks already went out
+				// (browser WSStream.onInboundWSClose cleanly drops the partial assembly).
+				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
 				closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
-				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB")
 			}
 		}
 
@@ -389,8 +391,10 @@ func (wp *WSProxy) HandleStream(
 			}
 			totalBytes += nCur
 			if totalBytes > MaxWSFramePayloadBytes {
+				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
+				var extra [1]byte
+				_, _ = reader.Read(extra[:])
 				closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
-				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB")
 				return
 			}
 			// Empty 0-byte WS message (e.g. `ws.send("")`) -> single final frame.
@@ -422,8 +426,13 @@ func (wp *WSProxy) HandleStream(
 				}
 				totalBytes += nNext
 				if totalBytes > MaxWSFramePayloadBytes {
+					// Emit WS_CLOSE(1009) to the browser immediately, then trigger coder/websocket's
+					// limitReader (lr.n == 0) so the backend receives Close(1009) and releases readMu
+					// synchronously without waiting 1s in closeBackend.
+					sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
+					var extra [1]byte
+					_, _ = reader.Read(extra[:])
 					closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
-					sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB")
 					return
 				}
 				if werr := writeBackendChunk(curOp, false, curBuf[:nCur]); werr != nil {
@@ -493,7 +502,7 @@ func (wp *WSProxy) HandleStream(
 				}
 				if clean, replyCode, replyReason := closeBackend(websocket.StatusCode(validCode), reason); clean {
 					// Echo RFC 6455 peer Close ack back to browser so CloseEvent.wasClean === true immediately!
-					sendWSClose(replyCode, replyReason)
+					sendWSClose(replyCode, replyReason, false)
 				}
 				return
 			}
@@ -509,7 +518,8 @@ func (wp *WSProxy) HandleStream(
 					if chunk.Fin {
 						if len(chunk.Payload) > MaxWSFramePayloadBytes {
 							closeBackend(websocket.StatusMessageTooBig, "client frame exceeds 16 MiB")
-							sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB")
+							pumpCancel()
+							sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB", true)
 							return
 						}
 						wctx, wcancel := context.WithCancel(pumpCtx)
@@ -546,15 +556,16 @@ func (wp *WSProxy) HandleStream(
 				}
 			} else {
 				closeBackend(websocket.StatusUnsupportedData, "unknown ws opcode")
-				sendWSClose(uint16(websocket.StatusUnsupportedData), "unknown ws opcode")
+				sendWSClose(uint16(websocket.StatusUnsupportedData), "unknown ws opcode", false)
 				return
 			}
 
 			curBytes += len(chunk.Payload)
 			if curBytes > MaxWSFramePayloadBytes {
 				abortWriter()
+				pumpCancel()
 				closeBackend(websocket.StatusMessageTooBig, "client frame exceeds 16 MiB")
-				sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB")
+				sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB", true)
 				return
 			}
 			if len(chunk.Payload) > 0 {

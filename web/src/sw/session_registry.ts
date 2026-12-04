@@ -21,6 +21,7 @@ export interface TabSession {
   port: MessagePort | null;
   cookieMirror: CookieMirror;
   rootClientId: string;
+  prevRootClientId: string;
   interstitialClientId: string;
   expectRootNavUntil: number;
   clientIds: Set<string>;
@@ -46,7 +47,14 @@ interface ChildNavExpectation {
   tabId: string;
   target: string;
   method: string;
+  isRoot: boolean;
   expiresAt: number;
+}
+
+interface ChildNavWaiter {
+  target: string;
+  method: string;
+  wake: () => void;
 }
 
 interface BlobWorkerEntry {
@@ -65,6 +73,7 @@ const ENTER_NONCE_TTL_MS = 30_000;
 const EXPECT_ROOT_NAV_TTL_MS = 3_000;
 const DOWNLOAD_TOKEN_TTL_MS = 30_000;
 const CHILD_NAV_EXPECT_TTL_MS = 3_000;
+const CHILD_NAV_WAIT_TIMEOUT_MS = 200;
 const BLOB_WORKER_TTL_MS = 5 * 60_000;
 const MAX_ENTER_NONCES = 64;
 const MAX_DOWNLOAD_TOKENS = 128;
@@ -72,6 +81,8 @@ const MAX_DOWNLOAD_TOKENS_PER_TAB = 32;
 export const MAX_DOWNLOAD_REDIRECTS = 5;
 const MAX_CHILD_NAV_EXPECTS = 128;
 const MAX_CHILD_NAV_EXPECTS_PER_TAB = 16;
+const MAX_CHILD_NAV_POST_WAITERS = 32;
+const MAX_CHILD_NAV_READ_WAITERS = 16;
 const MAX_BLOB_WORKERS = 256;
 const MAX_BLOB_WORKERS_PER_TAB = 64;
 const CLIENT_PRUNE_INTERVAL_MS = 30_000;
@@ -173,6 +184,56 @@ export function sanitizeEnterNextPath(rawNext: string, reqOrigin: string): strin
   }
 }
 
+/**
+ * Validates browser-enforced same-origin metadata on an unbound iframe navigation before
+ * checking or waiting on a single-use `SW_EXPECT_CHILD_NAV` expectation (anti-CSRF!).
+ * - Unconditionally rejects `Sec-Fetch-Site: cross-site | same-site`, cross-origin or opaque
+ *   `Origin: null`, and cross-origin / malformed / gateway-internal `referrer`.
+ * - For non-GET/HEAD navigations (e.g. `<form method="POST">`), requires at least ONE
+ *   unforgeable browser-enforced same-origin proof: `Origin === swOrigin`,
+ *   `Sec-Fetch-Site === 'same-origin'`, or validated same-origin non-gateway `referrer`
+ *   (covers Firefox & WebKit, which omit `Origin` and `Sec-Fetch-*` from `FetchEvent.request.headers`,
+ *   while remaining strictly Fail-Closed whenever all three signals are absent).
+ */
+export function hasValidChildNavOriginProof(
+  rawMethod: string,
+  referrer: string,
+  swOrigin: string,
+  secFetchSite = '',
+  origin = ''
+): boolean {
+  const fetchSite = (secFetchSite || '').trim().toLowerCase();
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
+    return false;
+  }
+
+  const normOrigin = (origin || '').trim();
+  if (normOrigin && normOrigin !== swOrigin) {
+    return false;
+  }
+
+  let hasSameOriginReferrer = false;
+  if (referrer && referrer !== 'about:client') {
+    try {
+      const refUrl = new URL(referrer);
+      if (refUrl.origin !== swOrigin || refUrl.pathname.startsWith('/__p2p_gw__/')) {
+        return false;
+      }
+      hasSameOriginReferrer = true;
+    } catch {
+      return false;
+    }
+  }
+
+  const method = (rawMethod || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    if (normOrigin !== swOrigin && fetchSite !== 'same-origin' && !hasSameOriginReferrer) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class SessionRegistry {
   private sessions = new Map<string, TabSession>();
   private clientToTab = new Map<string, string>();
@@ -181,6 +242,7 @@ export class SessionRegistry {
   private enterNonces = new Map<string, EnterNonceEntry>();
   private downloadTokens = new Map<string, DownloadTokenEntry>();
   private childNavExpectations: ChildNavExpectation[] = [];
+  private childNavWaiters: ChildNavWaiter[] = [];
   private blobWorkers = new Map<string, BlobWorkerEntry>();
   private pingWaiters = new Map<
     string,
@@ -261,6 +323,7 @@ export class SessionRegistry {
       port,
       cookieMirror,
       rootClientId,
+      prevRootClientId: existing?.prevRootClientId ?? '',
       interstitialClientId: existing?.interstitialClientId ?? '',
       expectRootNavUntil: existing?.expectRootNavUntil ?? 0,
       clientIds,
@@ -437,6 +500,9 @@ export class SessionRegistry {
     }
 
     if (isRoot) {
+      if (sess.rootClientId && sess.rootClientId !== clientId) {
+        sess.prevRootClientId = sess.rootClientId;
+      }
       sess.rootClientId = clientId;
     }
 
@@ -459,7 +525,13 @@ export class SessionRegistry {
       let largest: TabSession | null = null;
       let largestNonRoot = 0;
       for (const candidate of this.sessions.values()) {
-        const nonRoot = candidate.clientIds.size - (candidate.rootClientId && candidate.clientIds.has(candidate.rootClientId) ? 1 : 0);
+        const hasRoot = Boolean(candidate.rootClientId && candidate.clientIds.has(candidate.rootClientId));
+        const hasPrevRoot = Boolean(
+          candidate.prevRootClientId &&
+            candidate.prevRootClientId !== candidate.rootClientId &&
+            candidate.clientIds.has(candidate.prevRootClientId)
+        );
+        const nonRoot = candidate.clientIds.size - (hasRoot ? 1 : 0) - (hasPrevRoot ? 1 : 0);
         if (nonRoot > largestNonRoot) {
           largestNonRoot = nonRoot;
           largest = candidate;
@@ -473,7 +545,9 @@ export class SessionRegistry {
 
   private evictOldestNonRootInSession(sess: TabSession): boolean {
     for (const cid of sess.clientIds) {
-      if (cid === sess.rootClientId) continue;
+      if (cid === sess.rootClientId || (sess.prevRootClientId !== '' && cid === sess.prevRootClientId)) {
+        continue;
+      }
       sess.clientIds.delete(cid);
       if (this.clientToTab.get(cid) === sess.tabId) {
         this.clientToTab.delete(cid);
@@ -547,6 +621,40 @@ export class SessionRegistry {
   }
 
   /**
+   * Arms a single-use root GET/HEAD navigation expectation for same-origin 3xx redirects
+   * following a root navigation on engines lacking W3C `replacesClientId` (Firefox & Safari)
+   * in case the engine rotates `resultingClientId` across redirect hops.
+   */
+  armPostRedirectRootNav(tabId: string, now = Date.now()): void {
+    if (this.engineSupportsReplacesClientId || !tabId) return;
+    const s = this.sessions.get(tabId);
+    if (!s) return;
+    s.expectRootNavUntil = now + EXPECT_ROOT_NAV_TTL_MS;
+  }
+
+  /**
+   * Restores the previous live `rootClientId` when a root iframe navigation yields a
+   * non-committing response (`204`, `205`, or attachment/`application/octet-stream` download)
+   * so subsequent clicks in the still-mounted root document retain `isRootNavigation === true`.
+   */
+  restoreRootClientIfUncommitted(tabId: string, attemptedResultingClientId: string): void {
+    if (!tabId || !attemptedResultingClientId) {
+      return;
+    }
+    const s = this.sessions.get(tabId);
+    if (!s) return;
+    if (
+      s.rootClientId === attemptedResultingClientId &&
+      s.prevRootClientId &&
+      s.prevRootClientId !== attemptedResultingClientId &&
+      s.clientIds.has(s.prevRootClientId)
+    ) {
+      s.rootClientId = s.prevRootClientId;
+      s.prevRootClientId = '';
+    }
+  }
+
+  /**
    * Resolves a session ONLY via explicit `clientId`, pre-bound `resultingClientId`
    * (from `/__p2p_gw__/enter`), or W3C `replacesClientId` (iframe Back/Forward/Reload).
    */
@@ -582,7 +690,10 @@ export class SessionRegistry {
               isIframeNavigate &&
               !this.engineSupportsReplacesClientId &&
               (returningFromInterstitial ||
-                (hadPendingRootNav && (clientId === s.rootClientId || !s.rootClientId)))
+                (hadPendingRootNav &&
+                  (clientId === s.rootClientId ||
+                    (s.prevRootClientId !== '' && clientId === s.prevRootClientId) ||
+                    !s.rootClientId)))
             ) {
               inheritsRoot = true;
             }
@@ -653,6 +764,7 @@ export class SessionRegistry {
     }
     sess.clientIds.clear();
     sess.rootClientId = '';
+    sess.prevRootClientId = '';
     sess.wsByClient.clear();
     for (const [nonce, entry] of this.enterNonces) {
       if (entry.tabId === tabId) {
@@ -666,6 +778,12 @@ export class SessionRegistry {
     }
     if (this.childNavExpectations.length > 0) {
       this.childNavExpectations = this.childNavExpectations.filter((e) => e.tabId !== tabId);
+    }
+    if (this.sessions.size === 0 && this.childNavWaiters.length > 0) {
+      const waiters = this.childNavWaiters.splice(0);
+      for (const w of waiters) {
+        w.wake();
+      }
     }
     for (const [blobUrl, entry] of this.blobWorkers) {
       if (entry.tabId === tabId) {
@@ -746,15 +864,19 @@ export class SessionRegistry {
   }
 
   /**
-   * Records a short-lived (3s), single-use, target+method-bound child iframe navigation
-   * expectation from an already-bound parent client (covers dynamic `iframe.src`,
-   * `<a target>`, `<form method="POST" target>`, `referrerpolicy="no-referrer"`, and Tier 2 multi-tab).
+   * Records a short-lived (3s), single-use, target+method-bound iframe navigation expectation
+   * from an already-bound client (covers dynamic `iframe.src`, `<a target>`, named-iframe
+   * `<form method="POST" target>`, same-frame `<form method="POST">` on engines lacking
+   * `replacesClientId`, `referrerpolicy="no-referrer"`, and Tier 2 multi-tab).
+   * `isRoot` is granted ONLY when `sameFrame === true` AND the caller itself is `rootClientId`
+   * (nested child iframes can never hijack `rootClientId`).
    */
   registerChildNavExpectation(
     clientId: string,
     rawTarget: string,
     rawMethod = 'GET',
-    now = Date.now()
+    sameFrameOrNow: boolean | number = false,
+    maybeNow?: number
   ): boolean {
     if (!clientId) return false;
     const session = this.getBoundSession(clientId, '');
@@ -763,6 +885,10 @@ export class SessionRegistry {
     if (!target) return false;
     const method = (rawMethod || 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') return false;
+
+    const sameFrame = typeof sameFrameOrNow === 'boolean' ? sameFrameOrNow : false;
+    const now = typeof sameFrameOrNow === 'number' ? sameFrameOrNow : (maybeNow ?? Date.now());
+    const isRoot = sameFrame && (session.rootClientId === clientId || !session.rootClientId);
 
     this.childNavExpectations = this.childNavExpectations.filter(
       (e) => e.expiresAt > now && this.sessions.has(e.tabId)
@@ -787,25 +913,41 @@ export class SessionRegistry {
       tabId: session.tabId,
       target,
       method,
+      isRoot,
       expiresAt: now + CHILD_NAV_EXPECT_TTL_MS,
     });
+
+    // Wake the earliest waiting FetchEvent matching `(target, method)` immediately.
+    const waiterIdx = this.childNavWaiters.findIndex(
+      (w) => w.target === target && w.method === method
+    );
+    if (waiterIdx >= 0) {
+      const [waiter] = this.childNavWaiters.splice(waiterIdx, 1);
+      waiter.wake();
+    }
     return true;
   }
 
-  clearChildNavExpectation(tabId: string, rawTarget: string, rawMethod: string): void {
-    if (!tabId || this.childNavExpectations.length === 0) return;
+  clearChildNavExpectation(
+    tabId: string,
+    rawTarget: string,
+    rawMethod: string
+  ): { isRoot: boolean } | null {
+    if (!tabId || this.childNavExpectations.length === 0) return null;
     const target = sanitizeGatewaySubTarget(rawTarget);
-    if (!target) return;
+    if (!target) return null;
     const method = (rawMethod || 'GET').toUpperCase();
     const idx = this.childNavExpectations.findIndex(
       (e) => e.tabId === tabId && e.target === target && e.method === method
     );
     if (idx >= 0) {
-      this.childNavExpectations.splice(idx, 1);
+      const [removed] = this.childNavExpectations.splice(idx, 1);
+      return { isRoot: removed.isRoot };
     }
+    return null;
   }
 
-  consumeChildNavExpectation(
+  consumeChildNavExpectationWithMeta(
     rawTarget: string,
     rawMethod: string,
     referrer: string,
@@ -813,37 +955,12 @@ export class SessionRegistry {
     secFetchSite = '',
     origin = '',
     now = Date.now()
-  ): TabSession | null {
-    // Reject cross-site / same-site Fetch Metadata unconditionally (anti-CSRF!).
-    const fetchSite = (secFetchSite || '').trim().toLowerCase();
-    if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
+  ): { session: TabSession; isRoot: boolean } | null {
+    if (!hasValidChildNavOriginProof(rawMethod, referrer, swOrigin, secFetchSite, origin)) {
       return null;
     }
 
     const method = (rawMethod || 'GET').toUpperCase();
-    const normOrigin = (origin || '').trim();
-    // Reject any cross-origin or opaque `Origin: null` header unconditionally.
-    if (normOrigin && normOrigin !== swOrigin) {
-      return null;
-    }
-    // Non-GET/HEAD child navigations (e.g. POST form to target iframe) MUST prove same-origin
-    // via browser-enforced `Origin: <swOrigin>` (preserved even under `Referrer-Policy: no-referrer`).
-    if (method !== 'GET' && method !== 'HEAD' && normOrigin !== swOrigin) {
-      return null;
-    }
-
-    // Reject any cross-origin or gateway-internal referrer unconditionally (anti-CSRF!).
-    if (referrer && referrer !== 'about:client') {
-      try {
-        const refUrl = new URL(referrer);
-        if (refUrl.origin !== swOrigin || refUrl.pathname.startsWith('/__p2p_gw__/')) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
-    }
-
     const target = sanitizeGatewaySubTarget(rawTarget);
     if (!target) return null;
 
@@ -866,7 +983,109 @@ export class SessionRegistry {
     }
     const idx = matchingIndices[0];
     const [consumed] = this.childNavExpectations.splice(idx, 1);
-    return this.sessions.get(consumed.tabId) ?? null;
+    const session = this.sessions.get(consumed.tabId);
+    if (!session) return null;
+    return { session, isRoot: consumed.isRoot };
+  }
+
+  consumeChildNavExpectation(
+    rawTarget: string,
+    rawMethod: string,
+    referrer: string,
+    swOrigin: string,
+    secFetchSite = '',
+    origin = '',
+    now = Date.now()
+  ): TabSession | null {
+    return (
+      this.consumeChildNavExpectationWithMeta(
+        rawTarget,
+        rawMethod,
+        referrer,
+        swOrigin,
+        secFetchSite,
+        origin,
+        now
+      )?.session ?? null
+    );
+  }
+
+  /**
+   * Event-driven bounded waiter for an in-flight `SW_EXPECT_CHILD_NAV` message that may race
+   * behind the navigation `FetchEvent` across separate browser IPC channels.
+   * Immediately returns `null` (0 ms, zero allocation) if no active session exists or if
+   * browser-enforced same-origin metadata validation fails.
+   */
+  waitForChildNavExpectation(
+    rawTarget: string,
+    rawMethod: string,
+    referrer: string,
+    swOrigin: string,
+    secFetchSite = '',
+    origin = '',
+    timeoutMs = CHILD_NAV_WAIT_TIMEOUT_MS
+  ): Promise<{ session: TabSession; isRoot: boolean } | null> {
+    if (this.sessions.size === 0) {
+      return Promise.resolve(null);
+    }
+    if (!hasValidChildNavOriginProof(rawMethod, referrer, swOrigin, secFetchSite, origin)) {
+      return Promise.resolve(null);
+    }
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) {
+      return Promise.resolve(null);
+    }
+    const method = (rawMethod || 'GET').toUpperCase();
+    const immediate = this.consumeChildNavExpectationWithMeta(
+      target,
+      method,
+      referrer,
+      swOrigin,
+      secFetchSite,
+      origin
+    );
+    if (immediate) {
+      return Promise.resolve(immediate);
+    }
+    const isReadWaiter = method === 'GET' || method === 'HEAD';
+    const bucketCap = isReadWaiter ? MAX_CHILD_NAV_READ_WAITERS : MAX_CHILD_NAV_POST_WAITERS;
+    let bucketCount = 0;
+    for (const w of this.childNavWaiters) {
+      const wRead = w.method === 'GET' || w.method === 'HEAD';
+      if (wRead === isReadWaiter) bucketCount++;
+    }
+    if (bucketCount >= bucketCap || timeoutMs <= 0) {
+      return Promise.resolve(null);
+    }
+    return new Promise<{ session: TabSession; isRoot: boolean } | null>((resolve) => {
+      let settled = false;
+      const waiter: ChildNavWaiter = {
+        target,
+        method,
+        wake: () => finish(),
+      };
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = this.childNavWaiters.indexOf(waiter);
+        if (idx >= 0) {
+          this.childNavWaiters.splice(idx, 1);
+        }
+        resolve(
+          this.consumeChildNavExpectationWithMeta(
+            target,
+            method,
+            referrer,
+            swOrigin,
+            secFetchSite,
+            origin
+          )
+        );
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      this.childNavWaiters.push(waiter);
+    });
   }
 
   /**

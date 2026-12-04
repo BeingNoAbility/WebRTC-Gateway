@@ -10,7 +10,7 @@
  */
 
 import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
-import { buildAcceptLanguageHeader } from '../shared/accept_language';
+import { buildAcceptLanguageHeader, buildUserAgentHeader } from '../shared/accept_language';
 import type { ClientCookieMutation } from '../shared/ipc';
 import {
   BODY_LENGTH_HEADER,
@@ -18,7 +18,7 @@ import {
   isValidUploadId,
   parseBodyLengthHeader,
 } from '../shared/upload_progress';
-import { extractRawSearch } from '../shared/url_rewrite';
+import { extractRawSearch, rewriteSameOriginDestinationHeader } from '../shared/url_rewrite';
 import {
   broadcastClientCookieDeltas,
   decodeClientMutationsHeader,
@@ -211,6 +211,56 @@ function encodeRFC5987(str: string): string {
   }
 }
 
+function makeAsciiFallbackFilename(orig: string): string {
+  const dotIdx = orig.lastIndexOf('.');
+  const candidateExt =
+    dotIdx > 0 ? orig.slice(dotIdx).replace(/[^A-Za-z0-9._-]/g, '').slice(0, 16) : '';
+  const rawExt = candidateExt.length > 1 ? candidateExt : '';
+  let asciiStem = (dotIdx > 0 ? orig.slice(0, dotIdx) : orig)
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/["\\;/]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[\s_]+|[\s_]+$/g, '')
+    .slice(0, 200)
+    .trim();
+  if (!asciiStem || /^\.+$/.test(asciiStem)) {
+    asciiStem = 'download';
+  }
+  return `${asciiStem}${rawExt}`;
+}
+
+function decodeRFC5987FilenameValue(rawExtValue: string): string {
+  const trimmed = rawExtValue.trim().replace(/^"(.*)"$/, '$1');
+  const firstQuote = trimmed.indexOf("'");
+  if (firstQuote < 0) return '';
+  const secondQuote = trimmed.indexOf("'", firstQuote + 1);
+  if (secondQuote < 0) return '';
+  const encoded = trimmed.slice(secondQuote + 1).trim();
+  if (!encoded) return '';
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return encoded;
+  }
+}
+
+function ensureRfc6266AsciiFilenameFallback(cd: string): string {
+  // RFC 6266 §4.3: pair RFC 5987 `filename*=` with an ASCII `filename="..."` fallback so
+  // WebKit/Safari SW-synthesized `application/octet-stream` downloads never rewrite the extension to `.html`.
+  if (/(?:^|;)\s*filename\s*=/i.test(cd)) return cd;
+  const starMatch = /(?:^|;)\s*(filename\*\s*=\s*([^;]+))/i.exec(cd);
+  if (!starMatch) return cd;
+  const decoded = decodeRFC5987FilenameValue(starMatch[2]);
+  if (!decoded) return cd;
+  const fallback = makeAsciiFallbackFilename(decoded);
+  // Anchor to `(?:^|;)\s*` and use a function replacer to prevent `$` replacement-pattern
+  // injection (`$1`, `$&`, `$'`) and collisions with unrelated `x-filename*=` parameters.
+  return cd.replace(
+    /((?:^|;)\s*)(filename\*\s*=)/i,
+    (_m, lead: string, key: string) => `${lead}filename="${fallback}"; ${key}`
+  );
+}
+
 export function sanitizeContentDisposition(raw: string): string {
   const cleaned = raw.replace(/[\x00-\x08\x0a-\x1f\x7f]/g, '');
   let hasNonAscii = false;
@@ -220,34 +270,42 @@ export function sanitizeContentDisposition(raw: string): string {
       break;
     }
   }
-  if (!hasNonAscii) return cleaned;
+  if (!hasNonAscii) {
+    return ensureRfc6266AsciiFilenameFallback(cleaned);
+  }
 
-  const hasFilenameStar = /;\s*filename\*\s*=/i.test(cleaned);
+  const hasFilenameStar = /(?:^|;)\s*filename\*\s*=/i.test(cleaned);
   let extractedName = '';
 
   let asciiHeader = cleaned.replace(
-    /(filename\s*=\s*)(?:"([^"]*)"|([^;\s]*))/i,
+    /((?:^|;)\s*filename\s*=\s*)(?:"([^"]*)"|([^;\s]*))/i,
     (_m, prefix: string, quoted: string | undefined, bare: string | undefined) => {
       const orig = quoted ?? bare ?? '';
       extractedName = orig;
-      const dotIdx = orig.lastIndexOf('.');
-      const rawExt = dotIdx > 0 ? orig.slice(dotIdx).replace(/[^A-Za-z0-9._-]/g, '').slice(0, 16) : '';
-      const asciiStem = (dotIdx > 0 ? orig.slice(0, dotIdx) : orig)
-        .replace(/[^\x20-\x7e]/g, '_')
-        .replace(/["\\;]/g, '_')
-        .replace(/_+/g, '_')
-        .replace(/^[\s_]+|[\s_]+$/g, '');
-      const fallback = `${asciiStem || 'download'}${rawExt}`;
-      return `${prefix}"${fallback}"`;
+      return `${prefix}"${makeAsciiFallbackFilename(orig)}"`;
     }
   );
+
+  if (hasFilenameStar) {
+    asciiHeader = asciiHeader.replace(
+      /((?:^|;)\s*filename\*\s*=\s*[^';]*'[^';]*')([^;]+)/i,
+      (_m, prefix: string, val: string) => {
+        let encoded = '';
+        for (const ch of val) {
+          const cp = ch.codePointAt(0)!;
+          encoded += cp >= 0x20 && cp <= 0x7e ? ch : encodeRFC5987(ch);
+        }
+        return `${prefix}${encoded}`;
+      }
+    );
+  }
 
   asciiHeader = asciiHeader.replace(/[^\x20-\x7e]/g, '_');
 
   if (!hasFilenameStar && extractedName) {
     asciiHeader = `${asciiHeader}; filename*=UTF-8''${encodeRFC5987(extractedName)}`;
   }
-  return asciiHeader;
+  return ensureRfc6266AsciiFilenameFallback(asciiHeader);
 }
 
 export function sanitizeResponseHeaderValue(name: string, value: string): string {
@@ -674,7 +732,9 @@ export function collectRequestHeaders(
   extraMutations: ClientCookieMutation[],
   sameOriginClient: boolean,
   defaultAcceptLanguage?: string,
-  isRootNavigation = false
+  isRootNavigation = false,
+  backendOrigin = '',
+  defaultUserAgent?: string
 ): {
   headers: HeaderField[];
   inlineMutations: ClientCookieMutation[];
@@ -694,6 +754,7 @@ export function collectRequestHeaders(
   let hasReferer = false;
   let hasOrigin = false;
   let hasAcceptLanguage = false;
+  let hasUserAgent = false;
   let hasContentLength = false;
   let hasSecFetchSite = false;
   let hasSecFetchMode = false;
@@ -738,12 +799,16 @@ export function collectRequestHeaders(
     if (lower === 'referer') hasReferer = true;
     if (lower === 'origin') hasOrigin = true;
     if (lower === 'accept-language') hasAcceptLanguage = true;
+    if (lower === 'user-agent') hasUserAgent = true;
     if (lower === 'sec-fetch-site') hasSecFetchSite = true;
     if (lower === 'sec-fetch-mode') hasSecFetchMode = true;
     if (lower === 'sec-fetch-dest') hasSecFetchDest = true;
     // Fetch Headers stores UTF-8 Last-Event-ID bytes as Latin-1 ByteString code units;
     // restore UTF-8 string once before TLV UTF-8 encoding so non-ASCII event IDs never double-encode.
-    const normalizedValue = lower === 'last-event-id' ? decodeUtf8ByteString(value) : value;
+    let normalizedValue = lower === 'last-event-id' ? decodeUtf8ByteString(value) : value;
+    if (lower === 'destination' && sameOriginClient && backendOrigin) {
+      normalizedValue = rewriteSameOriginDestinationHeader(normalizedValue, swOrigin, backendOrigin);
+    }
     out.push({ name: lower, value: normalizedValue });
   });
 
@@ -787,6 +852,13 @@ export function collectRequestHeaders(
       defaultAcceptLanguage !== undefined ? defaultAcceptLanguage : buildAcceptLanguageHeader();
     if (acceptLang) {
       out.push({ name: 'accept-language', value: acceptLang });
+    }
+  }
+  if (!hasUserAgent) {
+    const ua =
+      defaultUserAgent !== undefined ? buildUserAgentHeader(defaultUserAgent) : buildUserAgentHeader();
+    if (ua) {
+      out.push({ name: 'user-agent', value: ua });
     }
   }
 
@@ -1216,7 +1288,15 @@ export async function handleDownloadRequest(
     inlineMutationSeq,
     fetchCtx,
     credentialsOmit,
-  } = collectRequestHeaders(req, swScope.location.origin, [], true, undefined, true);
+  } = collectRequestHeaders(
+    req,
+    swScope.location.origin,
+    [],
+    true,
+    undefined,
+    true,
+    session.meta.backendOrigin
+  );
 
   const cookieBatch = !credentialsOmit
     ? session.cookieMirror.prepareOutboundBatch(inlineMutations)
@@ -1476,34 +1556,62 @@ export async function handleFetchEvent(
   if (auth.allowed && req.mode === 'navigate' && req.destination === 'iframe') {
     // P1-1: Immediately clear any matching child-nav expectation when an already-bound child
     // iframe succeeds via clientId / replacesClientId so no 3s dangling token remains open.
-    registry.clearChildNavExpectation(
+    // P2-1: On engines lacking replacesClientId (Firefox/WebKit), if a same-frame root
+    // `<form method="POST">` authorized via clientId before `beforeunload` arrived, promote
+    // `resultingClientId` to `rootClientId` using the cleared expectation's trusted `isRoot` flag.
+    const cleared = registry.clearChildNavExpectation(
       auth.session.tabId,
       `${reqUrl.pathname}${extractRawSearch(reqUrl)}`,
       req.method
     );
+    if (!replacesClientId && cleared?.isRoot && event.resultingClientId) {
+      registry.bindClient(event.resultingClientId, auth.session.tabId, true);
+    }
   }
   if (!auth.allowed && req.destination !== 'document') {
     // Same-origin child iframe navigation (initial HTML, <a/form target>, dynamic iframe.src):
     // Chromium omits both clientId and replacesClientId on initial child iframe navigations.
     if (req.mode === 'navigate' && req.destination === 'iframe') {
       const childTarget = `${reqUrl.pathname}${extractRawSearch(reqUrl)}`;
-      let childSess = registry.consumeChildNavExpectation(
+      const secFetchSite = req.headers.get('sec-fetch-site') || '';
+      const originHdr = req.headers.get('origin') || '';
+      const upperMethod = req.method.toUpperCase();
+      let childMatch = registry.consumeChildNavExpectationWithMeta(
         childTarget,
         req.method,
         req.referrer,
         swScope.location.origin,
-        req.headers.get('sec-fetch-site') || '',
-        req.headers.get('origin') || ''
+        secFetchSite,
+        originHdr
       );
-      const upperMethod = req.method.toUpperCase();
-      if (!childSess && (upperMethod === 'GET' || upperMethod === 'HEAD')) {
-        childSess = await registry.resolveBoundReferrerSession(swScope, req.referrer);
-      }
-      if (childSess) {
-        if (event.resultingClientId) {
-          registry.bindClient(event.resultingClientId, childSess.tabId, false);
+      if (!childMatch && (upperMethod === 'GET' || upperMethod === 'HEAD')) {
+        const refSess = await registry.resolveBoundReferrerSession(swScope, req.referrer);
+        if (refSess) {
+          childMatch = { session: refSess, isRoot: false };
         }
-        auth = { allowed: true, session: childSess, sameOriginClient: true };
+      }
+      if (
+        !childMatch &&
+        (upperMethod === 'POST' || upperMethod === 'GET' || upperMethod === 'HEAD')
+      ) {
+        // Handle cross-IPC ordering races where a child/same-frame navigation FetchEvent arrives
+        // slightly ahead of `controller.postMessage(SW_EXPECT_CHILD_NAV)` (e.g. `no-referrer`
+        // dynamic `iframe.src` or Firefox/WebKit `<form method="POST">`). Cross-site / same-site /
+        // foreign-origin / proof-less POST probes still reject in 0 ms via hasValidChildNavOriginProof.
+        childMatch = await registry.waitForChildNavExpectation(
+          childTarget,
+          req.method,
+          req.referrer,
+          swScope.location.origin,
+          secFetchSite,
+          originHdr
+        );
+      }
+      if (childMatch) {
+        if (event.resultingClientId) {
+          registry.bindClient(event.resultingClientId, childMatch.session.tabId, childMatch.isRoot);
+        }
+        auth = { allowed: true, session: childMatch.session, sameOriginClient: true };
       }
     } else if (req.mode !== 'navigate' && event.clientId) {
       // Inherited same-origin subcontexts (blob: Classic/Module Worker, about:srcdoc / about:blank / blob: iframe)
@@ -1601,7 +1709,8 @@ export async function handleFetchEvent(
     [],
     auth.sameOriginClient,
     undefined,
-    isRootNavigation
+    isRootNavigation,
+    session.meta.backendOrigin
   );
 
   const cookieBatch =
@@ -1832,19 +1941,28 @@ export async function handleFetchEvent(
             }
             return interstitial;
           }
+          // Same-origin root redirect: arm fallback root expectation for engines lacking
+          // `replacesClientId` in case the redirect hop rotates `resultingClientId`.
+          registry.armPostRedirectRootNav(activeSession.tabId);
         }
       }
 
       // GW-14: Notify Portal when a root `appFrame` navigation triggers a browser download
       // (e.g. `-file` sharing an unrenderable `application/octet-stream` binary), so Portal can
       // display a non-blocking download-started status banner instead of a silent blank stage.
+      // Also restore `rootClientId` when a root navigation yields a non-committing response
+      // (`204`, `205`, or attachment/`application/octet-stream` download) so the still-mounted
+      // root document preserves `isRootNavigation` on subsequent navigations.
       const primaryMime = contentType.split(';', 1)[0].trim().toLowerCase();
-      if (
+      const isRootDownload =
         isRootNavigation &&
         status === 200 &&
         !isNullBody &&
-        (isAttachment || primaryMime === 'application/octet-stream')
-      ) {
+        (isAttachment || primaryMime === 'application/octet-stream');
+      if (isRootNavigation && event.resultingClientId && (isRootDownload || status === 204 || status === 205)) {
+        registry.restoreRootClientIfUncommitted(activeSession.tabId, event.resultingClientId);
+      }
+      if (isRootDownload) {
         const dlName =
           extractFilenameFromContentDisposition(contentDisposition) ||
           deriveDownloadBasename(target);

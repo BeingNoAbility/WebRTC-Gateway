@@ -15,11 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/coder/websocket"
 
 	"webrtc-gateway/pkg/protocol"
 )
@@ -1094,5 +1096,115 @@ func TestRound6_CookieDelta256DedupHttpOnlyRollbackAndHeaderLimit502(t *testing.
 	hCnt, bCnt := doReq("/hdr-1030", nil)
 	if hCnt.Status != http.StatusBadGateway || !strings.Contains(string(bCnt), "(1024 headers)") {
 		t.Fatalf("Ticket 7: expected 502 with '(1024 headers)', got status=%d body=%q", hCnt.Status, string(bCnt))
+	}
+}
+
+func TestRound7_SuppressGoDefaultUserAgentHTTPAndWS(t *testing.T) {
+	var mu sync.Mutex
+	seenUA := map[string]string{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenUA[r.URL.Path] = r.Header.Get("User-Agent")
+		mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/ws") {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = c.Close(websocket.StatusNormalClosure, "ok")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r.Header.Get("User-Agent")))
+	}))
+	defer upstream.Close()
+
+	pol, err := NewDestinationPolicy(upstream.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wp, err := NewWSProxy(WSProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cm, sm := newTestMuxPair(t)
+	go func() {
+		for {
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			go func() {
+				rh, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+				if derr != nil {
+					return
+				}
+				if rh.Kind == protocol.StreamKindWS {
+					wp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+				} else {
+					hp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+				}
+			}()
+		}
+	}()
+
+	runHTTP := func(target string, hdrs []protocol.HeaderField) string {
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindHTTP, FetchCtx: protocol.FetchCtxSameOriginClient, Method: http.MethodGet, Target: target, Headers: hdrs,
+		})
+		st, err := cm.OpenStream(tlv, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := st.ReadResponseHeaders(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(st)
+		return string(b)
+	}
+	runWS := func(target string, hdrs []protocol.HeaderField) {
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, FetchCtx: protocol.FetchCtxSameOriginClient, Method: http.MethodGet, Target: target, Headers: hdrs,
+		})
+		st, err := cm.OpenStream(tlv, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		rawResp, err := st.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := protocol.DecodeResponseHeaders(rawResp)
+		if resp.Status != http.StatusSwitchingProtocols {
+			t.Fatalf("expected 101 for %s, got %d", target, resp.Status)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = st.ReadWSChunk(ctx)
+		cancel()
+	}
+
+	if got := runHTTP("/http-explicit", []protocol.HeaderField{{Name: "user-agent", Value: "Mozilla/5.0 Gecko/20100101 Firefox/135.0"}}); got != "Mozilla/5.0 Gecko/20100101 Firefox/135.0" {
+		t.Fatalf("BUG-02 HTTP explicit UA mismatch: %q", got)
+	}
+	if got := runHTTP("/http-absent", nil); got != "" {
+		t.Fatalf("BUG-02 HTTP absent UA leaked %q (must NOT leak Go-http-client/1.1)", got)
+	}
+	runWS("/ws-explicit", []protocol.HeaderField{{Name: "user-agent", Value: "Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15"}})
+	runWS("/ws-absent", nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if seenUA["/ws-explicit"] != "Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15" {
+		t.Fatalf("BUG-02 WS explicit UA mismatch: %q", seenUA["/ws-explicit"])
+	}
+	if seenUA["/ws-absent"] != "" {
+		t.Fatalf("BUG-02 WS absent UA leaked %q (must NOT leak Go-http-client/1.1)", seenUA["/ws-absent"])
 	}
 }
