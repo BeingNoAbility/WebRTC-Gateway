@@ -779,15 +779,21 @@ export function injectWorkerBootstrap(
 
   const preamble =
     `globalThis.__P2P_GW_WORKER_CFG__={currentOrigin:${safeOriginJson},backendOrigin:${backendOriginJson}};\n` +
-    // P1-11 (G27) & P1-2 (G4): Module Workers inherit WorkerGlobalScope.importScripts (which throws
-    // TypeError when called). Track importScripts success explicitly so ESM Workers still install
-    // the fetch rewrite patch, and guard `//` paths against scheme-relative cross-origin drift.
+    // P1-11 (G27) & P1-2 (G4) & Round 7 P1-2 (BUG-04): Module Workers inherit WorkerGlobalScope.importScripts
+    // (which throws TypeError when called). Track importScripts success explicitly so ESM Workers still install
+    // the fetch rewrite patch, guard `//` paths against scheme-relative cross-origin drift, and downgrade
+    // same-origin `keepalive: true` on Gecko/Firefox so Module Worker fetches never bypass the SW to Signaling.
     `let __p2pImp=false;if(typeof importScripts==='function'){try{importScripts(${patchUrlJson});__p2pImp=true;}catch(_){}}` +
     `if(!__p2pImp&&typeof globalThis.fetch==='function'&&!globalThis.__P2P_GW_ESM_PATCH__){` +
     `globalThis.__P2P_GW_ESM_PATCH__=true;` +
-    `const __oF=globalThis.fetch.bind(globalThis),__tO=${backendOriginJson};` +
-    `globalThis.fetch=function(u,i){try{const r=u instanceof Request?u.url:String(u),p=new URL(r,location.href);` +
-    `if(__tO&&p.origin===__tO){const s=p.search||(p.href.split('#',1)[0].endsWith('?')?'?':''),raw=p.pathname+s+p.hash,n=raw.startsWith('//')?location.origin+raw:raw;return u instanceof Request?__oF(new Request(n,u),i):__oF(n,i);}}catch(_){}return __oF(u,i);};}\n`;
+    `const __oF=globalThis.fetch.bind(globalThis),__tO=${backendOriginJson},` +
+    `__ua=typeof navigator!=='undefined'&&typeof navigator.userAgent==='string'?navigator.userAgent:'',` +
+    `__gk=/\\bGecko\\/\\d/i.test(__ua)&&!/\\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\\b/i.test(__ua);` +
+    `globalThis.fetch=function(u,i){try{const isR=u instanceof Request,r=isR?u.url:String(u),p=new URL(r,location.href);` +
+    `let n=r,rw=false;if(__tO&&p.origin===__tO){const s=p.search||(p.href.split('#',1)[0].endsWith('?')?'?':''),raw=p.pathname+s+p.hash;n=raw.startsWith('//')?location.origin+raw:raw;rw=true;}` +
+    `const so=rw||p.origin===location.origin,dk=__gk&&so&&Boolean((i&&i.keepalive!==undefined)?i.keepalive:(isR&&u.keepalive));` +
+    `if(rw){const ni=dk?Object.assign({},i,{keepalive:false}):i;return isR?__oF(new Request(n,u),ni):__oF(n,ni);}` +
+    `if(dk){return __oF(u,Object.assign({},i,{keepalive:false}));}}catch(_){}return __oF(u,i);};}\n`;
 
   // Preserve leading UTF-8 BOM, ES2023 `#!` hashbang line, and `'use strict'` directive prologue.
   const prefixRe =

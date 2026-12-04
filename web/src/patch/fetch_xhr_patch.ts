@@ -32,10 +32,25 @@ function isReadableStreamLike(val: unknown): boolean {
   return typeof rec.getReader === 'function' && typeof rec.pipeThrough === 'function';
 }
 
+/**
+ * Detects Gecko/Firefox browsers where `fetch(..., { keepalive: true })` bypasses Service Worker
+ * interception and leaks same-origin requests straight to the signaling sandbox host (405/404).
+ */
+export function isGeckoFetchKeepaliveSwBypass(userAgent?: string): boolean {
+  const ua =
+    userAgent !== undefined
+      ? userAgent
+      : typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+        ? navigator.userAgent
+        : '';
+  return /\bGecko\/\d/i.test(ua) && !/\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\b/i.test(ua);
+}
+
 export function buildPatchedRequestInit(
   input: Request,
   init: RequestInit | undefined,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  stripKeepalive = false
 ): RequestInit & { duplex?: 'half' } {
   const method = (init?.method ?? input.method).toUpperCase();
   const headers = init?.headers !== undefined ? new Headers(init.headers) : new Headers(input.headers);
@@ -63,7 +78,7 @@ export function buildPatchedRequestInit(
     referrer: init?.referrer ?? input.referrer,
     referrerPolicy: init?.referrerPolicy ?? input.referrerPolicy,
     integrity: init?.integrity ?? input.integrity,
-    keepalive: init?.keepalive ?? input.keepalive,
+    keepalive: stripKeepalive ? false : (init?.keepalive ?? input.keepalive),
     signal: init?.signal ?? input.signal,
   };
   if (isReadableStreamLike(reqInit.body)) {
@@ -218,7 +233,11 @@ function headersInitHasBodyLength(headersInit: HeadersInit | undefined): boolean
   return false;
 }
 
-export function installWorkerFetchPatch(cfg: RuntimePatchConfig): void {
+export function installWorkerFetchPatch(
+  cfg: RuntimePatchConfig,
+  opts: { stripSameOriginKeepalive?: boolean } = {}
+): void {
+  const stripKeepaliveOnSameOrigin = opts.stripSameOriginKeepalive ?? isGeckoFetchKeepaliveSwBypass();
   const origFetch = globalThis.fetch.bind(globalThis);
   globalThis.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const ctx = makeRewriteCtx(cfg);
@@ -239,32 +258,46 @@ export function installWorkerFetchPatch(cfg: RuntimePatchConfig): void {
       exactBodyLen === null &&
       (headersInitHasBodyLength(init?.headers) ||
         (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
+    const wantsKeepalive = Boolean(init?.keepalive ?? (isReq ? input.keepalive : false));
+    const dropKeepalive = isSameOrigin && stripKeepaliveOnSameOrigin && wantsKeepalive;
 
     if (!isReq) {
-      if (!extraHeaders && !stripCallerBodyLen) {
+      if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
         return origFetch(nextUrl, init);
       }
-      const headers = new Headers(init?.headers);
-      if (extraHeaders) {
-        headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
-      } else {
-        headers.delete(BODY_LENGTH_HEADER);
+      const nextInit: RequestInit = { ...init };
+      if (dropKeepalive) nextInit.keepalive = false;
+      if (extraHeaders || stripCallerBodyLen) {
+        const headers = new Headers(init?.headers);
+        if (extraHeaders) {
+          headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
+        } else {
+          headers.delete(BODY_LENGTH_HEADER);
+        }
+        nextInit.headers = headers;
       }
-      return origFetch(nextUrl, { ...init, headers });
+      return origFetch(nextUrl, nextInit);
     }
     if (isSameCanonicalRequestUrl(nextUrl, input.url, ctx.baseHref || location.href)) {
-      if (!extraHeaders && !stripCallerBodyLen) {
+      if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
         return origFetch(input, init);
       }
-      const headers = new Headers(init?.headers ?? input.headers);
-      if (extraHeaders) {
-        headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
-      } else {
-        headers.delete(BODY_LENGTH_HEADER);
+      const nextInit: RequestInit = { ...init };
+      if (dropKeepalive) nextInit.keepalive = false;
+      if (extraHeaders || stripCallerBodyLen) {
+        const headers = new Headers(init?.headers ?? input.headers);
+        if (extraHeaders) {
+          headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
+        } else {
+          headers.delete(BODY_LENGTH_HEADER);
+        }
+        nextInit.headers = headers;
       }
-      return origFetch(input, { ...init, headers });
+      return origFetch(input, nextInit);
     }
-    return origFetch(new Request(nextUrl, buildPatchedRequestInit(input, init, extraHeaders)));
+    return origFetch(
+      new Request(nextUrl, buildPatchedRequestInit(input, init, extraHeaders, dropKeepalive))
+    );
   };
 }
 
@@ -276,8 +309,10 @@ export function installWorkerFetchAndXhrPatch(cfg: RuntimePatchConfig): void {
 export function installFetchAndXhrPatch(
   cfg: RuntimePatchConfig,
   cookieState: CookieBridgeState,
-  notifyPortalSwEvicted: () => void
+  notifyPortalSwEvicted: () => void,
+  opts: { stripSameOriginKeepalive?: boolean } = {}
 ): void {
+  const stripKeepaliveOnSameOrigin = opts.stripSameOriginKeepalive ?? isGeckoFetchKeepaliveSwBypass();
   const origFetch = window.fetch.bind(window);
   window.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const ctx = makeRewriteCtx(cfg);
@@ -314,39 +349,54 @@ export function installFetchAndXhrPatch(
       exactBodyLen === null &&
       (headersInitHasBodyLength(init?.headers) ||
         (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
+    const wantsKeepalive = Boolean(init?.keepalive ?? (isReq ? input.keepalive : false));
+    const dropKeepalive = isSameOrigin && stripKeepaliveOnSameOrigin && wantsKeepalive;
 
     let promise: Promise<Response>;
     if (!isReq) {
-      if (!hasExtra && !stripCallerBodyLen) {
+      if (!hasExtra && !stripCallerBodyLen && !dropKeepalive) {
         promise = origFetch(rewrittenUrl, init);
       } else {
-        const headers = new Headers(init?.headers);
-        if (exactBodyLen === null) {
-          headers.delete(BODY_LENGTH_HEADER);
+        const nextInit: RequestInit = { ...init };
+        if (dropKeepalive) nextInit.keepalive = false;
+        if (hasExtra || stripCallerBodyLen) {
+          const headers = new Headers(init?.headers);
+          if (exactBodyLen === null) {
+            headers.delete(BODY_LENGTH_HEADER);
+          }
+          for (const [k, v] of Object.entries(extra)) {
+            headers.set(k, v);
+          }
+          nextInit.headers = headers;
         }
-        for (const [k, v] of Object.entries(extra)) {
-          headers.set(k, v);
-        }
-        promise = origFetch(rewrittenUrl, { ...init, headers });
+        promise = origFetch(rewrittenUrl, nextInit);
       }
     } else if (isSameCanonicalRequestUrl(rewrittenUrl, input.url, document.baseURI)) {
-      if (!hasExtra && !stripCallerBodyLen) {
+      if (!hasExtra && !stripCallerBodyLen && !dropKeepalive) {
         promise = origFetch(input, init);
       } else {
         // Pass existing Request directly with merged headers (no body/ReadableStream rebuild)
         // so Firefox (no ReadableStream request bodies) and Chrome `keepalive: true` work seamlessly.
-        const headers = new Headers(init?.headers ?? input.headers);
-        if (exactBodyLen === null) {
-          headers.delete(BODY_LENGTH_HEADER);
+        const nextInit: RequestInit = { ...init };
+        if (dropKeepalive) nextInit.keepalive = false;
+        if (hasExtra || stripCallerBodyLen) {
+          const headers = new Headers(init?.headers ?? input.headers);
+          if (exactBodyLen === null) {
+            headers.delete(BODY_LENGTH_HEADER);
+          }
+          for (const [k, v] of Object.entries(extra)) {
+            headers.set(k, v);
+          }
+          nextInit.headers = headers;
         }
-        for (const [k, v] of Object.entries(extra)) {
-          headers.set(k, v);
-        }
-        promise = origFetch(input, { ...init, headers });
+        promise = origFetch(input, nextInit);
       }
     } else {
       promise = origFetch(
-        new Request(rewrittenUrl, buildPatchedRequestInit(input, init, hasExtra ? extra : undefined))
+        new Request(
+          rewrittenUrl,
+          buildPatchedRequestInit(input, init, hasExtra ? extra : undefined, dropKeepalive)
+        )
       );
     }
 

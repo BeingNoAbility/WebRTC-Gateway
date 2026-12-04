@@ -21,7 +21,7 @@ import {
   type CookieTLVEntry,
   type HeaderField,
 } from '../../protocol/tlv';
-import { buildAcceptLanguageHeader } from '../../shared/accept_language';
+import { buildAcceptLanguageHeader, buildUserAgentHeader } from '../../shared/accept_language';
 import {
   isClientCookieMutation,
   isCookieDelta,
@@ -663,6 +663,10 @@ export class TunnelBridge {
     const acceptLang = buildAcceptLanguageHeader();
     if (acceptLang) {
       headers.push({ name: 'accept-language', value: acceptLang });
+    }
+    const userAgent = buildUserAgentHeader();
+    if (userAgent) {
+      headers.push({ name: 'user-agent', value: userAgent });
     }
     const cookieMutations = toCookieTLVEntries(msg.cookieMutations);
     const fetchCtx =

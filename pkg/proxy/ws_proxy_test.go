@@ -771,16 +771,17 @@ func TestWSProxyRound4_1009Reason_Client1005_SingleFrameFIN(t *testing.T) {
 		cleanup()
 	}
 
-	// 1b. Negative: real local >16 MiB message from upstream still closes with 1009 "frame exceeds 16 MiB".
+	// 1b. Negative (BUG-07): real local >16 MiB message from upstream MUST strictly close with 1009 "frame exceeds 16 MiB" (never Reset).
 	{
 		h, cleanup := openTunnelWS("/ws/oversize")
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var gotClose bool
+		var afterCloseStart time.Time
 		for {
 			ch, err := h.stream.ReadWSChunk(ctx)
 			if err != nil {
-				break
+				t.Fatalf("BUG-07 regression: oversize WS stream errored/reset instead of delivering WS_CLOSE(1009): %v", err)
 			}
 			if ch.Op == protocol.TypeWSClose {
 				code, reason, derr := protocol.DecodeWSClosePayload(ch.Payload)
@@ -788,16 +789,17 @@ func TestWSProxyRound4_1009Reason_Client1005_SingleFrameFIN(t *testing.T) {
 					t.Fatalf("oversize WS expected 1009 'frame exceeds 16 MiB', got code=%d reason=%q err=%v", code, reason, derr)
 				}
 				gotClose = true
+				afterCloseStart = time.Now()
 				break
 			}
 		}
 		if !gotClose {
-			// A large streaming message may have started emitting partial chunks before hitting 16 MiB -> Reset.
-			if h.stream.Context().Err() == nil {
-				t.Fatal("oversize WS stream neither sent 1009 nor reset")
-			}
+			t.Fatal("BUG-07 regression: oversize WS stream did not emit WS_CLOSE(1009)")
 		}
 		<-h.done
+		if stall := time.Since(afterCloseStart); stall > 800*time.Millisecond {
+			t.Fatalf("BUG-07 regression: backend teardown stalled after WS_CLOSE(1009) (readMu contention?): %v", stall)
+		}
 		cleanup()
 	}
 
@@ -899,4 +901,299 @@ func TestWSProxyRound4_1009Reason_Client1005_SingleFrameFIN(t *testing.T) {
 type testWSHandle struct {
 	stream *mux.Stream
 	done   chan struct{}
+}
+
+func TestWSProxyRound7_Oversize1009BoundaryAndPartialDisconnectReset(t *testing.T) {
+	backendCloseStatus := make(chan websocket.StatusCode, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ws/exact16m":
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			exact := bytes.Repeat([]byte{'A'}, MaxWSFramePayloadBytes)
+			if err := c.Write(r.Context(), websocket.MessageText, exact); err != nil {
+				return
+			}
+			_ = c.Close(websocket.StatusNormalClosure, "exact-ok")
+		case "/ws/over16m-plus1", "/ws/over17m":
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			sz := MaxWSFramePayloadBytes + 1
+			if r.URL.Path == "/ws/over17m" {
+				sz = 17 * 1024 * 1024
+			}
+			big := bytes.Repeat([]byte{'B'}, sz)
+			_ = c.Write(r.Context(), websocket.MessageText, big)
+			// Read the close frame sent by WSProxy's limitReader/closeBackend so we verify RFC 6455 1009 reaches upstream.
+			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _, rerr := c.Read(rctx)
+			rcancel()
+			backendCloseStatus <- websocket.CloseStatus(rerr)
+		case "/ws/partial-close1000", "/ws/partial-eof":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			nc, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer nc.Close()
+			sum := sha1.Sum([]byte(strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key")) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+			accept := base64.StdEncoding.EncodeToString(sum[:])
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+			_ = rw.Flush()
+			// Emit FIN=0, opcode=1 (TEXT), 32 KiB (> 16 KiB wsChunkSize so wsPartialMsgSent becomes true).
+			payload := bytes.Repeat([]byte{'P'}, 32*1024)
+			hdr := []byte{0x01, 126, byte(len(payload) >> 8), byte(len(payload))}
+			_, _ = nc.Write(hdr)
+			_, _ = nc.Write(payload)
+			if r.URL.Path == "/ws/partial-close1000" {
+				// RFC 6455 allows control frames between fragments; send Close(1000) without completing the message.
+				_, _ = nc.Write([]byte{0x88, 0x02, 0x03, 0xe8})
+			}
+			// Abruptly close TCP without sending the final continuation frame.
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pol, err := NewDestinationPolicy(srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wp, err := NewWSProxy(WSProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	openTunnel := func(target string) (*testWSHandle, func()) {
+		cMux, sMux := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, aerr := sMux.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			wp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+		}()
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, FetchCtx: protocol.FetchCtxSameOriginClient, Method: http.MethodGet, Target: target,
+		})
+		cs, err := cMux.OpenStream(tlv, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rawResp, err := cs.ReadResponseHeaders(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("ReadResponseHeaders(%s): %v", target, err)
+		}
+		resp, err := protocol.DecodeResponseHeaders(rawResp)
+		if err != nil || resp.Status != http.StatusSwitchingProtocols {
+			t.Fatalf("expected 101 for %s, got %+v err=%v", target, resp, err)
+		}
+		return &testWSHandle{stream: cs, done: done}, func() { _ = cs.Close() }
+	}
+
+	// 1. Exact 16 MiB message MUST succeed completely and close with 1000 "exact-ok".
+	{
+		h, cleanup := openTunnel("/ws/exact16m")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		totalBytes := 0
+		gotFinal := false
+		var closeCode uint16
+		var closeReason string
+		for {
+			ch, rerr := h.stream.ReadWSChunk(ctx)
+			if rerr != nil {
+				t.Fatalf("exact 16 MiB read failed after %d bytes: %v", totalBytes, rerr)
+			}
+			if ch.Op == protocol.TypeWSClose {
+				closeCode, closeReason, _ = protocol.DecodeWSClosePayload(ch.Payload)
+				break
+			}
+			totalBytes += len(ch.Payload)
+			if ch.Fin {
+				gotFinal = true
+			}
+		}
+		if totalBytes != MaxWSFramePayloadBytes || !gotFinal || closeCode != 1000 || closeReason != "exact-ok" {
+			t.Fatalf("exact 16 MiB mismatch: bytes=%d final=%v close=%d reason=%q", totalBytes, gotFinal, closeCode, closeReason)
+		}
+		<-h.done
+		cleanup()
+	}
+
+	// 2. Both 16 MiB + 1 B and 17 MiB MUST emit WS_CLOSE(1009, "frame exceeds 16 MiB") cleanly without readMu stall,
+	//    and send RFC 6455 Close(1009) back to the upstream backend.
+	for _, p := range []string{"/ws/over16m-plus1", "/ws/over17m"} {
+		h, cleanup := openTunnel(p)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		var gotClose bool
+		var afterClose time.Time
+		for {
+			ch, rerr := h.stream.ReadWSChunk(ctx)
+			if rerr != nil {
+				cancel()
+				t.Fatalf("BUG-07 %s: expected WS_CLOSE(1009), got stream error: %v", p, rerr)
+			}
+			if ch.Op == protocol.TypeWSClose {
+				code, reason, derr := protocol.DecodeWSClosePayload(ch.Payload)
+				if derr != nil || code != 1009 || reason != "frame exceeds 16 MiB" {
+					cancel()
+					t.Fatalf("BUG-07 %s: got code=%d reason=%q err=%v", p, code, reason, derr)
+				}
+				gotClose = true
+				afterClose = time.Now()
+				break
+			}
+		}
+		cancel()
+		if !gotClose {
+			t.Fatalf("BUG-07 %s: never received WS_CLOSE(1009)", p)
+		}
+		<-h.done
+		if stall := time.Since(afterClose); stall > 800*time.Millisecond {
+			t.Fatalf("BUG-07 %s: teardown stalled %v after WS_CLOSE(1009)", p, stall)
+		}
+		select {
+		case bc := <-backendCloseStatus:
+			if bc != websocket.StatusMessageTooBig {
+				t.Fatalf("BUG-07 %s: expected backend to receive Close(1009), got %d", p, bc)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("BUG-07 %s: timed out waiting for backend Close(1009)", p)
+		}
+		cleanup()
+	}
+
+	// 3. P1-7 Negative: mid-message upstream Close(1000) or abrupt TCP EOF MUST still Reset (never deliver WS_CLOSE 1000).
+	for _, p := range []string{"/ws/partial-close1000", "/ws/partial-eof"} {
+		h, cleanup := openTunnel(p)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		sawPartial := false
+		var readErr error
+		for {
+			ch, rerr := h.stream.ReadWSChunk(ctx)
+			if rerr != nil {
+				readErr = rerr
+				break
+			}
+			if ch.Op == protocol.TypeWSClose {
+				code, reason, _ := protocol.DecodeWSClosePayload(ch.Payload)
+				cancel()
+				t.Fatalf("P1-7 regression on %s: mid-message disconnect delivered WS_CLOSE(%d, %q) instead of Reset", p, code, reason)
+			}
+			if len(ch.Payload) > 0 && !ch.Fin {
+				sawPartial = true
+			}
+		}
+		cancel()
+		if !sawPartial || readErr == nil {
+			t.Fatalf("P1-7 %s: expected partial chunk followed by Reset error, sawPartial=%v err=%v", p, sawPartial, readErr)
+		}
+		<-h.done
+		cleanup()
+	}
+
+	// 4. Adversarial P1-3: client sends >16 MiB message while Goroutine A is blocked on outbound
+	//    flow-control backpressure (holding wsTxMu). Goroutine B MUST cancel pumpCtx and finish
+	//    teardown in < 1s (NEVER stall 30s on StreamWindowWaitTimeout)!
+	{
+		floodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			// Allow client to push >16 MiB so WSProxy's Goroutine B (not floodSrv!) hits the 16 MiB limit.
+			c.SetReadLimit(MaxWSFramePayloadBytes + 2*1024*1024)
+			// Flood 2.25 MiB (> 2 MiB InitialStreamWindow, fits in loopback TCP buffer) so Goroutine A
+			// blocks inside stream.WriteWSChunk(pumpCtx, ...) holding wsTxMu while client stops reading.
+			go func() {
+				chunk := bytes.Repeat([]byte{'F'}, 256*1024)
+				for i := 0; i < 9; i++ {
+					if err := c.Write(r.Context(), websocket.MessageBinary, chunk); err != nil {
+						return
+					}
+				}
+			}()
+			for {
+				if _, _, rerr := c.Read(r.Context()); rerr != nil {
+					return
+				}
+			}
+		}))
+		defer floodSrv.Close()
+
+		fPol, err := NewDestinationPolicy(floodSrv.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fWp, err := NewWSProxy(WSProxyOptions{Policy: fPol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cMux, sMux := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, aerr := sMux.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			fWp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+		}()
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, FetchCtx: protocol.FetchCtxSameOriginClient, Method: http.MethodGet, Target: "/flood",
+		})
+		cs, err := cMux.OpenStream(tlv, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cs.Close()
+		if _, err := cs.ReadResponseHeaders(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Give Goroutine A a moment to saturate the 2 MiB client receive window and block inside WriteWSChunk holding wsTxMu.
+		// Do NOT call cs.ReadWSChunk() yet!
+		time.Sleep(100 * time.Millisecond)
+
+		// Now push >16 MiB from client across multi-chunk WS_BINARY frames (triggering Goroutine B's curBytes > 16 MiB path).
+		wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer wcancel()
+		payload32k := bytes.Repeat([]byte{'C'}, 32*1024)
+		breachStart := time.Now()
+		for i := 0; i < 514; i++ {
+			if err := cs.WriteWSChunk(wctx, protocol.TypeWSBinary, false, payload32k); err != nil {
+				break
+			}
+			if i == 512 {
+				breachStart = time.Now()
+			}
+		}
+		select {
+		case <-done:
+			if elapsed := time.Since(breachStart); elapsed > 1500*time.Millisecond {
+				t.Fatalf("P1-3 regression: WSProxy teardown stalled under outbound backpressure: %v", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("P1-3 regression: WSProxy deadlocked on wsTxMu under outbound backpressure + >16 MiB client message")
+		}
+	}
 }

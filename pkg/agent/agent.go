@@ -174,6 +174,9 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.HTTPProxy == nil {
 		return nil, errors.New("agent: HTTPProxy is required")
 	}
+	if pol := cfg.HTTPProxy.Policy(); pol != nil {
+		pol.SetVirtualOrigin("http://" + cfg.NodeID + ".internal")
+	}
 	if cfg.MaxGlobalStream <= 0 {
 		cfg.MaxGlobalStream = DefaultMaxGlobalStreams
 	}

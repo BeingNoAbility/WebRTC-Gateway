@@ -54,3 +54,27 @@ export function buildAcceptLanguageHeader(
     .map((tag, idx) => (idx === 0 ? tag : `${tag};q=${(1 - idx * 0.1).toFixed(1)}`))
     .join(',');
 }
+
+const MAX_USER_AGENT_LEN = 1024;
+
+/**
+ * Synthesizes a sanitized `User-Agent` header value from `navigator.userAgent` (or explicit input)
+ * for engines/request kinds that omit `user-agent` from `FetchEvent.request.headers` per WHATWG
+ * Fetch §4.5 (Firefox/WebKit all requests, Chromium Worker scripts, and VirtualWebSocket handshakes).
+ */
+export function buildUserAgentHeader(rawUserAgent?: string | null): string {
+  const src =
+    rawUserAgent !== undefined
+      ? rawUserAgent
+      : typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+        ? navigator.userAgent
+        : '';
+  if (typeof src !== 'string' || !src) return '';
+  let cleaned = '';
+  for (let i = 0; i < src.length && cleaned.length < MAX_USER_AGENT_LEN; i++) {
+    const c = src.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) continue;
+    cleaned += src[i];
+  }
+  return cleaned.trim();
+}

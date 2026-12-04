@@ -7,10 +7,14 @@ const DOWNLOAD_IFRAME_CLEANUP_MS = 60_000;
 const SW_IPC_TIMEOUT_MS = 5_000;
 const CHILD_NAV_ACK_TIMEOUT_MS = 200;
 
-function toSameOriginGatewaySubTarget(rawUrl: string, cfg: RuntimePatchConfig): string | null {
+function toSameOriginGatewaySubTarget(
+  rawUrl: string,
+  cfg: RuntimePatchConfig,
+  allowHash = false
+): string | null {
   if (!rawUrl) return null;
   const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.startsWith('#')) return null;
+  if (!trimmed || (!allowHash && trimmed.startsWith('#'))) return null;
   const rewritten = rewriteBackendUrl(trimmed, makeRewriteCtx(cfg));
   try {
     const parsed = new URL(rewritten, document.baseURI);
@@ -229,13 +233,17 @@ export function installNavigationPatch(
   const sendChildNavExpectation = (
     targetPath: string,
     method: string,
-    awaitAck = false
+    awaitAck = false,
+    sameFrame = false
   ): Promise<void> => {
     const ctrl = swHandle?.getController();
     if (!ctrl) return Promise.resolve();
+    const payload = sameFrame
+      ? { type: 'SW_EXPECT_CHILD_NAV', target: targetPath, method, sameFrame: true }
+      : { type: 'SW_EXPECT_CHILD_NAV', target: targetPath, method };
     if (!awaitAck) {
       try {
-        ctrl.postMessage({ type: 'SW_EXPECT_CHILD_NAV', target: targetPath, method });
+        ctrl.postMessage(payload);
       } catch {
         // ignore
       }
@@ -259,7 +267,7 @@ export function installNavigationPatch(
       const timer = setTimeout(finish, CHILD_NAV_ACK_TIMEOUT_MS);
       ch.port1.onmessage = () => finish();
       try {
-        ctrl.postMessage({ type: 'SW_EXPECT_CHILD_NAV', target: targetPath, method }, [ch.port2]);
+        ctrl.postMessage(payload, [ch.port2]);
       } catch {
         finish();
       }
@@ -483,73 +491,93 @@ export function installNavigationPatch(
     false
   );
 
-  // Bubble phase (matching `click` listener) so application validation / SPA submit handlers calling
-  // `ev.preventDefault()` always run first and are never bypassed or double-fired (P2-5).
-  const resubmittingForms = new WeakSet<HTMLFormElement>();
-  document.addEventListener(
-    'submit',
-    (ev: SubmitEvent) => {
-      if (ev.defaultPrevented) return;
-      const form = ev.target as HTMLFormElement | null;
-      if (!form || form.tagName !== 'FORM') return;
-      const submitter = ev.submitter as HTMLElement | null;
-      const subTargetAttr = submitter?.getAttribute?.('formtarget');
-      const rawTarget = subTargetAttr !== null && subTargetAttr !== undefined
+  const resolveBaseTarget = (): string =>
+    typeof document.querySelector === 'function'
+      ? document.querySelector('base[target]')?.getAttribute('target') || ''
+      : '';
+
+  const prepareFormSubmission = (form: HTMLFormElement, submitter: HTMLElement | null): void => {
+    const subTargetAttr = submitter?.getAttribute?.('formtarget');
+    const ownTarget =
+      subTargetAttr !== null && subTargetAttr !== undefined
         ? subTargetAttr
         : form.getAttribute('target') || '';
-      const tgt = rawTarget.toLowerCase();
-      if (tgt === '_top' || tgt === '_parent') {
-        if (subTargetAttr !== null && subTargetAttr !== undefined && submitter) {
-          submitter.setAttribute('formtarget', '_self');
-        } else {
-          form.setAttribute('target', '_self');
-        }
+    const rawTarget = ownTarget || resolveBaseTarget();
+    const tgt = rawTarget.trim().toLowerCase();
+    if (tgt === '_top' || tgt === '_parent') {
+      if (subTargetAttr !== null && subTargetAttr !== undefined && submitter) {
+        submitter.setAttribute('formtarget', '_self');
+      } else {
+        form.setAttribute('target', '_self');
       }
-      const subActionAttr = submitter?.getAttribute?.('formaction');
-      if (subActionAttr) {
-        const rewrittenSub = rewriteBackendUrl(subActionAttr, makeRewriteCtx(cfg));
-        if (rewrittenSub !== subActionAttr && submitter) {
-          submitter.setAttribute('formaction', rewrittenSub);
-        }
+    }
+    const subActionAttr = submitter?.getAttribute?.('formaction');
+    if (subActionAttr) {
+      const rewrittenSub = rewriteBackendUrl(subActionAttr, makeRewriteCtx(cfg));
+      if (rewrittenSub !== subActionAttr && submitter) {
+        submitter.setAttribute('formaction', rewrittenSub);
       }
-      const rawAction = form.getAttribute('action');
-      if (rawAction) {
-        const rewritten = rewriteBackendUrl(rawAction, makeRewriteCtx(cfg));
-        if (rewritten !== rawAction) {
-          form.setAttribute('action', rewritten);
-        }
+    }
+    const rawAction = form.getAttribute('action');
+    if (rawAction) {
+      const rewritten = rewriteBackendUrl(rawAction, makeRewriteCtx(cfg));
+      if (rewritten !== rawAction) {
+        form.setAttribute('action', rewritten);
       }
-      if (isNamedFrameTarget(rawTarget) && swHandle) {
-        const methodAttr =
-          submitter?.getAttribute?.('formmethod') || form.getAttribute('method') || 'GET';
-        const method = methodAttr.toUpperCase();
-        const effectiveAction =
-          submitter?.getAttribute?.('formaction') || form.getAttribute('action') || location.href;
-        const subTarget = toSameOriginGatewaySubTarget(effectiveAction, cfg);
-        if (subTarget && method === 'POST') {
-          if (resubmittingForms.has(form)) {
-            resubmittingForms.delete(form);
-            return;
-          }
-          ev.preventDefault();
-          void sendChildNavExpectation(subTarget, 'POST', true).then(() => {
-            resubmittingForms.add(form);
-            try {
-              if (typeof form.requestSubmit === 'function') {
-                form.requestSubmit(submitter || undefined);
-              } else {
-                HTMLFormElement.prototype.submit.call(form);
-              }
-            } catch {
-              resubmittingForms.delete(form);
-              HTMLFormElement.prototype.submit.call(form);
-            }
-          });
-        }
-      }
+    }
+    if (!swHandle || tgt === '_blank') return;
+    const isSameFrame = !tgt || tgt === '_self' || tgt === '_top' || tgt === '_parent';
+    const isNamedTarget = isNamedFrameTarget(rawTarget);
+    if (!isSameFrame && !isNamedTarget) return;
+
+    const methodAttr =
+      submitter?.getAttribute?.('formmethod') || form.getAttribute('method') || 'GET';
+    const method = methodAttr.trim().toUpperCase();
+    if (method !== 'POST') return;
+
+    const effectiveAction =
+      subActionAttr !== null && subActionAttr !== undefined
+        ? subActionAttr || location.href
+        : form.getAttribute('action') || location.href;
+    const subTarget = toSameOriginGatewaySubTarget(effectiveAction, cfg, true);
+    if (subTarget) {
+      // Synchronously notify SW without calling `ev.preventDefault()` / `requestSubmit()`,
+      // preserving submitter fields, `multipart/form-data`, and submit-button disable handlers.
+      // SW's bounded event-driven waiter handles any IPC ordering race with the navigation fetch.
+      void sendChildNavExpectation(subTarget, 'POST', false, isSameFrame);
+    }
+  };
+
+  // Bubble phase on `window` so all `<form>` and `document` validation / SPA `ev.preventDefault()`
+  // handlers run first and are never bypassed or double-fired (P2-5 / BUG-03).
+  const submitTarget = typeof window.addEventListener === 'function' ? window : document;
+  submitTarget.addEventListener(
+    'submit',
+    (ev: Event) => {
+      const submitEv = ev as SubmitEvent;
+      if (submitEv.defaultPrevented) return;
+      const form = submitEv.target as HTMLFormElement | null;
+      if (!form || form.tagName !== 'FORM') return;
+      prepareFormSubmission(form, (submitEv.submitter as HTMLElement | null) ?? null);
     },
     false
   );
+
+  // Programmatic `form.submit()` bypasses DOM `submit` events; mirror target/action normalization
+  // and SW POST expectation registration before invoking native submit.
+  if (typeof HTMLFormElement !== 'undefined' && HTMLFormElement.prototype) {
+    const origFormSubmit = HTMLFormElement.prototype.submit;
+    if (typeof origFormSubmit === 'function') {
+      HTMLFormElement.prototype.submit = function (this: HTMLFormElement): void {
+        try {
+          prepareFormSubmission(this, null);
+        } catch {
+          // ignore malformed form access
+        }
+        return origFormSubmit.call(this);
+      };
+    }
+  }
 
   // Sync top-level appFrame route & document title to Portal ONLY from direct child of Portal (`window.parent === window.top`),
   // never from nested sub-iframes inside the app!

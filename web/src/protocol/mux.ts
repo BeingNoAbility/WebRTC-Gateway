@@ -714,6 +714,7 @@ export class WSStream extends BaseStream {
   private emitCloseNow(code: number, reason: string): void {
     if (this.terminated || this.localFin) return;
     this.localFin = true;
+    this.failWindowWaiters(new Error('WebSocket stream closed'));
     try {
       this.mux.sendLaneFrame(
         this.lane,
@@ -766,12 +767,30 @@ export class WSStream extends BaseStream {
     }
     const plen = payload.byteLength;
     if (this.asmBytes + plen > MAX_WS_MESSAGE_BYTES) {
-      // H-5c: Unconditionally send 1009 immediately and clean up regardless of localFin/pendingSends!
+      // H-5c / BUG-07: Unconditionally send 1009 immediately, release partial assembly, and
+      // report CloseEvent(1009, ..., true) (preserving queued messages / deferred onClose) rather than 1006.
       if (!this.localFin) {
         this.closeRequested = true;
         this.emitCloseNow(1009, 'message exceeds 16 MiB');
       }
-      this.abortLocal(new Error('WebSocket message exceeds 16 MiB'));
+      this.remoteCloseReceived = true;
+      this.remoteFin = true;
+      if (this.asmMemCost > 0) {
+        this.mux.releaseSessionBytes(this.asmMemCost);
+        this.asmOp = 0;
+        this.asmChunks = [];
+        this.asmBytes = 0;
+        this.asmMemCost = 0;
+        this.asmChunkCount = 0;
+        this.asmDeferredCreditBytes = 0;
+        this.asmDeferredCreditChunks = 0;
+      }
+      this.maybeDetach();
+      if (this.pendingMsgs.length === 0 && this.closeCb) {
+        this.finishAfterCloseDelivery(1009, 'message exceeds 16 MiB', true);
+      } else {
+        this.pendingClose = { code: 1009, reason: 'message exceeds 16 MiB', wasClean: true };
+      }
       return;
     }
     const memCost = plen + INBOUND_CHUNK_OVERHEAD;
@@ -883,6 +902,7 @@ export class WSStream extends BaseStream {
   private finishAfterCloseDelivery(code: number, reason: string, wasClean: boolean): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.failWindowWaiters(new Error('WebSocket stream closed'));
     this.cleanupInbound();
     this.detach();
     this.closeCb?.(code, reason, wasClean);

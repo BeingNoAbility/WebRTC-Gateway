@@ -27,6 +27,7 @@ import {
   installFetchAndXhrPatch,
   installWorkerFetchAndXhrPatch,
   installXhrPatch,
+  isGeckoFetchKeepaliveSwBypass,
   isSameCanonicalRequestUrl,
 } from './fetch_xhr_patch';
 import { installNavigationPatch } from './nav_patch';
@@ -45,6 +46,7 @@ export {
   installNavigationPatch,
   installSwKeepalive,
   installXhrPatch,
+  isGeckoFetchKeepaliveSwBypass,
   isPatchableSameOriginChildWindow,
   isSameCanonicalRequestUrl,
   parseDocumentCookieAssignment,
