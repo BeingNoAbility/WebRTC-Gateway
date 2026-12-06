@@ -19,8 +19,8 @@ services:
       context: .
       dockerfile: Dockerfile.server
       args:
-        VERSION: ${VERSION:-v5.0.0}
-    image: ghcr.io/beingnoability/webrtc-p2p-server:v5.0.0
+        VERSION: ${VERSION:-v5.0.1}
+    image: ghcr.io/beingnoability/webrtc-p2p-server:v5.0.1
     container_name: webrtc-p2p-server
     restart: unless-stopped
     read_only: true
@@ -77,8 +77,8 @@ services:
       context: .
       dockerfile: Dockerfile.agent
       args:
-        VERSION: ${VERSION:-v5.0.0}
-    image: ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.0
+        VERSION: ${VERSION:-v5.0.1}
+    image: ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.1
     container_name: webrtc-p2p-agent
     restart: unless-stopped
     read_only: true
