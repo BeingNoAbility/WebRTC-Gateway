@@ -315,6 +315,7 @@ export class PortalModals {
     const roWrap = createEl('label', 'p2p-checkbox-row');
     const roCheck = createEl('input');
     roCheck.type = 'checkbox';
+    roCheck.checked = true;
     roWrap.append(roCheck, createEl('span', undefined, t('share.readonly')));
     form.appendChild(roWrap);
 

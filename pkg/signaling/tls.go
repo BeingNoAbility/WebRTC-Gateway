@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -73,8 +74,9 @@ func GenerateSelfSignedCert(extraDNSNames ...string) (tls.Certificate, error) {
 // ReloadingCertProvider hot-reloads custom TLS cert/key files when inode, mtime, or size changes,
 // serializing reload probes to prevent concurrent handshake stampedes.
 type ReloadingCertProvider struct {
-	certPath string
-	keyPath  string
+	certPath      string
+	keyPath       string
+	expectedHosts []string
 
 	reloadMu  sync.Mutex
 	mu        sync.RWMutex
@@ -84,8 +86,43 @@ type ReloadingCertProvider struct {
 	lastCheck time.Time
 }
 
-func NewReloadingCertProvider(certPath, keyPath string) (*ReloadingCertProvider, error) {
-	p := &ReloadingCertProvider{certPath: certPath, keyPath: keyPath}
+func validateLeafCertificate(cert *tls.Certificate, expectedHosts []string, now time.Time) (*x509.Certificate, error) {
+	if cert == nil || len(cert.Certificate) == 0 {
+		return nil, fmt.Errorf("TLS certificate chain is empty")
+	}
+	leaf := cert.Leaf
+	if leaf == nil {
+		var err error
+		leaf, err = x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("parse TLS leaf certificate: %w", err)
+		}
+	}
+	if now.Before(leaf.NotBefore) {
+		return nil, fmt.Errorf("TLS certificate is not yet valid (NotBefore=%s)", leaf.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if now.After(leaf.NotAfter) {
+		return nil, fmt.Errorf("TLS certificate has expired (NotAfter=%s)", leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+	for _, host := range expectedHosts {
+		h := strings.TrimSpace(host)
+		if h == "" {
+			continue
+		}
+		if err := leaf.VerifyHostname(h); err != nil {
+			return nil, fmt.Errorf("TLS certificate SAN/hostname mismatch for %q: %w", h, err)
+		}
+	}
+	return leaf, nil
+}
+
+func NewReloadingCertProvider(certPath, keyPath string, expectedHosts ...string) (*ReloadingCertProvider, error) {
+	hosts := append([]string(nil), expectedHosts...)
+	p := &ReloadingCertProvider{
+		certPath:      certPath,
+		keyPath:       keyPath,
+		expectedHosts: hosts,
+	}
 	if err := p.reload(); err != nil {
 		return nil, err
 	}
@@ -105,6 +142,11 @@ func (p *ReloadingCertProvider) reload() error {
 	if err != nil {
 		return err
 	}
+	leaf, err := validateLeafCertificate(&loaded, p.expectedHosts, time.Now())
+	if err != nil {
+		return err
+	}
+	loaded.Leaf = leaf
 	p.mu.Lock()
 	p.cert = &loaded
 	p.certInfo = cs

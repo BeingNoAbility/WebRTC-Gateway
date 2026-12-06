@@ -61,6 +61,7 @@ export interface TunnelResponseHead {
   cookieDeltas: CookieDelta[];
   hasBody: boolean;
   bodyStream: ReadableStream<Uint8Array> | null;
+  transientGatewayError?: boolean;
   done: Promise<void>;
   cancel: () => void;
 }
@@ -710,16 +711,19 @@ async function sendSingleAttempt(
           break;
 
         case 'RESP_ERROR': {
-          const message = msg.message || `Gateway error (${msg.status || 502})`;
+          const status = msg.status || 502;
+          const message = msg.message || `Gateway error (${status})`;
+          const transientGatewayError = msg.transient === true || status === 503;
           if (!headResolved) {
             headResolved = true;
             cleanupPort();
             resolveHead({
-              status: msg.status || 502,
+              status,
               respFlags: 0,
               headers: [{ name: 'content-type', value: 'text/plain; charset=utf-8' }],
               cookieDeltas: [],
               hasBody: true,
+              transientGatewayError,
               bodyStream: new ReadableStream<Uint8Array>({
                 start(c) {
                   c.enqueue(new TextEncoder().encode(message));

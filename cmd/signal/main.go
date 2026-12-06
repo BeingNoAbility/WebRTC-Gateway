@@ -8,8 +8,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -196,12 +198,15 @@ func runSignal(args []string) error {
 		return nil
 	}
 
-	if _, _, err := net.SplitHostPort(strings.TrimSpace(addr)); err != nil {
+	if _, err := parseTCPListenPort(addr); err != nil {
 		return fmt.Errorf("invalid -addr %q: %w", addr, err)
 	}
 	if metricsAddr != "" {
-		if _, _, err := net.SplitHostPort(strings.TrimSpace(metricsAddr)); err != nil {
+		if _, err := parseTCPListenPort(metricsAddr); err != nil {
 			return fmt.Errorf("invalid -metrics-addr %q: %w", metricsAddr, err)
+		}
+		if listenAddrsConflict(addr, metricsAddr) {
+			return fmt.Errorf("-addr (%q) and -metrics-addr (%q) listen on conflicting endpoints (Fail-Closed)", addr, metricsAddr)
 		}
 	}
 
@@ -352,4 +357,84 @@ func runSignal(args []string) error {
 		_ = metricsSrv.Shutdown(shutCtx)
 	}
 	return nil
+}
+
+// parseTCPListenPort validates a host:port listen address with a strict numeric TCP port (0..65535).
+func parseTCPListenPort(raw string) (int, error) {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, err
+	}
+	if portStr == "" {
+		return 0, errors.New("empty port")
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return 0, fmt.Errorf("non-numeric port %q", portStr)
+		}
+	}
+	pNum, err := strconv.Atoi(portStr)
+	if err != nil || pNum < 0 || pNum > 65535 {
+		return 0, fmt.Errorf("port %q out of range (0..65535)", portStr)
+	}
+	return pNum, nil
+}
+
+// listenAddrsConflict reports whether two TCP listen addresses would collide on the same port.
+// Ephemeral port ":0" never collides; empty host / "::" binds dual-stack wildcard and collides
+// with any host on the same port; "0.0.0.0" collides with IPv4/localhost endpoints on the same port.
+func listenAddrsConflict(addrA, addrB string) bool {
+	hA, _, errA := net.SplitHostPort(strings.TrimSpace(addrA))
+	hB, _, errB := net.SplitHostPort(strings.TrimSpace(addrB))
+	portA, pErrA := parseTCPListenPort(addrA)
+	portB, pErrB := parseTCPListenPort(addrB)
+	if errA != nil || errB != nil || pErrA != nil || pErrB != nil || portA == 0 || portB == 0 || portA != portB {
+		return false
+	}
+	norm := func(h string) (kind string, ip netip.Addr) {
+		lh := strings.ToLower(strings.TrimSpace(h))
+		switch lh {
+		case "", "::", "*":
+			return "any", netip.Addr{}
+		case "0.0.0.0":
+			return "any4", netip.Addr{}
+		case "localhost":
+			return "localhost", netip.Addr{}
+		}
+		if parsed, err := netip.ParseAddr(lh); err == nil {
+			parsed = parsed.WithZone("").Unmap()
+			if parsed.IsUnspecified() {
+				if parsed.Is4() {
+					return "any4", netip.Addr{}
+				}
+				return "any", netip.Addr{}
+			}
+			return "ip", parsed
+		}
+		return "host:" + lh, netip.Addr{}
+	}
+	kA, ipA := norm(hA)
+	kB, ipB := norm(hB)
+	if kA == "any" || kB == "any" {
+		return true
+	}
+	if kA == kB {
+		if kA == "ip" {
+			return ipA == ipB
+		}
+		return true
+	}
+	checkWildcard4 := func(k string, ip netip.Addr) bool {
+		return k == "localhost" || (k == "ip" && ip.Is4())
+	}
+	if kA == "any4" && checkWildcard4(kB, ipB) {
+		return true
+	}
+	if kB == "any4" && checkWildcard4(kA, ipA) {
+		return true
+	}
+	if (kA == "localhost" && kB == "ip" && ipB.IsLoopback()) || (kB == "localhost" && kA == "ip" && ipA.IsLoopback()) {
+		return true
+	}
+	return false
 }

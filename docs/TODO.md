@@ -52,6 +52,7 @@
 - **`TD-SEC-01` P2P 数据面升级至 DTLS 1.3 与混合后量子密钥交换（触发条件：`pion/webrtc/v5` 正式 GA）**：升级 `go.mod` 至 `pion/webrtc/v5`（引入 `pion/dtls/v4`），在保持线协议零变更、前端零改动及向后兼容 DTLS 1.2 自动回退的前提下，与现代浏览器协商 **DTLS 1.3 + 混合 `X25519MLKEM768`**，消除数据面“先截获、后解密（HNDL）”暴露面；补充 Chrome CDP E2E 与 `coturn` 中继场景测试，验证较大后量子握手分片在受限 MTU 下的建联稳定性；新增 DTLS 协商版本监控指标，并评估为 `signal` 内置 HTTPS 增加可选 `-tls-min-version` 硬化开关（同时保持 Go 默认混合 ML-KEM `CurvePreferences` 不被覆写）。
 - **`TD-OPS-01` 版本化 `deploy/` 模板、Compose Profiles 与二进制制品溯源**：新增 `deploy/` 目录存放可校验的硬化 `systemd` 单元与 Nginx / Caddy 模板并随 Release 归档打包；为根目录 `docker-compose.yml` 增加 `profiles: [server]` / `profiles: [agent]` 与 Docker `secrets`（`*_FILE`）示例，消除单机强耦合；修复 `Dockerfile.server` `HEALTHCHECK` 无法感知 CLI 覆写 `-addr`/`-tls-auto` 的问题；为 `.github/workflows/release.yml` 二进制归档增加 `actions/attest-build-provenance`，并避免打标签时 `release.yml` 与 `docker.yml` 重复跑两遍全量门禁。
 - **`TD-UX-01` 面向非技术访客的渐进式界面细节**：在能力分享访客模式下默认折叠 SmartPill 原始 RTT/信道与开发者日志（提供“诊断详情”开关按需展开）；在分享链接弹窗内置零依赖 SVG 二维码方便手机扫码；当能力分享访客按 F5 或新标签打开导致 `cap=` 已剥离时，在认证弹窗给出温和提示（说明“若你使用的是临时分享链接，请重新点击原链接打开”）。
+- **`TD-COMPAT-01` 沙箱主机回显 Cookie `Domain` 与 Host 派生 DOM 媒体 URL 兼容边界评估**：针对第八轮黑盒测试记录的两项 B 类架构权衡开展独立设计与安全评审：① 评估向 Agent 单会话安全透传精确沙箱主机名（不放宽父域或跨站校验），使诸如 `code-server` 等从 `Host`/`X-Forwarded-Host` 回显沙箱主机名至 `Set-Cookie: Domain=<sandboxHost>` 的上游应用能被 `ProxyCookieJar` 精确归一化为目标 host-only Cookie；② 评估在不违反“纯管道不重写静态业务 HTML 正文”红线的前提下，仅为精确匹配 `backendOrigin` 的 DOM `HTMLImageElement` / `HTMLMediaElement` `src` 属性 setter 增加轻量改写是否具备充分通用收益。
 
 ---
 

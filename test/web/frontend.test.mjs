@@ -2223,16 +2223,17 @@ test('Chief-Architect Audit Regressions: WSStream credit deadlock (P0-4), close 
     mux.close();
   }
 
-  // 3. P2-1: rewriteUpstreamCsp("default-src 'none'") MUST NOT relax default-src to 'self'.
+  // 3. P2-1 & Round 8 A1: rewriteUpstreamCsp("default-src 'none'") MUST NOT relax default-src or script-src-elem to 'self'.
   {
     const res = fetchMod.rewriteUpstreamCsp("default-src 'none'", {
       swOrigin: 'https://sbx-1.sandbox.example',
     });
     assert.equal(
       res.policy,
-      "default-src 'none'; script-src-elem 'self'",
-      'P2-1: default-src none must stay none while synthesizing minimal script-src-elem self'
+      "default-src 'none'; script-src-elem https://sbx-1.sandbox.example/__p2p_gw__/boot.js https://sbx-1.sandbox.example/__p2p_gw__/assets/patch.js",
+      'A1: default-src none must stay none and permit ONLY exact gateway script URLs (never self)'
     );
+    assert.ok(!res.policy.includes("'self'"), 'A1: default-src none rewrite must never inject self');
   }
 
   // 4. R1 / P2-10: Unbound iframe navigation fails closed uniformly even with multiple static `-dir` tabs;
@@ -7973,5 +7974,701 @@ test('v5.0 GA UX & correctness regressions: i18n mappers, SW nav HTML error card
     reg.removeSession('tab-race');
     ch.port1.close();
     ch.port2.close();
+  }
+});
+
+test('Round 8 black-box regressions (A1–A5, A7): least-privilege CSP, sync XHR Fail-Closed, SSE tunnel-unavailable reconnect, Content-Length preservation, share modal default readonly & Z_SYNC_FLUSH gzip fallback', async () => {
+  const fetchMod = await loadTsModule('web/src/sw/fetch_router.ts');
+  const decompMod = await loadTsModule('web/src/sw/decompress_pipeline.ts');
+  const xhrMod = await loadTsModule('web/src/patch/fetch_xhr_patch.ts');
+  const esMod = await loadTsModule('web/src/patch/eventsource_patch.ts');
+  const modalsMod = await loadTsModule('web/src/portal/ui/modals.ts');
+  const regMod = await loadTsModule('web/src/sw/session_registry.ts');
+  const tlvMod = await loadTsModule('web/src/protocol/tlv.ts');
+  const zlib = await import('node:zlib');
+
+  const swOrigin = 'https://sbx-r8.sandbox.example';
+  const bootUrl = `${swOrigin}/__p2p_gw__/boot.js`;
+  const patchUrl = `${swOrigin}/__p2p_gw__/assets/patch.js`;
+
+  // 1. A1: Least-privilege CSP rewriting matrix (never widens 'none' to 'self', preserves 'unsafe-inline' & 'strict-dynamic').
+  {
+    const rNone = fetchMod.rewriteUpstreamCsp("script-src 'none'", { swOrigin });
+    assert.equal(rNone.policy, `script-src ${bootUrl} ${patchUrl}`);
+    assert.ok(!rNone.policy.includes("'self'") && !rNone.policy.includes("'none'"));
+
+    const rWorkerNone = fetchMod.rewriteUpstreamCsp("default-src 'none'", { swOrigin, forWorker: true });
+    assert.equal(rWorkerNone.policy, `default-src 'none'; script-src ${bootUrl} ${patchUrl}`);
+
+    const rInline = fetchMod.rewriteUpstreamCsp("script-src 'unsafe-inline' https://cdn.example", { swOrigin });
+    assert.equal(rInline.policy, `script-src 'unsafe-inline' https://cdn.example ${bootUrl} ${patchUrl}`);
+    assert.ok(!rInline.policy.includes("'nonce-"), 'must not inject nonce that disables unsafe-inline');
+    assert.ok(!rInline.policy.includes("'self'"), 'must not inject self');
+
+    const rStrictDyn = fetchMod.rewriteUpstreamCsp("script-src 'strict-dynamic' 'sha256-abc123'", { swOrigin });
+    assert.ok(rStrictDyn.scriptNonce && rStrictDyn.scriptNonce.length >= 16, 'strict-dynamic without nonce must generate random nonce');
+    assert.ok(rStrictDyn.policy.includes("'strict-dynamic'"));
+    assert.ok(rStrictDyn.policy.includes(`'nonce-${rStrictDyn.scriptNonce}'`));
+    assert.ok(!rStrictDyn.policy.includes("'self'"));
+
+    // Multi-header order independence: [script-src 'none', script-src 'nonce-UP1'] and reverse order.
+    const mh1 = fetchMod.buildSafeResponseHeaders(
+      [
+        { name: 'content-security-policy', value: "script-src 'none'" },
+        { name: 'content-security-policy', value: "script-src 'nonce-UP1'" },
+      ],
+      { stripContentLength: false, swOrigin }
+    );
+    const mh2 = fetchMod.buildSafeResponseHeaders(
+      [
+        { name: 'content-security-policy', value: "script-src 'nonce-UP1'" },
+        { name: 'content-security-policy', value: "script-src 'none'" },
+      ],
+      { stripContentLength: false, swOrigin }
+    );
+    assert.equal(mh1.scriptNonce, 'UP1');
+    assert.equal(mh2.scriptNonce, 'UP1');
+    assert.ok(!(mh1.headers.get('content-security-policy') || '').includes("'self'"));
+    assert.ok(!(mh2.headers.get('content-security-policy') || '').includes("'self'"));
+
+    // No swOrigin fallback for script-src 'none': random nonce, never 'self'.
+    const rNoOrigin = fetchMod.rewriteUpstreamCsp("script-src 'none'", {});
+    assert.ok(rNoOrigin.scriptNonce && rNoOrigin.policy === `script-src 'nonce-${rNoOrigin.scriptNonce}'`);
+
+    // Already permissive default-src 'self' stays untouched without redundant script-src-elem.
+    const rSelf = fetchMod.rewriteUpstreamCsp("default-src 'self'", { swOrigin });
+    assert.equal(rSelf.policy, "default-src 'self'");
+
+    // P2 #5a: Worker with default-src 'none'; script-src-elem https://cdn.example MUST synthesize script-src (importScripts ignores script-src-elem).
+    const rWorkerMixed = fetchMod.rewriteUpstreamCsp("default-src 'none'; script-src-elem https://cdn.example", { swOrigin, forWorker: true });
+    assert.equal(
+      rWorkerMixed.policy,
+      `default-src 'none'; script-src-elem https://cdn.example; script-src ${bootUrl} ${patchUrl}`
+    );
+
+    // P2 #5a: HTML with script-src 'none'; script-src-elem 'self' leaves script-src 'none' untouched!
+    const rHtmlElemSelf = fetchMod.rewriteUpstreamCsp("script-src 'none'; script-src-elem 'self'", { swOrigin });
+    assert.equal(rHtmlElemSelf.policy, "script-src 'none'; script-src-elem 'self'");
+
+    // P2 #5b (W3C CSP3 §2.2.1): duplicate directive names are ignored (first directive wins).
+    const rDupDefault = fetchMod.rewriteUpstreamCsp("default-src 'self'; default-src 'none'", { swOrigin });
+    assert.equal(rDupDefault.policy, "default-src 'self'");
+    const rDupNonce = fetchMod.rewriteUpstreamCsp("script-src 'strict-dynamic'; script-src 'nonce-IGNORED'", { swOrigin });
+    assert.notEqual(rDupNonce.scriptNonce, 'IGNORED', 'ignored duplicate script-src nonce must NOT be activated');
+    assert.ok(rDupNonce.scriptNonce && rDupNonce.policy.includes(`'nonce-${rDupNonce.scriptNonce}'`));
+
+    // P2 #5c: Worker with script-src 'strict-dynamic' 'nonce-W1' strips 'strict-dynamic' and appends exact gateway URLs for importScripts().
+    const rWorkerSDNonce = fetchMod.rewriteUpstreamCsp("script-src 'strict-dynamic' 'nonce-W1'", { swOrigin, forWorker: true });
+    assert.ok(!rWorkerSDNonce.policy.includes("'strict-dynamic'"), 'Worker script-src must strip strict-dynamic');
+    assert.ok(rWorkerSDNonce.policy.includes(patchUrl), 'Worker script-src must allow exact patch URL');
+  }
+
+  // 2. A2: Main-thread sync XHR Fail-Closed on Chromium/WebKit Window (0 origSend calls, 0 cookie-header leaks).
+  {
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36', true), true);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 Version/18.0 Safari/605.1.15', true), true);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 (X11; Linux x86_64; rv:138.0) Gecko/20100101 Firefox/138.0', true), false);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36', false), false);
+
+    const savedXHR = globalThis.XMLHttpRequest;
+    const savedLoc = globalThis.location;
+    const savedDoc = globalThis.document;
+    const savedErr = console.error;
+    const sentCalls = [];
+    const headerCalls = [];
+    const errLogs = [];
+    const prunedSeqs = [];
+    let trackerTracks = 0;
+    let trackerResets = 0;
+    const fakeUploadTracker = {
+      track(_xhr, body) {
+        if (!body) return null;
+        trackerTracks++;
+        return `u_${trackerTracks}`;
+      },
+      reset() {
+        trackerResets++;
+      },
+    };
+    class FakeXHR {
+      constructor() {
+        this._listeners = {};
+        this.status = 200;
+        this.readyState = 0;
+        this.onreadystatechange = null;
+        this._respHeaders = {};
+      }
+      open(m, u, a) {
+        if (String(m).includes(' ')) {
+          throw new DOMException('Invalid HTTP method', 'SyntaxError');
+        }
+        this._open = { m, u, a };
+        this.readyState = 1;
+        // WHATWG XHR §4.5.1 Step 14: dispatch readystatechange synchronously before open() returns!
+        if (typeof this.onreadystatechange === 'function') {
+          this.onreadystatechange();
+        }
+      }
+      setRequestHeader(k, v) {
+        headerCalls.push({ k, v });
+      }
+      send(body) {
+        sentCalls.push({ open: this._open, body });
+      }
+      addEventListener(type, fn) {
+        this._listeners[type] = fn;
+      }
+      getResponseHeader(name) {
+        return this._respHeaders[String(name).toLowerCase()] ?? null;
+      }
+    }
+    try {
+      globalThis.XMLHttpRequest = FakeXHR;
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { origin: swOrigin, href: `${swOrigin}/app/` },
+      });
+      Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: { baseURI: `${swOrigin}/app/` },
+      });
+      console.error = (...args) => errLogs.push(args.join(' '));
+
+      const fakeCookieState = {
+        getUnsyncedMutationsPayload: () => ({ b64: 'c2VjcmV0PTE=', maxSeq: 7, list: [] }),
+        pruneUnsyncedUpTo(seq) {
+          prunedSeqs.push(seq);
+        },
+      };
+      xhrMod.installXhrPatch(
+        { nodeId: 'n1', portalOrigin: 'https://portal.example', backendOrigin: 'http://127.0.0.1:8080' },
+        { cookieState: fakeCookieState, uploadTracker: fakeUploadTracker, blockSameOriginSyncXhr: true }
+      );
+
+      // Same-origin sync POST -> throws NetworkError, 0 origSend, 0 cookie mutation headers!
+      const x1 = new FakeXHR();
+      x1.open('POST', '/secret-sync', false);
+      assert.throws(() => x1.send('top-secret-body'), (err) => err && err.name === 'NetworkError');
+      assert.equal(sentCalls.length, 0, 'A2: blocked sync XHR must NEVER invoke origSend');
+      assert.equal(headerCalls.length, 0, 'A2: blocked sync XHR must NEVER attach X-P2P-Cookie-Mutations');
+      assert.equal(errLogs.length, 1, 'A2: logs actionable console.error once');
+
+      // P1 #3: A throwing second open('BAD METHOD', crossOrigin, true) MUST NOT clobber xhrMeta and bypass sync XHR block!
+      assert.throws(() => x1.open('BAD METHOD', 'https://other.example/x', true), (err) => err && err.name === 'SyntaxError');
+      assert.throws(() => x1.send('still-blocked'), (err) => err && err.name === 'NetworkError');
+      assert.equal(sentCalls.length, 0, 'P1 #3: throwing second open() must not bypass sync XHR block');
+
+      // Final-review P1 (a): sync XHR calling send() synchronously inside onreadystatechange MUST throw NetworkError with 0 origSend!
+      const xSyncRsc = new FakeXHR();
+      let rscSyncErr = null;
+      xSyncRsc.onreadystatechange = () => {
+        if (xSyncRsc.readyState === 1) {
+          try {
+            xSyncRsc.send('LEAKED-IN-RSC');
+          } catch (err) {
+            rscSyncErr = err;
+          }
+        }
+      };
+      xSyncRsc.open('POST', '/secret-sync-rsc', false);
+      assert.equal(rscSyncErr?.name, 'NetworkError', 'sync XHR send() inside onreadystatechange must throw NetworkError');
+      assert.equal(sentCalls.length, 0, 'sync XHR send() inside onreadystatechange must NEVER invoke origSend');
+      // Even when listener does NOT catch the NetworkError (propagates out of open), subsequent send() must STILL be blocked!
+      const xSyncRscUncaught = new FakeXHR();
+      xSyncRscUncaught.onreadystatechange = () => {
+        if (xSyncRscUncaught.readyState === 1) {
+          xSyncRscUncaught.onreadystatechange = null;
+          xSyncRscUncaught.send('UNCAUGHT-RSC');
+        }
+      };
+      assert.throws(() => xSyncRscUncaught.open('POST', '/secret-sync-uncaught', false), (err) => err && err.name === 'NetworkError');
+      assert.throws(() => xSyncRscUncaught.send('FOLLOWUP-AFTER-UNCAUGHT'), (err) => err && err.name === 'NetworkError');
+      assert.equal(sentCalls.length, 0);
+
+      // Final-review P1 (b): async XHR calling send() inside onreadystatechange MUST attach cookie/body-length/upload headers and NOT wipe uploadTracker on open() return!
+      headerCalls.length = 0;
+      const resetsBeforeRscAsync = trackerResets;
+      const tracksBeforeRscAsync = trackerTracks;
+      const xAsyncRsc = new FakeXHR();
+      xAsyncRsc.onreadystatechange = () => {
+        if (xAsyncRsc.readyState === 1) {
+          xAsyncRsc.onreadystatechange = null;
+          xAsyncRsc.send('async-in-rsc-body');
+        }
+      };
+      xAsyncRsc.open('POST', '/async-rsc', true);
+      assert.equal(sentCalls.length, 1);
+      assert.ok(headerCalls.some((h) => h.k === 'X-P2P-Cookie-Mutations'), 'async send() in onreadystatechange must attach cookie mutations');
+      assert.ok(headerCalls.some((h) => h.k.toLowerCase() === 'x-p2p-body-length'), 'async send() in onreadystatechange must attach body length');
+      assert.equal(trackerTracks, tracksBeforeRscAsync + 1, 'async send() in onreadystatechange must start upload tracker');
+      assert.equal(trackerResets, resetsBeforeRscAsync, 'outer open() return MUST NOT wipe uploadTracker started by onreadystatechange send()');
+
+      // Final-review P1 (d): re-entrant open() inside onreadystatechange MUST NOT be clobbered by outer open()!
+      const xReentrant = new FakeXHR();
+      xReentrant.onreadystatechange = () => {
+        if (xReentrant.readyState === 1) {
+          xReentrant.onreadystatechange = null;
+          xReentrant.open('POST', '/inner-sync', false);
+        }
+      };
+      xReentrant.open('GET', '/outer-async', true);
+      assert.throws(() => xReentrant.send('blocked-inner-sync'), (err) => err && err.name === 'NetworkError');
+      assert.equal(sentCalls.length, 1, 're-entrant sync open() inside onreadystatechange must stay protected');
+
+      // Backend-origin rewritten sync GET -> also blocked, no duplicate console spam.
+      const x2 = new FakeXHR();
+      x2.open('GET', 'http://127.0.0.1:8080/leak', false);
+      assert.throws(() => x2.send(), (err) => err && err.name === 'NetworkError');
+      assert.equal(sentCalls.length, 1);
+      assert.equal(errLogs.length, 1);
+
+      // Async same-origin POST -> allowed normally; HTTP 504 or x-p2p-tunnel-unavailable MUST NOT prune cookie mutations (P1 #1)!
+      headerCalls.length = 0;
+      const x3 = new FakeXHR();
+      x3.open('POST', '/async-ok', true);
+      x3.send('hello');
+      assert.equal(sentCalls.length, 2);
+      assert.ok(headerCalls.some((h) => h.k === 'X-P2P-Cookie-Mutations'));
+      x3.status = 504;
+      x3._respHeaders['x-p2p-tunnel-unavailable'] = '1';
+      x3._listeners.load?.();
+      assert.equal(prunedSeqs.length, 0, 'P1 #1: XHR 504 / x-p2p-tunnel-unavailable must NOT prune unsynced cookie mutations');
+
+      // Cross-origin sync GET & blob: sync GET -> allowed without attaching internal headers.
+      headerCalls.length = 0;
+      const x4 = new FakeXHR();
+      x4.open('GET', 'https://other.example/pub', false);
+      x4.send();
+      const x5 = new FakeXHR();
+      x5.open('GET', `blob:${swOrigin}/local-id`, false);
+      x5.send();
+      assert.equal(sentCalls.length, 4);
+      assert.equal(headerCalls.length, 0, 'cross-origin and blob: XHR must never attach internal headers');
+
+      // P1 #1 & P3: window.fetch 504 + x-p2p-tunnel-unavailable and blob: fetch MUST NOT prune cookie mutations!
+      const savedWin = globalThis.window;
+      try {
+        let nextFetchResp = new Response('timeout', { status: 504, headers: { 'x-p2p-tunnel-unavailable': '1' } });
+        globalThis.window = {
+          fetch: async () => nextFetchResp,
+        };
+        xhrMod.installFetchAndXhrPatch(
+          { nodeId: 'n1', portalOrigin: 'https://portal.example', backendOrigin: 'http://127.0.0.1:8080' },
+          fakeCookieState,
+          () => {},
+          { blockSameOriginSyncXhr: true }
+        );
+        await globalThis.window.fetch('/timeout-test');
+        assert.equal(prunedSeqs.length, 0, 'P1 #1: fetch 504 must NOT prune unsynced cookie mutations');
+
+        nextFetchResp = new Response('blob-data', { status: 200 });
+        await globalThis.window.fetch(`blob:${swOrigin}/local-blob`);
+        assert.equal(prunedSeqs.length, 0, 'P3: blob: fetch must NOT prune unsynced cookie mutations');
+
+        nextFetchResp = new Response('ok', { status: 200 });
+        await globalThis.window.fetch('/ok-test');
+        assert.deepEqual(prunedSeqs, [7], 'normal 200 same-origin fetch commits unsynced cookie mutations');
+      } finally {
+        if (savedWin === undefined) delete globalThis.window;
+        else globalThis.window = savedWin;
+      }
+    } finally {
+      globalThis.XMLHttpRequest = savedXHR;
+      if (savedLoc === undefined) delete globalThis.location;
+      else Object.defineProperty(globalThis, 'location', { configurable: true, value: savedLoc });
+      if (savedDoc === undefined) delete globalThis.document;
+      else Object.defineProperty(globalThis, 'document', { configurable: true, value: savedDoc });
+      console.error = savedErr;
+    }
+  }
+
+  // 3. A3: SSE auto-reconnects on gateway x-p2p-tunnel-unavailable: 1, strips upstream spoof, closes on genuine upstream 503.
+  {
+    const spoofed = fetchMod.buildSafeResponseHeaders(
+      [
+        { name: 'x-p2p-tunnel-unavailable', value: '1' },
+        { name: 'x-p2p-sw-evicted', value: '1' },
+        { name: 'content-type', value: 'text/plain' },
+      ],
+      { stripContentLength: false }
+    );
+    assert.equal(spoofed.headers.get('x-p2p-tunnel-unavailable'), null, 'A3: upstream must not spoof x-p2p-tunnel-unavailable');
+    assert.equal(spoofed.headers.get('x-p2p-sw-evicted'), null, 'A3: upstream must not spoof x-p2p-sw-evicted');
+
+    // SW handleFetchEvent attaches x-p2p-tunnel-unavailable: 1 for transient RESP_ERROR.
+    const reg = new regMod.SessionRegistry(new Set(['https://portal.example']));
+    const ch = new MessageChannel();
+    reg.attachPort('tab-r8-sse', 'https://portal.example', { nodeId: 'n', backendOrigin: 'http://127.0.0.1:8080', sameSiteMode: false }, ch.port1);
+    reg.bindClient('c-sse', 'tab-r8-sse', true);
+    ch.port2.onmessage = (ev) => {
+      if (ev.data?.type === 'TUNNEL_FETCH_REQUEST') {
+        const reqPort = ev.ports[0];
+        reqPort.postMessage({ type: 'RESP_ERROR', status: 503, message: 'P2P tunnel is not connected', transient: true });
+        reqPort.close();
+      }
+    };
+    const errResp = await fetchMod.handleFetchEvent(
+      { location: { origin: swOrigin }, clients: { get: async () => undefined } },
+      reg,
+      {
+        clientId: 'c-sse',
+        resultingClientId: '',
+        replacesClientId: '',
+        request: new Request(`${swOrigin}/events`, { method: 'GET' }),
+        waitUntil() {},
+      }
+    );
+    assert.equal(errResp.status, 503);
+    assert.equal(errResp.headers.get('x-p2p-tunnel-unavailable'), '1');
+    ch.port1.close();
+    ch.port2.close();
+
+    // VirtualEventSource reconnects after mid-stream drop + gateway 503 x-p2p-tunnel-unavailable: 1, carrying Last-Event-ID!
+    let attempt = 0;
+    const seenLastIds = [];
+    const VirtualES = esMod.createVirtualEventSourceClass(
+      { nodeId: 'n', portalOrigin: 'https://portal.example', backendOrigin: 'http://127.0.0.1:8080' },
+      {
+        currentOrigin: swOrigin,
+        baseHref: `${swOrigin}/`,
+        fetchImpl: async (_url, init) => {
+          attempt++;
+          const hdrs = new Headers(init?.headers);
+          seenLastIds.push(hdrs.get('last-event-id') || '');
+          if (attempt === 1) {
+            // Open briefly, set retry: 100 and id: 41, then drop stream (simulating P2P tunnel drop)
+            return new Response(
+              new ReadableStream({
+                start(c) {
+                  c.enqueue(new TextEncoder().encode('retry: 100\nid: 41\ndata: before-drop\n\n'));
+                  c.close();
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'text/event-stream' } }
+            );
+          }
+          if (attempt === 2) {
+            // Reconnect attempt while Agent is still restarting -> gateway 503 with x-p2p-tunnel-unavailable: 1
+            return new Response('tunnel down', {
+              status: 503,
+              headers: { 'content-type': 'text/plain', 'x-p2p-tunnel-unavailable': '1' },
+            });
+          }
+          return new Response(
+            new ReadableStream({
+              start(c) {
+                c.enqueue(new TextEncoder().encode('id: 42\ndata: recovered\n\n'));
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } }
+          );
+        },
+      }
+    );
+    const es = new VirtualES('/events');
+    const msgs = [];
+    const received = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`SSE did not reconnect (attempt=${attempt}, state=${es.readyState})`)), 3500);
+      let sawErrorWhileConnecting = false;
+      es.onerror = () => {
+        if (es.readyState === 0) sawErrorWhileConnecting = true;
+      };
+      es.onmessage = (ev) => {
+        msgs.push({ data: ev.data, id: ev.lastEventId });
+        if (ev.data === 'recovered') {
+          clearTimeout(t);
+          resolve({ msgs, sawErrorWhileConnecting, attempt });
+        }
+      };
+    });
+    es.close();
+    assert.deepEqual(received.msgs, [
+      { data: 'before-drop', id: '41' },
+      { data: 'recovered', id: '42' },
+    ]);
+    assert.equal(received.sawErrorWhileConnecting, true);
+    assert.equal(received.attempt, 3);
+    assert.deepEqual(seenLastIds, ['', '41', '41'], 'A3: Last-Event-ID must survive transient 503 tunnel outage');
+
+    // Genuine upstream HTTP 503 (without x-p2p-tunnel-unavailable) MUST close (readyState === 2).
+    const VirtualES503 = esMod.createVirtualEventSourceClass(
+      { nodeId: 'n', portalOrigin: 'https://portal.example', backendOrigin: 'http://127.0.0.1:8080' },
+      {
+        currentOrigin: swOrigin,
+        baseHref: `${swOrigin}/`,
+        fetchImpl: async () => new Response('upstream maintenance', { status: 503, headers: { 'content-type': 'text/plain' } }),
+      }
+    );
+    const esClosed = new VirtualES503('/events');
+    const closedState = await new Promise((resolve) => {
+      esClosed.onerror = () => resolve(esClosed.readyState);
+    });
+    assert.equal(closedState, 2, 'genuine upstream HTTP 503 must close EventSource (CLOSED=2)');
+  }
+
+  // 4. A4: SW preserves plaintext Content-Length on transparent gzip non-HTML response, strips on HTML & legacy CE.
+  {
+    const reg = new regMod.SessionRegistry(new Set(['https://portal.example']));
+    const ch = new MessageChannel();
+    reg.attachPort('tab-r8-cl', 'https://portal.example', { nodeId: 'n', backendOrigin: 'http://127.0.0.1:8080', sameSiteMode: false }, ch.port1);
+    reg.bindClient('c-cl', 'tab-r8-cl', true);
+    const plain2048 = 'A'.repeat(2048);
+    ch.port2.onmessage = (ev) => {
+      if (ev.data?.type === 'TUNNEL_FETCH_REQUEST') {
+        const reqPort = ev.ports[0];
+        reqPort.postMessage({ type: 'REQ_ACK', reqId: ev.data.reqId });
+        const gz = new Blob([ev.data.target === '/doc' ? `<html><body>${plain2048}</body></html>` : plain2048])
+          .stream()
+          .pipeThrough(new CompressionStream('gzip'));
+        const hdrs =
+          ev.data.target === '/doc'
+            ? [
+                { name: 'content-type', value: 'text/html; charset=utf-8' },
+                { name: 'content-length', value: String(plain2048.length + 26) },
+              ]
+            : ev.data.target === '/legacy-ce'
+              ? [
+                  { name: 'content-type', value: 'text/plain' },
+                  { name: 'content-encoding', value: 'gzip' },
+                  { name: 'content-length', value: '50' },
+                ]
+              : [
+                  { name: 'content-type', value: 'text/plain' },
+                  { name: 'content-length', value: '2048' },
+                ];
+        reqPort.postMessage(
+          { type: 'RESP_START', status: 200, respFlags: tlvMod.RespFlag.DECOMPRESS_GZIP, headers: hdrs, cookieDeltas: [], hasBody: true, bodyStream: gz },
+          [gz]
+        );
+        reqPort.close();
+      }
+    };
+    const rPlain = await fetchMod.handleFetchEvent(
+      { location: { origin: swOrigin }, clients: { get: async () => undefined } },
+      reg,
+      { clientId: 'c-cl', resultingClientId: '', replacesClientId: '', request: new Request(`${swOrigin}/data.txt`), waitUntil() {} }
+    );
+    assert.equal(rPlain.headers.get('content-length'), '2048', 'A4: transparent tunnel gzip must preserve plaintext Content-Length');
+    assert.equal((await rPlain.text()).length, 2048);
+
+    const navReq = new Request(`${swOrigin}/doc`);
+    Object.defineProperty(navReq, 'mode', { value: 'navigate' });
+    Object.defineProperty(navReq, 'destination', { value: 'iframe' });
+    const rHtml = await fetchMod.handleFetchEvent(
+      { location: { origin: swOrigin }, clients: { get: async () => undefined } },
+      reg,
+      { clientId: 'c-cl', resultingClientId: 'c-cl-2', replacesClientId: '', request: navReq, waitUntil() {} }
+    );
+    assert.equal(rHtml.headers.get('content-length'), null, 'A4: injected HTML must still strip Content-Length');
+    await rHtml.text();
+
+    const rLegacy = await fetchMod.handleFetchEvent(
+      { location: { origin: swOrigin }, clients: { get: async () => undefined } },
+      reg,
+      { clientId: 'c-cl', resultingClientId: '', replacesClientId: '', request: new Request(`${swOrigin}/legacy-ce`), waitUntil() {} }
+    );
+    assert.equal(rLegacy.headers.get('content-length'), null, 'A4: legacy unstripped CE + DECOMPRESS_GZIP must still strip wire Content-Length');
+    await rLegacy.text();
+
+    ch.port1.close();
+    ch.port2.close();
+  }
+
+  // 5. A5: Portal Share Modal defaults the read-only checkbox to checked (least privilege).
+  {
+    const savedDoc = globalThis.document;
+    const savedWin = globalThis.window;
+    const savedHtmlEl = globalThis.HTMLElement;
+    const createdInputs = [];
+    const createdForms = [];
+    const mkEl = (tag) => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        style: {},
+        children: [],
+        checked: false,
+        type: '',
+        value: '',
+        disabled: false,
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        append(...args) {
+          this.children.push(...args);
+        },
+        replaceChildren(...args) {
+          this.children = [...args];
+        },
+        setAttribute() {},
+        querySelector() {
+          return null;
+        },
+        querySelectorAll() {
+          return [];
+        },
+        remove() {},
+        addEventListener() {},
+        focus() {},
+      };
+      if (tag === 'input') createdInputs.push(el);
+      if (tag === 'form') createdForms.push(el);
+      return el;
+    };
+    try {
+      globalThis.HTMLElement = class FakeHTMLElement {};
+      globalThis.window = {
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      globalThis.document = {
+        createElement: mkEl,
+        body: mkEl('body'),
+        activeElement: null,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      const host = mkEl('div');
+      const mgr = new modalsMod.PortalModals(host);
+      let mintedOpts = null;
+      mgr.showShareModal('demo', 'https://portal.example', {
+        mint: async (opts) => {
+          mintedOpts = opts;
+          return { ok: true, token: 'tok1', pk_hash: 'PK123' };
+        },
+        list: async () => ({ ok: true, records: [] }),
+        revoke: async () => ({ ok: true }),
+      });
+      const roCheckbox = createdInputs.find((i) => i.type === 'checkbox');
+      assert.ok(roCheckbox, 'share modal must render a read-only checkbox');
+      assert.equal(roCheckbox.checked, true, 'A5: share modal read-only checkbox MUST default to checked=true');
+      assert.ok(createdForms[0]?.onsubmit, 'share modal must wire form.onsubmit');
+      await createdForms[0].onsubmit({ preventDefault() {} });
+      assert.equal(mintedOpts?.readonly, true, 'A5: submitting unmodified share modal MUST mint readonly: true');
+      mgr.close();
+    } finally {
+      if (savedDoc === undefined) delete globalThis.document;
+      else globalThis.document = savedDoc;
+      if (savedWin === undefined) delete globalThis.window;
+      else globalThis.window = savedWin;
+      if (savedHtmlEl === undefined) delete globalThis.HTMLElement;
+      else globalThis.HTMLElement = savedHtmlEl;
+    }
+  }
+
+  // 6. A7: Z_SYNC_FLUSH truncated gzip fallback (18 B vector) + strict negative security tests.
+  {
+    const syncFlushVec = new Uint8Array(Buffer.from('1f8b0800000000000003f2f706000000ffff', 'hex'));
+    assert.equal(decompMod.parseGzipHeaderLength(syncFlushVec), 10);
+    assert.equal(decompMod.parseGzipHeaderLength(new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])), -1);
+    // Header with FNAME ("a.txt\0") -> 10 + 6 = 16
+    assert.equal(
+      decompMod.parseGzipHeaderLength(new Uint8Array([0x1f, 0x8b, 0x08, 0x08, 0, 0, 0, 0, 0, 3, 0x61, 0x2e, 0x74, 0x78, 0x74, 0x00, 0x03, 0x00])),
+      16
+    );
+    // Reserved FLG bit 0x20 -> -1
+    assert.equal(
+      decompMod.parseGzipHeaderLength(new Uint8Array([0x1f, 0x8b, 0x08, 0x20, 0, 0, 0, 0, 0, 3, 0, 0, 0xff, 0xff])),
+      -1
+    );
+    // P1 #2: Corrupted FHCRC (FLG=0x02 with wrong CRC16 0xdead) MUST be rejected by parseGzipHeaderLength AND pipeline!
+    const badFhcrc = new Uint8Array(Buffer.from('1f8b0802000000000003deadf2f706000000ffff', 'hex'));
+    assert.equal(decompMod.parseGzipHeaderLength(badFhcrc), -1, 'P1 #2: corrupted FHCRC must fail parseGzipHeaderLength');
+
+    const readStreamDetail = async (chunks, failAfterAll = false) => {
+      let i = 0;
+      const src = new ReadableStream({
+        pull(c) {
+          if (i < chunks.length) {
+            c.enqueue(chunks[i++]);
+          } else if (failAfterAll) {
+            c.error(new Error('tunnel reset'));
+          } else {
+            c.close();
+          }
+        },
+      });
+      const out = decompMod.pipeThroughBoundedDecompression(src, 'gzip');
+      const r = out.getReader();
+      const parts = [];
+      try {
+        while (true) {
+          const { done, value } = await r.read();
+          if (done) break;
+          parts.push(Buffer.from(value));
+        }
+        return { ok: true, text: Buffer.concat(parts).toString('utf8'), emittedChunks: parts.length };
+      } catch (err) {
+        return { ok: false, err, emittedChunks: parts.length, partial: Buffer.concat(parts).toString('utf8') };
+      }
+    };
+    const readStreamText = async (chunks, failAfterAll = false) => {
+      const res = await readStreamDetail(chunks, failAfterAll);
+      if (!res.ok) throw res.err;
+      return res.text;
+    };
+
+    // 6a. Fast-close single-chunk 18 B Z_SYNC_FLUSH -> "OK"
+    assert.equal(await readStreamText([syncFlushVec]), 'OK');
+
+    // 6b. Byte-by-byte slow-close 18 B Z_SYNC_FLUSH -> exact "OK" (zero duplicates, zero loss)
+    const byteChunks = Array.from(syncFlushVec, (b) => new Uint8Array([b]));
+    assert.equal(await readStreamText(byteChunks), 'OK');
+
+    // 6c. Multi-chunk Z_SYNC_FLUSH gzip generated by Node zlib (without calling end() trailer)
+    const syncFlushBuf = await new Promise((resolve, reject) => {
+      const gz = zlib.createGzip();
+      const bufs = [];
+      gz.on('data', (d) => bufs.push(d));
+      gz.on('error', reject);
+      gz.write('hello ', () => {
+        gz.flush(zlib.constants.Z_SYNC_FLUSH, () => {
+          gz.write('trailerless-sync-flush!', () => {
+            gz.flush(zlib.constants.Z_SYNC_FLUSH, () => {
+              resolve(new Uint8Array(Buffer.concat(bufs)));
+              gz.destroy();
+            });
+          });
+        });
+      });
+    });
+    assert.equal(await readStreamText([syncFlushBuf.subarray(0, 14), syncFlushBuf.subarray(14)]), 'hello trailerless-sync-flush!');
+
+    // 6d. Negative: corrupted FHCRC + Z_SYNC_FLUSH MUST reject with 0 bytes emitted (P1 #2).
+    const badFhcrcRes = await readStreamDetail([badFhcrc]);
+    assert.equal(badFhcrcRes.ok, false, 'P1 #2: corrupted FHCRC must be rejected');
+    assert.equal(badFhcrcRes.emittedChunks, 0);
+
+    // 6e. Negative: standard gzip with bad CRC32 MUST reject.
+    const badCrc = new Uint8Array(zlib.gzipSync(Buffer.from('integrity-check')));
+    badCrc[badCrc.length - 8] ^= 0xff;
+    await assert.rejects(() => readStreamText([badCrc]));
+
+    // 6f. Negative (P2 #8): forged bad CRC32 with 00 00 ff ff ISIZE MUST reject with 0 bytes leaked!
+    const forgedTrailer = new Uint8Array(zlib.gzipSync(Buffer.from('CORRUPT-DATA-SHOULD-NOT-LEAK')));
+    forgedTrailer[forgedTrailer.length - 8] ^= 0xff;
+    forgedTrailer[forgedTrailer.length - 4] = 0x00;
+    forgedTrailer[forgedTrailer.length - 3] = 0x00;
+    forgedTrailer[forgedTrailer.length - 2] = 0xff;
+    forgedTrailer[forgedTrailer.length - 1] = 0xff;
+    const forgedRes = await readStreamDetail([forgedTrailer]);
+    assert.equal(forgedRes.ok, false, 'forged bad-CRC with 00 00 ff ff ISIZE must be rejected');
+    assert.equal(forgedRes.emittedChunks, 0, 'P2 #8: forged bad-CRC with 00 00 ff ff ISIZE must leak 0 bytes before rejecting');
+
+    // 6g. Negative: mid-stream truncation without 00 00 ff ff MUST reject.
+    const validGz = new Uint8Array(zlib.gzipSync(Buffer.from('truncated-mid-stream-payload')));
+    await assert.rejects(() => readStreamText([validGz.subarray(0, validGz.length - 5)]));
+
+    // 6h. Negative: garbage bytes ending in 00 00 ff ff MUST reject.
+    await assert.rejects(() => readStreamText([new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x00, 0x00, 0xff, 0xff])]));
+
+    // 6i. Negative: valid RFC 1952 header + invalid deflate bytes ending in 00 00 ff ff MUST reject.
+    const badDeflate = new Uint8Array([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff]);
+    await assert.rejects(() => readStreamText([badDeflate]));
+
+    // 6j. Negative: transport error after Z_SYNC_FLUSH bytes (not clean HTTP EOF) MUST reject!
+    await assert.rejects(() => readStreamText([syncFlushVec], true), /tunnel reset/);
   }
 });

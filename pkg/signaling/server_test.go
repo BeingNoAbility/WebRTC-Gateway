@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -758,5 +759,136 @@ func TestRound6_CrossOriginIsolationHeadersAndSignaling(t *testing.T) {
 	}
 	if !joined2.Online || !joined2.CrossOriginIsolated {
 		t.Fatalf("expected JoinedDTO online=true cross_origin_isolated=true, got %+v", joined2)
+	}
+}
+
+func TestRound8_H2UpgradeRequiredAndHealthJSONAndConcurrentCFIP(t *testing.T) {
+	// 1. A8 (RFC 9113 §8.2.2): HTTP/2 426 MUST NOT emit Upgrade or Connection headers; HTTP/1.1 426 still emits them.
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:         "127.0.0.1:8888",
+		DevMode:      true,
+		SignalSecret: "0123456789abcdef",
+	})
+	if err != nil {
+		t.Fatalf("NewSignalServer: %v", err)
+	}
+	h := srv.Handler()
+
+	h2Req := httptest.NewRequest(http.MethodGet, "https://localhost:8888/ws/client/demo", nil)
+	h2Req.ProtoMajor = 2
+	h2Req.ProtoMinor = 0
+	h2Req.Proto = "HTTP/2.0"
+	h2Req.Host = "localhost:8888"
+	h2Rec := httptest.NewRecorder()
+	h.ServeHTTP(h2Rec, h2Req)
+	if h2Rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("expected 426 for non-WS HTTP/2 request, got %d", h2Rec.Code)
+	}
+	if h2Rec.Header().Get("Connection") != "" || h2Rec.Header().Get("Upgrade") != "" {
+		t.Fatalf("A8 regression: HTTP/2 426 must NOT set Connection/Upgrade headers, got Connection=%q Upgrade=%q",
+			h2Rec.Header().Get("Connection"), h2Rec.Header().Get("Upgrade"))
+	}
+
+	h1Req := httptest.NewRequest(http.MethodGet, "http://localhost:8888/ws/client/demo", nil)
+	h1Req.ProtoMajor = 1
+	h1Req.ProtoMinor = 1
+	h1Req.Host = "localhost:8888"
+	h1Rec := httptest.NewRecorder()
+	h.ServeHTTP(h1Rec, h1Req)
+	if h1Rec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("expected 426 for non-WS HTTP/1.1 request, got %d", h1Rec.Code)
+	}
+	if h1Rec.Header().Get("Connection") != "Upgrade" || h1Rec.Header().Get("Upgrade") != "websocket" {
+		t.Fatalf("expected HTTP/1.1 426 Connection=Upgrade Upgrade=websocket, got Connection=%q Upgrade=%q",
+			h1Rec.Header().Get("Connection"), h1Rec.Header().Get("Upgrade"))
+	}
+
+	// 2. A11: RunHealthCheck rejects non-JSON 200 and wrong-status JSON 200, accepts {"status":"ok"}.
+	okHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","version":"v5.0.0"}`))
+	}))
+	defer okHealth.Close()
+	if err := RunHealthCheck("", false, okHealth.URL); err != nil {
+		t.Fatalf("expected valid JSON healthz to pass, got: %v", err)
+	}
+
+	plainHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer plainHealth.Close()
+	if err := RunHealthCheck("", false, plainHealth.URL); err == nil {
+		t.Fatal("A11 regression: RunHealthCheck must reject non-JSON 200 response")
+	}
+
+	badStatusHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"degraded"}`))
+	}))
+	defer badStatusHealth.Close()
+	if err := RunHealthCheck("", false, badStatusHealth.URL); err == nil {
+		t.Fatal("A11 regression: RunHealthCheck must reject status!=ok JSON 200 response")
+	}
+
+	// 3. Concurrent CF-Connecting-IP under MaxIPConns=2: 6 concurrent distinct client IPs must experience 0 spurious 429s.
+	cfSrv, err := NewSignalServer(ServerOptions{
+		Addr:           "127.0.0.1:0",
+		DevMode:        true,
+		SignalSecret:   "0123456789abcdef",
+		MaxIPConns:     2,
+		ClientIPHeader: "CF-Connecting-IP",
+		TrustedProxies: "127.0.0.1/32",
+	})
+	if err != nil {
+		t.Fatalf("NewSignalServer cfSrv: %v", err)
+	}
+	cfTS := httptest.NewServer(cfSrv.Handler())
+	defer cfTS.Close()
+	_, cfPort, _ := net.SplitHostPort(strings.TrimPrefix(cfTS.URL, "http://"))
+	cfSrv.Policy.PortalHost = "localhost:" + cfPort
+	cfSrv.Policy.PortalOrigin = "http://localhost:" + cfPort
+	cfWSBase := "ws://" + strings.TrimPrefix(cfTS.URL, "http://")
+
+	clientIPs := []string{
+		"198.51.100.1",
+		"198.51.100.2",
+		"198.51.100.3",
+		"198.51.100.4",
+		"198.51.100.5",
+		"198.51.100.6",
+	}
+	type dialRes struct {
+		ip   string
+		conn *websocket.Conn
+		err  error
+	}
+	resCh := make(chan dialRes, len(clientIPs))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, ip := range clientIPs {
+		ip := ip
+		go func() {
+			c, _, derr := websocket.Dial(ctx, cfWSBase+"/ws/client/cfnode", &websocket.DialOptions{
+				Host: "localhost:" + cfPort,
+				HTTPHeader: http.Header{
+					"Origin":           {"http://localhost:" + cfPort},
+					"CF-Connecting-IP": {ip},
+				},
+			})
+			resCh <- dialRes{ip: ip, conn: c, err: derr}
+		}()
+	}
+	var openConns []*websocket.Conn
+	defer func() {
+		for _, c := range openConns {
+			_ = c.CloseNow()
+		}
+	}()
+	for range clientIPs {
+		r := <-resCh
+		if r.err != nil {
+			t.Fatalf("concurrent distinct CF-Connecting-IP %s failed under maxIPConns=2: %v", r.ip, r.err)
+		}
+		openConns = append(openConns, r.conn)
 	}
 }

@@ -35,13 +35,34 @@ func TestAgentCLIHelpers(t *testing.T) {
 		t.Fatalf("expected parse error for invalid metrics addr, got %v", err)
 	}
 
-	// 2. runAgentHealthCheck against live httptest servers (200 OK vs 503 vs redirect).
+	// 2. runAgentHealthCheck against live httptest servers (valid JSON 200 OK vs non-JSON 200 vs bad status JSON vs 503).
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","version":"v5.0.0","node":"test"}`))
 	}))
 	defer okSrv.Close()
 	if err := runAgentHealthCheck(okSrv.URL); err != nil {
-		t.Fatalf("expected 200 health check to pass, got %v", err)
+		t.Fatalf("expected valid JSON 200 health check to pass, got %v", err)
+	}
+
+	plain200Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer plain200Srv.Close()
+	if err := runAgentHealthCheck(plain200Srv.URL); err == nil {
+		t.Fatal("expected non-JSON 200 health check to fail closed")
+	}
+
+	wrongStatusSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"connecting"}`))
+	}))
+	defer wrongStatusSrv.Close()
+	if err := runAgentHealthCheck(wrongStatusSrv.URL); err == nil {
+		t.Fatal("expected status!=ok 200 health check to fail closed")
 	}
 
 	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -117,17 +138,17 @@ func TestAgentCLIHelpers(t *testing.T) {
 	}
 
 	// 7. P1-6 (G29): validateTURNConfig enforces username + password when -turn-url is set.
-	if err := validateTURNConfig("", "", ""); err != nil {
-		t.Fatalf("empty TURN config must pass: %v", err)
+	if norm, err := validateTURNConfig("", "", ""); err != nil || norm != "" {
+		t.Fatalf("empty TURN config must pass: norm=%q err=%v", norm, err)
 	}
-	if err := validateTURNConfig("turn:turn.example.com:3478", "", "pass"); err == nil {
+	if _, err := validateTURNConfig("turn:turn.example.com:3478", "", "pass"); err == nil {
 		t.Fatal("P1-6 (G29): missing -turn-user must fail closed")
 	}
-	if err := validateTURNConfig("turn:turn.example.com:3478", "user", ""); err == nil {
+	if _, err := validateTURNConfig("turn:turn.example.com:3478", "user", ""); err == nil {
 		t.Fatal("P1-6 (G29): missing -turn-pass must fail closed")
 	}
-	if err := validateTURNConfig("turns:turn.example.com:5349?transport=tcp", "user", "pass"); err != nil {
-		t.Fatalf("valid TURN config must pass: %v", err)
+	if norm, err := validateTURNConfig("turns:turn.example.com:5349?transport=tcp", "user", "pass"); err != nil || norm != "turns:turn.example.com:5349?transport=tcp" {
+		t.Fatalf("valid TURN config must pass: norm=%q err=%v", norm, err)
 	}
 
 	// 8. Outbound -proxy URL scheme Fail-Closed validation.
@@ -416,5 +437,133 @@ func TestAgent_TargetReasonNoSecretLeakAndMetricsFailFast(t *testing.T) {
 	}
 	if got := formatSafeSignalURL("wss://user:sigpass@sig.example.com/ws?token=qsecret#frag"); strings.Contains(got, "sigpass") || strings.Contains(got, "qsecret") || strings.Contains(got, "frag") {
 		t.Fatalf("formatSafeSignalURL leaked sensitive components: %q", got)
+	}
+}
+
+func TestRound8_AgentRevokeNoKeygenAndTurnAndPortalURL(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "0123456789abcdef")
+	t.Setenv("ACCESS_SECRET", "visitor-secret-pass")
+
+	// 1. A11a: -revoke-cap MUST NOT create a spurious Ed25519 key file (with or without -state-file).
+	dir := t.TempDir()
+	keyPath1 := filepath.Join(dir, "never-created-1.ed25519.key")
+	statePath1 := filepath.Join(dir, "rev-state.json")
+	if err := runAgent([]string{
+		"-id", "revoke-test",
+		"-identity-key", keyPath1,
+		"-state-file", statePath1,
+		"-revoke-cap", "cap-nonexistent",
+	}); err != nil {
+		t.Fatalf("-revoke-cap with explicit state-file failed: %v", err)
+	}
+	if _, err := os.Stat(keyPath1); !os.IsNotExist(err) {
+		t.Fatalf("A11a regression: -revoke-cap created identity key %q (stat err=%v)", keyPath1, err)
+	}
+
+	keyPath2 := filepath.Join(dir, "never-created-2.ed25519.key")
+	if err := runAgent([]string{
+		"-id", "revoke-test",
+		"-identity-key", keyPath2,
+		"-revoke-cap", "cap-nonexistent-2",
+	}); err != nil {
+		t.Fatalf("-revoke-cap with derived state-file failed: %v", err)
+	}
+	if _, err := os.Stat(keyPath2); !os.IsNotExist(err) {
+		t.Fatalf("A11a regression: -revoke-cap without -state-file created identity key %q (stat err=%v)", keyPath2, err)
+	}
+
+	// 2. A11b: validateTURNConfig strictly enforces RFC 7065 URI syntax and normalizes case for pion/stun/v4.
+	for _, tc := range [][2]string{
+		{"turn:turn.example.com", "turn:turn.example.com"},
+		{"turn:198.51.100.10:3478", "turn:198.51.100.10:3478"},
+		{"turn:198.51.100.10:3478?transport=udp", "turn:198.51.100.10:3478?transport=udp"},
+		{"TURNS:Turn.Example.Com:5349?TRANSPORT=TCP", "turns:turn.example.com:5349?transport=tcp"},
+		{"turns:[2001:db8::1]:5349?transport=tcp", "turns:[2001:db8::1]:5349?transport=tcp"},
+	} {
+		if norm, err := validateTURNConfig(tc[0], "u", "p"); err != nil || norm != tc[1] {
+			t.Fatalf("expected valid RFC 7065 TURN URL %q -> %q, got norm=%q err=%v", tc[0], tc[1], norm, err)
+		}
+	}
+	for _, badURL := range []string{
+		"turn://turn.example.com:3478",
+		"turns://turn.example.com:5349",
+		"turn:turn.example.com:3478?transport=sctp",
+		"turn:turn.example.com:99999",
+		"turn:turn.example.com:0",
+		"turn:[::1:3478",
+		"turn:bad host:3478",
+		"http://turn.example.com:3478",
+	} {
+		if _, err := validateTURNConfig(badURL, "u", "p"); err == nil {
+			t.Fatalf("A11b regression: expected invalid TURN URL %q to fail closed", badURL)
+		}
+	}
+
+	// 3. A11c: validatePortalURL rejects javascript:, ftp:, userinfo, paths, queries, trailing ?, trailing :, whitespace/backslash, fragments; enforced in -mint-link & -check.
+	for _, validPortal := range []string{
+		"https://portal.example.com",
+		"https://portal.example.com/",
+		"http://127.0.0.1:8888",
+		"http://[::1]:8888",
+	} {
+		if _, err := validatePortalURL(validPortal); err != nil {
+			t.Fatalf("expected valid -portal-url %q to pass, got: %v", validPortal, err)
+		}
+	}
+	for _, badPortal := range []string{
+		"javascript:alert(1)",
+		"ftp://portal.example.com",
+		"https://user:pass@portal.example.com",
+		"https://portal.example.com/subpath",
+		"https://portal.example.com?x=1",
+		"https://portal.example.com?",
+		"https://portal.example.com:",
+		"https://portal.example.com#",
+		"https://[::not-an-ip]",
+		"https://portal.example.com evil",
+		"https://portal.example.com\\evil",
+		"https://portal.example.com#frag",
+		"https://",
+	} {
+		if _, err := validatePortalURL(badPortal); err == nil {
+			t.Fatalf("A11c regression: expected invalid -portal-url %q to fail closed", badPortal)
+		}
+	}
+
+	// 4. Invalid -metrics-addr port rejected during -check.
+	for _, badMetrics := range []string{"127.0.0.1:", "127.0.0.1:abc", "127.0.0.1:99999"} {
+		if err := runAgent([]string{
+			"-id", "metrics-port-test",
+			"-signal", "ws://127.0.0.1:8888/ws",
+			"-target", "http://127.0.0.1:8080",
+			"-ephemeral-identity",
+			"-metrics-addr", badMetrics,
+			"-check",
+		}); err == nil {
+			t.Fatalf("expected invalid -metrics-addr %q to fail -check", badMetrics)
+		}
+	}
+
+	mintKey := filepath.Join(dir, "mint-bad-portal.ed25519.key")
+	if err := runAgent([]string{
+		"-id", "portal-url-test",
+		"-identity-key", mintKey,
+		"-portal-url", "javascript:alert(1)",
+		"-mint-link", "1h",
+	}); err == nil {
+		t.Fatal("A11c regression: -mint-link with javascript: -portal-url must fail closed")
+	}
+	if _, err := os.Stat(mintKey); !os.IsNotExist(err) {
+		t.Fatalf("A11c regression: failed -mint-link must not create key file %q", mintKey)
+	}
+	if err := runAgent([]string{
+		"-id", "portal-url-test",
+		"-signal", "ws://127.0.0.1:8888/ws",
+		"-target", "http://127.0.0.1:8080",
+		"-ephemeral-identity",
+		"-portal-url", "ftp://portal.example.com",
+		"-check",
+	}); err == nil {
+		t.Fatal("A11c regression: -check with ftp:// -portal-url must fail closed")
 	}
 }

@@ -59,7 +59,7 @@ SIGNAL_SECRET=dev-cluster-secret-16b \
 
 ## 用例 2：标准生产跨站双域自建（单二进制直出热重载 TLS）
 
-**结论**：在公网 VPS 上直接由 `signal` 终止 TLS 是依赖最少的生产方案；`-tls-cert` 与 `-tls-key` 会根据磁盘文件修改时间自动热重载，证书续期时无需重启进程或中断已有 WebSocket；`-bound-keys-file` 持久化各 `node_id` 的 Ed25519 公钥绑定，确保进程重启后仍防抢注。
+**结论**：在公网 VPS 上直接由 `signal` 终止 TLS 是依赖最少的生产方案；`-tls-cert` 与 `-tls-key` 会按最长约 30 秒的轮询检查磁盘修改时间与 inode 变更自动热重载（续期换证无需重启进程或中断已有 WebSocket；若新证书过期或 SAN 不匹配，热重载会自动拒绝切换并保留原有效证书；在非 root 容器 `UID 10001` 下换证时请确保新证书与私钥对 `UID 10001` 可读）；`-bound-keys-file` 持久化各 `node_id` 的 Ed25519 公钥绑定，确保进程重启后仍防抢注。
 
 ### 2.1 前置准备
 
@@ -171,12 +171,15 @@ portal.example.com, *.sandbox.example.net {
     tls {
         dns cloudflare {env.CF_API_TOKEN}
     }
-    reverse_proxy 127.0.0.1:8888
+    reverse_proxy 127.0.0.1:8888 {
+        # 非 443 标准端口（例如 :8443）下务必显式透传含端口的 Host：
+        # header_up Host {http.request.hostport}
+    }
 }
 ```
 
 > [!IMPORTANT]
-> 切勿遗漏 `proxy_set_header Host $http_host`（不要使用会剥离非标准端口的 `$host`）。`signal` 强制执行 Host 白名单，若反代改写了 `Host` 头（例如发成 `127.0.0.1:8888` 或在非 443 端口下丢失 `:8443`），所有请求都会收到 `421 Misdirected Request`。
+> 切勿遗漏 `proxy_set_header Host $http_host`（不要使用会剥离非标准端口的 `$host`；Caddy 非 443 端口须配 `header_up Host {http.request.hostport}`）。`signal` 强制执行 Host 白名单，若反代改写了 `Host` 头（例如发成 `127.0.0.1:8888` 或在非 443 端口下丢失 `:8443`），除 `/healthz` 健康探针外的所有请求都会收到 `421 Misdirected Request`。
 
 ---
 

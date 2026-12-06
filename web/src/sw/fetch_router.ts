@@ -30,6 +30,7 @@ import {
   buildBootScriptPayload,
   createHtmlInjectorTransform,
   injectWorkerBootstrap,
+  resolvePatchAssetUrl,
 } from './html_injector';
 import {
   sanitizeGatewaySubTarget,
@@ -163,6 +164,8 @@ const STRIPPED_FOR_APP_HEADERS = new Set([
   'set-cookie',
   'x-p2p-content-encoding',
   'x-p2p-cookie-delta',
+  'x-p2p-sw-evicted',
+  'x-p2p-tunnel-unavailable',
   'service-worker-allowed',
   'transfer-encoding',
   'connection',
@@ -343,14 +346,175 @@ export function hasSandboxCspDirective(cspValue: string): boolean {
   return false;
 }
 
+function generateGatewayCspNonce(): string {
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('WebCrypto getRandomValues unavailable for CSP nonce generation');
+  }
+  const buf = new Uint8Array(16);
+  crypto.getRandomValues(buf);
+  let bin = '';
+  for (let i = 0; i < buf.length; i++) {
+    bin += String.fromCharCode(buf[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function gatewayScriptSources(swOrigin?: string): string[] {
+  const safeOrigin = (swOrigin || '').replace(/\/+$/, '');
+  if (!safeOrigin) return [];
+  return [`${safeOrigin}${GATEWAY_BOOT_SCRIPT_PATH}`, `${safeOrigin}${resolvePatchAssetUrl()}`];
+}
+
+function extractPreferredCspNonce(cspValues: string[], forWorker = false): string | undefined {
+  for (const rawValue of cspValues) {
+    if (hasSandboxCspDirective(rawValue)) continue;
+    for (const rawPolicy of rawValue.split(',')) {
+      const dirs: Array<{ name: string; tokens: string[] }> = [];
+      const seenNames = new Set<string>();
+      for (const rawDir of rawPolicy.split(';')) {
+        const trimmed = rawDir.trim();
+        if (!trimmed) continue;
+        const parts = trimmed.split(/\s+/);
+        const name = parts[0].toLowerCase();
+        // W3C CSP3 §2.2.1: duplicate directive names within a policy are ignored (first wins).
+        if (seenNames.has(name)) continue;
+        seenNames.add(name);
+        dirs.push({ name, tokens: parts.slice(1) });
+      }
+      const hasScriptSrc = dirs.some((d) => d.name === 'script-src');
+      const hasScriptSrcElem = dirs.some((d) => d.name === 'script-src-elem');
+      const effectiveDirName = forWorker
+        ? hasScriptSrc
+          ? 'script-src'
+          : 'default-src'
+        : hasScriptSrcElem
+          ? 'script-src-elem'
+          : hasScriptSrc
+            ? 'script-src'
+            : 'default-src';
+      for (const dir of dirs) {
+        if (dir.name === effectiveDirName) {
+          for (const tok of dir.tokens) {
+            const m = CSP_NONCE_TOKEN_RE.exec(tok);
+            if (m) return m[1];
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function rewriteScriptDirectiveTokens(
+  tokens: string[],
+  state: {
+    detectedNonce: string | undefined;
+    gwSources: string[];
+    forWorker: boolean;
+  }
+): { tokens: string[]; modified: boolean } {
+  let dirNonce: string | undefined;
+  let hasSelf = false;
+  let hasWildcard = false;
+  let hasStrictDynamic = false;
+  let hasUnsafeInline = false;
+
+  for (const tok of tokens) {
+    const m = CSP_NONCE_TOKEN_RE.exec(tok);
+    if (m && !dirNonce) {
+      dirNonce = m[1];
+    }
+    const low = tok.toLowerCase();
+    if (low === "'self'") hasSelf = true;
+    else if (low === '*') hasWildcard = true;
+    else if (low === "'strict-dynamic'") hasStrictDynamic = true;
+    else if (low === "'unsafe-inline'") hasUnsafeInline = true;
+  }
+
+  if (dirNonce) {
+    const needsWorkerUrlAllowance =
+      state.forWorker &&
+      state.gwSources.length > 0 &&
+      (hasStrictDynamic || (!hasSelf && !hasWildcard));
+    if (!state.detectedNonce || state.detectedNonce === dirNonce) {
+      state.detectedNonce = dirNonce;
+      if (!needsWorkerUrlAllowance) {
+        return { tokens, modified: false };
+      }
+      const base = hasStrictDynamic
+        ? tokens.filter((tok) => tok.toLowerCase() !== "'strict-dynamic'")
+        : [...tokens];
+      base.push(...state.gwSources);
+      return { tokens: base, modified: true };
+    }
+    // Multi-header/comma-separated CSP with distinct nonces: permit the already-chosen
+    // gateway script nonce alongside this policy's nonce so injected scripts pass ALL policies.
+    const sharedTok = `'nonce-${state.detectedNonce}'`;
+    const next = hasStrictDynamic && state.forWorker
+      ? tokens.filter((tok) => tok.toLowerCase() !== "'strict-dynamic'")
+      : [...tokens];
+    if (!next.includes(sharedTok)) {
+      next.push(sharedTok);
+    }
+    if (needsWorkerUrlAllowance) {
+      next.push(...state.gwSources);
+    }
+    return { tokens: next, modified: true };
+  }
+
+  // Without `'strict-dynamic'`, existing `'self'` or `*` already permits same-origin gateway scripts.
+  if (!hasStrictDynamic && (hasSelf || hasWildcard)) {
+    return { tokens, modified: false };
+  }
+
+  // Under HTML `'strict-dynamic'`, CSP3 ignores URL host sources — generate/reuse a per-response nonce
+  // while keeping `'strict-dynamic'` intact (`'strict-dynamic'` already disables `'unsafe-inline'`).
+  if (hasStrictDynamic && !state.forWorker) {
+    if (!state.detectedNonce) {
+      state.detectedNonce = generateGatewayCspNonce();
+    }
+    const next = tokens.filter((tok) => tok.toLowerCase() !== "'none'");
+    const nonceTok = `'nonce-${state.detectedNonce}'`;
+    if (!next.includes(nonceTok)) {
+      next.push(nonceTok);
+    }
+    return { tokens: next, modified: true };
+  }
+
+  // Restricted directive (e.g. `'none'`, `https://cdn.example`, `'unsafe-inline' https://cdn.example`):
+  // strip `'none'` and permit ONLY the two exact gateway script URLs — never widening to `'self'`
+  // (which would allow arbitrary same-origin `/probe.js`) and never injecting a nonce that would
+  // disable upstream `'unsafe-inline'`.
+  const next = tokens.filter((tok) => {
+    const low = tok.toLowerCase();
+    if (low === "'none'") return false;
+    if (state.forWorker && low === "'strict-dynamic'") return false;
+    return true;
+  });
+  if (state.gwSources.length > 0) {
+    next.push(...state.gwSources);
+    return { tokens: next, modified: true };
+  }
+  if (!hasUnsafeInline) {
+    if (!state.detectedNonce) {
+      state.detectedNonce = generateGatewayCspNonce();
+    }
+    next.push(`'nonce-${state.detectedNonce}'`);
+  } else {
+    next.unshift("'self'");
+  }
+  return { tokens: next, modified: true };
+}
+
 /**
  * Rewrites an upstream non-sandbox Content-Security-Policy value so upstream XSS protections
  * remain intact while removing conflicting `frame-ancestors`, mapping `backendOrigin` -> `'self'`,
- * and permitting gateway external scripts (`/boot.js` + `/assets/patch.*.js`) via nonce or `'self'`.
+ * and permitting ONLY the two exact gateway script URLs (`/boot.js` + `/assets/patch.*.js`) or a
+ * per-response CSP nonce (never widening `'none'` to `'self'`).
  */
 export function rewriteUpstreamCsp(
   rawValue: string,
-  opts: { swOrigin?: string; backendOrigin?: string; preferredNonce?: string } = {}
+  opts: { swOrigin?: string; backendOrigin?: string; preferredNonce?: string; forWorker?: boolean } = {}
 ): { policy: string; scriptNonce?: string } {
   const backendOrigin = (opts.backendOrigin || '').replace(/\/+$/, '').toLowerCase();
   let backendWsOrigin = '';
@@ -363,16 +527,25 @@ export function rewriteUpstreamCsp(
     }
   }
   const isHttpSw = Boolean(opts.swOrigin && opts.swOrigin.startsWith('http://'));
-  let detectedNonce: string | undefined = opts.preferredNonce;
+  const forWorker = Boolean(opts.forWorker);
+  const state = {
+    detectedNonce: opts.preferredNonce ?? extractPreferredCspNonce([rawValue], forWorker),
+    gwSources: gatewayScriptSources(opts.swOrigin),
+    forWorker,
+  };
 
   const rewrittenPolicies: string[] = [];
   for (const rawPolicy of rawValue.split(',')) {
     const directives: Array<{ name: string; tokens: string[] }> = [];
+    const seenDirNames = new Set<string>();
     for (const rawDir of rawPolicy.split(';')) {
       const trimmed = rawDir.trim();
       if (!trimmed) continue;
       const parts = trimmed.split(/\s+/);
       const name = parts[0].toLowerCase();
+      // W3C CSP3 §2.2.1: ignore duplicate directive names within the same policy (first wins).
+      if (seenDirNames.has(name)) continue;
+      seenDirNames.add(name);
       const tokens = parts.slice(1);
       if (name === 'frame-ancestors') continue;
       if (isHttpSw && name === 'upgrade-insecure-requests') continue;
@@ -384,7 +557,7 @@ export function rewriteUpstreamCsp(
     const hasScriptSrcElem = directives.some((d) => d.name === 'script-src-elem');
 
     const renderedDirs: string[] = [];
-    let synthesizedScriptSrcElem: string[] | null = null;
+    let synthesizedScriptDir: { name: string; tokens: string[] } | null = null;
     for (const dir of directives) {
       let tokens = dir.tokens;
       if (CSP_SOURCE_DIRECTIVES.has(dir.name) && backendOrigin) {
@@ -397,63 +570,23 @@ export function rewriteUpstreamCsp(
         });
       }
 
-      if (dir.name === 'default-src' && !hasScriptSrc && !hasScriptSrcElem) {
-        // P2-1: Keep `default-src` untouched (never relax `default-src 'none'` into `default-src 'self'`
-        // which would open img-src/object-src/frame-src/connect-src). Synthesize a minimal `script-src-elem`
-        // directive to permit ONLY the gateway's external scripts.
-        let dirNonce: string | undefined;
-        for (const tok of tokens) {
-          const m = CSP_NONCE_TOKEN_RE.exec(tok);
-          if (m) {
-            dirNonce = m[1];
-            break;
-          }
+      if (
+        dir.name === 'default-src' &&
+        (state.forWorker ? !hasScriptSrc : !hasScriptSrc && !hasScriptSrcElem)
+      ) {
+        // Keep `default-src` untouched (never relax `default-src 'none'` into `default-src 'self'`
+        // which would open img-src/object-src/frame-src/connect-src). Synthesize a minimal
+        // `script-src-elem` (HTML) or `script-src` (Workers, where importScripts ignores script-src-elem).
+        const res = rewriteScriptDirectiveTokens(tokens, state);
+        if (res.modified) {
+          synthesizedScriptDir = {
+            name: state.forWorker ? 'script-src' : 'script-src-elem',
+            tokens: res.tokens,
+          };
         }
-        if (dirNonce && (!detectedNonce || detectedNonce === dirNonce)) {
-          detectedNonce = dirNonce;
-        } else if (dirNonce && detectedNonce) {
-          const nextToks = [...tokens];
-          const sharedTok = `'nonce-${detectedNonce}'`;
-          if (!nextToks.includes(sharedTok)) nextToks.push(sharedTok);
-          synthesizedScriptSrcElem = nextToks;
-        } else {
-          const nextToks = tokens.filter((tok) => {
-            const low = tok.toLowerCase();
-            return low !== "'none'" && low !== "'strict-dynamic'";
-          });
-          if (!nextToks.some((tok) => tok.toLowerCase() === "'self'")) {
-            nextToks.unshift("'self'");
-          }
-          synthesizedScriptSrcElem = nextToks;
-        }
-      } else if (dir.name === 'script-src-elem' || dir.name === 'script-src') {
-        let dirNonce: string | undefined;
-        for (const tok of tokens) {
-          const m = CSP_NONCE_TOKEN_RE.exec(tok);
-          if (m) {
-            dirNonce = m[1];
-            break;
-          }
-        }
-        if (dirNonce && (!detectedNonce || detectedNonce === dirNonce)) {
-          detectedNonce = dirNonce;
-        } else if (dirNonce && detectedNonce) {
-          // Multi-header/comma-separated CSP with distinct nonces: permit the already-chosen
-          // gateway script nonce alongside this policy's nonce so injected scripts pass ALL policies.
-          const sharedTok = `'nonce-${detectedNonce}'`;
-          if (!tokens.includes(sharedTok)) {
-            tokens = [...tokens, sharedTok];
-          }
-        } else {
-          // No reusable nonce -> allow external same-origin gateway scripts via 'self' (never 'unsafe-inline').
-          tokens = tokens.filter((tok) => {
-            const low = tok.toLowerCase();
-            return low !== "'none'" && low !== "'strict-dynamic'";
-          });
-          if (!tokens.some((tok) => tok.toLowerCase() === "'self'")) {
-            tokens.unshift("'self'");
-          }
-        }
+      } else if (state.forWorker ? dir.name === 'script-src' : dir.name === 'script-src-elem' || (dir.name === 'script-src' && !hasScriptSrcElem)) {
+        const res = rewriteScriptDirectiveTokens(tokens, state);
+        tokens = res.tokens;
       }
 
       const deduped: string[] = [];
@@ -463,12 +596,12 @@ export function rewriteUpstreamCsp(
       renderedDirs.push(deduped.length > 0 ? `${dir.name} ${deduped.join(' ')}` : dir.name);
     }
 
-    if (synthesizedScriptSrcElem) {
+    if (synthesizedScriptDir) {
       const deduped: string[] = [];
-      for (const tok of synthesizedScriptSrcElem) {
+      for (const tok of synthesizedScriptDir.tokens) {
         if (!deduped.includes(tok)) deduped.push(tok);
       }
-      renderedDirs.push(`script-src-elem ${deduped.join(' ')}`);
+      renderedDirs.push(`${synthesizedScriptDir.name} ${deduped.join(' ')}`);
     }
 
     if (renderedDirs.length > 0) {
@@ -478,7 +611,7 @@ export function rewriteUpstreamCsp(
 
   return {
     policy: rewrittenPolicies.join(', '),
-    scriptNonce: detectedNonce,
+    scriptNonce: state.detectedNonce,
   };
 }
 
@@ -489,6 +622,7 @@ export function buildSafeResponseHeaders(
     stripContentEncoding?: boolean;
     stripEtag?: boolean;
     rewriteCsp?: boolean;
+    forWorker?: boolean;
     frameAncestorsOrigin?: string;
     originAgentCluster?: boolean;
     swOrigin?: string;
@@ -501,18 +635,28 @@ export function buildSafeResponseHeaders(
 } {
   const headers = new Headers();
   let preserveFileSandboxCSP = false;
-  let scriptNonce: string | undefined;
+  const cspValues: string[] = [];
 
   for (const f of fields) {
     const k = f.name.toLowerCase();
-    if (k === 'content-security-policy' && hasSandboxCspDirective(f.value)) {
-      preserveFileSandboxCSP = true;
+    if (k === 'content-security-policy') {
+      if (hasSandboxCspDirective(f.value)) {
+        preserveFileSandboxCSP = true;
+      } else {
+        cspValues.push(f.value);
+      }
     }
   }
 
   const stripCE = opts.stripContentEncoding ?? opts.stripContentLength;
   const stripEtag = opts.stripEtag ?? opts.stripContentLength;
   const shouldRewriteCsp = opts.rewriteCsp !== false;
+  // Pre-scan all upstream CSP headers for an existing reusable script nonce so multi-header
+  // policies are completely order-independent.
+  let scriptNonce: string | undefined = shouldRewriteCsp
+    ? extractPreferredCspNonce(cspValues, Boolean(opts.forWorker))
+    : undefined;
+
   for (const f of fields) {
     const k = f.name.toLowerCase();
     if (STRIPPED_FOR_APP_HEADERS.has(k)) continue;
@@ -528,6 +672,7 @@ export function buildSafeResponseHeaders(
           swOrigin: opts.swOrigin,
           backendOrigin: opts.backendOrigin,
           preferredNonce: scriptNonce,
+          forWorker: opts.forWorker,
         });
         if (rewritten.scriptNonce && !scriptNonce) {
           scriptNonce = rewritten.scriptNonce;
@@ -591,11 +736,19 @@ export function applyCoiIframeHeaders(headers: Headers): void {
   }
 }
 
-function buildGatewayErrorResponse(body: string, status: number, coiIframe: boolean): Response {
+function buildGatewayErrorResponse(
+  body: string,
+  status: number,
+  coiIframe: boolean,
+  transientUnavailable = false
+): Response {
   const headers = new Headers({
     'content-type': 'text/plain; charset=utf-8',
     'cache-control': 'no-store',
   });
+  if (transientUnavailable) {
+    headers.set('x-p2p-tunnel-unavailable', '1');
+  }
   if (coiIframe) {
     applyCoiIframeHeaders(headers);
   }
@@ -1587,14 +1740,18 @@ export async function handleDownloadRequest(
     const isNullBody = status === 204 || status === 205 || status === 304;
     const decompressGzip = (tunnelResp.respFlags & RespFlag.DECOMPRESS_GZIP) !== 0;
     let upstreamCD = '';
+    let hasUpstreamCE = false;
     for (const f of tunnelResp.headers) {
-      if (f.name.toLowerCase() === 'content-disposition') {
+      const lk = f.name.toLowerCase();
+      if (lk === 'content-disposition') {
         upstreamCD = f.value;
+      } else if (lk === 'content-encoding') {
+        hasUpstreamCE = true;
       }
     }
 
     const { headers } = buildSafeResponseHeaders(tunnelResp.headers, {
-      stripContentLength: decompressGzip,
+      stripContentLength: decompressGzip && hasUpstreamCE,
       stripContentEncoding: decompressGzip,
       stripEtag: false,
       frameAncestorsOrigin: activeSession.portalOrigin,
@@ -1918,7 +2075,9 @@ export async function handleFetchEvent(
             : 502;
         return buildGatewayNavErrorResponse(navStatus, msg, coiNav, activeSession.portalOrigin, target);
       }
-      return buildGatewayErrorResponse(msg, 502, coiNav);
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      const errStatus = isAbort ? 502 : /timeout|timed out/i.test(msg) ? 504 : 503;
+      return buildGatewayErrorResponse(msg, errStatus, coiNav, !isAbort);
     }
 
     // P1-9 (G22): Do NOT unconditionally commit mutations here — stream_bridge invokes
@@ -1987,20 +2146,29 @@ export async function handleFetchEvent(
 
       const isAnyHtmlResponse = contentType.split(';', 1)[0].trim().toLowerCase() === 'text/html';
       const willMutateBody = isNavigateHtml || isWorkerScript;
-      const willTransformBody = decompressGzip || willMutateBody;
       const { headers, scriptNonce } = buildSafeResponseHeaders(tunnelResp.headers, {
-        stripContentLength: willTransformBody,
+        // Agent strips Content-Length whenever upstream sent Content-Encoding, and preserves it
+        // ONLY when transparently gzipping an originally uncompressed body — keep exact plaintext
+        // Content-Length unless SW itself mutates the body or legacy upstream CE was not stripped.
+        stripContentLength: willMutateBody || (decompressGzip && contentEncodingValues.length > 0),
         stripContentEncoding: decompressGzip,
         // Preserve ETag on transparent hop-by-hop gzip decompression (matches Go http_proxy.go);
         // strip ETag ONLY when HTML or Worker JS response bodies are actually rewritten!
         stripEtag: willMutateBody,
         rewriteCsp: req.mode === 'navigate' || isAnyHtmlResponse || isWorkerScript,
+        forWorker: isWorkerScript,
         frameAncestorsOrigin:
           req.mode === 'navigate' || isAnyHtmlResponse ? activeSession.portalOrigin : undefined,
         originAgentCluster: Boolean(activeSession.meta.sameSiteMode),
         swOrigin: swScope.location.origin,
         backendOrigin: activeSession.meta.backendOrigin,
       });
+
+      // Attach gateway-only transient outage marker AFTER buildSafeResponseHeaders (which strips
+      // any upstream-supplied copy) so VirtualEventSource auto-reconnects on data-plane drops.
+      if (tunnelResp.transientGatewayError) {
+        headers.set('x-p2p-tunnel-unavailable', '1');
+      }
 
       const coiMode = Boolean(activeSession.meta.portalCrossOriginIsolated);
       if (

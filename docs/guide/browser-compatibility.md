@@ -22,7 +22,7 @@ WebRTC Gateway 完全基于浏览器原生标准能力（WebRTC、Service Worker
 
 ---
 
-## 2. 日常使用中会感知到的 6 个边界
+## 2. 日常使用中会感知到的 7 个边界
 
 下面的限制来自浏览器安全规范本身（非应用特定问题），提前了解可以少走弯路：
 
@@ -30,8 +30,9 @@ WebRTC Gateway 完全基于浏览器原生标准能力（WebRTC、Service Worker
 2. **不支持原生浏览器 HTTP Basic Auth 弹窗**：如果某个老旧内网应用只靠浏览器弹出系统级账号密码框登录（`401 + WWW-Authenticate`），在 Service Worker 跨站沙箱下浏览器不会弹窗（应用自带登录页或脚本带 `Authorization` 头的 API 均不受影响）。解决方法见 [本地反代协作模式 4](./reverse-proxy-recipes.md#模式-4-上游协议头补齐与自定义鉴权头注入)。
 3. **禁止被 iframe 嵌入的应用需关闭自身防嵌套检测**：内网应用运行在 Portal 的独立沙箱框架中，浏览器规范不允许伪造 `window.top === window.self`。如果目标应用自带前端“反嵌入（frame-busting）”脚本，请在其设置中关闭。
 4. **点击 `window.open(..., '_blank')` 或刷新整个标签页会重新验证网关密码**：出于安全设计，网关密码只在当前标签页内存中保留；但只要内网 Agent 未重启，**同一标签页刷新后目标应用的登录 Cookie 会自动续用**。普通同页下载或 `<a download>` 会在当前会话内直接流式下载，无需重输密码。
-5. **需要 `SharedArrayBuffer` / 多线程 WASM 的应用**：请在内网 Agent 启动时加上 `-cross-origin-isolated`（或点击 Portal 顶部出现的“切换至隔离模式”横幅；临时分享链接需在 Agent 端预先开启）。
+5. **需要 `SharedArrayBuffer` / 多线程 WASM 的应用**：请在内网 Agent 启动时加上 `-cross-origin-isolated`（临时分享链接需在 Agent 端预先开启）；若未显式开启，当上游返回 `COOP + COEP` 响应头时，口令认证会话会在 Portal 顶部弹出「切换至隔离模式」横幅供手动切换，而 `-allow-public` 会话会自动无感跳转至 `/?coi=1`。
 6. **微信/App 内置浏览器与部分 Linux 发行版 `chromium` 包**：内置 WebView 或部分发行版定制 `chromium` 默认禁用跨站 Service Worker，连接时会直接提示沙箱被拦截；请改用系统自带的官方 Chrome / Edge / Safari / Firefox 打开。
+7. **主线程同步 XHR（`XMLHttpRequest.open(..., false)`）在 Chromium / Safari 上不可用**：Chrome、Edge 与 Safari 在主线程 Window 发起同步 XHR 时会直接绕过 Service Worker（W3C/引擎限制）。为严守零数据中继、避免请求路径/正文/Cookie 变更外泄至公网信令服务器，网关在 Chromium 与 Safari 主线程上对同源同步 XHR 执行 Fail-Closed 拦截并抛出 `NetworkError`（异步 XHR/`fetch`、Web Worker 内同步 XHR 以及 Firefox 主线程同步 XHR 均正常经 SW 隧道转发）。
 
 ---
 
@@ -44,8 +45,8 @@ WebRTC Gateway 完全基于浏览器原生标准能力（WebRTC、Service Worker
 
 ### 2. 跨引擎兼容与安全边界细节（供排障与评估参考）
 
-- **Cookie 与存储隔离**：`HttpOnly` Cookie 仅保存在 Agent 内存（不受 Safari ITP 影响）；普通前端可读写 Cookie（`document.cookie` 与 `window.cookieStore`）在纯内存镜像中维护并通过加密隧道同步，绝不写入真实浏览器 Cookie。
-- **上传进度、大文件下载与流式解压**：针对浏览器 SW 拦截差异，网关自动恢复请求 `Content-Length`、Chromium `xhr.upload.onprogress` 上传进度、`<a download>` 流式下载、RFC 5987 附件名回退（避免 Safari 误加 `.html`）、SSE `Last-Event-ID` 断线重连以及原生 Gzip / 上游非协商 `br`/`deflate` 有界流式解压。
+- **Cookie 与存储隔离**：`HttpOnly` Cookie 仅保存在 Agent 内存（不受 Safari ITP 影响）；普通前端可读写 Cookie（`document.cookie` 与 `window.cookieStore`，其中 `cookieStore` 镜像条目统一标注 `sameSite: 'strict'`）在纯内存镜像中维护并通过加密隧道同步，绝不写入真实浏览器 Cookie。服务端 `ProxyCookieJar` 按 `httpOnly` / `visible` 表各设 256 条上限，浏览器可见镜像上限 128 条；同一节点在不同浏览器标签页间维持各自独立的 Cookie 池（同标签刷新可凭内存态续用）。
+- **上传进度、大文件下载与流式解压**：针对浏览器 SW 拦截差异，网关自动恢复请求 `Content-Length`、未压缩响应经透明隧道 Gzip 后的明文 `Content-Length`（恢复 `XHR.lengthComputable` 进度条）、Chromium `xhr.upload.onprogress` 上传进度、`<a download>` 流式下载、RFC 5987 附件名回退（避免 Safari 误加 `.html`）、SSE `Last-Event-ID` 与数据面断线自动重连，以及原生 Gzip（含 ≤ 64 KiB `Z_SYNC_FLUSH` 无尾响应安全回退）与上游非协商 `br` / `deflate` / `zstd` 有界流式解压。WebSocket 代理层不透传 `permessage-deflate` 扩展（`Sec-WebSocket-Extensions` 于握手边界剥离）。
 - **请求头规范化与 WebDAV**：对浏览器在 SW 之后才补齐的 `User-Agent`、`Accept-Language`、`Sec-Fetch-*` 与同源 WebDAV `Destination` 头，网关会按可信上下文自动补齐或改写，避免暴露 Go 默认 UA。
 - **Firefox / WebKit 专项边界**：
   - Firefox 下同源 `fetch(..., { keepalive: true })` 会绕过 SW 直连网络，因此网关仅在 Gecko 上将其降级为 `keepalive: false`（页面卸载上报请用 `navigator.sendBeacon()`）；
