@@ -1,10 +1,16 @@
 package main
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -245,5 +251,160 @@ func TestSignal_MetricsAddrOccupiedFailsFast(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "metrics listener") {
 		t.Fatalf("expected fail-fast metrics listener error, got: %v", err)
+	}
+}
+
+func writeTestSignalCert(t *testing.T, dir string, dnsNames []string, notBefore, notAfter time.Time) (string, string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: dnsNames[0]},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dnsNames,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
+func TestRound8_SignalPreflightChecks(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "0123456789abcdef")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("PORTAL_ORIGIN", "")
+	t.Setenv("SANDBOX_ORIGIN", "")
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("ALLOW_ALL_ORIGINS", "")
+
+	// 1. A10: -addr and -metrics-addr collision & port range validation rejected in -check.
+	collisionCases := [][2]string{
+		{"127.0.0.1:18101", "127.0.0.1:18101"},
+		{"127.0.0.1:18101", "127.0.0.1:018101"},
+		{":18101", "127.0.0.1:18101"},
+		{"0.0.0.0:18101", "localhost:18101"},
+		{"[::]:18101", "[::1]:18101"},
+	}
+	for _, pair := range collisionCases {
+		if !listenAddrsConflict(pair[0], pair[1]) {
+			t.Fatalf("expected listenAddrsConflict(%q, %q) == true", pair[0], pair[1])
+		}
+	}
+	for _, badAddr := range []string{"127.0.0.1:", "127.0.0.1:abc", "127.0.0.1:99999"} {
+		if err := runSignal([]string{"-addr", badAddr, "-dev", "-check"}); err == nil {
+			t.Fatalf("expected invalid -addr %q to fail -check", badAddr)
+		}
+		if err := runSignal([]string{"-addr", "127.0.0.1:18101", "-metrics-addr", badAddr, "-dev", "-check"}); err == nil {
+			t.Fatalf("expected invalid -metrics-addr %q to fail -check", badAddr)
+		}
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:18101", "-metrics-addr", "127.0.0.1:18101", "-dev", "-check"}); err == nil {
+		t.Fatal("A10 regression: expected -addr == -metrics-addr to fail -check")
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:18101", "-metrics-addr", "127.0.0.1:18102", "-dev", "-check"}); err != nil {
+		t.Fatalf("expected distinct -addr and -metrics-addr to pass -check, got: %v", err)
+	}
+	if listenAddrsConflict("127.0.0.1:0", "127.0.0.1:0") {
+		t.Fatal("ephemeral port :0 must not conflict with :0")
+	}
+
+	// 2. A10: -static nonexistent or incomplete directory MUST fail closed in -check; complete bundle passes.
+	dir := t.TempDir()
+	missingStatic := filepath.Join(dir, "does-not-exist")
+	if err := runSignal([]string{"-addr", "127.0.0.1:18103", "-dev", "-static", missingStatic, "-check"}); err == nil {
+		t.Fatal("A10 regression: nonexistent -static dir must fail -check")
+	}
+
+	partialStatic := filepath.Join(dir, "partial-static")
+	if err := os.MkdirAll(partialStatic, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialStatic, "index.html"), []byte("<!doctype html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:18103", "-dev", "-static", partialStatic, "-check"}); err == nil {
+		t.Fatal("A10 regression: incomplete -static dir (missing portal.js/sw.js/bridge.html/etc.) must fail -check")
+	}
+
+	completeStatic := filepath.Join(dir, "complete-static")
+	if err := os.MkdirAll(filepath.Join(completeStatic, "__p2p_gw__", "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	requiredFiles := map[string]string{
+		"index.html":                  "<!doctype html>",
+		"__p2p_gw__/portal.js":        "console.log('portal');",
+		"__p2p_gw__/portal.css":       "body{}",
+		"__p2p_gw__/bridge.html":      "<!doctype html>",
+		"__p2p_gw__/sw.js":            "// sw",
+		"__p2p_gw__/assets/bridge.js": "// bridge",
+		"__p2p_gw__/assets/patch.js":  "// patch",
+	}
+	for rel, body := range requiredFiles {
+		if err := os.WriteFile(filepath.Join(completeStatic, rel), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:18103", "-dev", "-static", completeStatic, "-check"}); err != nil {
+		t.Fatalf("expected complete -static dir to pass -check, got: %v", err)
+	}
+
+	// 3. A9: -tls-cert expired or SAN-mismatched MUST fail -check; valid matching SAN passes.
+	now := time.Now()
+	expCert, expKey := writeTestSignalCert(t, filepath.Join(dir, "exp"), []string{"portal.example.com", "*.sandbox.example.net"}, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18443",
+		"-portal-origin", "https://portal.example.com",
+		"-sandbox-origin", "https://*.sandbox.example.net",
+		"-tls-cert", expCert,
+		"-tls-key", expKey,
+		"-check",
+	}); err == nil {
+		t.Fatal("A9 regression: expired -tls-cert must fail -check")
+	}
+
+	badSanCert, badSanKey := writeTestSignalCert(t, filepath.Join(dir, "badsan"), []string{"wrong.example.com"}, now.Add(-time.Hour), now.Add(time.Hour))
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18443",
+		"-portal-origin", "https://portal.example.com",
+		"-sandbox-origin", "https://*.sandbox.example.net",
+		"-tls-cert", badSanCert,
+		"-tls-key", badSanKey,
+		"-check",
+	}); err == nil {
+		t.Fatal("A9 regression: SAN-mismatched -tls-cert must fail -check")
+	}
+
+	goodCert, goodKey := writeTestSignalCert(t, filepath.Join(dir, "good"), []string{"portal.example.com", "*.sandbox.example.net"}, now.Add(-time.Hour), now.Add(time.Hour))
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18443",
+		"-portal-origin", "https://portal.example.com",
+		"-sandbox-origin", "https://*.sandbox.example.net",
+		"-tls-cert", goodCert,
+		"-tls-key", goodKey,
+		"-check",
+	}); err != nil {
+		t.Fatalf("expected valid matching -tls-cert to pass -check, got: %v", err)
 	}
 }

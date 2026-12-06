@@ -59,7 +59,7 @@ SIGNAL_SECRET=dev-cluster-secret-16b \
 
 ## Case 2: Standard Cross-Site Dual-Domain VPS (Direct Hot-Reload TLS)
 
-**Summary**: Terminating TLS directly in `signal` is the leanest production setup; `-tls-cert` and `-tls-key` reload automatically whenever disk file modification times change, so certificate renewals require neither process restarts nor WebSocket drops, while `-bound-keys-file` persists per-node Ed25519 key bindings across restarts.
+**Summary**: Terminating TLS directly in `signal` is the leanest production setup; `-tls-cert` and `-tls-key` reload automatically on a ~30-second check window whenever file modification times or inodes change (so renewals require neither restarts nor WebSocket drops, while expired or SAN-mismatched replacements are rejected and the previous active certificate stays live; under non-root `UID 10001` containers, ensure rotated cert/key files remain readable by `UID 10001`), and `-bound-keys-file` persists per-node Ed25519 key bindings across restarts.
 
 ### 2.1 Prerequisites
 
@@ -171,12 +171,15 @@ portal.example.com, *.sandbox.example.net {
     tls {
         dns cloudflare {env.CF_API_TOKEN}
     }
-    reverse_proxy 127.0.0.1:8888
+    reverse_proxy 127.0.0.1:8888 {
+        # On non-443 ports (e.g. :8443), explicitly preserve host:port:
+        # header_up Host {http.request.hostport}
+    }
 }
 ```
 
 > [!IMPORTANT]
-> Always preserve `proxy_set_header Host $http_host` (do not use `$host`, which strips non-default ports such as `:8443`). `signal` enforces a strict Host allowlist; rewriting `Host` to `127.0.0.1:8888` or dropping a non-443 port causes every request to fail with `421 Misdirected Request`.
+> Always preserve `proxy_set_header Host $http_host` (do not use `$host`, which strips non-default ports such as `:8443`; in Caddy on non-443 ports, set `header_up Host {http.request.hostport}`). `signal` enforces a strict Host allowlist; rewriting `Host` to `127.0.0.1:8888` or dropping a non-443 port causes every request except the `/healthz` health probe to fail with `421 Misdirected Request`.
 
 ---
 
@@ -280,7 +283,7 @@ docker run -d \
   -e IDENTITY_KEY=/var/lib/webrtc-gateway/nas-media.ed25519.key \
   -e STATE_FILE=/var/lib/webrtc-gateway/nas-media.state.json \
   -e TARGET_URL=http://127.0.0.1:8096 \
-  ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.0
+  ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.1
 ```
 
 > [!TIP]

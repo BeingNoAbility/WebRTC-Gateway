@@ -13,6 +13,7 @@ import type { RuntimePatchConfig } from './types';
 const DEFAULT_RECONNECT_MS = 3_000;
 const MAX_RECONNECT_MS = 86_400_000;
 const SW_EVICTED_MIN_RECONNECT_MS = 250;
+const TUNNEL_UNAVAILABLE_MIN_RECONNECT_MS = 1_000;
 const MAX_SSE_EVENT_CHARS = 16 * 1024 * 1024;
 
 const textEncoder = new TextEncoder();
@@ -309,6 +310,19 @@ export function createVirtualEventSourceClass(
         deps.notifyPortalSwEvicted?.();
         if (this.abortCtrl === ctrl) this.abortCtrl = null;
         this.scheduleReconnect(gen, SW_EVICTED_MIN_RECONNECT_MS);
+        return;
+      }
+
+      // Transient P2P data-plane interruption synthesized by the SW/Bridge (never spoofable by upstream):
+      // keep EventSource in CONNECTING state and retry until the tunnel recovers, while genuine
+      // upstream HTTP 503/502/504 responses (without this gateway header) still close per WHATWG HTML §9.2.
+      if (
+        (resp.status === 502 || resp.status === 503 || resp.status === 504) &&
+        resp.headers.get('x-p2p-tunnel-unavailable') === '1'
+      ) {
+        void resp.body?.cancel().catch(() => {});
+        if (this.abortCtrl === ctrl) this.abortCtrl = null;
+        this.scheduleReconnect(gen, TUNNEL_UNAVAILABLE_MIN_RECONNECT_MS);
         return;
       }
 

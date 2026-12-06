@@ -4,7 +4,7 @@
 > **日常部署通常只需填写 5~6 个核心参数。** 推荐直接使用 [交互式配置生成器](./config-generator) 生成最小化配置文件，并用 `-check` 上线前校验；本页作为全量参数字典按需查阅。
 
 WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
-- **优先级**：命令行参数 > 环境变量 / `*_FILE` 密钥文件 > 显式配置文件；
+- **优先级**：命令行参数 > `*_FILE` 密钥文件 > 同名环境变量 > 显式配置文件；
 - **绝不自动加载当前目录配置文件**：仅当显式传入 `-config <path>` 或设置 `CONFIG_FILE` 时读取 YAML/JSON，并启用 `KnownFields(true)` 拒绝拼写错误或未知字段；
 - **密钥文件优先**：支持 `SIGNAL_SECRET_FILE`、`ACCESS_SECRET_FILE`、`TURN_PASS_FILE`（适合 Docker Secrets / Kubernetes Secrets / systemd `LoadCredential`）；命令行传入密钥会打印进程列表可见性警告；
 - **上线前只读校验**：两端均支持 `-check`，在**不绑定监听端口、不落盘创建密钥文件**的前提下校验全部配置字段、域名策略、目标/静态路径与 TLS 证书。
@@ -47,16 +47,16 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-sni` | `SNI` | `sni` | 空 | HTTPS 目标服务的 TLS SNI 覆盖 |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | 通过 mDNS 与 Fail-Closed 出站候选清洗隐藏内网 LAN/Docker/VPN 宿主 ICE IP |
 | `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | 自定义 STUN 列表（逗号分隔，仅限 `stun:`/`stuns:`；设为 `none`/`off` 禁用） |
-| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置（设置 `-turn-url` 时须同时提供 `-turn-user` 与 `-turn-pass`，否则启动期 Fail-Closed 拒绝） |
+| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置（严格校验 RFC 7065 `turn:`/`turns:` 语法，拒绝 `//` 与非法 `transport`；设置 `-turn-url` 时须同时提供 `-turn-user` 与 `-turn-pass`，否则启动期 Fail-Closed 拒绝） |
 | `-cross-origin-isolated` | `CROSS_ORIGIN_ISOLATED` | `cross_origin_isolated` | `false` | 显式宣告目标应用需要跨源隔离（Portal 在认证弹窗前自动切换至 `/?coi=1` 下发 `COOP`+`COEP: require-corp`，适配 `SharedArrayBuffer` / 多线程 WASM 应用） |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | 全局并发 P2PMux V8 流上限 |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址 |
-| `-portal-url` | `PORTAL_URL` | `portal_url` | 空 | 门户基地址（用于输出钉扎与分享链接） |
-| `-mint-link` | — | — | 空 | 离线签发 Ed25519 能力分享链接（有效时长须 `>= 1s` 且 `<= 365d`，如 `2h`、`7d`）并退出；与 `-check` / `-health` / `-revoke-cap` 严格互斥 |
-| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | 空 / `false` / `0` | 能力令牌路径前缀（严格拒绝 `.`/`..`/`//`/反斜杠/控制字符）、只读与并发连接限制 |
-| `-revoke-cap` | — | — | 空 | 按 JTI 离线吊销持久化状态文件中的能力令牌并退出（支持跨进程锁合并；与 `-check` / `-health` / `-mint-link` 严格互斥） |
+| `-portal-url` | `PORTAL_URL` | `portal_url` | 空 | 门户基地址（仅允许 `http://`/`https://` 源，拒绝内嵌凭据、路径或非法协议；用于输出钉扎与分享链接） |
+| `-mint-link` | — | — | 空 | 离线签发 Ed25519 能力分享链接（默认读写，有效时长须 `>= 1s` 且 `<= 365d`，如 `2h`、`7d`；Portal 网页弹窗默认勾选只读）并退出；与 `-check` / `-health` / `-revoke-cap` 严格互斥 |
+| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | 空 / `false` / `0` | 能力令牌路径前缀（严格拒绝 `.`/`..`/`//`/反斜杠/控制字符）、显式只读开关与并发连接限制 |
+| `-revoke-cap` | — | — | 空 | 按 JTI 离线吊销持久化状态文件中的能力令牌并退出（支持跨进程锁合并，绝不凭空创建 Ed25519 密钥；与 `-check` / `-health` / `-mint-link` 严格互斥） |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
-| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 执行容器健康检查并退出（与 `-check` / `-mint-link` / `-revoke-cap` 严格互斥） |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 执行容器健康检查并校验 JSON `{"status":"ok"}` 响应体后退出（与 `-check` / `-mint-link` / `-revoke-cap` 严格互斥） |
 
 ---
 
@@ -73,9 +73,9 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | Agent 集群默认注册密钥（不少于 16 字节；密钥文件仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab；未设且无 `-node-secrets-file` / `-allow-anonymous-agents` 时拒绝启动） |
 | `-allow-same-site-sandbox` | `ALLOW_SAME_SITE_SANDBOX` | `allow_same_site_sandbox` | `false` | 显式允许 Tier 2 单根域同站通配符沙箱（自动附加 `Origin-Agent-Cluster: ?1` 并展示警示条） |
 | `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | 空 | 持久化各 `node_id` Ed25519 公钥绑定表的 JSON 文件（经 `pkg/state` `LatestFileWriter` / `WriteAtomic` 原子写入，重启防抢注） |
-| `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | 空 | 正式 TLS 证书与私钥（支持磁盘变更热重载；前置 Nginx/Caddy 时留空） |
-| `-dev` | `DEV_MODE` | `dev` | `false` | 显式启用本地回环开发模式（`localhost` + `*.localhost`，仅限回环 `-addr` 且按 IPv4/IPv6 地址族隔离） |
-| `-check` | — | — | `false` | 校验配置、域名策略与 TLS 证书，打印生效摘要后退出（不绑定端口） |
+| `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | 空 | 正式 TLS 证书与私钥（`-check`、启动与热重载均校验有效期与配置源 SAN 覆盖；支持磁盘变更最长约 30 秒周期自动热重载，非法换证自动保留旧证书；前置 Nginx/Caddy 时留空） |
+| `-dev` | `DEV_MODE` | `dev` | `false` | 显式启用本地回环开发模式（`localhost` + `*.localhost`，仅限回环 `-addr` 且按 IPv4/IPv6 地址族隔离；回环监听且未配显式源时与默认 LocalDev 等价，显式传入可作防误配非回环/显式源的断言） |
+| `-check` | — | — | `false` | 校验配置、域名策略、端口冲突、外部 `-static` 完整性与 TLS 证书有效期/SAN，打印生效摘要后退出（不绑定端口） |
 
 ### 2.2 进阶、反代与安全微调参数（通常保持默认即可）
 
@@ -88,8 +88,8 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-allow-anonymous-agents` | `ALLOW_ANONYMOUS_AGENTS` | `allow_anonymous_agents` | `false` | 显式允许匿名 Agent 注册（仅限本机或隔离测试） |
 | `-allow-all-origins` | `ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | 放行任意 WebSocket Origin（仅限开发测试） |
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | 生成仅含回环与配置域名的自签证书（不泄露局域网 IP；与 `-tls-cert`/`-tls-key` 互斥） |
-| `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | 每 IP（IPv6 按 `/64` 聚合）并发 WS 上限与每 10 秒消息上限 |
-| `-static` | `STATIC_DIR` | `static_dir` | 空 | 外部前端静态目录（未设时使用编译期内嵌 `web.DistFS`） |
-| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址 |
+| `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | 每 IP（IPv6 按 `/64` 聚合）并发 WS 上限与访客 `/ws/client` 每 10 秒消息上限（已鉴权 `/ws/agent` 走独立每会话 `2000/10s` 高吞吐限流器） |
+| `-static` | `STATIC_DIR` | `static_dir` | 空 | 外部前端静态目录（未设时使用编译期内嵌 `web.DistFS`；显式传入时于 `-check` 与启动期 Fail-Closed 校验必需前端产物齐全） |
+| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址（不得与 `-addr` 冲突） |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
-| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 探测 `/healthz` 健康状态并退出 |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 探测 `/healthz` 并校验 JSON `{"status":"ok"}` 后退出 |

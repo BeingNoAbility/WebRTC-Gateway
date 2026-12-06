@@ -96,6 +96,15 @@ func (s *SignalServer) readStaticFile(relPath string) ([]byte, error) {
 }
 
 func (s *SignalServer) loadAndPreRenderAssets() error {
+	if s.opts.StaticDir != "" {
+		fi, err := os.Stat(s.opts.StaticDir)
+		if err != nil {
+			return fmt.Errorf("signaling: static dir %q is not accessible (Fail-Closed): %w", s.opts.StaticDir, err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("signaling: static dir %q is not a directory (Fail-Closed)", s.opts.StaticDir)
+		}
+	}
 	if err := s.loadAssetManifest(); err != nil {
 		return err
 	}
@@ -162,9 +171,33 @@ func (s *SignalServer) loadAndPreRenderAssets() error {
 			s.assets.swJS = s.renderSWJS("")
 		}
 	}
-	if s.opts.StaticDir != "" && s.assets.rawIndexHTML == "" {
-		log.Printf("[Signal] WARNING: static dir %q does not contain index.html; Portal UI will return 404", s.opts.StaticDir)
-	} else if s.opts.StaticDir == "" && s.opts.StaticFS != nil && s.assets.rawSWJS == nil {
+	if s.opts.StaticDir != "" {
+		var missing []string
+		if s.assets.rawIndexHTML == "" {
+			missing = append(missing, "index.html")
+		}
+		if s.assets.portalJS == nil || len(s.assets.portalJS.body) == 0 {
+			missing = append(missing, strings.TrimPrefix(s.manifest.PortalJS, "/"))
+		}
+		if s.assets.portalCSS == nil || len(s.assets.portalCSS.body) == 0 {
+			missing = append(missing, strings.TrimPrefix(s.manifest.PortalCSS, "/"))
+		}
+		if s.assets.rawBridgeHTML == "" {
+			missing = append(missing, "__p2p_gw__/bridge.html")
+		}
+		if s.assets.bridgeJS == nil || len(s.assets.bridgeJS.body) == 0 {
+			missing = append(missing, strings.TrimPrefix(s.manifest.BridgeJS, "/"))
+		}
+		if s.assets.patchJS == nil || len(s.assets.patchJS.body) == 0 {
+			missing = append(missing, strings.TrimPrefix(s.manifest.PatchJS, "/"))
+		}
+		if len(s.assets.rawSWJS) == 0 {
+			missing = append(missing, strings.TrimPrefix(s.manifest.SWJS, "/"))
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("signaling: static dir %q is missing required frontend assets: %s (Fail-Closed)", s.opts.StaticDir, strings.Join(missing, ", "))
+		}
+	} else if s.opts.StaticFS != nil && s.assets.rawSWJS == nil {
 		log.Printf("[Signal] WARNING: embedded web assets are missing (built without '-tags embedweb' and no -static dir); rebuild with 'make build' or pass -static")
 	}
 	return nil

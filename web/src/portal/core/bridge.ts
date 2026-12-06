@@ -399,12 +399,12 @@ export class TunnelBridge {
 
     if (!this.mux || !this.meta) {
       void reqBodyStream?.cancel().catch(() => {});
-      this.failReqPort(reqPort, 503, 'P2P tunnel is not connected');
+      this.failReqPort(reqPort, 503, 'P2P tunnel is not connected', true);
       return;
     }
     if (this.activePorts.size >= MAX_CONCURRENT_REQ_PORTS) {
       void reqBodyStream?.cancel().catch(() => {});
-      this.failReqPort(reqPort, 503, 'Too many concurrent tunnel requests');
+      this.failReqPort(reqPort, 503, 'Too many concurrent tunnel requests', true);
       return;
     }
     if (typeof msg.target !== 'string' || !msg.target.startsWith('/')) {
@@ -519,7 +519,7 @@ export class TunnelBridge {
       if (!portClosed) {
         const raw = err instanceof Error ? err.message : 'Unable to open P2P HTTP stream';
         this.callbacks.onLog?.(`[Bridge] HTTP stream open failed: ${raw}`);
-        this.failReqPort(reqPort, 503, 'Gateway tunnel unavailable');
+        this.failReqPort(reqPort, 503, 'Gateway tunnel unavailable', true);
         closeBoth();
       }
       return;
@@ -557,7 +557,7 @@ export class TunnelBridge {
       if (!portClosed) {
         const raw = err instanceof Error ? err.message : 'P2P stream reset before response headers';
         this.callbacks.onLog?.(`[Bridge] HTTP response headers failed: ${raw}`);
-        this.failReqPort(reqPort, 502, 'Gateway stream error');
+        this.failReqPort(reqPort, 502, 'Gateway stream error', true);
         closeBoth();
       }
       return;
@@ -996,9 +996,13 @@ export class TunnelBridge {
     this.mux = null;
   }
 
-  private failReqPort(port: MessagePort, status: number, message: string): void {
+  private failReqPort(port: MessagePort, status: number, message: string, transient = false): void {
     try {
-      port.postMessage({ type: 'RESP_ERROR', status, message });
+      port.postMessage(
+        transient
+          ? { type: 'RESP_ERROR', status, message, transient: true }
+          : { type: 'RESP_ERROR', status, message }
+      );
     } catch {
       // ignore
     }

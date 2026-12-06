@@ -253,7 +253,7 @@ func (p *HTTPProxy) HandleStream(
 
 	// Native browser DecompressionStream('gzip') pipeline (zero double-transcoding, zero strong ETag loss!)
 	// plus bounded Agent-side streaming decompression for non-negotiated or stacked Content-Encoding
-	// (`br`, `deflate`, `gzip, gzip`, or `gzip`/`x-gzip` when the browser lacks DecompressionStream),
+	// (`br`, `deflate`, `zstd`, `gzip, gzip`, or `gzip`/`x-gzip` when the browser lacks DecompressionStream),
 	// since synthetic Service Worker Responses are never auto-decoded by browsers per WHATWG Fetch.
 	// For 206 Partial Content carrying Content-Encoding, only a single complete representation
 	// (`Content-Range: bytes 0-(N-1)/N`) contains a complete compressed stream that can be
@@ -314,7 +314,13 @@ func (p *HTTPProxy) HandleStream(
 		}
 	}
 	swDecompressGzip := passthroughGzip || compressGzip
-	stripEncodingAndLen := swDecompressGzip || len(agentDecompressEncs) > 0
+	stripContentEncoding := swDecompressGzip || len(agentDecompressEncs) > 0
+	// Upstream Content-Length represents compressed bytes when upstream sent Content-Encoding
+	// (passthroughGzip or agentDecompressEncs), so it MUST be stripped. When Agent applies
+	// transparent tunnel gzip to an originally uncompressed response (compressGzip with
+	// len(ceTokens) == 0), upstream's Content-Length IS the exact decompressed plaintext length
+	// delivered by the Service Worker — preserve it so XHR.lengthComputable & download progress work.
+	stripContentLength := passthroughGzip || len(agentDecompressEncs) > 0
 
 	dropSet := StripResponseHopByHop(resp.Header)
 	var outFields []protocol.HeaderField
@@ -323,7 +329,10 @@ func (p *HTTPProxy) HandleStream(
 		if dropSet[lk] || lk == "set-cookie" {
 			continue
 		}
-		if stripEncodingAndLen && (lk == "content-encoding" || lk == "content-length") {
+		if stripContentEncoding && lk == "content-encoding" {
+			continue
+		}
+		if stripContentLength && lk == "content-length" {
 			continue
 		}
 		for _, v := range vals {

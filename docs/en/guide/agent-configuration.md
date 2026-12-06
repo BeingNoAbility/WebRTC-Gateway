@@ -4,7 +4,7 @@
 > **Most deployments only need 5–6 core settings.** Use the [Interactive Config Generator](./config-generator) to export minimal configs and validate them with `-check`; use this page as a complete flag dictionary when you need a specific option.
 
 WebRTC Gateway uses a unified configuration loader (`pkg/config`):
-- **Precedence**: CLI flags > Environment variables / `*_FILE` secret files > Explicit config file;
+- **Precedence**: CLI flags > `*_FILE` secret files > Same-name environment variables > Explicit config file;
 - **No CWD Auto-Loading**: Config files are loaded only when `-config <path>` or `CONFIG_FILE` is explicitly specified, with strict `KnownFields(true)` validation rejecting typos or unknown keys;
 - **Secret Files First**: Supports `SIGNAL_SECRET_FILE`, `ACCESS_SECRET_FILE`, and `TURN_PASS_FILE` (compatible with Docker Secrets, Kubernetes Secrets, and systemd `LoadCredential`); passing secrets via CLI flags emits a process-list visibility warning;
 - **Read-Only Pre-Flight Check**: Both binaries support `-check` to validate all flags, origin policies, target/static paths, and TLS certificates without binding listen ports or creating files on disk.
@@ -47,16 +47,16 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-sni` | `SNI` | `sni` | empty | TLS SNI override for HTTPS target |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | Obfuscate LAN/Docker/VPN host ICE candidates via mDNS and Fail-Closed outbound scrubbing |
 | `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | Custom comma-separated `stun:`/`stuns:` URIs (set `none`/`off` to disable) |
-| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | empty | User-run TURN relay configuration (setting `-turn-url` requires both `-turn-user` and `-turn-pass`, failing closed at startup otherwise) |
+| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | empty | User-run TURN relay configuration (strict RFC 7065 `turn:`/`turns:` syntax rejecting `//` and invalid `transport`; setting `-turn-url` requires both `-turn-user` and `-turn-pass`, failing closed at startup otherwise) |
 | `-cross-origin-isolated` | `CROSS_ORIGIN_ISOLATED` | `cross_origin_isolated` | `false` | Advertise that the proxied app requires Cross-Origin Isolation (Portal switches to `/?coi=1` with `COOP` + `COEP: require-corp` before the auth prompt for `SharedArrayBuffer` / threaded WASM apps) |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | Global concurrent P2PMux V8 stream ceiling |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address |
-| `-portal-url` | `PORTAL_URL` | `portal_url` | empty | Portal base URL for printing pinned and share links |
-| `-mint-link` | — | — | empty | Mint an offline Ed25519 capability share link (`1s` to `365d`, e.g. `2h`, `7d`) and exit; strictly mutually exclusive with `-check`, `-health`, and `-revoke-cap` |
-| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | empty / `false` / `0` | Canonical path prefix (rejects `.`/`..`/`//`/backslashes/control chars), read-only, and concurrency limits for `-mint-link` |
-| `-revoke-cap` | — | — | empty | Revoke a capability token by JTI in the persistent state file and exit (cross-process lock safe; strictly mutually exclusive with `-check`, `-health`, and `-mint-link`) |
+| `-portal-url` | `PORTAL_URL` | `portal_url` | empty | Portal base origin (`http://`/`https://` origin only; rejects userinfo, paths, or invalid schemes; used for printing pinned and share links) |
+| `-mint-link` | — | — | empty | Mint an offline Ed25519 capability share link (read-write by default; `1s` to `365d`, e.g. `2h`, `7d`; Portal's in-browser share dialog defaults read-only to checked) and exit; strictly mutually exclusive with `-check`, `-health`, and `-revoke-cap` |
+| `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | empty / `false` / `0` | Canonical path prefix (rejects `.`/`..`/`//`/backslashes/control chars), explicit read-only toggle, and concurrency limits for `-mint-link` |
+| `-revoke-cap` | — | — | empty | Revoke a capability token by JTI in the persistent state file and exit (cross-process lock safe; never creates an Ed25519 key file; strictly mutually exclusive with `-check`, `-health`, and `-mint-link`) |
 | `-version` / `-v` | — | — | `false` | Print version and exit |
-| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Run container health probe and exit (strictly mutually exclusive with `-check`, `-mint-link`, and `-revoke-cap`) |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Run container health probe validating JSON `{"status":"ok"}` and exit (strictly mutually exclusive with `-check`, `-mint-link`, and `-revoke-cap`) |
 
 ---
 
@@ -73,9 +73,9 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Default Agent registration secret (minimum 16 bytes; `*_FILE` strips trailing CR/LF only and fails closed on leading/trailing spaces or tabs; required unless `-node-secrets-file` or `-allow-anonymous-agents`) |
 | `-allow-same-site-sandbox` | `ALLOW_SAME_SITE_SANDBOX` | `allow_same_site_sandbox` | `false` | Explicitly allow Tier 2 single-root same-site wildcard sandbox (adds `Origin-Agent-Cluster: ?1` and Tier 2 warning banner) |
 | `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | empty | JSON file persisting per-node Ed25519 public key bindings via `pkg/state` (`LatestFileWriter` / `WriteAtomic`) across restarts |
-| `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | empty | TLS cert/key PEM paths (hot-reloaded on update; leave empty behind Nginx/Caddy) |
-| `-dev` | `DEV_MODE` | `dev` | `false` | Explicitly enable local loopback dev mode (`localhost` + `*.localhost`; loopback `-addr` only, address-family scoped) |
-| `-check` | — | — | `false` | Validate config, origin policy, and TLS setup, print resolved summary, and exit without binding ports |
+| `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | empty | TLS cert/key PEM paths (`-check`, startup, and hot-reload validate validity dates and configured origin SANs; hot-reloaded on a ~30 s check window while keeping the previous active cert on invalid rotation; leave empty behind Nginx/Caddy) |
+| `-dev` | `DEV_MODE` | `dev` | `false` | Explicitly enable local loopback dev mode (`localhost` + `*.localhost`; loopback `-addr` only, address-family scoped; equivalent to default LocalDev on loopback binds without origins, and serves as a Fail-Closed assertion against accidental non-loopback or explicit-origin configs) |
+| `-check` | — | — | `false` | Validate config, origin policy, listener collisions, external `-static` bundle completeness, and TLS validity/SANs, print resolved summary, and exit without binding ports |
 
 ### 2.2 Advanced, Reverse-Proxy, and Security Flags (Defaults Recommended)
 
@@ -88,8 +88,8 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-allow-anonymous-agents` | `ALLOW_ANONYMOUS_AGENTS` | `allow_anonymous_agents` | `false` | Explicitly allow anonymous Agent registration (local/isolated testing only) |
 | `-allow-all-origins` | `ALLOW_ALL_ORIGINS` | `allow_all_origins` | `false` | Permit all WebSocket Origins (dev/testing only) |
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | Self-signed cert limited to loopback and configured domains (no LAN IP leak; mutually exclusive with `-tls-cert`/`-tls-key`) |
-| `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | Per-IP (IPv6 aggregated by `/64`) concurrent WS limit and 10 s message budget |
-| `-static` | `STATIC_DIR` | `static_dir` | empty | External web directory overriding build-time embedded `web.DistFS` |
-| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address |
+| `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | Per-IP (IPv6 aggregated by `/64`) concurrent WS limit and visitor `/ws/client` 10 s message budget (authenticated `/ws/agent` uses a dedicated `2000/10s` per-session limiter) |
+| `-static` | `STATIC_DIR` | `static_dir` | empty | External web directory overriding build-time embedded `web.DistFS` (when set explicitly, missing required bundle assets fail closed during both `-check` and startup) |
+| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address (must not collide with `-addr`) |
 | `-version` / `-v` | — | — | `false` | Print version and exit |
-| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Probe `/healthz` and exit |
+| `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / empty | Probe `/healthz`, validate JSON `{"status":"ok"}`, and exit |

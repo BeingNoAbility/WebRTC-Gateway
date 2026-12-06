@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"math"
@@ -257,7 +258,8 @@ func applyStaticDeadlines(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(deadline)
 	_ = rc.SetWriteDeadline(deadline)
 	// Prevent net/http finishRequest() from blocking indefinitely draining an unexpected body.
-	if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
+	// RFC 9113 §8.2.2 forbids Connection-specific headers on HTTP/2 responses.
+	if r.ProtoMajor == 1 && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		w.Header().Set("Connection", "close")
 	}
 }
@@ -401,8 +403,11 @@ func (s *SignalServer) handleWSRoute(w http.ResponseWriter, r *http.Request, can
 		return
 	}
 	if !isValidWSUpgradeRequest(r) {
-		w.Header().Set("Connection", "Upgrade")
-		w.Header().Set("Upgrade", "websocket")
+		// RFC 9113 §8.2.2 forbids connection-specific Connection/Upgrade headers in HTTP/2 frames.
+		if r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "Upgrade")
+			w.Header().Set("Upgrade", "websocket")
+		}
 		http.Error(w, "Upgrade Required: valid WebSocket upgrade required", http.StatusUpgradeRequired)
 		return
 	}
@@ -439,7 +444,20 @@ func (s *SignalServer) NewHTTPServer() (*http.Server, error) {
 	}
 
 	if s.opts.TLSCert != "" && s.opts.TLSKey != "" {
-		prov, err := NewReloadingCertProvider(s.opts.TLSCert, s.opts.TLSKey)
+		var expectedHosts []string
+		if !s.Policy.LocalDevMode {
+			if s.Policy.PortalHost != "" {
+				expectedHosts = append(expectedHosts, s.Policy.PortalHost)
+			}
+			if s.Policy.SandboxHost != "" {
+				if s.Policy.Mode == SandboxModeWildcard {
+					expectedHosts = append(expectedHosts, "sbx-probe."+s.Policy.SandboxHost)
+				} else {
+					expectedHosts = append(expectedHosts, s.Policy.SandboxHost)
+				}
+			}
+		}
+		prov, err := NewReloadingCertProvider(s.opts.TLSCert, s.opts.TLSKey, expectedHosts...)
 		if err != nil {
 			return nil, err
 		}
@@ -522,6 +540,16 @@ func RunHealthCheck(addr string, tlsEnabled bool, customURL string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("health check returned HTTP %d", resp.StatusCode)
 	}
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return fmt.Errorf("read health check response: %w", err)
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(rawBody, &payload); err != nil || payload.Status != "ok" {
+		return fmt.Errorf("unexpected health check payload (expected JSON status=\"ok\")")
+	}
 	return nil
 }
 
@@ -553,4 +581,7 @@ func (s *SignalServer) PrintStartupSummary() {
 	}
 	log.Printf("[Signal %s] Addr=%s | SandboxMode=%s | AgentAuth=%s | Limits=%d conns/IP, %d msgs/10s/IP | ClientIPHeader=%s",
 		s.opts.Version, s.opts.Addr, mode, authMode, s.opts.MaxIPConns, s.opts.MaxIPMessages, ipHeaderMode)
+	if s.opts.AllowAnonymousAgents && !IsLoopbackBindAddr(s.opts.Addr) {
+		log.Printf("[Signal] WARNING: -allow-anonymous-agents is enabled on non-loopback address %s; any reachable host may register unbound nodes (configure SIGNAL_SECRET or -node-secrets-file for production)", s.opts.Addr)
+	}
 }

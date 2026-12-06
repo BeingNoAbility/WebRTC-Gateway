@@ -1706,7 +1706,7 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
       () => capTabAfterRestart.eval(`(() => {
         const b = document.querySelector('#statusBanner, .p2p-status-banner');
         const txt = (b && b.style.display !== 'none') ? (b.textContent || '') : '';
-        return /revok|denied|auth|failed|reject|403|error/i.test(txt) ? txt : null;
+        return /revok|denied|auth|failed|reject|403|error|撤销|拒绝|失败|错误/i.test(txt) ? txt : null;
       })()`),
       15_000,
       'revoked token rejection banner after Agent restart'
@@ -4812,5 +4812,367 @@ test('V8 Suite 12: Round 7 Regressions (WebDAV Destination, Worker/WS UA, RFC 59
     for (const s of r7Sockets) s.destroy();
     r7Backend.closeAllConnections?.();
     await new Promise((resolve) => r7Backend.close(resolve));
+  }
+});
+
+// ============================================================================
+// Suite 13: Round 8 Black-Box Regressions (A1–A7)
+//   - A1: `script-src 'none'` & `script-src 'unsafe-inline'` block `/probe.js` while gateway patch loads
+//   - A2: Main-thread same-origin sync XHR throws NetworkError & zero requests leak to Signaling/Backend
+//   - A3: VirtualEventSource auto-reconnects seamlessly across Agent restart (tunnel outage)
+//   - A4: Uncompressed >=1024 B text preserves Content-Length & XHR.lengthComputable === true
+//   - A5: Portal Share modal defaults read-only checkbox to checked=true
+//   - A6: Non-negotiated `Content-Encoding: zstd` decodes transparently to plaintext
+//   - A7: Truncated 18 B `Z_SYNC_FLUSH` gzip (`1f8b08...0000ffff`) decodes cleanly to `"OK"`
+// ============================================================================
+test('V8 Suite 13: Round 8 Black-Box Regressions (A1–A7): CSP, Sync XHR, Content-Length, Zstd, Z_SYNC_FLUSH Gzip, Share Readonly & SSE Reconnect', async () => {
+  const sigPort = await getFreePort();
+  const backendPort = await getFreePort();
+  const chromeProfile = path.join(workDir, 'suite13-profile');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+
+  const recorded = {
+    syncLeakHits: 0,
+    sseLastEventIds: [],
+    sseConnCount: 0,
+  };
+  const sseStreams = new Set();
+  const r8Sockets = new Set();
+  // Valid zstd frame for "zstd-non-negotiated-ok" (works on Node 20/22/24 identically).
+  const zstdPayload = Buffer.from('28b52ffd2016b100007a7374642d6e6f6e2d6e65676f7469617465642d6f6b', 'hex');
+  const syncFlushGz = Buffer.from('1f8b0800000000000003f2f706000000ffff', 'hex');
+  const plain2048 = 'R'.repeat(2048);
+
+  const r8Backend = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body><h1 id="r8-h1">ROUND8 READY</h1></body></html>');
+      return;
+    }
+    if (u.pathname === '/probe.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end('window.__PROBE_EXECUTED__ = true;');
+      return;
+    }
+    if (u.pathname === '/csp-none') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "script-src 'none'",
+      });
+      res.end(
+        '<!doctype html><html><head><title>CSP None</title></head><body>' +
+          '<h1 id="csp-none-h1">CSP NONE PAGE</h1>' +
+          '<script src="/probe.js"></script>' +
+          '</body></html>'
+      );
+      return;
+    }
+    if (u.pathname === '/csp-inline') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "script-src 'unsafe-inline' https://cdn.example",
+      });
+      res.end(
+        '<!doctype html><html><head><title>CSP Inline</title></head><body>' +
+          '<h1 id="csp-inline-h1">CSP INLINE PAGE</h1>' +
+          '<script>window.__INLINE_OK__ = true;</script>' +
+          '<script src="/probe.js"></script>' +
+          '</body></html>'
+      );
+      return;
+    }
+    if (u.pathname === '/sync-xhr-leak-probe') {
+      recorded.syncLeakHits++;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('leaked');
+      return;
+    }
+    if (u.pathname === '/plain-2048') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Length': String(plain2048.length),
+      });
+      res.end(plain2048);
+      return;
+    }
+    if (u.pathname === '/zstd-payload') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Encoding': 'zstd',
+        'Content-Length': String(zstdPayload.length),
+      });
+      res.end(zstdPayload);
+      return;
+    }
+    if (u.pathname === '/gzip-sync-flush') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        'Content-Length': String(syncFlushGz.length),
+      });
+      res.end(syncFlushGz);
+      return;
+    }
+    if (u.pathname === '/sse-reconnect') {
+      recorded.sseConnCount++;
+      const lastId = String(req.headers['last-event-id'] || '');
+      recorded.sseLastEventIds.push(lastId);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      });
+      sseStreams.add(res);
+      res.on('close', () => sseStreams.delete(res));
+      if (lastId === '') {
+        res.write('retry: 200\nid: 1\ndata: before-outage\n\n');
+      } else {
+        res.write(`id: 2\ndata: after-outage:${lastId}\n\n`);
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  r8Backend.on('connection', (sock) => {
+    r8Sockets.add(sock);
+    sock.on('close', () => r8Sockets.delete(sock));
+  });
+  await new Promise((resolve) => r8Backend.listen(backendPort, '127.0.0.1', resolve));
+
+  const sigSecret = 's13-secret-16bytes-ok';
+  const ownerPass = 's13-owner-pass-ok';
+  const portalOrigin = `http://localhost:${sigPort}`;
+  const keyPath = path.join(workDir, 'r8-node.ed25519.key');
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-dev',
+    '-signal-secret', sigSecret,
+  ]);
+  const startR8Agent = () =>
+    spawnLoggedProcess(agentBin, [
+      '-id', 'r8-node',
+      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal-secret', sigSecret,
+      '-access-secret', ownerPass,
+      '-identity-key', keyPath,
+      '-target', `http://127.0.0.1:${backendPort}`,
+      '-ice-mdns=false',
+      '-stun-servers', 'none',
+    ]);
+
+  let agentProc = null;
+  let chrome = null;
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      await r.body?.cancel();
+      return r.ok;
+    }, 10_000, 'suite13 signal /healthz');
+
+    agentProc = startR8Agent();
+    await waitFor(() => agentProc.getLogs().includes('Registered node=r8-node'), 10_000, 'suite13 agent reg');
+
+    chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
+    const tab = await openPageTab(chrome.client, `${portalOrigin}/#r8-node`);
+    await submitOwnerPassword(tab, ownerPass);
+
+    const sbxSrc = await waitFor(
+      () => tab.eval(`document.querySelector('iframe.p2p-app-frame')?.src || null`),
+      20_000,
+      'suite13 appFrame src'
+    );
+    const sbxOrigin = new URL(sbxSrc).origin;
+    const isRootApp = (u) => u.startsWith(sbxOrigin) && !u.includes('/__p2p_gw__/');
+
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `document.getElementById('r8-h1')?.textContent === 'ROUND8 READY'`).catch(() => false),
+      15_000,
+      'suite13 root READY'
+    );
+
+    // 13A (A5): Portal Share Modal MUST default read-only checkbox to checked=true!
+    await tab.eval(`(() => {
+      document.querySelector('.p2p-pill-btn').click();
+      document.querySelector('.p2p-pill-actions .p2p-btn-primary').click();
+    })()`);
+    const shareDefaultRo = await waitFor(
+      () =>
+        tab.eval(`(() => {
+          const cb = document.querySelector('.p2p-modal-form input[type="checkbox"]');
+          return cb ? cb.checked : null;
+        })()`),
+      5_000,
+      'suite13 share modal default readonly'
+    );
+    assert.equal(shareDefaultRo, true, 'A5 E2E: Share modal read-only checkbox MUST default to checked=true');
+    // Close modal cleanly via Escape
+    await tab.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); document.querySelector('.p2p-pill-btn').click();`);
+
+    // 13B (A2, A4, A6, A7): Sync XHR Fail-Closed, Content-Length >= 1024 B + lengthComputable, zstd, Z_SYNC_FLUSH gzip
+    tab.clearCapturedResponses();
+    const fetchChecks = await tab.evalInChildFrame(
+      isRootApp,
+      `(async () => {
+        // A2: Same-origin sync XHR throws NetworkError without hitting signaling/backend
+        let syncErrName = '';
+        try {
+          const sx = new XMLHttpRequest();
+          sx.open('POST', '/sync-xhr-leak-probe', false);
+          sx.send('secret=1');
+        } catch (err) {
+          syncErrName = err && err.name ? String(err.name) : String(err);
+        }
+
+        // A4: >=1024 B uncompressed response keeps Content-Length and XHR.lengthComputable === true
+        const clResp = await fetch('/plain-2048');
+        const clHeader = clResp.headers.get('content-length');
+        const clLen = (await clResp.text()).length;
+        const xhrProg = await new Promise((resolve, reject) => {
+          const x = new XMLHttpRequest();
+          let computable = false;
+          let total = 0;
+          x.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+              computable = true;
+              total = ev.total;
+            }
+          };
+          x.onload = () => resolve({ status: x.status, cl: x.getResponseHeader('content-length'), len: x.responseText.length, computable, total });
+          x.onerror = () => reject(new Error('xhr /plain-2048 error'));
+          x.open('GET', '/plain-2048', true);
+          x.send();
+        });
+
+        // A6: Non-negotiated zstd decoded transparently
+        const zResp = await fetch('/zstd-payload');
+        const zText = await zResp.text();
+
+        // A7: Truncated 18 B Z_SYNC_FLUSH gzip decoded cleanly to "OK"
+        const gResp = await fetch('/gzip-sync-flush');
+        const gText = await gResp.text();
+
+        return {
+          syncErrName,
+          clHeader,
+          clLen,
+          xhrProg,
+          zStatus: zResp.status,
+          zCe: zResp.headers.get('content-encoding'),
+          zText,
+          gStatus: gResp.status,
+          gText,
+        };
+      })()`,
+      25_000
+    );
+
+    assert.equal(fetchChecks.syncErrName, 'NetworkError', 'A2 E2E: sync XHR must throw NetworkError');
+    assert.equal(recorded.syncLeakHits, 0, 'A2 E2E: sync XHR must not reach backend');
+    assert.equal(
+      tab.getCapturedResponses().some((r) => r.url.includes('/sync-xhr-leak-probe')),
+      false,
+      'A2 E2E: sync XHR must NEVER send a network request to signaling server'
+    );
+    assert.equal(fetchChecks.clHeader, '2048', 'A4 E2E: fetch must receive exact Content-Length: 2048');
+    assert.equal(fetchChecks.clLen, 2048);
+    assert.equal(fetchChecks.xhrProg.status, 200);
+    assert.equal(fetchChecks.xhrProg.cl, '2048');
+    assert.equal(fetchChecks.xhrProg.computable, true, 'A4 E2E: XHR progress must report lengthComputable === true');
+    assert.equal(fetchChecks.xhrProg.total, 2048);
+    assert.equal(fetchChecks.zStatus, 200);
+    assert.equal(fetchChecks.zCe, null);
+    assert.equal(fetchChecks.zText, 'zstd-non-negotiated-ok', 'A6 E2E: non-negotiated zstd must decode transparently');
+    assert.equal(fetchChecks.gStatus, 200);
+    assert.equal(fetchChecks.gText, 'OK', 'A7 E2E: Z_SYNC_FLUSH 18 B gzip must decode cleanly to OK');
+
+    // 13C (A3): EventSource survives Agent restart (data-plane outage) and auto-reconnects with Last-Event-ID!
+    await tab.evalInChildFrame(
+      isRootApp,
+      `(() => {
+        window.__SSE_EVENTS__ = [];
+        window.__SSE_CLOSED__ = false;
+        const es = new EventSource('/sse-reconnect');
+        window.__SSE_OBJ__ = es;
+        es.onmessage = (ev) => window.__SSE_EVENTS__.push({ data: ev.data, id: ev.lastEventId });
+        es.onerror = () => { if (es.readyState === 2) window.__SSE_CLOSED__ = true; };
+      })()`
+    );
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `window.__SSE_EVENTS__?.length >= 1`),
+      10_000,
+      'suite13 initial SSE event'
+    );
+    // Kill Agent and close backend SSE sockets so the tunnel genuinely drops, wait briefly so EventSource hits 503 x-p2p-tunnel-unavailable, then restart Agent!
+    await agentProc.stop();
+    for (const r of sseStreams) {
+      try { r.end(); } catch { /* ignore */ }
+    }
+    sseStreams.clear();
+    await new Promise((r) => setTimeout(r, 800));
+    agentProc = startR8Agent();
+    await waitFor(() => agentProc.getLogs().includes('Registered node=r8-node'), 10_000, 'suite13 restarted agent reg');
+
+    const sseAfter = await waitFor(
+      async () => {
+        const st = await tab.evalInChildFrame(
+          isRootApp,
+          `({ events: window.__SSE_EVENTS__, closed: window.__SSE_CLOSED__, readyState: window.__SSE_OBJ__?.readyState })`
+        );
+        return st.events.length >= 2 ? st : null;
+      },
+      25_000,
+      'suite13 SSE auto-reconnect after Agent restart'
+    );
+    assert.equal(sseAfter.closed, false, 'A3 E2E: EventSource must NEVER enter CLOSED(2) during tunnel outage');
+    assert.equal(sseAfter.readyState, 1, 'A3 E2E: EventSource must return to OPEN(1) after recovery');
+    assert.deepEqual(sseAfter.events, [
+      { data: 'before-outage', id: '1' },
+      { data: 'after-outage:1', id: '2' },
+    ]);
+    await tab.evalInChildFrame(isRootApp, `window.__SSE_OBJ__?.close();`);
+
+    // 13D (A1): `script-src 'none'` & `script-src 'unsafe-inline'` block `/probe.js` while gateway patch loads!
+    await tab.evalInChildFrame(isRootApp, `location.assign('/csp-none'); true;`);
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `document.getElementById('csp-none-h1')?.textContent === 'CSP NONE PAGE'`).catch(() => false),
+      15_000,
+      'suite13 /csp-none loaded'
+    );
+    const cspNoneState = await tab.evalInChildFrame(
+      isRootApp,
+      `({ patched: Boolean(window.__P2P_GW_PATCH_INSTALLED__), probeRan: Boolean(window.__PROBE_EXECUTED__) })`
+    );
+    assert.equal(cspNoneState.patched, true, 'A1 E2E: gateway patch must load on script-src none page');
+    assert.equal(cspNoneState.probeRan, false, 'A1 E2E: /probe.js MUST remain blocked under script-src none');
+
+    await tab.evalInChildFrame(isRootApp, `location.assign('/csp-inline'); true;`);
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `document.getElementById('csp-inline-h1')?.textContent === 'CSP INLINE PAGE'`).catch(() => false),
+      15_000,
+      'suite13 /csp-inline loaded'
+    );
+    const cspInlineState = await tab.evalInChildFrame(
+      isRootApp,
+      `({ patched: Boolean(window.__P2P_GW_PATCH_INSTALLED__), inlineOk: Boolean(window.__INLINE_OK__), probeRan: Boolean(window.__PROBE_EXECUTED__) })`
+    );
+    assert.equal(cspInlineState.patched, true, 'A1 E2E: gateway patch must load on script-src unsafe-inline page');
+    assert.equal(cspInlineState.inlineOk, true, 'A1 E2E: upstream unsafe-inline script MUST still execute');
+    assert.equal(cspInlineState.probeRan, false, 'A1 E2E: /probe.js MUST remain blocked under script-src unsafe-inline');
+
+    assert.deepEqual(tab.getGatewayErrors(), []);
+    assert.deepEqual(tab.getExceptions(), []);
+    await tab.close();
+  } finally {
+    if (chrome) await chrome.close();
+    if (agentProc) await agentProc.stop();
+    await signalProc.stop();
+    for (const r of sseStreams) {
+      try { r.end(); } catch { /* ignore */ }
+    }
+    for (const s of r8Sockets) s.destroy();
+    r8Backend.closeAllConnections?.();
+    await new Promise((resolve) => r8Backend.close(resolve));
   }
 });

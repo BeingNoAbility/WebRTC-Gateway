@@ -46,6 +46,22 @@ export function isGeckoFetchKeepaliveSwBypass(userAgent?: string): boolean {
   return /\bGecko\/\d/i.test(ua) && !/\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\b/i.test(ua);
 }
 
+/**
+ * Detects main-thread Window environments whose browser engine bypasses Service Worker
+ * interception for synchronous XMLHttpRequest (`open(..., false)`), which would otherwise leak
+ * request paths, bodies, and `X-P2P-Cookie-Mutations` straight to the public signaling server.
+ * - Chromium (Blink) and Safari (WebKit) bypass SW on main-thread Window sync XHR -> `true`.
+ * - Firefox (Gecko) intercepts main-thread sync XHR through SW -> `false`.
+ * - Web Workers (`!isWindow`) are intercepted through SW -> `false`.
+ */
+export function isMainThreadSyncXhrSwBypass(
+  userAgent?: string,
+  isWindow = typeof window !== 'undefined' && typeof document !== 'undefined'
+): boolean {
+  if (!isWindow) return false;
+  return !isGeckoFetchKeepaliveSwBypass(userAgent);
+}
+
 export function buildPatchedRequestInit(
   input: Request,
   init: RequestInit | undefined,
@@ -93,11 +109,13 @@ export interface XhrPatchOptions {
   cookieState?: CookieBridgeState;
   notifyPortalSwEvicted?: () => void;
   uploadTracker?: XhrUploadProgressTracker;
+  blockSameOriginSyncXhr?: boolean;
 }
 
 /**
  * Installs generic XMLHttpRequest URL rewriting, optional cookie mutation sync / SW eviction
- * detection (Window), and W3C `xhr.upload` progress restoration (both Window & Classic Workers).
+ * detection (Window), Fail-Closed main-thread sync XHR blocking on engines that bypass SW,
+ * and W3C `xhr.upload` progress restoration (both Window & Classic Workers).
  */
 export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions = {}): void {
   if (typeof XMLHttpRequest === 'undefined' || !XMLHttpRequest.prototype) return;
@@ -107,7 +125,12 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
   const origSend = xhrProto.send;
   const origSetRequestHeader = xhrProto.setRequestHeader;
   const uploadTracker = opts.uploadTracker ?? new XhrUploadProgressTracker();
-  const xhrMeta = new WeakMap<XMLHttpRequest, { sameOrigin: boolean; async: boolean; method: string }>();
+  const blockSameOriginSyncXhr = opts.blockSameOriginSyncXhr ?? isMainThreadSyncXhrSwBypass();
+  let warnedSyncXhr = false;
+  const xhrMeta = new WeakMap<
+    XMLHttpRequest,
+    { sameOrigin: boolean; async: boolean; method: string; observed: boolean }
+  >();
 
   if (typeof origSetRequestHeader === 'function') {
     xhrProto.setRequestHeader = function (this: XMLHttpRequest, name: string, value: string): void {
@@ -126,19 +149,46 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
     username?: string | null,
     password?: string | null
   ): void {
-    uploadTracker.reset(this);
     const ctx = makeRewriteCtx(cfg);
     const rewritten = rewriteBackendUrl(String(url), ctx);
     const baseHref = typeof document !== 'undefined' ? document.baseURI : location.href;
     let sameOrigin = false;
     try {
-      sameOrigin = new URL(rewritten, baseHref).origin === location.origin;
+      const parsed = new URL(rewritten, baseHref);
+      sameOrigin =
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.origin === location.origin;
     } catch {
       sameOrigin = false;
     }
-    const isAsync = async ?? true;
-    xhrMeta.set(this, { sameOrigin, async: isAsync, method: String(method || 'GET').toUpperCase() });
-    return origOpen.call(this, method, rewritten, isAsync, username ?? null, password ?? null);
+    const isAsync = async === undefined ? true : Boolean(async);
+    const prevMeta = xhrMeta.get(this);
+    const nextMeta = {
+      sameOrigin,
+      async: isAsync,
+      method: String(method || 'GET').toUpperCase(),
+      observed: false,
+    };
+    // Publish nextMeta BEFORE origOpen so synchronous readystatechange listeners (WHATWG XHR §4.5.1)
+    // calling send() observe accurate metadata; roll back ONLY if origOpen throws before any send()
+    // or re-entrant open() ran (preserving the Fail-Closed guard against throwing second open()).
+    xhrMeta.set(this, nextMeta);
+    try {
+      const res = origOpen.call(this, method, rewritten, isAsync, username ?? null, password ?? null);
+      if (xhrMeta.get(this) === nextMeta && !nextMeta.observed) {
+        uploadTracker.reset(this);
+      }
+      return res;
+    } catch (err) {
+      if (xhrMeta.get(this) === nextMeta && !nextMeta.observed) {
+        if (prevMeta !== undefined) {
+          xhrMeta.set(this, prevMeta);
+        } else {
+          xhrMeta.delete(this);
+        }
+      }
+      throw err;
+    }
   };
 
   xhrProto.send = function (
@@ -146,6 +196,32 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
     body?: Document | XMLHttpRequestBodyInit | null
   ): void {
     const meta = xhrMeta.get(this);
+    if (meta) {
+      meta.observed = true;
+    }
+    if (meta?.sameOrigin && !meta.async && blockSameOriginSyncXhr) {
+      // Fail-Closed: prevent main-thread sync XHR on Chromium/WebKit from bypassing the Service Worker
+      // and leaking target path, POST body, or X-P2P-Cookie-Mutations to the public signaling server.
+      if (!warnedSyncXhr) {
+        warnedSyncXhr = true;
+        console.error(
+          '[WebRTC Gateway] Blocked same-origin synchronous XMLHttpRequest on the main thread ' +
+            '(this browser bypasses Service Worker for sync XHR, which would leak requests to the signaling server). ' +
+            'Use asynchronous XHR/fetch or Firefox instead.'
+        );
+      }
+      const errMsg =
+        'Synchronous XMLHttpRequest is not supported on the main thread through WebRTC Gateway.';
+      if (typeof DOMException === 'function') {
+        throw new DOMException(errMsg, 'NetworkError');
+      }
+      const err = new Error(errMsg);
+      err.name = 'NetworkError';
+      throw err;
+    }
+    if (!meta?.sameOrigin || !meta.async) {
+      uploadTracker.reset(this);
+    }
     if (meta?.sameOrigin) {
       let pendingMaxSeq = 0;
       let hasMuts = false;
@@ -196,7 +272,13 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
           () => {
             if (this.getResponseHeader('x-p2p-sw-evicted') === '1') {
               opts.notifyPortalSwEvicted?.();
-            } else if (hasMuts && this.status !== 502 && this.status !== 503) {
+            } else if (
+              hasMuts &&
+              this.status !== 502 &&
+              this.status !== 503 &&
+              this.status !== 504 &&
+              this.getResponseHeader('x-p2p-tunnel-unavailable') !== '1'
+            ) {
               opts.cookieState?.pruneUnsyncedUpTo(pendingMaxSeq);
             }
           },
@@ -246,7 +328,10 @@ export function installWorkerFetchPatch(
     const nextUrl = rewriteBackendUrl(rawUrl, ctx);
     let isSameOrigin = false;
     try {
-      isSameOrigin = new URL(nextUrl, ctx.baseHref || location.href).origin === location.origin;
+      const parsed = new URL(nextUrl, ctx.baseHref || location.href);
+      isSameOrigin =
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.origin === location.origin;
     } catch {
       isSameOrigin = false;
     }
@@ -303,14 +388,14 @@ export function installWorkerFetchPatch(
 
 export function installWorkerFetchAndXhrPatch(cfg: RuntimePatchConfig): void {
   installWorkerFetchPatch(cfg);
-  installXhrPatch(cfg);
+  installXhrPatch(cfg, { blockSameOriginSyncXhr: false });
 }
 
 export function installFetchAndXhrPatch(
   cfg: RuntimePatchConfig,
   cookieState: CookieBridgeState,
   notifyPortalSwEvicted: () => void,
-  opts: { stripSameOriginKeepalive?: boolean } = {}
+  opts: { stripSameOriginKeepalive?: boolean; blockSameOriginSyncXhr?: boolean } = {}
 ): void {
   const stripKeepaliveOnSameOrigin = opts.stripSameOriginKeepalive ?? isGeckoFetchKeepaliveSwBypass();
   const origFetch = window.fetch.bind(window);
@@ -321,7 +406,11 @@ export function installFetchAndXhrPatch(
     const rewrittenUrl = rewriteBackendUrl(rawUrl, ctx);
     const isSameOrigin = (() => {
       try {
-        return new URL(rewrittenUrl, document.baseURI).origin === location.origin;
+        const parsed = new URL(rewrittenUrl, document.baseURI);
+        return (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          parsed.origin === location.origin
+        );
       } catch {
         return false;
       }
@@ -404,13 +493,23 @@ export function installFetchAndXhrPatch(
     return promise.then((resp) => {
       if (resp.headers.get('x-p2p-sw-evicted') === '1') {
         notifyPortalSwEvicted();
-      } else if (attachMuts && resp.status !== 502 && resp.status !== 503) {
+      } else if (
+        attachMuts &&
+        resp.status !== 502 &&
+        resp.status !== 503 &&
+        resp.status !== 504 &&
+        resp.headers.get('x-p2p-tunnel-unavailable') !== '1'
+      ) {
         cookieState.pruneUnsyncedUpTo(pending.maxSeq);
       }
       return resp;
     });
   };
 
-  // Patch XMLHttpRequest (URL rewrite + inline cookie mutations + upload progress + SW eviction detection).
-  installXhrPatch(cfg, { cookieState, notifyPortalSwEvicted });
+  // Patch XMLHttpRequest (URL rewrite + sync XHR fail-closed + inline cookie mutations + upload progress + SW eviction detection).
+  installXhrPatch(cfg, {
+    cookieState,
+    notifyPortalSwEvicted,
+    blockSameOriginSyncXhr: opts.blockSameOriginSyncXhr,
+  });
 }

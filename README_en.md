@@ -19,7 +19,7 @@
 [![Sponsor](https://img.shields.io/badge/Sponsor-Afdian-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
 
 > [!IMPORTANT]
-> **Release Status**: Current stable release is **v5.0.0** (GA). See [Release Notes](docs/RELEASE_NOTES.md) for highlights and [CHANGELOG](CHANGELOG.md) for full history.
+> **Release Status**: Current stable release is **v5.0.1** (GA). See [Release Notes](docs/RELEASE_NOTES.md) for highlights and [CHANGELOG](CHANGELOG.md) for full history.
 
 ---
 
@@ -51,7 +51,7 @@
 - **Zero client**: Visitors open a link in Chrome, Edge, Safari, or Firefox — no native app, browser extension, or custom root CA required (see [Browser Compatibility](docs/en/guide/browser-compatibility.md)).
 - **Direct P2P**: The browser and intranet Agent talk directly over an end-to-end encrypted tunnel; the signaling server only introduces peers and never relays or decrypts payload traffic (see [Architecture](docs/en/guide/architecture.md)).
 - **Password stays off the server**: Access passwords are verified mutually inside the encrypted tunnel, so even a compromised signaling server never sees the password or an offline-crackable verifier (see [Security Model](docs/en/guide/security.md)).
-- **One-click share links in the browser**: Once connected as Owner, click the floating status pill to mint path-scoped, read-only, time-limited, revocable visitor links right in the UI — or mint offline via CLI.
+- **One-click share links in the browser**: Once connected as Owner, click the floating status pill to mint path-scoped, read-only-by-default, time-limited, revocable visitor links right in the UI — or mint offline via CLI (pass `-mint-readonly` explicitly for read-only CLI links).
 - **Application-agnostic & sandboxed**: Proxies existing HTTP and WebSocket apps unmodified while isolating each service in its own cross-site browser sandbox so cookies never mix (see [Agent Configuration](docs/en/guide/agent-configuration.md)).
 - **Safe read-only file sharing**: Share a single file or directory with one flag (`-file` / `-dir`); read-only by default, blocking symlink escapes and dotfiles (see [File Server](docs/en/guide/file-server.md)).
 - **Single-binary deployment**: The signaling server embeds all frontend assets, so one executable or one container image is enough to run it (see [Deployment](docs/en/guide/deployment.md)).

@@ -79,36 +79,123 @@ jobs:
           "$(go env GOPATH)/bin/govulncheck" ./...
           bash scripts/gate.sh --full
 
+      - name: Upload Verified Web Frontend Bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
   build-matrix:
-    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: Build (${{ matrix.goos }}/${{ matrix.archive_arch }})
     needs: verify-release-readiness
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         include:
           - goos: linux
             goarch: amd64
+            archive_arch: amd64
             binary_ext: ''
             archive_ext: tar.gz
           - goos: linux
             goarch: arm64
+            archive_arch: arm64
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: '386'
+            archive_arch: '386'
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: arm
+            goarm: '7'
+            archive_arch: armv7
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: arm
+            goarm: '6'
+            archive_arch: armv6
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: arm
+            goarm: '5'
+            archive_arch: armv5
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: mipsle
+            gomips: softfloat
+            archive_arch: mipsle_softfloat
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: mips
+            gomips: softfloat
+            archive_arch: mips_softfloat
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: mips64
+            gomips64: softfloat
+            archive_arch: mips64_softfloat
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: mips64le
+            gomips64: softfloat
+            archive_arch: mips64le_softfloat
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: riscv64
+            archive_arch: riscv64
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: linux
+            goarch: loong64
+            archive_arch: loong64
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: freebsd
+            goarch: amd64
+            archive_arch: amd64
+            binary_ext: ''
+            archive_ext: tar.gz
+          - goos: freebsd
+            goarch: arm64
+            archive_arch: arm64
             binary_ext: ''
             archive_ext: tar.gz
           - goos: windows
             goarch: amd64
+            archive_arch: amd64
             binary_ext: .exe
             archive_ext: zip
           - goos: windows
             goarch: arm64
+            archive_arch: arm64
+            binary_ext: .exe
+            archive_ext: zip
+          - goos: windows
+            goarch: '386'
+            archive_arch: '386'
             binary_ext: .exe
             archive_ext: zip
           - goos: darwin
             goarch: amd64
+            archive_arch: amd64
             binary_ext: ''
             archive_ext: tar.gz
           - goos: darwin
             goarch: arm64
+            archive_arch: arm64
             binary_ext: ''
             archive_ext: tar.gz
 
@@ -125,26 +212,30 @@ jobs:
           go-version: '1.26'
           check-latest: true
 
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - name: Download Verified Web Frontend Bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build Embedded Web Frontend
-        run: |
-          npm --prefix web ci
-          npm --prefix web run build
+          name: web-dist
+          path: web/dist
 
       - name: Compile Binaries
         env:
           CGO_ENABLED: 0
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          MATRIX_GOARM: ${{ matrix.goarm }}
+          MATRIX_GOMIPS: ${{ matrix.gomips }}
+          MATRIX_GOMIPS64: ${{ matrix.gomips64 }}
           BIN_EXT: ${{ matrix.binary_ext }}
           RELEASE_TAG: ${{ needs.verify-release-readiness.outputs.tag }}
         run: |
+          if [ ! -f web/dist/__p2p_gw__/manifest.json ]; then
+            echo "::error::web/dist/__p2p_gw__/manifest.json missing after artifact download"
+            exit 1
+          fi
+          if [ -n "$MATRIX_GOARM" ]; then export GOARM="$MATRIX_GOARM"; fi
+          if [ -n "$MATRIX_GOMIPS" ]; then export GOMIPS="$MATRIX_GOMIPS"; fi
+          if [ -n "$MATRIX_GOMIPS64" ]; then export GOMIPS64="$MATRIX_GOMIPS64"; fi
           mkdir -p build_output
           LDFLAGS="-s -w -buildid= -X main.Version=${RELEASE_TAG}"
           go build -trimpath -ldflags="$LDFLAGS" -o "build_output/agent${BIN_EXT}" ./cmd/agent
@@ -155,7 +246,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.verify-release-readiness.outputs.tag }}
           TARGET_OS: ${{ matrix.goos }}
-          TARGET_ARCH: ${{ matrix.goarch }}
+          TARGET_ARCH: ${{ matrix.archive_arch }}
           BIN_EXT: ${{ matrix.binary_ext }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
         run: |
@@ -196,13 +287,20 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          pattern: webrtc-gateway_*
           path: release_assets
           merge-multiple: true
 
       - name: Generate Checksums
         run: |
           cd release_assets
-          sha256sum * > SHA256SUMS.txt
+          shopt -s nullglob
+          archives=(webrtc-gateway_*)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::error::No release archives found in release_assets"
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -211,7 +309,9 @@ jobs:
           tag_name: ${{ needs.verify-release-readiness.outputs.tag }}
           name: ${{ needs.verify-release-readiness.outputs.tag }} - Zero-Client WebRTC P2P Gateway
           body_path: docs/RELEASE_NOTES.md
-          files: release_assets/*
+          files: |
+            release_assets/webrtc-gateway_*
+            release_assets/SHA256SUMS.txt
           generate_release_notes: true
           draft: false
           prerelease: ${{ needs.verify-release-readiness.outputs.is_prerelease == 'true' }}

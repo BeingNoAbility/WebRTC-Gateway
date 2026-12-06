@@ -1,28 +1,28 @@
 # WebRTC Gateway Release Notes
 
-## [v5.0.0] - 2026-12-04
+## [v5.0.1] - 2026-12-07
 
-> 正式稳定版本（GA）：本版本同时更新 `:v5.0.0` 与 `:latest` 多架构容器镜像标签。完整逐项变更见 [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md)。
+> 稳定维护版本（Patch）：零线协议变更，同时更新 `:v5.0.1` 与 `:latest` 多架构容器镜像标签。完整逐项变更见 [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md)。
 
 ### 中文摘要
 
-- **零客户端 P2P 端到端直连**：访客用标准 Chrome / Edge / Safari / Firefox 打开门户或临时分享链接即可直连内网 HTTP / HTTPS / WebSocket 服务与只读文件，信令服务器只负责撮合连接，绝不中继业务流量或接触访问口令。
-- **跨浏览器引擎与应用兼容加固**：支持按需跨源隔离（`SharedArrayBuffer` / 多线程 WASM）、WebDAV `Destination` 改写与严格子路径禁锢、Firefox / WebKit 原生表单 POST、Gecko `keepalive` 防绕过、RFC 5987 附件名回退、Safari 17–26.x 流式分块回退、非协商 `br`/`deflate` 有界解压、`window.cookieStore` 虚拟化与同标签刷新 Cookie 续用。
-- **访客交互与运维排障升级**：Portal 新增居中连接/报错状态卡片与首页中英一键切换、SW 导航错误页升级为双语零脚本卡片、不支持 SW 的浏览器即时提示（避免 15 秒黑屏等待）；Go 服务端强制每会话 64 条 WebSocket 并发上限、引入单调时钟限频脱敏排障日志与 `-metrics-addr` 启动端口冲突快速失败；配置生成器修复 systemd 路径/权限并拆出 Tier 1 双证书 Nginx 模板。
-- **安全基线与多平台交付**：基于持久化 Ed25519 身份验签、DTLS 内 RFC 9383 SPAKE2+ 双向认证、跨站双域沙箱与 Go `os.Root` 只读适配器；提供 6 平台 `CGO_ENABLED=0` 静态归档（独立顶层目录，含 `SHA256SUMS.txt`）与非特权多架构容器镜像（附 SBOM 与 Provenance）。
+- **19 架构路由与老旧设备预编译支持**：GitHub Releases 预编译静态包（`CGO_ENABLED=0`）由 6 个扩展至 **19 个**，新增 `linux_386`、`linux_armv7/v6/v5`、`linux_mipsle_softfloat` / `mips_softfloat` / `mips64_softfloat` / `mips64le_softfloat`（适配 MT7621 / AR9331 等无 FPU OpenWrt 路由器）、`linux_riscv64`、`linux_loong64`、`freebsd_amd64/arm64`（pfSense / OPNsense / TrueNAS CORE）及 `windows_386`，并纳入 CI 持续交叉编译守卫。
+- **浏览器沙箱安全与兼容性加固**：SW CSP 改写不再将 `script-src 'none'` / `default-src 'none'` 放宽为 `'self'`（仅放行精确双网关脚本 URL 或每响应随机 128-bit `nonce`）；在 Chromium / WebKit 主线程 Fail-Closed 拦截同源同步 XHR 消除信令泄漏；为隧道断连 `502/503/504` 注入防伪造内部标记恢复 SSE 自动重连与未确认 Cookie 保护；Portal 分享弹窗默认勾选「仅只读」。
+- **压缩与进度协议补齐**：Agent 新增零传递依赖纯 Go `zstd` 非协商解压（复用 1024× 炸弹守卫）；透明隧道 Gzip 在正文未改写时保留明文 `Content-Length` 恢复下载进度；SW 为上游 `Z_SYNC_FLUSH` 无尾 Gzip 流补齐有界 `deflate-raw` 回退与 `FHCRC` 强校验。
+- **服务端与 CLI Fail-Closed 加固**：消除 HTTP/2 响应携带 `Connection`/`Upgrade` 导致的 `PROTOCOL_ERROR`；在 `-check`/启动/热重载全链路校验 TLS 证书有效期与配置源 SAN；收紧 `-addr`/`-metrics-addr` 端口碰撞、`-static` 资产完整性、`-revoke-cap` 零密钥生成、RFC 7065 TURN URI、`-portal-url` 严格源与 JSON `-health` 校验。
 
 ### English Summary
 
-- **Zero-Client P2P End-to-End Tunnel**: Visitors open a standard Chrome, Edge, Safari, or Firefox link to reach intranet HTTP / HTTPS / WebSocket apps and read-only files directly — signaling only brokers connections and never relays payloads or sees access passwords.
-- **Cross-Browser & Web Standards Hardening**: On-demand Cross-Origin Isolation (`SharedArrayBuffer` / threaded WASM), WebDAV `Destination` rewriting with strict subpath confinement, Firefox/WebKit native form POST, Gecko `keepalive` protection, RFC 5987 filename fallback, Safari 17–26.x chunked stream fallback, bounded non-negotiated `br`/`deflate` decompression, `window.cookieStore` virtualization, and same-tab reload cookie resume.
-- **Visitor UX & Operations Hardening**: Centered Portal connecting/error cards with one-click ZH/EN switching, zero-script bilingual SW navigation error cards, instant error feedback on SW-blocked browsers (no 15 s blank hang), server-side 64-WS concurrency cap, monotonic rate-limited sanitized operational logs, fail-fast `-metrics-addr` binding, and fixed Config Generator systemd / Tier 1 dual-cert Nginx templates.
-- **Security & Multi-Platform Delivery**: Persistent Ed25519 identity verification, in-DTLS RFC 9383 SPAKE2+ mutual auth, cross-site dual-domain sandboxing, and `os.Root` read-only file serving; shipped as 6-platform static archives (clean top-level folder + `SHA256SUMS.txt`) and non-root multi-arch container images with SBOM and provenance.
+- **19-Target Prebuilt Binaries for Routers, Legacy & BSD Hosts**: Expanded zero-dependency static GitHub Release archives (`CGO_ENABLED=0`) from 6 to **19** targets — adding `linux_386`, `linux_armv7/v6/v5`, `linux_mipsle_softfloat` / `mips_softfloat` / `mips64_softfloat` / `mips64le_softfloat` (safe on FPU-less OpenWrt/Padavan/EdgeRouter devices), `linux_riscv64`, `linux_loong64`, `freebsd_amd64/arm64` (pfSense/OPNsense/TrueNAS CORE), and `windows_386`, guarded continuously by CI cross-compilation.
+- **Browser Sandbox Security & Compatibility Hardening**: SW CSP rewriting never widens `script-src 'none'` / `default-src 'none'` to `'self'` (permitting only exact gateway script URLs or a per-response 128-bit WebCrypto `nonce`); Fail-Closed blocks same-origin main-thread sync XHR on Chromium/WebKit to prevent signaling cookie/path leakage; marks gateway outage `502/503/504` responses to restore SSE `Last-Event-ID` reconnect and cookie retention; defaults Portal Share Modal to read-only.
+- **Compression & Progress Parity**: Added bounded pure-Go non-negotiated upstream `zstd` decompression on Agent, preserved plaintext `Content-Length` across transparent tunnel gzip when bodies are unmodified, and added bounded RFC 1952 (with `FHCRC` CRC16) `Z_SYNC_FLUSH` gzip fallback in SW.
+- **Signaling & CLI Fail-Closed Hardening**: Guarded HTTP/1.1 `Connection`/`Upgrade` headers against HTTP/2 `PROTOCOL_ERROR`; enforced leaf TLS expiry and SAN checks on `-check`, startup, and hot-reload; tightened `-addr`/`-metrics-addr` port collision, `-static` asset checks, pre-keygen `-revoke-cap`, RFC 7065 TURN URI normalization, `-portal-url` origin checks, and JSON `-health` validation.
 
 ### 容器镜像拉取 / Docker Images
 
 ```bash
-docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.0
-docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.0
+docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.1
+docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.1
 # 或拉取最新稳定版 / Or pull the latest stable release tag
 docker pull ghcr.io/beingnoability/webrtc-p2p-server:latest
 docker pull ghcr.io/beingnoability/webrtc-p2p-agent:latest

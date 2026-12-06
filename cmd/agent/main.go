@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -283,7 +285,7 @@ func runAgent(args []string) error {
 	}
 
 	if *metricsAddr != "" {
-		if _, _, err := net.SplitHostPort(strings.TrimSpace(*metricsAddr)); err != nil {
+		if err := validateTCPListenAddr(*metricsAddr); err != nil {
 			return fmt.Errorf("invalid -metrics-addr %q: %w", *metricsAddr, err)
 		}
 	}
@@ -302,6 +304,43 @@ func runAgent(args []string) error {
 	}
 	if *mintMaxConns < 0 {
 		return fmt.Errorf("-mint-max-conns cannot be negative (%d)", *mintMaxConns)
+	}
+	if strings.TrimSpace(*portalURL) != "" {
+		normPortalURL, perr := validatePortalURL(*portalURL)
+		if perr != nil {
+			return perr
+		}
+		*portalURL = normPortalURL
+	}
+
+	// Handle -revoke-cap strictly BEFORE loading/creating an Ed25519 identity key so
+	// revoking a capability in a state file never creates a spurious private key on disk.
+	if strings.TrimSpace(*revokeCap) != "" {
+		if *ephemeralID {
+			return errors.New("-revoke-cap requires persistent identity/state (cannot combine with -ephemeral-identity)")
+		}
+		statePath := strings.TrimSpace(*stateFile)
+		if statePath == "" {
+			keyPath := strings.TrimSpace(*identityKey)
+			if keyPath == "" {
+				cfgDir, err := os.UserConfigDir()
+				if err != nil {
+					return fmt.Errorf("cannot resolve user config dir for state file (pass -state-file or -identity-key): %w", err)
+				}
+				keyPath = filepath.Join(cfgDir, "webrtc-gateway", normNodeID+".ed25519.key")
+			}
+			statePath = keyPath + ".state.json"
+		}
+		capStore, serr := agent.NewCapabilityStoreWithFile(statePath)
+		if serr != nil {
+			return fmt.Errorf("load capability state %q failed: %w", statePath, serr)
+		}
+		jti := strings.TrimSpace(*revokeCap)
+		if rerr := capStore.Revoke(jti); rerr != nil {
+			return fmt.Errorf("revoke capability %q failed: %w", jti, rerr)
+		}
+		fmt.Printf("revoked %s\n", jti)
+		return nil
 	}
 
 	var mintDur time.Duration
@@ -396,29 +435,6 @@ func runAgent(args []string) error {
 		return nil
 	}
 
-	if strings.TrimSpace(*revokeCap) != "" {
-		if *ephemeralID {
-			return errors.New("-revoke-cap requires persistent identity/state (cannot combine with -ephemeral-identity)")
-		}
-		statePath := strings.TrimSpace(*stateFile)
-		if statePath == "" && identity.KeyPath != "" {
-			statePath = identity.KeyPath + ".state.json"
-		}
-		if statePath == "" {
-			return errors.New("-revoke-cap requires a persistent -state-file or -identity-key")
-		}
-		capStore, serr := agent.NewCapabilityStoreWithFile(statePath)
-		if serr != nil {
-			return fmt.Errorf("load capability state %q failed: %w", statePath, serr)
-		}
-		jti := strings.TrimSpace(*revokeCap)
-		if rerr := capStore.Revoke(jti); rerr != nil {
-			return fmt.Errorf("revoke capability %q failed: %w", jti, rerr)
-		}
-		fmt.Printf("revoked %s\n", jti)
-		return nil
-	}
-
 	resolvedSignalSecret, sigFromCLI, err := config.ResolveSecret(
 		*signalSecret, explicit["signal-secret"],
 		"SIGNAL_SECRET", "SIGNAL_SECRET_FILE", fileCfg.SignalSecret,
@@ -451,8 +467,8 @@ func runAgent(args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid -stun-servers: %w", err)
 	}
-	trimmedTurnURL := strings.TrimSpace(*turnURL)
-	if err := validateTURNConfig(trimmedTurnURL, *turnUser, resolvedTurnPass); err != nil {
+	normalizedTurnURL, err := validateTURNConfig(*turnURL, *turnUser, resolvedTurnPass)
+	if err != nil {
 		return err
 	}
 
@@ -574,7 +590,7 @@ func runAgent(args []string) error {
 		WSProxy:             wsProxy,
 		ICEMDNS:             *iceMDNS,
 		STUNServers:         parsedSTUN,
-		TURNURL:             trimmedTurnURL,
+		TURNURL:             normalizedTurnURL,
 		TURNUser:            *turnUser,
 		TURNPass:            resolvedTurnPass,
 		MaxGlobalStream:     *maxStreams,
@@ -766,9 +782,19 @@ func runAgentHealthCheck(probeURL string) error {
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return fmt.Errorf("read health response: %w", err)
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(rawBody, &payload); err != nil || payload.Status != "ok" {
+		return errors.New("unexpected health payload (expected JSON status=\"ok\")")
 	}
 	return nil
 }
@@ -810,21 +836,106 @@ func parseTargetProxyURL(raw string) (*url.URL, error) {
 	}
 }
 
-// validateTURNConfig enforces Fail-Closed TURN URL and credential completeness at startup (P1-6 / G29),
-// matching pion/webrtc's mandatory username + credential requirement.
-func validateTURNConfig(turnURL, turnUser, turnPass string) error {
-	trimmed := strings.TrimSpace(turnURL)
-	if trimmed == "" {
-		return nil
+// validateTCPListenAddr validates a host:port listen address with a strict numeric TCP port (0..65535).
+func validateTCPListenAddr(raw string) error {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(raw))
+	if err != nil {
+		return err
 	}
-	lt := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lt, "turn:") && !strings.HasPrefix(lt, "turns:") {
-		return fmt.Errorf("invalid -turn-url %q (must use turn: or turns: scheme)", trimmed)
+	if portStr == "" {
+		return errors.New("empty port")
 	}
-	if strings.TrimSpace(turnUser) == "" || turnPass == "" {
-		return fmt.Errorf("-turn-url requires non-empty -turn-user and -turn-pass (TURN_PASS / TURN_PASS_FILE)")
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return fmt.Errorf("non-numeric port %q", portStr)
+		}
+	}
+	pNum, err := strconv.Atoi(portStr)
+	if err != nil || pNum < 0 || pNum > 65535 {
+		return fmt.Errorf("port %q out of range (0..65535)", portStr)
 	}
 	return nil
+}
+
+var rfc7065TURNURIRe = regexp.MustCompile(`(?i)^turns?:(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?(?:\?transport=(udp|tcp))?$`)
+
+// validateTURNConfig enforces Fail-Closed RFC 7065 TURN URI syntax and credential completeness
+// at startup / -check time, returning a lowercased canonical URI compatible with pion/stun/v4's
+// case-sensitive ?transport=udp|tcp parser.
+func validateTURNConfig(turnURL, turnUser, turnPass string) (string, error) {
+	trimmed := strings.TrimSpace(turnURL)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.Contains(trimmed, "//") {
+		return "", fmt.Errorf("invalid -turn-url %q (RFC 7065 TURN URI must not contain \"//\", e.g. turn:host:3478?transport=udp)", trimmed)
+	}
+	m := rfc7065TURNURIRe.FindStringSubmatch(trimmed)
+	if m == nil {
+		return "", fmt.Errorf("invalid -turn-url %q (must match RFC 7065 turn[s]:host[:port][?transport=udp|tcp])", trimmed)
+	}
+	host := m[1]
+	if strings.Trim(host, ".") == "" || strings.Contains(host, "..") {
+		return "", fmt.Errorf("invalid -turn-url %q: malformed host", trimmed)
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		if net.ParseIP(host[1:len(host)-1]) == nil {
+			return "", fmt.Errorf("invalid -turn-url %q: invalid IPv6 host", trimmed)
+		}
+	}
+	if m[2] != "" {
+		pNum, err := strconv.Atoi(m[2])
+		if err != nil || pNum < 1 || pNum > 65535 {
+			return "", fmt.Errorf("invalid -turn-url %q: port must be between 1 and 65535", trimmed)
+		}
+	}
+	if strings.TrimSpace(turnUser) == "" || turnPass == "" {
+		return "", fmt.Errorf("-turn-url requires non-empty -turn-user and -turn-pass (TURN_PASS / TURN_PASS_FILE)")
+	}
+	return strings.ToLower(trimmed), nil
+}
+
+// validatePortalURL validates an explicit -portal-url Fail-Closed (http:// or https:// origin only,
+// rejecting javascript:/ftp: schemes, embedded userinfo, paths, queries, fragments, or CTL bytes).
+func validatePortalURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", fmt.Errorf("invalid -portal-url: contains control characters (Fail-Closed)")
+		}
+	}
+	pu, err := url.Parse(trimmed)
+	if err != nil || pu.Hostname() == "" {
+		return "", fmt.Errorf("invalid -portal-url %q (expected https://portal.example.com)", cliLogSanitizer.Replace(trimmed))
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("invalid -portal-url scheme %q (must be http or https) (Fail-Closed)", cliLogSanitizer.Replace(pu.Scheme))
+	}
+	if pu.User != nil {
+		return "", errors.New("invalid -portal-url: embedded userinfo is not allowed (Fail-Closed)")
+	}
+	if strings.HasSuffix(pu.Host, ":") || strings.ContainsAny(pu.Host, " \t\\;'\"<>") {
+		return "", fmt.Errorf("invalid -portal-url %q: malformed host (Fail-Closed)", cliLogSanitizer.Replace(trimmed))
+	}
+	if strings.HasPrefix(pu.Host, "[") {
+		if net.ParseIP(pu.Hostname()) == nil {
+			return "", fmt.Errorf("invalid -portal-url %q: invalid IPv6 host (Fail-Closed)", cliLogSanitizer.Replace(trimmed))
+		}
+	}
+	if (pu.Path != "" && pu.Path != "/") || pu.ForceQuery || pu.RawQuery != "" || pu.Fragment != "" || strings.Contains(trimmed, "#") {
+		return "", fmt.Errorf("invalid -portal-url %q: must be an origin without path, query, or fragment (Fail-Closed)", cliLogSanitizer.Replace(trimmed))
+	}
+	if port := pu.Port(); port != "" {
+		pNum, perr := strconv.Atoi(port)
+		if perr != nil || pNum < 1 || pNum > 65535 {
+			return "", fmt.Errorf("invalid -portal-url %q: port must be between 1 and 65535", cliLogSanitizer.Replace(trimmed))
+		}
+	}
+	return scheme + "://" + pu.Host, nil
 }
 
 // formatSafePortalOrigin returns canonical "scheme://host" for startup Pinned Portal URL logging,

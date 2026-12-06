@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -29,11 +30,22 @@ var (
 // IsSupportedDecompressEncoding reports whether enc is handled by Agent streaming decompression.
 func IsSupportedDecompressEncoding(enc string) bool {
 	switch strings.ToLower(strings.TrimSpace(enc)) {
-	case "gzip", "x-gzip", "deflate", "br":
+	case "gzip", "x-gzip", "deflate", "br", "zstd":
 		return true
 	default:
 		return false
 	}
+}
+
+type zstdCloser struct {
+	d *zstd.Decoder
+}
+
+func (c zstdCloser) Close() error {
+	if c.d != nil {
+		c.d.Close()
+	}
+	return nil
 }
 
 type countingReader struct {
@@ -137,6 +149,16 @@ func wrapSingleDecompressLayer(src io.Reader, encoding string) (io.Reader, io.Cl
 		return fr, fr, false, nil
 	case "br":
 		return brotli.NewReader(br), nil, false, nil
+	case "zstd":
+		zr, err := zstd.NewReader(br,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderMaxWindow(8<<20),
+		)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return zr, zstdCloser{d: zr}, false, nil
 	default:
 		return nil, nil, false, errors.New("proxy: unsupported upstream content-encoding")
 	}
@@ -167,7 +189,7 @@ func (g *layerRatioGuardReader) Read(p []byte) (int, error) {
 }
 
 // NewUpstreamDecompressChain wraps a single- or multi-layer (up to 4 layers) non-negotiated
-// compressed upstream response body (`br`, `deflate`, `gzip`, `x-gzip`) in reverse RFC 9110 §8.4
+// compressed upstream response body (`br`, `deflate`, `zstd`, `gzip`, `x-gzip`) in reverse RFC 9110 §8.4
 // order, enforcing a unified raw-wire 1024x decompression-bomb guard across every layer.
 // Ownership of closing `body` remains with the caller.
 func NewUpstreamDecompressChain(body io.Reader, encodings []string) (io.ReadCloser, bool, error) {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/coder/websocket"
+	"github.com/klauspost/compress/zstd"
 
 	"webrtc-gateway/pkg/protocol"
 )
@@ -217,7 +218,7 @@ func TestHTTPProxyMultiEncodingStrongETagAndContentLength(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/multi-enc":
-			w.Header().Add("Content-Encoding", "zstd")
+			w.Header().Add("Content-Encoding", "x-custom-codec")
 			w.Header().Add("Content-Encoding", "gzip")
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write([]byte("raw-multi-encoded"))
@@ -282,7 +283,7 @@ func TestHTTPProxyMultiEncodingStrongETagAndContentLength(t *testing.T) {
 		return resp, body
 	}
 
-	// 1. Multi Content-Encoding (br + gzip) must not set RespFlagDecompressGzip.
+	// 1. Unknown multi Content-Encoding (x-custom-codec + gzip) must not set RespFlagDecompressGzip.
 	rMulti, bMulti := doReq("GET", "/multi-enc", nil, false)
 	if rMulti.RespFlags&protocol.RespFlagDecompressGzip != 0 || string(bMulti) != "raw-multi-encoded" {
 		t.Fatalf("multi Content-Encoding wrongly flagged for gzip decompress: flags=%#x body=%q", rMulti.RespFlags, string(bMulti))
@@ -1302,5 +1303,199 @@ func TestHTTPProxy_TargetSubpathBlocksDestinationEscapeForOwnerAndRootCap(t *tes
 	defer mu.Unlock()
 	if upstreamHits != 1 || lastDest != upstream.URL+"/dav/dst.txt" {
 		t.Fatalf("expected 1 upstream hit with Destination=%q, got hits=%d dest=%q", upstream.URL+"/dav/dst.txt", upstreamHits, lastDest)
+	}
+}
+
+func TestRound8_ZstdDecompressionBombAndContentLengthPreservation(t *testing.T) {
+	zenc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zenc.Close()
+
+	plainZstd := []byte("<html><head><title>ZS</title></head><body>" + strings.Repeat("ZSTD-OK-", 200) + "</body></html>")
+	zstdBytes := zenc.EncodeAll(plainZstd, nil)
+
+	// Stacked `zstd, gzip`: inner zstd wrapped in outer gzip.
+	var stackedBuf bytes.Buffer
+	gzw := gzip.NewWriter(&stackedBuf)
+	_, _ = gzw.Write(zstdBytes)
+	_ = gzw.Close()
+
+	// Zstd decompression bomb: 17 MiB of zeros compresses to ~2 KiB (>1024x expansion at >=16 MiB).
+	bombRaw := make([]byte, 17*1024*1024)
+	bombZstd := zenc.EncodeAll(bombRaw, nil)
+
+	// Uncompressed >=1024 B text response (triggers Agent transparent tunnel gzip).
+	plain2048 := bytes.Repeat([]byte("A"), 2048)
+
+	// Upstream gzipped response (triggers passthroughGzip, MUST strip compressed Content-Length).
+	var upGzBuf bytes.Buffer
+	gzUp := gzip.NewWriter(&upGzBuf)
+	_, _ = gzUp.Write(plain2048)
+	_ = gzUp.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/zstd":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "zstd")
+			w.Header().Set("ETag", `"zstd-strong"`)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(zstdBytes)))
+			_, _ = w.Write(zstdBytes)
+		case "/zstd-gzip":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Encoding", "zstd, gzip")
+			_, _ = w.Write(stackedBuf.Bytes())
+		case "/zstd-bomb":
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Encoding", "zstd")
+			_, _ = w.Write(bombZstd)
+		case "/zstd-bad":
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Encoding", "zstd")
+			_, _ = w.Write([]byte("not-valid-zstd-frame"))
+		case "/plain-2048":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(plain2048)))
+			_, _ = w.Write(plain2048)
+		case "/upstream-gzip":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", upGzBuf.Len()))
+			_, _ = w.Write(upGzBuf.Bytes())
+		}
+	}))
+	defer upstream.Close()
+
+	pol, err := NewDestinationPolicy(upstream.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(target string, fetchCtx uint8) (*protocol.ResponseHeaders, []byte, error) {
+		cm, sm := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
+			hp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+		}()
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: fetchCtx,
+			Method:   "GET",
+			Target:   target,
+		})
+		st, err := cm.OpenStream(tlv, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer st.Close()
+		rb, err := st.ReadResponseHeaders(context.Background())
+		if err != nil {
+			<-done
+			return nil, nil, err
+		}
+		resp, _ := protocol.DecodeResponseHeaders(rb)
+		body, rerr := io.ReadAll(st)
+		<-done
+		return resp, body, rerr
+	}
+
+	findHdr := func(resp *protocol.ResponseHeaders, name string) (string, bool) {
+		for _, h := range resp.Headers {
+			if h.Name == name {
+				return h.Value, true
+			}
+		}
+		return "", false
+	}
+
+	gunzip := func(raw []byte) []byte {
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("gunzip init: %v", err)
+		}
+		defer gr.Close()
+		out, err := io.ReadAll(gr)
+		if err != nil {
+			t.Fatalf("gunzip read: %v", err)
+		}
+		return out
+	}
+
+	// 1. Non-negotiated zstd decoded by Agent, re-gzipped for SW, strong ETag weakened, compressed Content-Length stripped.
+	rZ, bZ, err := doReq("/zstd", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
+	if err != nil || rZ.Status != 200 {
+		t.Fatalf("/zstd failed: status=%v err=%v", rZ, err)
+	}
+	if rZ.RespFlags&protocol.RespFlagDecompressGzip == 0 {
+		t.Fatalf("expected RespFlagDecompressGzip for re-gzipped decoded zstd HTML")
+	}
+	if _, hasCE := findHdr(rZ, "content-encoding"); hasCE {
+		t.Fatalf("content-encoding must be stripped after zstd decode")
+	}
+	if _, hasCL := findHdr(rZ, "content-length"); hasCL {
+		t.Fatalf("upstream compressed content-length must be stripped after zstd decode")
+	}
+	if etag, _ := findHdr(rZ, "etag"); etag != `W/"zstd-strong"` {
+		t.Fatalf("expected weakened ETag W/\"zstd-strong\", got %q", etag)
+	}
+	if !bytes.Equal(gunzip(bZ), plainZstd) {
+		t.Fatalf("decoded /zstd plaintext mismatch")
+	}
+
+	// 2. Stacked zstd + gzip decoded cleanly.
+	rStack, bStack, err := doReq("/zstd-gzip", protocol.FetchCtxSameOriginClient)
+	if err != nil || rStack.Status != 200 || !bytes.Equal(bStack, plainZstd) {
+		t.Fatalf("/zstd-gzip failed: status=%v len=%d err=%v", rStack, len(bStack), err)
+	}
+
+	// 3. Negative: invalid zstd body fails closed with 502.
+	rBad, _, err := doReq("/zstd-bad", protocol.FetchCtxSameOriginClient)
+	if err != nil || rBad.Status != http.StatusBadGateway {
+		t.Fatalf("invalid zstd must return 502, got status=%v err=%v", rBad, err)
+	}
+
+	// 4. Negative: zstd decompression bomb triggers ErrDecompressionBomb and resets stream (never delivers 17 MiB).
+	_, bBomb, bombErr := doReq("/zstd-bomb", protocol.FetchCtxSameOriginClient)
+	if bombErr == nil && len(bBomb) >= 17*1024*1024 {
+		t.Fatalf("zstd decompression bomb was not blocked (delivered %d bytes)", len(bBomb))
+	}
+
+	// 5. Uncompressed >=1024 B response compressed via transparent tunnel gzip MUST preserve exact plaintext Content-Length!
+	rPlain, bPlain, err := doReq("/plain-2048", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
+	if err != nil || rPlain.Status != 200 {
+		t.Fatalf("/plain-2048 failed: err=%v", err)
+	}
+	if rPlain.RespFlags&protocol.RespFlagDecompressGzip == 0 {
+		t.Fatalf("expected transparent tunnel gzip on /plain-2048")
+	}
+	if cl, ok := findHdr(rPlain, "content-length"); !ok || cl != "2048" {
+		t.Fatalf("A4 regression: uncompressed >=1024B tunnel-gzipped response must preserve Content-Length=2048, got ok=%v val=%q", ok, cl)
+	}
+	if !bytes.Equal(gunzip(bPlain), plain2048) {
+		t.Fatalf("/plain-2048 decompressed payload mismatch")
+	}
+
+	// 6. Upstream already-gzipped response (passthroughGzip) MUST STILL strip compressed Content-Length!
+	rUpGz, bUpGz, err := doReq("/upstream-gzip", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
+	if err != nil || rUpGz.Status != 200 {
+		t.Fatalf("/upstream-gzip failed: err=%v", err)
+	}
+	if _, hasCL := findHdr(rUpGz, "content-length"); hasCL {
+		t.Fatalf("passthroughGzip must strip upstream compressed Content-Length")
+	}
+	if !bytes.Equal(gunzip(bUpGz), plain2048) {
+		t.Fatalf("/upstream-gzip decompressed payload mismatch")
 	}
 }

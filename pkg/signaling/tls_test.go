@@ -144,3 +144,101 @@ func TestReloadingCertProvider_HotReload(t *testing.T) {
 		t.Fatalf("P2-9 regression: same-mtime atomic inode replacement did not hot-reload, got CN %q", leaf3.Subject.CommonName)
 	}
 }
+
+func writeTempCertWithParams(t *testing.T, dir, cn string, dnsNames []string, notBefore, notAfter time.Time) (string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dnsNames,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
+func TestRound8_CertValidationAndHotReloadRejectsInvalid(t *testing.T) {
+	now := time.Now()
+
+	// 1. Expired leaf cert MUST fail closed on initial load.
+	expDir := t.TempDir()
+	expCert, expKey := writeTempCertWithParams(t, expDir, "expired.example.com", []string{"portal.example.com"}, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	if _, err := NewReloadingCertProvider(expCert, expKey, "portal.example.com"); err == nil {
+		t.Fatal("A9 regression: expired certificate must be rejected on startup/-check")
+	}
+
+	// 2. Not-yet-valid leaf cert MUST fail closed on initial load.
+	futureDir := t.TempDir()
+	futCert, futKey := writeTempCertWithParams(t, futureDir, "future.example.com", []string{"portal.example.com"}, now.Add(time.Hour), now.Add(2*time.Hour))
+	if _, err := NewReloadingCertProvider(futCert, futKey, "portal.example.com"); err == nil {
+		t.Fatal("A9 regression: not-yet-valid certificate must be rejected on startup/-check")
+	}
+
+	// 3. SAN mismatch MUST fail closed when expectedHosts are supplied.
+	sanDir := t.TempDir()
+	sanCert, sanKey := writeTempCertWithParams(t, sanDir, "wrong.example.com", []string{"wrong.example.com"}, now.Add(-time.Hour), now.Add(time.Hour))
+	if _, err := NewReloadingCertProvider(sanCert, sanKey, "portal.example.com", "sbx-probe.sandbox.example.net"); err == nil {
+		t.Fatal("A9 regression: SAN-mismatched certificate must be rejected")
+	}
+
+	// 4. Valid portal + wildcard sandbox SAN passes, and hot-reloading an expired replacement keeps the active cert intact!
+	okDir := t.TempDir()
+	okCert, okKey := writeTempCertWithParams(
+		t,
+		okDir,
+		"portal.example.com",
+		[]string{"portal.example.com", "*.sandbox.example.net"},
+		now.Add(-time.Hour),
+		now.Add(2*time.Hour),
+	)
+	prov, err := NewReloadingCertProvider(okCert, okKey, "portal.example.com", "sbx-probe.sandbox.example.net")
+	if err != nil {
+		t.Fatalf("expected valid multi-SAN cert to pass, got: %v", err)
+	}
+
+	// Overwrite with an expired cert and force reload check; active cert MUST remain portal.example.com.
+	writeTempCertWithParams(
+		t,
+		okDir,
+		"bad-rotated.example.com",
+		[]string{"portal.example.com", "*.sandbox.example.net"},
+		now.Add(-3*time.Hour),
+		now.Add(-time.Hour),
+	)
+	futureMtime := now.Add(10 * time.Second)
+	_ = os.Chtimes(okCert, futureMtime, futureMtime)
+	_ = os.Chtimes(okKey, futureMtime, futureMtime)
+	prov.mu.Lock()
+	prov.lastCheck = time.Time{}
+	prov.mu.Unlock()
+
+	active, err := prov.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate should continue serving previous valid cert: %v", err)
+	}
+	if active.Leaf == nil || active.Leaf.Subject.CommonName != "portal.example.com" {
+		t.Fatalf("A9 regression: hot-reload must reject expired replacement and preserve active cert, got leaf=%v", active.Leaf)
+	}
+}

@@ -22,7 +22,7 @@ WebRTC Gateway runs strictly on standard browser APIs (WebRTC, Service Worker, F
 
 ---
 
-## 2. Six Practical Limits You May Notice
+## 2. Seven Practical Limits You May Notice
 
 These boundaries come from browser security specifications rather than app-specific quirks:
 
@@ -30,8 +30,9 @@ These boundaries come from browser security specifications rather than app-speci
 2. **Native browser HTTP Basic Auth popups do not appear**: Legacy apps relying solely on browser-native `401 + WWW-Authenticate` dialogs will not trigger a popup inside a Service Worker cross-origin iframe (app login forms and scripted `Authorization` headers work normally). Workaround: see [Local Reverse-Proxy Pattern 4](./reverse-proxy-recipes.md#pattern-4-adjusting-forwarding-headers-and-injecting-upstream-auth-headers).
 3. **Apps with JS frame-busting (`window.top !== window.self`)**: Proxied apps run inside Portal's isolated iframe, and the HTML spec forbids spoofing `window.top`. Disable anti-framing checks in the target app if needed.
 4. **`window.open(..., '_blank')` or full tab refresh prompts for the gateway password again**: Gateway passwords stay strictly in tab RAM and are wiped on unload; however, **as long as the Agent stays running, refreshing the same tab automatically restores the target app's login cookies**. Normal links and `<a download>` stream inside the current tab without re-prompting.
-5. **Apps requiring `SharedArrayBuffer` / multi-threaded WASM**: Start the Agent with `-cross-origin-isolated` (or click the "Enable Isolated Mode" banner in Portal; capability share links require enabling it on the Agent beforehand).
+5. **Apps requiring `SharedArrayBuffer` / multi-threaded WASM**: Start the Agent with `-cross-origin-isolated` (required upfront for capability share links); if not pre-enabled and the upstream returns `COOP + COEP` headers, password-authenticated sessions show the "Enable Isolated Mode" banner in Portal while `-allow-public` sessions auto-switch seamlessly to `/?coi=1`.
 6. **In-app WebViews and certain Linux distro `chromium` packages**: Messaging in-app browsers (WeChat/Telegram) and some distro-packaged `chromium` builds block cross-site Service Workers by default. Open the link in official Chrome, Edge, Safari, or Firefox instead.
+7. **Main-thread synchronous XHR (`XMLHttpRequest.open(..., false)`) is unavailable on Chromium / Safari**: Chrome, Edge, and Safari bypass Service Workers for main-thread Window synchronous XHRs. To uphold zero data relay and prevent leaking request paths, bodies, or cookie mutations to the public signaling server, the gateway blocks same-origin main-thread sync XHR Fail-Closed with `NetworkError` on Chromium and Safari (async XHR/`fetch`, Web Worker sync XHR, and Firefox main-thread sync XHR all route through the SW tunnel normally).
 
 ---
 
@@ -44,8 +45,8 @@ These boundaries come from browser security specifications rather than app-speci
 
 ### 2. Cross-Engine Compatibility and Security Details (Reference)
 
-- **Cookie and storage isolation**: `HttpOnly` cookies live exclusively in the Agent's RAM `ProxyCookieJar` (unaffected by Safari ITP); script-visible cookies (`document.cookie` and `window.cookieStore`) run in an in-memory mirror synced over the encrypted tunnel without writing real browser cookies.
-- **Upload progress, streaming downloads, and decompression**: Across SW interception differences, the gateway automatically restores `Content-Length`, Chromium `xhr.upload.onprogress`, streaming `<a download>`, RFC 5987 ASCII `filename` fallbacks (preventing Safari from appending `.html`), SSE `Last-Event-ID` reconnects, and bounded streaming decompression for native Gzip plus non-negotiated upstream `br`/`deflate`.
+- **Cookie and storage isolation**: `HttpOnly` cookies live exclusively in the Agent's RAM `ProxyCookieJar` (unaffected by Safari ITP); script-visible cookies (`document.cookie` and `window.cookieStore`, with mirrored `cookieStore` entries reporting `sameSite: 'strict'`) run in an in-memory mirror synced over the encrypted tunnel without writing real browser cookies. Server-side `ProxyCookieJar` enforces independent 256-cookie limits per table (`httpOnly` / `visible`) with a 128-cookie visible mirror cap in the browser; separate tabs targeting the same node maintain independent cookie jars (same-tab refreshes resume the tab's jar while the Agent stays running).
+- **Upload progress, streaming downloads, and decompression**: Across SW interception differences, the gateway automatically restores request `Content-Length`, plaintext `Content-Length` on transparently tunnel-gzipped uncompressed responses (preserving `XHR.lengthComputable`), Chromium `xhr.upload.onprogress`, streaming `<a download>`, RFC 5987 ASCII `filename` fallbacks (preventing Safari from appending `.html`), SSE `Last-Event-ID` and data-plane outage auto-reconnects, and bounded streaming decompression for native Gzip (including a bounded <= 64 KiB `Z_SYNC_FLUSH` trailerless fallback) plus non-negotiated upstream `br`, `deflate`, and `zstd`. WebSocket proxying does not forward `permessage-deflate` (`Sec-WebSocket-Extensions` is stripped at the handshake boundary).
 - **Header normalization and WebDAV**: Standard headers added by browsers after SW interception (`User-Agent`, `Accept-Language`, `Sec-Fetch-*`) and same-origin WebDAV `Destination` headers are normalized from trusted context while suppressing Go's default `Go-http-client/1.1` user agent.
 - **Firefox / WebKit engine boundaries**:
   - Gecko routes `fetch(..., { keepalive: true })` around the SW directly to the network, so the patch downgrades same-origin Gecko fetches to `keepalive: false` (use `navigator.sendBeacon()` for unload telemetry);

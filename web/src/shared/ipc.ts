@@ -81,7 +81,7 @@ export type RequestPortDownMsg =
     }
   | { type: 'RESP_CHUNK'; data: ArrayBuffer }
   | { type: 'RESP_DONE' }
-  | { type: 'RESP_ERROR'; status: number; message: string };
+  | { type: 'RESP_ERROR'; status: number; message: string; transient?: boolean };
 
 // SW -> Portal over per-request MessagePort
 export type RequestPortUpMsg =

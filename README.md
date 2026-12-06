@@ -19,7 +19,7 @@
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E7%88%B1%E5%8F%91%E7%94%B5-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
 
 > [!IMPORTANT]
-> **版本状态**：当前为 **v5.0.0** 正式稳定版本（GA）。版本亮点见 [发布说明](docs/RELEASE_NOTES.md)，完整变更记录见 [CHANGELOG](CHANGELOG.md)。
+> **版本状态**：当前为 **v5.0.1** 正式稳定版本（GA）。版本亮点见 [发布说明](docs/RELEASE_NOTES.md)，完整变更记录见 [CHANGELOG](CHANGELOG.md)。
 
 ---
 
@@ -51,7 +51,7 @@
 - **零客户端**：访客用 Chrome、Edge、Safari、Firefox 等标准浏览器打开链接即可访问，无需安装软件、插件或根证书（详见[浏览器兼容性](docs/guide/browser-compatibility.md)）。
 - **P2P 端到端直连**：浏览器与内网 Agent 直接建立加密通道，信令服务器只负责牵线搭桥，不转发也不解密业务流量（详见[系统架构](docs/guide/architecture.md)）。
 - **访问口令不经过服务器**：口令仅在端到端加密通道内双向验证，即使信令服务器被攻破也拿不到口令或其可离线破解的校验值（详见[安全模型](docs/guide/security.md)）。
-- **浏览器内一键发分享链接**：管理员连接后，点右下角状态浮球即可在网页里一键生成限定路径、只读、限时、可随时撤销的访客链接，也支持命令行离线签发。
+- **浏览器内一键发分享链接**：管理员连接后，点右下角状态浮球即可在网页里一键生成限定路径、默认只读、限时、可随时撤销的访客链接，也支持命令行离线签发（CLI `-mint-link` 需显式加 `-mint-readonly` 收紧只读）。
 - **应用中立与独立沙箱**：原样代理现有 HTTP / WebSocket 服务，无需改造业务应用；每个内网服务运行在独立沙箱中，Cookie 与本地存储不会串站（详见[Agent 配置](docs/guide/agent-configuration.md)）。
 - **安全的只读文件分享**：一条命令即可分享单个文件或目录（`-file` / `-dir`），默认只读，并拒绝软链接越界与隐藏文件（详见[文件服务器](docs/guide/file-server.md)）。
 - **单文件部署**：信令服务器已内嵌全部前端静态资源，一个二进制文件或容器镜像即可运行（详见[生产部署](docs/guide/deployment.md)）。

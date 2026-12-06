@@ -371,7 +371,9 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
     keyPath = path.join(tmpDir, 'privkey.pem')
     execFileSync('openssl', [
       'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-      '-nodes', '-subj', '/CN=portal.example.com', '-days', '1',
+      '-nodes', '-subj', '/CN=portal.example.com',
+      '-addext', 'subjectAltName=DNS:portal.example.com,DNS:*.sandbox.example.net,DNS:*.sbx.example.com,DNS:app.example.net',
+      '-days', '1',
       '-keyout', keyPath, '-out', certPath,
     ], { stdio: 'ignore' })
   } catch {
