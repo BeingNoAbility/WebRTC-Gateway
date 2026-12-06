@@ -124,3 +124,63 @@ jobs:
           AGENT_BIN: ${{ github.workspace }}/bin/agent
           SIGNAL_BIN: ${{ github.workspace }}/bin/signal
         run: node --test --test-timeout=120000 test/e2e/browser_suite.test.mjs
+
+  cross-compile:
+    name: Cross-Compile Release Targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Embedded Web Frontend
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+      - name: Cross-Compile All Non-Host Release Targets
+        run: |
+          set -euo pipefail
+          TARGETS=(
+            "linux arm64"
+            "linux 386"
+            "linux arm GOARM=7"
+            "linux arm GOARM=6"
+            "linux arm GOARM=5"
+            "linux mipsle GOMIPS=softfloat"
+            "linux mips GOMIPS=softfloat"
+            "linux mips64 GOMIPS64=softfloat"
+            "linux mips64le GOMIPS64=softfloat"
+            "linux riscv64"
+            "linux loong64"
+            "freebsd amd64"
+            "freebsd arm64"
+            "windows amd64"
+            "windows arm64"
+            "windows 386"
+            "darwin amd64"
+            "darwin arm64"
+          )
+          for spec in "${TARGETS[@]}"; do
+            read -r goos goarch extra <<< "$spec"
+            echo "==> Cross-compiling ${goos}/${goarch}${extra:+ (${extra})}"
+            env CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" ${extra:+"$extra"} \
+              go build -trimpath -o /dev/null ./cmd/agent
+            env CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" ${extra:+"$extra"} \
+              go build -trimpath -tags embedweb -o /dev/null ./cmd/signal
+          done

@@ -33,9 +33,9 @@ Choose the isolation tier matching your domain and TLS certificate setup:
 
 Whether running binaries directly or in standalone containers (export exact files with the [Interactive Config Generator](./config-generator), or see [Server Use Cases](./server-use-cases) for advanced recipes), verify these four items before going live:
 
-1. **Preserve `Host`, WebSocket upgrade, and client IP**: When terminating TLS in Nginx or Caddy, forward the original `Host` (use `proxy_set_header Host $http_host;` in Nginx), `X-Forwarded-For`, and WebSocket `Upgrade` headers, and add your proxy subnet to `-trusted-proxies` (include your Docker bridge CIDR such as `172.17.0.0/16` when a host proxy fronts a container) so visitors do not share one rate-limit bucket. Enable TLS 1.3 with hybrid post-quantum key exchange (such as `X25519MLKEM768`) on the reverse proxy to match the built-in Go 1.26 TLS HNDL baseline.
+1. **Preserve `Host`, WebSocket upgrade, and client IP**: When terminating TLS in Nginx or Caddy, forward the original `Host` (use `proxy_set_header Host $http_host;` in Nginx and `header_up Host {http.request.hostport}` on non-443 Caddy listeners), `X-Forwarded-For`, and WebSocket `Upgrade` headers, and add your proxy subnet to `-trusted-proxies` (when publishing a container via Docker `-p`, the container sees the Docker bridge gateway IP as the peer address, so you MUST include that bridge CIDR such as `172.17.0.0/16` in `-trusted-proxies` for `-client-ip-header` and `X-Forwarded-For` to be honored) so visitors do not share one rate-limit bucket. Enable TLS 1.3 with hybrid post-quantum key exchange (such as `X25519MLKEM768`) on the reverse proxy to match the built-in Go 1.26 TLS HNDL baseline.
 2. **Persist node bindings and identities**: Configure `bound_keys_file` (e.g. `/var/lib/webrtc-gateway/bound-keys.json`) on Signal so restarts preserve node ownership, and persist `identity_key` and `state_file` on each Agent so browser key pins and share-link revocations survive restarts.
-3. **Unprivileged ports and secret files**: Official container images run as `UID 10001` with `read_only: true` and `cap_drop: [ALL]`. For direct TLS inside Docker, listen on `0.0.0.0:8443` and map `443:8443` on the host. Use `-node-secrets-file` to isolate per-node secrets in multi-node setups.
+3. **Unprivileged ports, built-in `HEALTHCHECK`, and secret files**: Official container images run as `UID 10001` with `read_only: true` and `cap_drop: [ALL]`. For direct TLS inside Docker, listen on `0.0.0.0:8443` and map `443:8443` on the host, passing `ADDR=0.0.0.0:8443` and `TLS_CERT`/`TLS_KEY` (or `TLS_AUTO=true`) via environment variables rather than CLI flags alone so the image's built-in `HEALTHCHECK` (`/app/server -health`) probes the matching address and scheme; ensure rotated certificate files stay readable by `UID 10001`. Use `-node-secrets-file` to isolate per-node secrets in multi-node setups.
 4. **Run `-check` pre-flight validation**:
 
 ```bash
@@ -51,9 +51,25 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access.secret \
 
 ---
 
-## 3. Building Standalone Binaries from Source
+## 3. Prebuilt Release Architectures and Building from Source
 
-To compile from source instead of downloading [GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) binaries or pulling container images, run `make build` at the repository root to bundle the frontend and embed it into `./bin/signal`:
+Every [GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) tag publishes zero-dependency static archives (`CGO_ENABLED=0`, bundling `agent`, `signal`, and example configs) covering standard hosts as well as legacy hardware, routers, and BSD firewall appliances:
+
+| Platform & Archive Suffix | Typical Devices and Systems |
+| :--- | :--- |
+| `linux_amd64` / `linux_arm64` | Standard Linux servers, NAS boxes, x86_64/ARM64 routers (MT7981/MT7986, RK3568/RK3588, NanoPi, Raspberry Pi 3/4/5 64-bit) |
+| `linux_386` / `windows_386` | Legacy 32-bit x86 thin clients, industrial PCs, older x86 NAS units, and 32-bit Windows hosts |
+| `linux_armv7` / `linux_armv6` / `linux_armv5` | OpenWrt ARMv7 routers (IPQ40xx/IPQ806x/BCM470x/MT7623), Asuswrt-Merlin ARMv7, Raspberry Pi 1/Zero/2/3 (32-bit), older ARMv5 Kirkwood NAS (`armv5` serves as the soft-float fallback) |
+| `linux_mipsle_softfloat` / `linux_mips_softfloat` | FPU-less MIPS routers running OpenWrt / Padavan / EdgeRouter X (choose `mipsle_softfloat` for little-endian MT7621/MT7620/MT7628; `mips_softfloat` for big-endian AR9331/AR9344/QCA9531) |
+| `linux_mips64_softfloat` / `linux_mips64le_softfloat` | Cavium Octeon MIPS64 routers (e.g. EdgeRouter Lite/4) and legacy MIPS64LE Linux hosts |
+| `linux_riscv64` / `linux_loong64` | RISC-V SBCs / OpenWrt `riscv64` routers and LoongArch64 hosts |
+| `freebsd_amd64` / `freebsd_arm64` | pfSense, OPNsense, TrueNAS CORE, and FreeBSD router appliances |
+| `windows_amd64` / `windows_arm64` / `darwin_amd64` / `darwin_arm64` | Windows and macOS desktops and servers |
+
+> [!TIP]
+> The statically linked `agent` binary is ~11–14 MiB uncompressed (router deployments only need to copy `agent`, not `signal`). On legacy routers with 8/16 MiB onboard flash, run `agent` from a USB `extroot` overlay or unpack into `/tmp` when RAM permits.
+
+To compile from source instead of downloading prebuilt binaries or pulling container images, run `make build` at the repository root to bundle the frontend and embed it into `./bin/signal`:
 
 ```bash
 make build

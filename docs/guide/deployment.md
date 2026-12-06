@@ -33,9 +33,9 @@ WebRTC Gateway 以单一权威 Go 信令服务（`cmd/signal`）内嵌全部前�
 
 无论是直接运行二进制还是使用独立容器（完整配置可从 [交互式配置生成器](./config-generator) 导出，进阶场景模板见 [服务端部署用例](./server-use-cases)），上线前请核对以下 4 项：
 
-1. **反代必须透传原始 `Host`、WebSocket 与真实 IP**：使用 Nginx / Caddy 终止 HTTPS 时，保留 `Host`（Nginx 务必写 `proxy_set_header Host $http_host;`）、`X-Forwarded-For` 与 WebSocket `Upgrade` 头，并把反代网段填进 `-trusted-proxies`（宿主机反代转发到 Docker 容器时，记得把 Docker 网桥网段如 `172.17.0.0/16` 加入），否则所有访客会共享同一个 IP 限流配额。建议在反代端开启 TLS 1.3 与混合后量子密钥交换（如 `X25519MLKEM768`），与内置 Go 1.26 TLS 保持一致的抗截获基线。
+1. **反代必须透传原始 `Host`、WebSocket 与真实 IP**：使用 Nginx / Caddy 终止 HTTPS 时，保留 `Host`（Nginx 务必写 `proxy_set_header Host $http_host;`，Caddy 非 443 端口写 `header_up Host {http.request.hostport}`）、`X-Forwarded-For` 与 WebSocket `Upgrade` 头，并把反代网段填进 `-trusted-proxies`（通过 Docker `-p` 端口映射发布容器时，容器看到的对端 IP 为宿主机 Docker 网桥网关地址，须把对应网桥 CIDR 如 `172.17.0.0/16` 加入 `-trusted-proxies`，`-client-ip-header` 与 `X-Forwarded-For` 才会被采信），否则所有访客会共享同一个 IP 限流配额。建议在反代端开启 TLS 1.3 与混合后量子密钥交换（如 `X25519MLKEM768`），与内置 Go 1.26 TLS 保持一致的抗截获基线。
 2. **持久化密钥与绑定状态**：公网端配置 `bound_keys_file`（如 `/var/lib/webrtc-gateway/bound-keys.json`）防止重启后节点名被抢注；内网 Agent 持久化 `identity_key` 与 `state_file` 防止重启后浏览器提示密钥变更或已撤销的分享链接失效。
-3. **非特权端口与密钥文件**：官方容器镜像默认以 `UID 10001`、只读根文件系统与 `cap_drop: [ALL]` 运行。若容器直出 HTTPS，容器内监听 `0.0.0.0:8443` 并由宿主机映射 `443:8443`。多节点集群推荐用 `-node-secrets-file` 给每个节点单独配密钥。
+3. **非特权端口、内置健康检查与密钥文件**：官方容器镜像默认以 `UID 10001`、只读根文件系统与 `cap_drop: [ALL]` 运行。若容器直出 HTTPS，容器内监听 `0.0.0.0:8443` 并由宿主机映射 `443:8443`，且应通过环境变量 `ADDR=0.0.0.0:8443`、`TLS_CERT`/`TLS_KEY`（或 `TLS_AUTO=true`）配置——而非仅传 CLI 参数——以确保镜像内置 `HEALTHCHECK`（`/app/server -health`）与实际监听地址和协议一致；热重载换证时须保证新证书对 `UID 10001` 可读。多节点集群推荐用 `-node-secrets-file` 给每个节点单独配密钥。
 4. **上线前执行 `-check` 预检**：
 
 ```bash
@@ -51,9 +51,25 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access.secret \
 
 ---
 
-## 3. 从源码构建单二进制
+## 3. 预编译发布包架构与从源码构建
 
-如需自行编译（而不是直接下载 [GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) 预编译包或拉取容器镜像），在仓库根目录执行 `make build` 即可将前端打包并内嵌进 `./bin/signal`：
+[GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) 每次发版均通过 `CGO_ENABLED=0` 自动产出零外部依赖静态单二进制压缩包（内含 `agent`、`signal` 与示例配置），覆盖主流主机及常见老旧设备、路由器与 BSD 软路由架构：
+
+| 平台与压缩包架构后缀 | 典型适用设备与系统 |
+| :--- | :--- |
+| `linux_amd64` / `linux_arm64` | 主流 Linux 服务器、NAS、x86_64/ARM64 软路由（如 MT7981/MT7986、RK3568/RK3588、NanoPi、树莓派 3/4/5 64 位） |
+| `linux_386` / `windows_386` | 老旧 32 位 x86 工控机、瘦客户机、旧式 x86 NAS 与 32 位 Windows 主机 |
+| `linux_armv7` / `linux_armv6` / `linux_armv5` | OpenWrt ARMv7 路由器（IPQ40xx/IPQ806x/BCM470x/MT7623）、华硕梅林 ARMv7、树莓派 1/Zero/2/3（32 位）、老旧 ARMv5 Kirkwood NAS（`armv5` 为软浮点通用回退） |
+| `linux_mipsle_softfloat` / `linux_mips_softfloat` | OpenWrt / Padavan / EdgeRouter X 等无硬件 FPU 的 MIPS 路由器（小端 MT7621/MT7620/MT7628 选 `mipsle_softfloat`；大端 AR9331/AR9344/QCA9531 选 `mips_softfloat`） |
+| `linux_mips64_softfloat` / `linux_mips64le_softfloat` | Cavium Octeon MIPS64 路由器（如 EdgeRouter Lite/4）及旧款 MIPS64LE 主机 |
+| `linux_riscv64` / `linux_loong64` | RISC-V 开发板 / OpenWrt `riscv64` 路由器与 LoongArch64 主机 |
+| `freebsd_amd64` / `freebsd_arm64` | pfSense、OPNsense、TrueNAS CORE 及 FreeBSD 路由器/设备 |
+| `windows_amd64` / `windows_arm64` / `darwin_amd64` / `darwin_arm64` | Windows 与 macOS 桌面及服务器主机 |
+
+> [!TIP]
+> 静态编译的 `agent` 二进制解压后约 11–14 MiB（路由器场景只需拷贝 `agent` 单文件，无需放入 `signal`）。若老旧路由器板载 Flash 仅 8/16 MiB，建议通过 USB `extroot` 挂载或在内存充足时解压至 `/tmp` 运行。
+
+如需自行编译（而不是直接下载预编译包或拉取容器镜像），在仓库根目录执行 `make build` 即可将前端打包并内嵌进 `./bin/signal`：
 
 ```bash
 make build
