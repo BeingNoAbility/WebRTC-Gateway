@@ -507,3 +507,323 @@ func TestRound6_CookieLimit4096AndHttpOnlyGuardLifecycle(t *testing.T) {
 		t.Fatalf("Ticket 5: expected del(HttpOnly) on Max-Age=0 deletion, got %+v", dDel)
 	}
 }
+
+func TestRound9_CookieJarDualTableIsolationAndDeterministicEviction(t *testing.T) {
+	u, _ := url.Parse("https://app.example/")
+
+	// 1. R-14b: Independent 256-entry httpOnly & server-visible buckets — flooding 300 visible
+	//    cookies MUST NEVER evict any HttpOnly cookie (and vice versa).
+	{
+		jar := NewProxyCookieJar()
+		jar.SaveResponseCookies(u, []string{
+			"h_auth=secret1; Path=/; HttpOnly",
+			"h_csrf=secret2; Path=/; HttpOnly",
+		})
+		visBatch := make([]string, 300)
+		for i := 0; i < 300; i++ {
+			visBatch[i] = fmt.Sprintf("v%03d=val; Path=/", i)
+		}
+		deltas := jar.SaveResponseCookies(u, visBatch)
+		hdr := jar.BuildCookieHeaderWithContext(u, CookieRequestContext{SameOriginClient: true, Method: "GET"})
+		if !strings.Contains(hdr, "h_auth=secret1") || !strings.Contains(hdr, "h_csrf=secret2") {
+			t.Fatalf("R-14b regression: visible cookie flood evicted HttpOnly cookies! hdr len=%d", len(hdr))
+		}
+		if len(jar.httpOnly) != 2 || jar.httpOnlyCount != 2 {
+			t.Fatalf("expected 2 HttpOnly entries intact, got len=%d count=%d", len(jar.httpOnly), jar.httpOnlyCount)
+		}
+		if len(jar.visible) != MaxServerCookiesPerJar || jar.serverVisCount != MaxServerCookiesPerJar {
+			t.Fatalf("expected %d visible entries, got len=%d count=%d", MaxServerCookiesPerJar, len(jar.visible), jar.serverVisCount)
+		}
+		// Intra-response transient victims v000..v043 MUST be pruned instead of emitting spurious "del" deltas.
+		if len(deltas) != MaxServerCookiesPerJar {
+			t.Fatalf("R-14b: expected exactly %d set deltas for fresh 300-cookie flood, got %d", MaxServerCookiesPerJar, len(deltas))
+		}
+		for idx, d := range deltas {
+			wantName := fmt.Sprintf("v%03d", idx+44)
+			if d.Op != "set" || d.Name != wantName {
+				t.Fatalf("A-27 deterministic order mismatch at %d: got %+v want set %s", idx, d, wantName)
+			}
+		}
+
+		// Reverse direction: flooding 300 HttpOnly cookies MUST NEVER evict surviving visible cookies.
+		hoBatch := make([]string, 300)
+		for i := 0; i < 300; i++ {
+			hoBatch[i] = fmt.Sprintf("ho%03d=sec; Path=/; HttpOnly", i)
+		}
+		hoDeltas := jar.SaveResponseCookies(u, hoBatch)
+		if len(jar.visible) != MaxServerCookiesPerJar {
+			t.Fatalf("R-14b regression: HttpOnly flood evicted visible cookies (got %d)", len(jar.visible))
+		}
+		if len(jar.httpOnly) != MaxServerCookiesPerJar || jar.httpOnlyCount != MaxServerCookiesPerJar {
+			t.Fatalf("expected %d HttpOnly entries, got len=%d count=%d", MaxServerCookiesPerJar, len(jar.httpOnly), jar.httpOnlyCount)
+		}
+		// Pre-existing h_auth and h_csrf WERE evicted by 300 HttpOnly cookies -> MUST emit del(HttpOnly) guards!
+		delGuards := map[string]bool{}
+		for _, d := range hoDeltas {
+			if d.Op == "del" && d.HttpOnly {
+				delGuards[d.Name] = true
+			}
+		}
+		if !delGuards["h_auth"] || !delGuards["h_csrf"] {
+			t.Fatalf("R-14b regression: evicted pre-existing HttpOnly cookies must emit del(HttpOnly) guards, got %+v", delGuards)
+		}
+	}
+
+	// 2. A-27: Deterministic FIFO/LRU eviction across 20 runs (zero Go map-iteration randomness).
+	for iter := 0; iter < 20; iter++ {
+		jar := NewProxyCookieJar()
+		batch := make([]string, 300)
+		for i := 0; i < 300; i++ {
+			batch[i] = fmt.Sprintf("c%03d=1; Path=/", i)
+		}
+		deltas := jar.SaveResponseCookies(u, batch)
+		if len(deltas) != 256 || deltas[0].Name != "c044" || deltas[255].Name != "c299" {
+			t.Fatalf("A-27 nondeterminism at iter %d: len=%d first=%v last=%v", iter, len(deltas), deltas[0].Name, deltas[len(deltas)-1].Name)
+		}
+		// Cross-response 257th cookie MUST deterministically evict c044 and emit Op:"del" for c044!
+		d2 := jar.SaveResponseCookies(u, []string{"c300=1; Path=/"})
+		if len(d2) != 2 || d2[0].Op != "del" || d2[0].Name != "c044" || d2[1].Op != "set" || d2[1].Name != "c300" {
+			t.Fatalf("R-14b cross-response eviction delta mismatch at iter %d: %+v", iter, d2)
+		}
+	}
+
+	// 3. Edge case: pre-existing cookie deleted, re-created twice, then evicted within ONE response
+	//    MUST retain the original Op:"del" and remove BOTH transient Op:"set" entries.
+	{
+		jar := NewProxyCookieJar()
+		jar.SaveResponseCookies(u, []string{"victim=old; Path=/"})
+		batch := make([]string, 0, 260)
+		batch = append(batch, "victim=; Path=/; Max-Age=0", "victim=tmp1; Path=/", "victim=tmp2; Path=/")
+		for i := 0; i < 256; i++ {
+			batch = append(batch, fmt.Sprintf("k%03d=1; Path=/", i))
+		}
+		deltas := jar.SaveResponseCookies(u, batch)
+		foundDel := false
+		for _, d := range deltas {
+			if d.Name == "victim" {
+				if d.Op == "set" {
+					t.Fatalf("transient intra-response set for evicted victim leaked into deltas: %+v", d)
+				}
+				if d.Op == "del" {
+					foundDel = true
+				}
+			}
+		}
+		if !foundDel {
+			t.Fatalf("expected original Op:\"del\" for pre-existing victim to survive transient pruning")
+		}
+	}
+
+	// 4. P1-3 Case A: Pre-existing JS client cookie overwritten by server Set-Cookie, then evicted
+	//    in the SAME response -> MUST emit Op:"del" so browser CookieMirror removes the stale client entry.
+	{
+		jar := NewProxyCookieJar()
+		jar.ApplyClientMutations(u, []ClientCookieMutation{{Op: "set", Name: "foo", Value: "client", Path: "/"}})
+		batch := make([]string, 0, 257)
+		batch = append(batch, "foo=server; Path=/")
+		for i := 0; i < 256; i++ {
+			batch = append(batch, fmt.Sprintf("k%03d=1; Path=/", i))
+		}
+		deltas := jar.SaveResponseCookies(u, batch)
+		foundFooDel := false
+		for _, d := range deltas {
+			if d.Name == "foo" {
+				if d.Op == "set" {
+					t.Fatalf("P1-3 Case A: evicted foo must not emit Op:\"set\", got %+v", d)
+				}
+				if d.Op == "del" && !d.HttpOnly {
+					foundFooDel = true
+				}
+			}
+		}
+		if !foundFooDel {
+			t.Fatalf("P1-3 Case A regression: pre-existing client cookie overwritten & evicted in same response must emit Op:\"del\"")
+		}
+	}
+
+	// 5. P1-3 Case B: Pre-existing parent-domain cookie + newly-created host-only cookie on same (name, path),
+	//    BOTH evicted in the same response -> MUST emit Op:"del" (verified for both visible and HttpOnly).
+	{
+		subURL, _ := url.Parse("https://sub.example.com/")
+		for _, isHO := range []bool{false, true} {
+			jar := NewProxyCookieJar()
+			hoAttr := ""
+			if isHO {
+				hoAttr = "; HttpOnly"
+			}
+			jar.SaveResponseCookies(subURL, []string{"sib=parent; Domain=example.com; Path=/" + hoAttr})
+			batch := make([]string, 0, 257)
+			batch = append(batch, "sib=host; Path=/"+hoAttr)
+			for i := 0; i < 256; i++ {
+				batch = append(batch, fmt.Sprintf("m%03d=1; Path=/%s", i, hoAttr))
+			}
+			deltas := jar.SaveResponseCookies(subURL, batch)
+			foundDel := false
+			for _, d := range deltas {
+				if d.Name == "sib" && d.HttpOnly == isHO {
+					if d.Op == "set" {
+						t.Fatalf("P1-3 Case B (httpOnly=%v): evicted sib must not emit Op:\"set\", got %+v", isHO, d)
+					}
+					if d.Op == "del" {
+						foundDel = true
+					}
+				}
+			}
+			if !foundDel {
+				t.Fatalf("P1-3 Case B (httpOnly=%v) regression: evicting both parent & host siblings must emit Op:\"del\"", isHO)
+			}
+		}
+	}
+
+	// 6. P1-3 Case C: Intra-response parent-domain + host-only siblings where ONLY parent-domain is evicted
+	//    -> MUST keep/re-emit Op:"set" for the surviving host-only sibling!
+	{
+		subURL, _ := url.Parse("https://sub.example.com/")
+		jar := NewProxyCookieJar()
+		batch := make([]string, 0, 257)
+		batch = append(batch, "dup=parent; Domain=example.com; Path=/", "dup=host; Path=/")
+		for i := 0; i < 255; i++ {
+			batch = append(batch, fmt.Sprintf("p%03d=1; Path=/", i))
+		}
+		deltas := jar.SaveResponseCookies(subURL, batch)
+		foundHostSet := false
+		for _, d := range deltas {
+			if d.Name == "dup" && d.Op == "set" && d.Value == "host" {
+				foundHostSet = true
+			}
+		}
+		if !foundHostSet {
+			t.Fatalf("P1-3 Case C regression: evicting parent sibling wiped surviving host sibling delta!")
+		}
+	}
+
+	// 7. P2-3: Byte-size eviction (MaxServerCookieBytes = 64 KiB) deterministically evicts oldest entries
+	//    both on new large insertions and on in-place value growth, emitting Op:"del" for pre-existing victims.
+	{
+		jar := NewProxyCookieJar()
+		bigVal := strings.Repeat("v", 3900)
+		// 16 * ~3950 B ~= 63.2 KiB (fits within 64 KiB).
+		initBatch := make([]string, 16)
+		for i := 0; i < 16; i++ {
+			initBatch[i] = fmt.Sprintf("b%02d=%s; Path=/", i, bigVal)
+		}
+		jar.SaveResponseCookies(u, initBatch)
+		// Adding 17th 3900 B cookie exceeds 64 KiB and MUST deterministically evict b00 (oldest) with Op:"del".
+		dBig := jar.SaveResponseCookies(u, []string{fmt.Sprintf("b16=%s; Path=/", bigVal)})
+		if len(dBig) < 2 || dBig[0].Op != "del" || dBig[0].Name != "b00" {
+			t.Fatalf("P2-3 byte-size eviction regression: expected del b00 first, got %+v", dBig)
+		}
+		if jar.serverVisBytes > MaxServerCookieBytes {
+			t.Fatalf("serverVisBytes %d exceeded MaxServerCookieBytes %d", jar.serverVisBytes, MaxServerCookieBytes)
+		}
+		// In-place growth of a small pre-existing cookie to 3900 B MUST evict b01 (next oldest) with Op:"del".
+		jar.SaveResponseCookies(u, []string{"grow=1; Path=/"})
+		dGrow := jar.SaveResponseCookies(u, []string{"grow=" + bigVal + "; Path=/"})
+		foundB01Del := false
+		for _, d := range dGrow {
+			if d.Op == "del" && d.Name == "b01" {
+				foundB01Del = true
+			}
+		}
+		if !foundB01Del {
+			t.Fatalf("P2-3 in-place byte-growth eviction regression: expected del b01, got %+v", dGrow)
+		}
+	}
+
+	// 8. P2-1: ApplyClientMutations syncs client-pool evictions (>128 count and >16 KiB bytes) back via
+	//    rollbackDeltas, while skipping intra-batch re-created client entries.
+	{
+		// 8a. Count eviction (>128 client entries) emits Op:"del" for oldest js000.
+		jar := NewProxyCookieJar()
+		for batchStart := 0; batchStart < MaxClientCookiesPerJar; batchStart += MaxClientMutationsPerCall {
+			muts := make([]ClientCookieMutation, 0, MaxClientMutationsPerCall)
+			for i := batchStart; i < batchStart+MaxClientMutationsPerCall && i < MaxClientCookiesPerJar; i++ {
+				muts = append(muts, ClientCookieMutation{Op: "set", Name: fmt.Sprintf("js%03d", i), Value: "1", Path: "/"})
+			}
+			if rb := jar.ApplyClientMutations(u, muts); len(rb) != 0 {
+				t.Fatalf("unexpected rollback before client pool filled: %+v", rb)
+			}
+		}
+		rbCount := jar.ApplyClientMutations(u, []ClientCookieMutation{{Op: "set", Name: "js128", Value: "1", Path: "/"}})
+		if len(rbCount) != 1 || rbCount[0].Op != "del" || rbCount[0].Name != "js000" || rbCount[0].HttpOnly {
+			t.Fatalf("P2-1 count eviction regression: expected single del js000, got %+v", rbCount)
+		}
+
+		// 8b. Intra-batch eviction + immediate re-set of js001 MUST NOT emit a clobbering del for js001.
+		rbReset := jar.ApplyClientMutations(u, []ClientCookieMutation{
+			{Op: "set", Name: "js129", Value: "1", Path: "/"},       // evicts js001
+			{Op: "set", Name: "js001", Value: "revived", Path: "/"}, // revives js001 (evicts js002)
+		})
+		foundJs001Del := false
+		foundJs002Del := false
+		for _, d := range rbReset {
+			if d.Name == "js001" && d.Op == "del" {
+				foundJs001Del = true
+			}
+			if d.Name == "js002" && d.Op == "del" {
+				foundJs002Del = true
+			}
+		}
+		if foundJs001Del || !foundJs002Del {
+			t.Fatalf("P2-1 intra-batch revive mismatch: foundJs001Del=%v foundJs002Del=%v deltas=%+v", foundJs001Del, foundJs002Del, rbReset)
+		}
+
+		// 8c. Byte eviction (>16 KiB client pool) emits Op:"del" for oldest big client cookie.
+		jarB := NewProxyCookieJar()
+		big := strings.Repeat("z", 3500)
+		jarB.ApplyClientMutations(u, []ClientCookieMutation{
+			{Op: "set", Name: "cb0", Value: big, Path: "/"},
+			{Op: "set", Name: "cb1", Value: big, Path: "/"},
+			{Op: "set", Name: "cb2", Value: big, Path: "/"},
+			{Op: "set", Name: "cb3", Value: big, Path: "/"},
+		})
+		rbBytes := jarB.ApplyClientMutations(u, []ClientCookieMutation{{Op: "set", Name: "cb4", Value: big, Path: "/"}})
+		if len(rbBytes) != 1 || rbBytes[0].Op != "del" || rbBytes[0].Name != "cb0" {
+			t.Fatalf("P2-1 byte eviction regression: expected single del cb0, got %+v", rbBytes)
+		}
+
+		// 8d. Client eviction with surviving parent-domain fromServer sibling restores authoritative server cookie,
+		//     while skipping Secure server siblings on non-secure origins (defense-in-depth).
+		subHTTPS, _ := url.Parse("https://sub.example.com/")
+		subHTTP, _ := url.Parse("http://sub.example.com/")
+		jarSib := NewProxyCookieJar()
+		// Seed client cookie `sh=cli` first (oldest in client bucket), then add non-Secure server parent-domain `sh=srv`.
+		jarSib.ApplyClientMutations(subHTTPS, []ClientCookieMutation{{Op: "set", Name: "sh", Value: "cli", Path: "/"}})
+		jarSib.SaveResponseCookies(subHTTPS, []string{"sh=srv; Domain=example.com; Path=/"})
+		// Fill remaining 127 client slots, then evict `sh=cli` -> must emit Op:"set" sh=srv!
+		for i := 1; i < MaxClientCookiesPerJar; i += MaxClientMutationsPerCall {
+			muts := make([]ClientCookieMutation, 0, MaxClientMutationsPerCall)
+			for j := i; j < i+MaxClientMutationsPerCall && j < MaxClientCookiesPerJar; j++ {
+				muts = append(muts, ClientCookieMutation{Op: "set", Name: fmt.Sprintf("fill%03d", j), Value: "1", Path: "/"})
+			}
+			jarSib.ApplyClientMutations(subHTTPS, muts)
+		}
+		rbSib := jarSib.ApplyClientMutations(subHTTPS, []ClientCookieMutation{{Op: "set", Name: "overflow", Value: "1", Path: "/"}})
+		if len(rbSib) != 1 || rbSib[0].Op != "set" || rbSib[0].Name != "sh" || rbSib[0].Value != "srv" {
+			t.Fatalf("P2-1 sibling restore on HTTPS failed: got %+v", rbSib)
+		}
+		// Defense-in-depth: on plain HTTP (non-secure origin), a Secure parent-domain sibling MUST NOT be exposed -> emits Op:"del".
+		jarHTTP := NewProxyCookieJar()
+		jarHTTP.ApplyClientMutations(subHTTP, []ClientCookieMutation{{Op: "set", Name: "sh2", Value: "cli", Path: "/"}})
+		jarHTTP.upsertLocked(cookieKey{domain: "example.com", path: "/", name: "sh2"}, &storedCookie{
+			name:       "sh2",
+			value:      "srvsec",
+			domain:     "example.com",
+			hostOnly:   false,
+			path:       "/",
+			secure:     true,
+			fromServer: true,
+		})
+		for i := 1; i < MaxClientCookiesPerJar; i += MaxClientMutationsPerCall {
+			muts := make([]ClientCookieMutation, 0, MaxClientMutationsPerCall)
+			for j := i; j < i+MaxClientMutationsPerCall && j < MaxClientCookiesPerJar; j++ {
+				muts = append(muts, ClientCookieMutation{Op: "set", Name: fmt.Sprintf("hf%03d", j), Value: "1", Path: "/"})
+			}
+			jarHTTP.ApplyClientMutations(subHTTP, muts)
+		}
+		rbHTTP := jarHTTP.ApplyClientMutations(subHTTP, []ClientCookieMutation{{Op: "set", Name: "hover", Value: "1", Path: "/"}})
+		if len(rbHTTP) != 1 || rbHTTP[0].Op != "del" || rbHTTP[0].Name != "sh2" {
+			t.Fatalf("P2-1 non-secure origin must not restore Secure server sibling, got %+v", rbHTTP)
+		}
+	}
+}

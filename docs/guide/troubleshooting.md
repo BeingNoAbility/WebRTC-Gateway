@@ -64,7 +64,7 @@ TURN_PASS=replace-with-strong-turn-secret \
 | 报错关键词 | 原因 | 解决方法 |
 | :--- | :--- | :--- |
 | `SIGNAL_SECRET (or node_secrets_file) is required` / `must be at least 16 bytes` | 信令端未配置准入密钥（或密钥少于 16 字节） | 设置不少于 16 字节的 `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` / `-node-secrets-file`，或本地开发显式加 `-allow-anonymous-agents` |
-| `must not have leading or trailing whitespace` / `contains forbidden control characters` | 密钥文件或环境变量首尾有多余空格、Tab 或不可见控制符 | 用 `printf '%s'` 重写密钥文件并检查多余空白（`*_FILE` 仅裁末尾换行） |
+| `must not have leading or trailing whitespace` / `contains forbidden control characters` | `SIGNAL_SECRET`、`ACCESS_SECRET` 或 `TURN_PASS` 的密钥文件或环境变量首尾有多余空格、Tab 或不可见控制符 | 用 `printf '%s'` 重写密钥文件并检查多余空白（`*_FILE` 仅裁末尾换行；口令内部空格允许） |
 | `non-loopback bind requires explicit -portal-origin and -sandbox-origin` | 监听非回环地址却未同时声明门户域与沙箱域 | 同时配置 `-portal-origin` 与 `-sandbox-origin`（单根域加 `-allow-same-site-sandbox`）；本地体验请绑定 `127.0.0.1` 并加 `-dev` |
 | `ACCESS_SECRET is required` | Agent 未设访客密码且未声明公开 | 设置 `ACCESS_SECRET` / `ACCESS_SECRET_FILE`，或确需免密公开时加 `-allow-public` |
 | `specify exactly ONE of -target, -dir, or -file` | 未指定或同时指定了多个工作模式 | 启动时在 `-target`、`-dir`、`-file` 中三选一 |
@@ -105,7 +105,7 @@ TURN_PASS=replace-with-strong-turn-secret \
 
 - **信令端（`cmd/signal`）**：记录 Agent 上下线、所有权冲突，以及限频的 `421` Host 拒接、`403` Origin 拒接、`401` 密钥错误与 `429` 锁定日志；
 - **Agent 端（`cmd/agent`）**：启动时打印 `Signal` 地址（配置 `-portal-url` 时同时打印钉扎链接），运行期记录访客连接/断开/认证拒绝、限频的上游 HTTP/WS 拨号与 TLS 报错（自签证书自动提示 `-insecure-target`）及 ICE 握手超时；
-- **浏览器异常强杀（`SIGKILL`）收敛窗口**：正常关闭标签页会立刻清理会话；若浏览器进程被强杀，Agent 会在约 **30 秒** 内自动回收会话并释放连接计数。
+- **浏览器异常强杀（`SIGKILL`）收敛窗口与上游响应头超时**：正常关闭标签页会立刻清理会话；若浏览器进程被强杀，Agent 会在约 **30 秒** 内自动回收会话并释放连接计数。上游 HTTP 代理与 SW 响应头等待均默认设置 **120 秒** 超时（超出 120 秒仍未返回响应头时返回超时错误，正常流式慢滴响应不受总时长限制）。
 
 ---
 
@@ -134,4 +134,4 @@ TURN_PASS=replace-with-strong-turn-secret \
 微信/App 内置浏览器、隐私无痕模式以及部分 Linux 发行版打包的 `chromium` 会默认禁用跨站 iframe 内的 Service Worker。请改用官方 Google Chrome、Microsoft Edge、Safari 或 Firefox 正常窗口打开，或在浏览器设置中允许站点数据权限。
 
 ### Q: 目标应用提示 `SharedArrayBuffer` / 多线程 WASM 不可用怎么办？
-普通管理员会话只需点击 Portal 顶部横幅的 **「切换至隔离模式」** 即可自动切到 `/?coi=1`；如果希望免点切换、或要通过**临时分享链接**访问这类应用，请在 Agent 启动配置中开启 `-cross-origin-isolated`（YAML `cross_origin_isolated: true`）。
+普通管理员会话只需点击 Portal 顶部横幅的 **「切换至隔离模式」** 即可切换至 `/?coi=1`；由于跨源隔离必须由顶层响应头生效，点击后会**重载 Portal 页面并需重新输入一次网关访问密码**（若内网 Agent 未重启，应用登录 Cookie 会自动续用）。如果希望免点切换、或要通过**临时分享链接**访问这类应用，请在 Agent 启动配置中开启 `-cross-origin-isolated`（YAML `cross_origin_isolated: true`）。

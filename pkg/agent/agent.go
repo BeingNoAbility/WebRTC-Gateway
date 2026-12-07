@@ -249,8 +249,15 @@ func New(cfg Config) (*Agent, error) {
 			return nil, fmt.Errorf("agent: %w", err)
 		}
 	}
-	if cfg.AccessSecret != "" && strings.TrimSpace(cfg.AccessSecret) == "" {
-		return nil, errors.New("agent: ACCESS_SECRET cannot be whitespace-only (Fail-Closed)")
+	if cfg.AccessSecret != "" {
+		if err := config.ValidateSecret("ACCESS_SECRET", cfg.AccessSecret, 0); err != nil {
+			return nil, fmt.Errorf("agent: %w", err)
+		}
+	}
+	if cfg.TURNPass != "" {
+		if err := config.ValidateSecret("TURN_PASS", cfg.TURNPass, 0); err != nil {
+			return nil, fmt.Errorf("agent: %w", err)
+		}
 	}
 
 	// Refuse sending SIGNAL_SECRET over plaintext non-loopback ws:// unless explicitly opted in.

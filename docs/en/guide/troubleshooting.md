@@ -64,7 +64,7 @@ Visitors can also enter a TURN URI in the bottom-right status pill → **Network
 | Error Message | Cause | Fix |
 | :--- | :--- | :--- |
 | `SIGNAL_SECRET (or node_secrets_file) is required` / `must be at least 16 bytes` | Missing or too-short cluster/node admission secret | Set at least 16 bytes via `SIGNAL_SECRET`, `SIGNAL_SECRET_FILE`, or `-node-secrets-file`, or pass `-allow-anonymous-agents` for local dev |
-| `must not have leading or trailing whitespace` / `contains forbidden control characters` | Stray spaces, tabs, or control bytes in secret file/env | Rewrite the secret file with `printf '%s'` (`*_FILE` strips only trailing line breaks) |
+| `must not have leading or trailing whitespace` / `contains forbidden control characters` | Stray spaces, tabs, or control bytes in `SIGNAL_SECRET`, `ACCESS_SECRET`, or `TURN_PASS` file/env | Rewrite the secret file with `printf '%s'` (`*_FILE` strips only trailing line breaks; interior spaces in passwords remain allowed) |
 | `non-loopback bind requires explicit -portal-origin and -sandbox-origin` | Listening on a non-loopback address without explicit origins | Configure both `-portal-origin` and `-sandbox-origin` (add `-allow-same-site-sandbox` for single-root setups); for local dev bind `127.0.0.1` with `-dev` |
 | `ACCESS_SECRET is required` | Missing visitor password on Agent | Set `ACCESS_SECRET` / `ACCESS_SECRET_FILE`, or explicitly pass `-allow-public` |
 | `specify exactly ONE of -target, -dir, or -file` | Zero or multiple backend modes set | Specify exactly one of `-target`, `-dir`, or `-file` |
@@ -105,7 +105,7 @@ Both Signal and Agent emit sanitized lifecycle and rate-limited diagnostic logs 
 
 - **Signaling server (`cmd/signal`)**: Logs Agent online/offline events, ownership conflicts, and rate-limited `421` Host rejections, `403` Origin rejections, `401` secret mismatches, and `429` auth lockouts;
 - **Intranet Agent (`cmd/agent`)**: Prints the resolved `Signal` URL at startup (plus the pinned Portal URL when `-portal-url` is set), logs visitor connects/disconnects/auth rejections, rate-limited upstream HTTP/WS dial and TLS errors (hinting `-insecure-target` on self-signed certs), and ICE handshake failures/timeouts;
-- **Hard-killed browser (`SIGKILL`) convergence**: Normal tab closes clean up immediately; if a browser process is abruptly killed, the Agent reclaims the session in ~**30 seconds**.
+- **Hard-killed browser (`SIGKILL`) convergence & upstream response-header timeout**: Normal tab closes clean up immediately; if a browser process is abruptly killed, the Agent reclaims the session in ~**30 seconds**. Both the Agent HTTP proxy and Service Worker default to a **120-second** upstream response-header timeout (responses that do not send headers within 120 s fail with a timeout error, while long streaming bodies after headers are unrestricted).
 
 ---
 
@@ -134,4 +134,4 @@ No. Portal silently builds a new encrypted connection in the background and re-a
 In-app browsers (WeChat/Telegram), Private Browsing windows, and certain Linux distro `chromium` packages block cross-site iframe Service Workers by default. Open the link in standard Google Chrome, Microsoft Edge, Safari, or Firefox, or allow site data permissions in browser settings.
 
 ### Q: What if an app reports `SharedArrayBuffer` or multi-threaded WASM is unavailable?
-Owner sessions can click **Enable Isolated Mode** on the Portal banner to switch to `/?coi=1`. For automatic switching or **temporary share-link guests**, enable `-cross-origin-isolated` (`cross_origin_isolated: true` in YAML) on the Agent.
+Owner sessions can click **Enable Isolated Mode** on the Portal banner to switch to `/?coi=1`; because Cross-Origin Isolation must be delivered on the top-level document response headers, clicking the button **reloads the Portal page and prompts for the gateway access password once** (target app login cookies automatically resume as long as the Agent stays running). For automatic switching or **temporary share-link guests**, enable `-cross-origin-isolated` (`cross_origin_isolated: true` in YAML) on the Agent.

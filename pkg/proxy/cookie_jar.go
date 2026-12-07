@@ -105,22 +105,42 @@ type cookieKey struct {
 	name   string
 }
 
+type cookieBucket uint8
+
+const (
+	bucketHttpOnly cookieBucket = iota
+	bucketServerVisible
+	bucketClientVisible
+)
+
+func cookieBucketOf(fromServer, httpOnly bool) cookieBucket {
+	if httpOnly {
+		return bucketHttpOnly
+	}
+	if fromServer {
+		return bucketServerVisible
+	}
+	return bucketClientVisible
+}
+
 // ProxyCookieJar is the authoritative RFC 6265bis cookie store on the Go Agent,
-// structurally split along the security boundary:
-//   - httpOnly: server-only cookies (invisible to JS/CookieMirror, immune to JS mutation,
-//     path-shadowing, or eviction by construction).
-//   - visible: non-HttpOnly cookies (shared coherent truth between server Set-Cookie and
-//     browser JS document.cookie; JS can never evict server-authored entries and on non-secure
-//     origins cannot overwrite Secure entries per RFC 6265bis §5.7).
+// structurally split along the security boundary with independent per-pool quotas:
+//   - httpOnly: server-only cookies (256 entries / 64 KiB; invisible to JS/CookieMirror,
+//     immune to JS mutation, path-shadowing, or eviction by visible cookie floods).
+//   - visible: non-HttpOnly cookies split into independent server-visible (256 / 64 KiB)
+//     and client-JS (128 / 16 KiB) quotas so JS can never evict server-authored entries and
+//     on non-secure origins cannot overwrite Secure entries per RFC 6265bis §5.7.
 type ProxyCookieJar struct {
-	mu          sync.RWMutex
-	httpOnly    map[cookieKey]*storedCookie
-	visible     map[cookieKey]*storedCookie
-	serverCount int
-	serverBytes int
-	clientCount int
-	clientBytes int
-	nextSeq     uint64
+	mu             sync.RWMutex
+	httpOnly       map[cookieKey]*storedCookie
+	visible        map[cookieKey]*storedCookie
+	httpOnlyCount  int
+	httpOnlyBytes  int
+	serverVisCount int
+	serverVisBytes int
+	clientCount    int
+	clientBytes    int
+	nextSeq        uint64
 }
 
 func NewProxyCookieJar() *ProxyCookieJar {
@@ -137,33 +157,43 @@ func (j *ProxyCookieJar) tableFor(httpOnly bool) map[cookieKey]*storedCookie {
 	return j.visible
 }
 
-func (j *ProxyCookieJar) adjustBucket(fromServer bool, deltaCount, deltaBytes int) {
-	if fromServer {
-		j.serverCount += deltaCount
-		j.serverBytes += deltaBytes
-	} else {
+func (j *ProxyCookieJar) adjustBucket(bucket cookieBucket, deltaCount, deltaBytes int) {
+	switch bucket {
+	case bucketHttpOnly:
+		j.httpOnlyCount += deltaCount
+		j.httpOnlyBytes += deltaBytes
+	case bucketServerVisible:
+		j.serverVisCount += deltaCount
+		j.serverVisBytes += deltaBytes
+	default:
 		j.clientCount += deltaCount
 		j.clientBytes += deltaBytes
 	}
 }
 
-func (j *ProxyCookieJar) bucketLimits(fromServer bool) (maxCount, maxBytes int) {
-	if fromServer {
+func (j *ProxyCookieJar) bucketLimits(bucket cookieBucket) (maxCount, maxBytes int) {
+	switch bucket {
+	case bucketHttpOnly, bucketServerVisible:
 		return MaxServerCookiesPerJar, MaxServerCookieBytes
+	default:
+		return MaxClientCookiesPerJar, MaxClientCookieBytes
 	}
-	return MaxClientCookiesPerJar, MaxClientCookieBytes
 }
 
-func (j *ProxyCookieJar) bucketStats(fromServer bool) (count, totalBytes int) {
-	if fromServer {
-		return j.serverCount, j.serverBytes
+func (j *ProxyCookieJar) bucketStats(bucket cookieBucket) (count, totalBytes int) {
+	switch bucket {
+	case bucketHttpOnly:
+		return j.httpOnlyCount, j.httpOnlyBytes
+	case bucketServerVisible:
+		return j.serverVisCount, j.serverVisBytes
+	default:
+		return j.clientCount, j.clientBytes
 	}
-	return j.clientCount, j.clientBytes
 }
 
 func (j *ProxyCookieJar) deleteEntryLocked(tbl map[cookieKey]*storedCookie, k cookieKey) {
 	if existing, ok := tbl[k]; ok {
-		j.adjustBucket(existing.fromServer, -1, -existing.byteSize())
+		j.adjustBucket(cookieBucketOf(existing.fromServer, existing.httpOnly), -1, -existing.byteSize())
 		delete(tbl, k)
 	}
 }
@@ -172,7 +202,7 @@ func (j *ProxyCookieJar) pruneExpiredLocked(now time.Time) {
 	for _, tbl := range []map[cookieKey]*storedCookie{j.httpOnly, j.visible} {
 		for k, c := range tbl {
 			if c.hasExpiry && !c.expires.After(now) {
-				j.adjustBucket(c.fromServer, -1, -c.byteSize())
+				j.adjustBucket(cookieBucketOf(c.fromServer, c.httpOnly), -1, -c.byteSize())
 				delete(tbl, k)
 			}
 		}
@@ -180,75 +210,82 @@ func (j *ProxyCookieJar) pruneExpiredLocked(now time.Time) {
 }
 
 // evictOldestLocked performs an allocation-free linear scan (<= 256 entries, < 1µs) to free space
-// strictly within the caller's privilege bucket (client writes can NEVER evict server cookies).
-func (j *ProxyCookieJar) evictOldestLocked(fromServer bool, needCount, needBytes int, protect cookieKey) {
-	maxCount, maxBytes := j.bucketLimits(fromServer)
+// strictly within the caller's isolated bucket (visible floods can NEVER evict HttpOnly cookies,
+// and client JS writes can NEVER evict server cookies). Ties on equal lastAccessed are broken
+// deterministically by monotonic createSeq (oldest created first per RFC 6265 §5.3).
+func (j *ProxyCookieJar) evictOldestLocked(bucket cookieBucket, needCount, needBytes int, protect cookieKey) []*storedCookie {
+	maxCount, maxBytes := j.bucketLimits(bucket)
+	tbl := j.visible
+	if bucket == bucketHttpOnly {
+		tbl = j.httpOnly
+	}
+	var evicted []*storedCookie
 	for {
-		cnt, bytes := j.bucketStats(fromServer)
+		cnt, bytes := j.bucketStats(bucket)
 		if cnt+needCount <= maxCount && bytes+needBytes <= maxBytes {
-			return
+			return evicted
 		}
-		var victimTbl map[cookieKey]*storedCookie
 		var victimKey cookieKey
-		var victimTS time.Time
-		found := false
-		for _, tbl := range []map[cookieKey]*storedCookie{j.visible, j.httpOnly} {
-			for k, c := range tbl {
-				if c.fromServer != fromServer || k == protect {
-					continue
-				}
-				if !found || c.lastAccessed.Before(victimTS) {
-					found = true
-					victimTbl = tbl
-					victimKey = k
-					victimTS = c.lastAccessed
-				}
+		var victim *storedCookie
+		for k, c := range tbl {
+			if cookieBucketOf(c.fromServer, c.httpOnly) != bucket || k == protect {
+				continue
+			}
+			if victim == nil ||
+				c.lastAccessed.Before(victim.lastAccessed) ||
+				(c.lastAccessed.Equal(victim.lastAccessed) && c.createSeq < victim.createSeq) {
+				victimKey = k
+				victim = c
 			}
 		}
-		if !found {
-			return
+		if victim == nil {
+			return evicted
 		}
-		j.deleteEntryLocked(victimTbl, victimKey)
+		evicted = append(evicted, victim)
+		j.deleteEntryLocked(tbl, victimKey)
 	}
 }
 
-func (j *ProxyCookieJar) upsertLocked(key cookieKey, entry *storedCookie) bool {
+func (j *ProxyCookieJar) upsertLocked(key cookieKey, entry *storedCookie) (bool, []*storedCookie) {
 	tbl := j.tableFor(entry.httpOnly)
-	maxCount, maxBytes := j.bucketLimits(entry.fromServer)
+	bucket := cookieBucketOf(entry.fromServer, entry.httpOnly)
+	maxCount, maxBytes := j.bucketLimits(bucket)
 
 	if existing, exists := tbl[key]; exists && existing.fromServer == entry.fromServer {
 		deltaBytes := entry.byteSize() - existing.byteSize()
-		_, bytes := j.bucketStats(entry.fromServer)
+		_, bytes := j.bucketStats(bucket)
+		var evicted []*storedCookie
 		if bytes+deltaBytes > maxBytes {
-			j.evictOldestLocked(entry.fromServer, 0, deltaBytes, key)
+			evicted = j.evictOldestLocked(bucket, 0, deltaBytes, key)
 		}
-		_, bytes = j.bucketStats(entry.fromServer)
+		_, bytes = j.bucketStats(bucket)
 		if bytes+deltaBytes <= maxBytes {
 			entry.createdAt = existing.createdAt
 			entry.createSeq = existing.createSeq
-			j.adjustBucket(entry.fromServer, 0, deltaBytes)
+			j.adjustBucket(bucket, 0, deltaBytes)
 			tbl[key] = entry
-			return true
+			return true, evicted
 		}
-		return false
+		return false, evicted
 	}
 
-	cnt, bytes := j.bucketStats(entry.fromServer)
+	cnt, bytes := j.bucketStats(bucket)
+	var evicted []*storedCookie
 	if cnt+1 > maxCount || bytes+entry.byteSize() > maxBytes {
-		j.evictOldestLocked(entry.fromServer, 1, entry.byteSize(), key)
+		evicted = j.evictOldestLocked(bucket, 1, entry.byteSize(), key)
 	}
-	cnt, bytes = j.bucketStats(entry.fromServer)
+	cnt, bytes = j.bucketStats(bucket)
 	if cnt+1 <= maxCount && bytes+entry.byteSize() <= maxBytes {
 		if existing, exists := tbl[key]; exists {
-			j.adjustBucket(existing.fromServer, -1, -existing.byteSize())
+			j.adjustBucket(cookieBucketOf(existing.fromServer, existing.httpOnly), -1, -existing.byteSize())
 		}
 		j.nextSeq++
 		entry.createSeq = j.nextSeq
 		tbl[key] = entry
-		j.adjustBucket(entry.fromServer, 1, entry.byteSize())
-		return true
+		j.adjustBucket(bucket, 1, entry.byteSize())
+		return true, evicted
 	}
-	return false
+	return false, evicted
 }
 
 // isLoopbackHost returns true for W3C Secure Contexts potentially trustworthy loopback hosts.
@@ -354,6 +391,23 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 
 	j.pruneExpiredLocked(now)
 
+	type deltaKey struct {
+		name     string
+		path     string
+		httpOnly bool
+	}
+	preExisting := make(map[deltaKey]struct{}, len(j.httpOnly)+len(j.visible))
+	for _, c := range j.httpOnly {
+		if cookieDomainMatches(reqHost, c.domain, c.hostOnly) {
+			preExisting[deltaKey{name: c.name, path: c.path, httpOnly: true}] = struct{}{}
+		}
+	}
+	for _, c := range j.visible {
+		if cookieDomainMatches(reqHost, c.domain, c.hostOnly) {
+			preExisting[deltaKey{name: c.name, path: c.path, httpOnly: false}] = struct{}{}
+		}
+	}
+
 	sweepVisibleCookies := func(name, dom string, hostOnly bool, clientOnly bool) {
 		for k, existing := range j.visible {
 			if clientOnly && existing.fromServer {
@@ -367,23 +421,33 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 	}
 
 	emitVisibleDeltaAfterDelete := func(name, cPath string) {
-		// If a surviving sibling exists on the same (name, path) for reqHost, emit "set" for it instead of "del".
+		// If a surviving sibling exists on the same (name, path) for reqHost, deterministically
+		// pick the most specific domain (hostOnly > longer domain > newest createSeq) and emit "set".
+		var chosen *storedCookie
 		for _, surv := range j.visible {
 			if surv.name == name && surv.path == cPath && cookieDomainMatches(reqHost, surv.domain, surv.hostOnly) {
-				var expMs int64
-				if surv.hasExpiry {
-					expMs = surv.expires.UnixMilli()
+				if chosen == nil ||
+					(surv.hostOnly && !chosen.hostOnly) ||
+					(surv.hostOnly == chosen.hostOnly && len(surv.domain) > len(chosen.domain)) ||
+					(surv.hostOnly == chosen.hostOnly && len(surv.domain) == len(chosen.domain) && surv.createSeq > chosen.createSeq) {
+					chosen = surv
 				}
-				deltas = append(deltas, CookieDelta{
-					Op:      "set",
-					Name:    surv.name,
-					Value:   surv.wireValue(),
-					Path:    surv.path,
-					Expires: expMs,
-					Secure:  surv.secure,
-				})
-				return
 			}
+		}
+		if chosen != nil {
+			var expMs int64
+			if chosen.hasExpiry {
+				expMs = chosen.expires.UnixMilli()
+			}
+			deltas = append(deltas, CookieDelta{
+				Op:      "set",
+				Name:    chosen.name,
+				Value:   chosen.wireValue(),
+				Path:    chosen.path,
+				Expires: expMs,
+				Secure:  chosen.secure,
+			})
+			return
 		}
 		deltas = append(deltas, CookieDelta{Op: "del", Name: name, Path: cPath})
 	}
@@ -412,6 +476,79 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 			return
 		}
 		deltas = append(deltas, CookieDelta{Op: "del", Name: name, Path: cPath, HttpOnly: true})
+	}
+
+	// pruneTransientSetDeltas removes intra-response Op:"set" entries for an evicted cookie that
+	// was created inside this same SaveResponseCookies call (never sent to the browser), preserving
+	// any earlier Op:"del" for the same (name, path, httpOnly).
+	pruneTransientSetDeltas := func(name, cPath string, httpOnly bool) {
+		cut := -1
+		for i := len(deltas) - 1; i >= 0; i-- {
+			d := deltas[i]
+			if d.Name == name && d.Path == cPath && d.HttpOnly == httpOnly {
+				if d.Op == "del" {
+					cut = i
+					break
+				}
+			}
+		}
+		writeIdx := cut + 1
+		for i := cut + 1; i < len(deltas); i++ {
+			d := deltas[i]
+			if d.Op == "set" && d.Name == name && d.Path == cPath && d.HttpOnly == httpOnly {
+				continue
+			}
+			deltas[writeIdx] = d
+			writeIdx++
+		}
+		deltas = deltas[:writeIdx]
+	}
+
+	hasActiveDel := func(name, cPath string, httpOnly bool) bool {
+		for i := len(deltas) - 1; i >= 0; i-- {
+			d := deltas[i]
+			if d.Name == name && d.Path == cPath && d.HttpOnly == httpOnly {
+				return d.Op == "del"
+			}
+		}
+		return false
+	}
+
+	hasMatchingSurvivor := func(name, cPath string, httpOnly bool) bool {
+		tbl := j.tableFor(httpOnly)
+		for _, surv := range tbl {
+			if surv.name == name && surv.path == cPath && cookieDomainMatches(reqHost, surv.domain, surv.hostOnly) {
+				return true
+			}
+		}
+		return false
+	}
+
+	emitEvictions := func(evicted []*storedCookie) {
+		for _, ev := range evicted {
+			if !cookieDomainMatches(reqHost, ev.domain, ev.hostOnly) {
+				continue
+			}
+			pruneTransientSetDeltas(ev.name, ev.path, ev.httpOnly)
+			if hasMatchingSurvivor(ev.name, ev.path, ev.httpOnly) {
+				// Another sibling on (reqHost, name, path) still survives in this table:
+				// re-emit its authoritative set/guard delta so Mirror never drops the survivor.
+				if ev.httpOnly {
+					emitHttpOnlyGuardAfterDelete(ev.name, ev.path)
+				} else {
+					emitVisibleDeltaAfterDelete(ev.name, ev.path)
+				}
+				continue
+			}
+			dk := deltaKey{name: ev.name, path: ev.path, httpOnly: ev.httpOnly}
+			if _, existed := preExisting[dk]; existed && !hasActiveDel(ev.name, ev.path, ev.httpOnly) {
+				if ev.httpOnly {
+					emitHttpOnlyGuardAfterDelete(ev.name, ev.path)
+				} else {
+					emitVisibleDeltaAfterDelete(ev.name, ev.path)
+				}
+			}
+		}
 	}
 
 	for _, c := range parsed {
@@ -523,7 +660,9 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 			continue
 		}
 
-		if !j.upsertLocked(key, entry) {
+		inserted, evicted := j.upsertLocked(key, entry)
+		emitEvictions(evicted)
+		if !inserted {
 			continue
 		}
 
@@ -597,6 +736,7 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 	now := time.Now()
 
 	var rollbackDeltas []CookieDelta
+	var evictedClient []*storedCookie
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.pruneExpiredLocked(now)
@@ -742,7 +882,73 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 			// Remove matching non-HttpOnly parent-domain cookie on exact (name, path) so JS update
 			// cleanly supersedes it without duplicate/stale shadowing (M-13).
 			deleteVisibleMatching(name, cPath)
-			j.upsertLocked(key, entry)
+			_, ev := j.upsertLocked(key, entry)
+			if len(ev) > 0 {
+				evictedClient = append(evictedClient, ev...)
+			}
+		}
+	}
+
+	if len(evictedClient) > 0 {
+		type npKey struct {
+			name string
+			path string
+		}
+		seen := make(map[npKey]struct{}, len(evictedClient))
+		for _, d := range rollbackDeltas {
+			if !d.HttpOnly && d.Op == "del" {
+				seen[npKey{name: d.Name, path: d.Path}] = struct{}{}
+			}
+		}
+		for _, ev := range evictedClient {
+			if !cookieDomainMatches(reqHost, ev.domain, ev.hostOnly) {
+				continue
+			}
+			nk := npKey{name: ev.name, path: ev.path}
+			if _, dup := seen[nk]; dup {
+				continue
+			}
+			seen[nk] = struct{}{}
+
+			hasClientSurvivor := false
+			var serverSurvivor *storedCookie
+			for _, surv := range j.visible {
+				if surv.name != ev.name || surv.path != ev.path || !cookieDomainMatches(reqHost, surv.domain, surv.hostOnly) {
+					continue
+				}
+				if !surv.fromServer {
+					hasClientSurvivor = true
+					break
+				}
+				if surv.secure && !isSecureOrigin {
+					continue
+				}
+				if serverSurvivor == nil ||
+					(surv.hostOnly && !serverSurvivor.hostOnly) ||
+					(surv.hostOnly == serverSurvivor.hostOnly && len(surv.domain) > len(serverSurvivor.domain)) ||
+					(surv.hostOnly == serverSurvivor.hostOnly && len(surv.domain) == len(serverSurvivor.domain) && surv.createSeq > serverSurvivor.createSeq) {
+					serverSurvivor = surv
+				}
+			}
+			if hasClientSurvivor {
+				continue
+			}
+			if serverSurvivor != nil {
+				var expMs int64
+				if serverSurvivor.hasExpiry {
+					expMs = serverSurvivor.expires.UnixMilli()
+				}
+				rollbackDeltas = append(rollbackDeltas, CookieDelta{
+					Op:      "set",
+					Name:    serverSurvivor.name,
+					Value:   serverSurvivor.wireValue(),
+					Path:    serverSurvivor.path,
+					Expires: expMs,
+					Secure:  serverSurvivor.secure,
+				})
+				continue
+			}
+			rollbackDeltas = append(rollbackDeltas, CookieDelta{Op: "del", Name: ev.name, Path: ev.path})
 		}
 	}
 	return rollbackDeltas

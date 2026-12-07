@@ -44,6 +44,12 @@ const DICT: Record<Lang, Record<string, string>> = {
     'stage.authDesc': '正在端到端加密通道内校验你的访问权限，请稍候。',
     'stage.authRequiredDesc': '请在弹窗中输入节点「{node}」的访问密码。',
     'stage.errorTitle': '暂时无法连接',
+    'stage.rateLimitedTitle': '验证失败次数过多',
+    'stage.offerRateLimitedTitle': '连接尝试过于频繁',
+    'stage.rateLimitedDesc': '当前网络短时间内尝试次数过多，已被暂时限流，请稍后再试。',
+    'stage.rateLimitedDescWithSec': '当前网络短时间内验证失败次数过多，已被暂时锁定，请约 {sec} 秒后再试。',
+    'stage.agentBusyTitle': '内网节点当前繁忙',
+    'stage.agentBusyDesc': '内网节点当前并发连接已满，请稍候片刻后点击重试。',
     'stage.disconnectedTitle': '连接已断开',
     'stage.disconnectedDesc': '与内网节点的加密连接已中断，可以点击重试重新连接。',
     'stage.natTimeoutDesc': '未能直接打通双方网络（常见于公司网络或 4G/5G 严格 NAT）。可点击重试，或在「网络设置」中配置自建 TURN 中继。',
@@ -67,7 +73,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'banner.fixedSandbox': '固定沙箱模式（多标签共享同一沙箱源，适合自用；多服务建议使用通配符沙箱域名）',
     'banner.dismiss': '关闭提示条（本次会话）',
     'banner.downloadStarted': '文件下载已开始：{name}，请在浏览器下载列表中查看（刷新页面可重新下载）',
-    'banner.coiRequired': '该应用需要开启浏览器的多线程隔离模式（SharedArrayBuffer）。点击右侧按钮切换即可。',
+    'banner.coiRequired': '该应用需要开启浏览器的多线程隔离模式（SharedArrayBuffer）。点击右侧按钮切换将重载页面并需重新输入一次网关访问密码（应用 Cookie 会自动续用）。',
     'banner.coiRequiredCap': '该应用需要多线程隔离模式，请联系分享链接的管理员在 Agent 开启跨源隔离后重新打开链接。',
     'banner.coiSwitchBtn': '切换至隔离模式',
     'pill.share': '分享链接',
@@ -170,6 +176,12 @@ const DICT: Record<Lang, Record<string, string>> = {
     'stage.authDesc': 'Checking your credentials inside the end-to-end encrypted tunnel.',
     'stage.authRequiredDesc': 'Enter the access password for node "{node}" in the prompt.',
     'stage.errorTitle': 'Unable to Connect',
+    'stage.rateLimitedTitle': 'Too Many Failed Attempts',
+    'stage.offerRateLimitedTitle': 'Too Many Connection Attempts',
+    'stage.rateLimitedDesc': 'Too many recent connection attempts from this network. Access is temporarily rate-limited — please wait a moment and try again.',
+    'stage.rateLimitedDescWithSec': 'Too many failed authentication attempts from this network. Access is temporarily locked — please try again in about {sec}s.',
+    'stage.agentBusyTitle': 'Node Currently Busy',
+    'stage.agentBusyDesc': 'The intranet node is currently at capacity. Please wait a moment and click Retry.',
     'stage.disconnectedTitle': 'Connection Disconnected',
     'stage.disconnectedDesc': 'The encrypted connection to your intranet node was interrupted. Click Retry to reconnect.',
     'stage.natTimeoutDesc': 'Direct P2P connection could not be established (common on strict corporate or 4G/5G NATs). Try again, or configure a self-hosted TURN relay in Network Settings.',
@@ -193,7 +205,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'banner.fixedSandbox': 'Fixed sandbox mode (tabs share one sandbox origin; use a wildcard sandbox domain for full isolation)',
     'banner.dismiss': 'Dismiss banner for this session',
     'banner.downloadStarted': 'Download started: {name} — check your browser downloads (reload to download again)',
-    'banner.coiRequired': 'This app requires browser Cross-Origin Isolation (SharedArrayBuffer). Click Enable to switch modes.',
+    'banner.coiRequired': 'This app requires browser Cross-Origin Isolation (SharedArrayBuffer). Clicking Enable reloads the page and asks for the gateway password once (app cookies auto-resume).',
     'banner.coiRequiredCap': 'This app requires Cross-Origin Isolation. Ask the link owner to enable it on the Agent and reopen this link.',
     'banner.coiSwitchBtn': 'Enable Isolated Mode',
     'pill.share': 'Share Link',
@@ -356,6 +368,30 @@ export function localizeStatusNotice(status: string, nodeId: string, rawDetail?:
     return localizeDisconnectReason(detail);
   }
   if (status === 'error') {
+    const rlMatch = /^\[(RATE_LIMITED|OFFER_RATE_LIMITED)\]/i.exec(detail);
+    if (rlMatch) {
+      const code = rlMatch[1].toUpperCase();
+      const m = /retry after (\d+)s/i.exec(detail);
+      const rawSec = m ? Number.parseInt(m[1], 10) : 0;
+      const sec = Number.isSafeInteger(rawSec) && rawSec > 0 && rawSec <= 86400 ? rawSec : 0;
+      const isAuthLockout = code === 'RATE_LIMITED' && sec > 0;
+      return {
+        title: isAuthLockout ? t('stage.rateLimitedTitle') : t('stage.offerRateLimitedTitle'),
+        desc: isAuthLockout ? t('stage.rateLimitedDescWithSec', { sec }) : t('stage.rateLimitedDesc'),
+        techDetail: detail,
+        showRetry: true,
+        isError: true,
+      };
+    }
+    if (/^\[AGENT_BUSY\]/i.test(detail)) {
+      return {
+        title: t('stage.agentBusyTitle'),
+        desc: t('stage.agentBusyDesc'),
+        techDetail: detail,
+        showRetry: true,
+        isError: true,
+      };
+    }
     if (/TURN Relay Only requires re-entering/i.test(detail)) {
       return {
         title: t('stage.errorTitle'),

@@ -452,11 +452,17 @@ func runAgent(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := config.ValidateSecret("ACCESS_SECRET", resolvedAccessSecret, 0); err != nil {
+		return err
+	}
 	resolvedTurnPass, turnFromCLI, err := config.ResolveSecret(
 		*turnPass, explicit["turn-pass"],
 		"TURN_PASS", "TURN_PASS_FILE", fileCfg.TURNPass,
 	)
 	if err != nil {
+		return err
+	}
+	if err := config.ValidateSecret("TURN_PASS", resolvedTurnPass, 0); err != nil {
 		return err
 	}
 	if sigFromCLI || accFromCLI || turnFromCLI {

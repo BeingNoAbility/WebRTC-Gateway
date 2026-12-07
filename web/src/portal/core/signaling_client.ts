@@ -70,11 +70,19 @@ export class SignalingClient {
   private requireVisitorAuth = true;
   private crossOriginIsolated = false;
   private agentPk = '';
+  private joinTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     readonly nodeId: string,
     private readonly callbacks: SignalingClientCallbacks
   ) {}
+
+  private clearJoinTimer(): void {
+    if (this.joinTimer !== null) {
+      clearTimeout(this.joinTimer);
+      this.joinTimer = null;
+    }
+  }
 
   isOpen(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
@@ -104,6 +112,19 @@ export class SignalingClient {
 
     this.connectPromise = new Promise<SignalJoinedMsg>((resolve, reject) => {
       let settled = false;
+      if (this.ws) {
+        const prev = this.ws;
+        this.ws = null;
+        prev.onopen = null;
+        prev.onmessage = null;
+        prev.onerror = null;
+        prev.onclose = null;
+        try {
+          prev.close(1000, 'superseded');
+        } catch {
+          // ignore
+        }
+      }
       const ws = new WebSocket(this.buildWsUrl());
       this.ws = ws;
 
@@ -115,16 +136,20 @@ export class SignalingClient {
         }
       };
 
-      const joinTimeout = setTimeout(() => {
-        if (!settled) {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-          failConnect(new Error('Signaling join timeout'));
+      this.clearJoinTimer();
+      const timer = setTimeout(() => {
+        if (this.joinTimer === timer) {
+          this.joinTimer = null;
         }
+        if (this.ws !== ws || settled) return;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        failConnect(new Error('Signaling join timeout'));
       }, 10_000);
+      this.joinTimer = timer;
 
       ws.onmessage = (ev: MessageEvent) => {
         if (this.ws !== ws || typeof ev.data !== 'string') return;
@@ -151,7 +176,7 @@ export class SignalingClient {
             this.requireVisitorAuth = msg.requireVisitorAuth;
             this.crossOriginIsolated = msg.crossOriginIsolated;
             this.agentPk = msg.agentPk;
-            clearTimeout(joinTimeout);
+            this.clearJoinTimer();
             if (!settled) {
               settled = true;
               this.connectPromise = null;
@@ -216,13 +241,13 @@ export class SignalingClient {
 
       ws.onerror = () => {
         if (this.ws !== ws) return;
-        clearTimeout(joinTimeout);
+        this.clearJoinTimer();
         failConnect(new Error('Signaling WebSocket connection failed'));
       };
 
       ws.onclose = () => {
-        clearTimeout(joinTimeout);
         if (this.ws !== ws) return;
+        this.clearJoinTimer();
         this.ws = null;
         this.sessionId = '';
         failConnect(new Error('Signaling WebSocket closed before join'));
@@ -265,6 +290,7 @@ export class SignalingClient {
 
   close(): void {
     this.closedManually = true;
+    this.clearJoinTimer();
     this.connectPromise = null;
     if (this.ws) {
       const ws = this.ws;

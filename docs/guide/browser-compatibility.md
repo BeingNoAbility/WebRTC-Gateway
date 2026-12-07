@@ -41,13 +41,14 @@ WebRTC Gateway 完全基于浏览器原生标准能力（WebRTC、Service Worker
 ### 1. 后台休眠、网络切换与自动恢复
 
 - **切后台 / 锁屏后自动恢复**：浏览器空闲约 30 秒或移动端切入后台可能暂停 Service Worker 或 WebRTC。页面活跃期间网关会每 20 秒发送轻量保活；若后台仍被系统回收，再次操作时 Portal 会在无刷新循环的前提下自动重建沙箱通道。
-- **Wi-Fi 与蜂窝网络漫游**：底层连接断开后，Portal 会在后台静默重建 WebRTC 连接并复用当前标签页内存中的认证材料完成重连，**页面不刷新、也不重弹密码框**。
+- **Wi-Fi 与蜂窝网络漫游**：底层连接断开后，Portal 会在后台静默重建 WebRTC 连接并复用当前标签页内存中的认证材料完成重连，**页面不刷新、也不重弹密码框**。若仅发生网络闪断且内网 Agent 持续运行，内存 `ProxyCookieJar` 中的应用登录 Cookie 会完整保留；但若**内网 Agent 进程重启**，纯内存 Cookie 池会被清空（静默重连仍可恢复隧道，但目标应用需按需重新登录）。
 
 ### 2. 跨引擎兼容与安全边界细节（供排障与评估参考）
 
-- **Cookie 与存储隔离**：`HttpOnly` Cookie 仅保存在 Agent 内存（不受 Safari ITP 影响）；普通前端可读写 Cookie（`document.cookie` 与 `window.cookieStore`，其中 `cookieStore` 镜像条目统一标注 `sameSite: 'strict'`）在纯内存镜像中维护并通过加密隧道同步，绝不写入真实浏览器 Cookie。服务端 `ProxyCookieJar` 按 `httpOnly` / `visible` 表各设 256 条上限，浏览器可见镜像上限 128 条；同一节点在不同浏览器标签页间维持各自独立的 Cookie 池（同标签刷新可凭内存态续用）。
+- **Cookie 与存储隔离**：`HttpOnly` Cookie 仅保存在 Agent 内存（不受 Safari ITP 影响）；普通前端可读写 Cookie（`document.cookie` 与 `window.cookieStore`，其中 `cookieStore` 镜像对服务端下发条目默认报告 `sameSite: 'lax'`，而 Agent 侧 `ProxyCookieJar` 仍严格按上游真实 `SameSite` 规则执行）在纯内存镜像中维护并通过加密隧道同步，绝不写入真实浏览器 Cookie。服务端 `ProxyCookieJar` 按 `httpOnly`（256 条 / 64 KiB）、服务端 `visible`（256 条 / 64 KiB）与前端 JS 写（128 条 / 16 KiB）实施三池独立限额与确定性 LRU/创建序淘汰，浏览器可见镜像上限 256 条（另含最多 256 条无值 `HttpOnly` 守卫）；同一节点在不同浏览器标签页间维持各自独立的 Cookie 池（同标签刷新可凭内存态续用，Agent 重启则清空内存池）。
+- **UTF-16 BOM HTML 文档旁路**：采用 UTF-16 BOM（`FE FF` / `FF FE`）编码的 HTML 文档会由流式分词器按设计旁路注入（`boot.js` / `patch.js` 不改写文档字节，页面可正常渲染，但该页内的前端 `CookieMirror` / 兼容补丁不会挂载，服务端仍继续自动携带 `ProxyCookieJar` Cookie）。
 - **上传进度、大文件下载与流式解压**：针对浏览器 SW 拦截差异，网关自动恢复请求 `Content-Length`、未压缩响应经透明隧道 Gzip 后的明文 `Content-Length`（恢复 `XHR.lengthComputable` 进度条）、Chromium `xhr.upload.onprogress` 上传进度、`<a download>` 流式下载、RFC 5987 附件名回退（避免 Safari 误加 `.html`）、SSE `Last-Event-ID` 与数据面断线自动重连，以及原生 Gzip（含 ≤ 64 KiB `Z_SYNC_FLUSH` 无尾响应安全回退）与上游非协商 `br` / `deflate` / `zstd` 有界流式解压。WebSocket 代理层不透传 `permessage-deflate` 扩展（`Sec-WebSocket-Extensions` 于握手边界剥离）。
-- **请求头规范化与 WebDAV**：对浏览器在 SW 之后才补齐的 `User-Agent`、`Accept-Language`、`Sec-Fetch-*` 与同源 WebDAV `Destination` 头，网关会按可信上下文自动补齐或改写，避免暴露 Go 默认 UA。
+- **请求头规范化、非 ASCII 响应头与 WebDAV**：对浏览器在 SW 之后才补齐的 `User-Agent`、`Accept-Language`、`Sec-Fetch-*` 与同源 WebDAV `Destination` 头，网关会按可信上下文自动补齐或改写，避免暴露 Go 默认 UA。非 ASCII 响应头按标准 W3C Fetch ByteString 透传（`Content-Disposition` 仍按 RFC 6266 / 5987 规范化，`Location` 保留 RFC 3986 ASCII 百分号编码以防跨 SW 重定向双编码；在 Chromium 上，浏览器自身的 Service Worker Mojo IPC 会对所有 `0x80..0xFF` 响应头字节做一次 UTF-8 编码，与原生直通 `respondWith(fetch())` SW 表现完全一致）。
 - **Firefox / WebKit 专项边界**：
   - Firefox 下同源 `fetch(..., { keepalive: true })` 会绕过 SW 直连网络，因此网关仅在 Gecko 上将其降级为 `keepalive: false`（页面卸载上报请用 `navigator.sendBeacon()`）；
   - Firefox / WebKit 的原生 `<form method="POST">` 依赖浏览器同源证明放行；若目标应用显式下发 `Referrer-Policy: no-referrer` 且浏览器同时省略 `Origin` / `Sec-Fetch-Site`，抗 CSRF 门禁会 Fail-Closed 返回 `403`；
