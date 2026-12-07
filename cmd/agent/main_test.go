@@ -567,3 +567,73 @@ func TestRound8_AgentRevokeNoKeygenAndTurnAndPortalURL(t *testing.T) {
 		t.Fatal("A11c regression: -check with ftp:// -portal-url must fail closed")
 	}
 }
+
+func TestRound9_SecretHygieneFailClosed(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("ACCESS_SECRET", "")
+	t.Setenv("ACCESS_SECRET_FILE", "")
+	t.Setenv("TURN_PASS", "")
+	t.Setenv("TURN_PASS_FILE", "")
+	t.Setenv("CONFIG_FILE", "")
+
+	dir := t.TempDir()
+	baseArgs := []string{
+		"-id", "r9-secret-node",
+		"-signal", "ws://127.0.0.1:8888/ws",
+		"-target", "http://127.0.0.1:8080",
+		"-ephemeral-identity",
+		"-check",
+	}
+
+	// 1. Negative (R-05): ACCESS_SECRET_FILE with leading/trailing spaces or control chars MUST fail -check.
+	for name, content := range map[string]string{
+		"leading-space":  " change-me\n",
+		"trailing-space": "change-me \n",
+		"both-spaces":    " change-me \n",
+		"trailing-tab":   "change-me\t\n",
+		"control-nul":    "change\x00me\n",
+	} {
+		p := filepath.Join(dir, "acc-"+name+".txt")
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("ACCESS_SECRET_FILE", p)
+		err := runAgent(baseArgs)
+		if err == nil {
+			t.Fatalf("R-05 regression (%s): expected ACCESS_SECRET_FILE %q to fail -check", name, content)
+		}
+		if !strings.Contains(err.Error(), "ACCESS_SECRET") {
+			t.Fatalf("R-05 (%s): expected ACCESS_SECRET in error, got: %v", name, err)
+		}
+	}
+
+	// 2. Positive: ACCESS_SECRET_FILE with trailing LF and interior spaces passes -check cleanly.
+	goodAcc := filepath.Join(dir, "acc-good.txt")
+	if err := os.WriteFile(goodAcc, []byte("my pass phrase\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACCESS_SECRET_FILE", goodAcc)
+	if err := runAgent(baseArgs); err != nil {
+		t.Fatalf("R-05: clean ACCESS_SECRET_FILE with interior space must pass -check, got: %v", err)
+	}
+
+	// 3. Negative (R-05): ACCESS_SECRET env with outer whitespace fails -check.
+	t.Setenv("ACCESS_SECRET_FILE", "")
+	t.Setenv("ACCESS_SECRET", " change-me ")
+	if err := runAgent(baseArgs); err == nil {
+		t.Fatal("R-05 regression: ACCESS_SECRET env with outer whitespace must fail -check")
+	}
+
+	// 4. Negative (R-05): TURN_PASS_FILE with trailing space fails -check when TURN is configured.
+	t.Setenv("ACCESS_SECRET", "clean-pass")
+	badTurn := filepath.Join(dir, "turn-bad.txt")
+	if err := os.WriteFile(badTurn, []byte("turn-pass \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TURN_PASS_FILE", badTurn)
+	turnArgs := append(append([]string(nil), baseArgs...), "-turn-url", "turn:turn.example.com:3478", "-turn-user", "u1")
+	if err := runAgent(turnArgs); err == nil {
+		t.Fatal("R-05 regression: TURN_PASS_FILE with trailing space must fail -check")
+	}
+}

@@ -23,7 +23,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-id` | `NODE_ID` | `node_id` | `homeserver` | DNS-safe node ID (automatically normalized to lowercase; `sbx-` prefix forbidden) |
 | `-signal` | `SIGNAL_URL` | `signal_url` | `ws://127.0.0.1:8888/ws` | Signaling server base URL (`wss://` required on non-loopback when carrying secret) |
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | empty | Cluster or per-node admission secret (HTTP Upgrade Bearer; `*_FILE` strips trailing CR/LF only and fails closed on leading/trailing spaces, tabs, or control characters) |
-| `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | empty | Visitor in-DTLS RFC 9383 SPAKE2+ password (required unless `-allow-public`; mutually exclusive with `-allow-public`) |
+| `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | empty | Visitor in-DTLS RFC 9383 SPAKE2+ password (required unless `-allow-public`; mutually exclusive with `-allow-public`; `*_FILE` strips trailing CR/LF only and fails closed on leading/trailing spaces, tabs, or control characters) |
 | `-target` | `TARGET_URL` | `target_url` | empty | Local HTTP/HTTPS target URL (mutually exclusive with `-dir`/`-file`) |
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | empty | Read-only static directory or single file (`os.Root` adapter, mutually exclusive with `-target`) |
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | Skip TLS verification for self-signed local HTTPS targets (e.g. TrueNAS, Proxmox, router panels) |
@@ -47,7 +47,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-sni` | `SNI` | `sni` | empty | TLS SNI override for HTTPS target |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | Obfuscate LAN/Docker/VPN host ICE candidates via mDNS and Fail-Closed outbound scrubbing |
 | `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | Custom comma-separated `stun:`/`stuns:` URIs (set `none`/`off` to disable) |
-| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | empty | User-run TURN relay configuration (strict RFC 7065 `turn:`/`turns:` syntax rejecting `//` and invalid `transport`; setting `-turn-url` requires both `-turn-user` and `-turn-pass`, failing closed at startup otherwise) |
+| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | empty | User-run TURN relay configuration (strict RFC 7065 `turn:`/`turns:` syntax rejecting `//` and invalid `transport`; setting `-turn-url` requires both `-turn-user` and `-turn-pass`, and `TURN_PASS(_FILE)` likewise fails closed on leading/trailing spaces, tabs, or control characters) |
 | `-cross-origin-isolated` | `CROSS_ORIGIN_ISOLATED` | `cross_origin_isolated` | `false` | Advertise that the proxied app requires Cross-Origin Isolation (Portal switches to `/?coi=1` with `COOP` + `COEP: require-corp` before the auth prompt for `SharedArrayBuffer` / threaded WASM apps) |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | Global concurrent P2PMux V8 stream ceiling |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | empty | Prometheus `/metrics` and `/healthz` listen address |
@@ -75,7 +75,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | empty | JSON file persisting per-node Ed25519 public key bindings via `pkg/state` (`LatestFileWriter` / `WriteAtomic`) across restarts |
 | `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | empty | TLS cert/key PEM paths (`-check`, startup, and hot-reload validate validity dates and configured origin SANs; hot-reloaded on a ~30 s check window while keeping the previous active cert on invalid rotation; leave empty behind Nginx/Caddy) |
 | `-dev` | `DEV_MODE` | `dev` | `false` | Explicitly enable local loopback dev mode (`localhost` + `*.localhost`; loopback `-addr` only, address-family scoped; equivalent to default LocalDev on loopback binds without origins, and serves as a Fail-Closed assertion against accidental non-loopback or explicit-origin configs) |
-| `-check` | — | — | `false` | Validate config, origin policy, listener collisions, external `-static` bundle completeness, and TLS validity/SANs, print resolved summary, and exit without binding ports |
+| `-check` | — | — | `false` | Validate config, origin policy, static `-addr` vs `-metrics-addr` port collisions, external `-static` bundle completeness, and TLS validity/SANs, print resolved summary, and exit without binding OS ports or probing external processes |
 
 ### 2.2 Advanced, Reverse-Proxy, and Security Flags (Defaults Recommended)
 

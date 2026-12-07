@@ -24,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/klauspost/compress/zstd"
 
+	"webrtc-gateway/pkg/mux"
 	"webrtc-gateway/pkg/protocol"
 )
 
@@ -1497,5 +1498,120 @@ func TestRound8_ZstdDecompressionBombAndContentLengthPreservation(t *testing.T) 
 	}
 	if !bytes.Equal(gunzip(bUpGz), plain2048) {
 		t.Fatalf("/upstream-gzip decompressed payload mismatch")
+	}
+}
+
+type frameRecordingPipe struct {
+	*testPipe
+	mu        sync.Mutex
+	dataSizes []int
+}
+
+func (p *frameRecordingPipe) Send(data []byte) error {
+	if f, err := protocol.Decode(data); err == nil && f.Type == protocol.TypeData && len(f.Payload) > 0 {
+		p.mu.Lock()
+		p.dataSizes = append(p.dataSizes, len(f.Payload))
+		p.mu.Unlock()
+	}
+	return p.testPipe.Send(data)
+}
+
+func TestRound9_ProxyCopyBufChunkAlignment(t *testing.T) {
+	// 1. Pool buffer size MUST align exactly with protocol.DefaultChunkSize (32760 B) to prevent 8 B tail micro-frames.
+	bufPtr := proxyCopyBufPool.Get().(*[]byte)
+	bufLen := len(*bufPtr)
+	proxyCopyBufPool.Put(bufPtr)
+	if bufLen != protocol.DefaultChunkSize {
+		t.Fatalf("R-02 regression: proxyCopyBufPool len=%d, want protocol.DefaultChunkSize (%d)", bufLen, protocol.DefaultChunkSize)
+	}
+
+	// 2. End-to-end HTTPProxy -> P2PMux stream of 128 KiB incompressible binary body emits ZERO 8-byte split frames.
+	payload := make([]byte, 128*1024)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xff)
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer backend.Close()
+
+	pol, err := NewDestinationPolicy(backend.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cm := mux.New(mux.Config{PoolSize: 1})
+	sm := mux.New(mux.Config{PoolSize: 1})
+	t.Cleanup(func() {
+		cm.Close()
+		sm.Close()
+	})
+	cc, sc := newTestPipePair()
+	cm.AttachControlDC(cc)
+	sm.AttachControlDC(sc)
+	cc.start(cm.HandleControlMessage)
+	sc.start(sm.HandleControlMessage)
+
+	cDC, sRawDC := newTestPipePair()
+	sRecDC := &frameRecordingPipe{testPipe: sRawDC}
+	cm.AttachLaneDC(0, cDC)
+	sm.AttachLaneDC(0, sRecDC)
+	cDC.start(func(b []byte) { cm.HandleLaneMessage(0, b) })
+	sRawDC.start(func(b []byte) { sm.HandleLaneMessage(0, b) })
+
+	go func() {
+		st, aerr := sm.AcceptStream(context.Background())
+		if aerr != nil {
+			return
+		}
+		reqHdr, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+		if derr != nil {
+			return
+		}
+		hp.HandleStream(st, reqHdr, "198.51.100.2", nil, nil)
+	}()
+
+	tlv, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind:     protocol.StreamKindHTTP,
+		FetchCtx: protocol.FetchCtxSameOriginClient,
+		Method:   "GET",
+		Target:   "/bin-128k",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := cm.OpenStream(tlv, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.ReadResponseHeaders(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gotBody, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBody, payload) {
+		t.Fatalf("128 KiB payload mismatch: got %d bytes", len(gotBody))
+	}
+
+	sRecDC.mu.Lock()
+	sizes := append([]int(nil), sRecDC.dataSizes...)
+	sRecDC.mu.Unlock()
+	if len(sizes) == 0 {
+		t.Fatal("expected recorded TypeData frames")
+	}
+	for i, sz := range sizes {
+		if sz == 8 {
+			t.Fatalf("R-02 regression: observed 8-byte split micro-frame at index %d (all sizes=%v)", i, sizes)
+		}
 	}
 }

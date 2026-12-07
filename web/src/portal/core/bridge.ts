@@ -102,7 +102,9 @@ export function sanitizeSandboxHeaders(raw: unknown): HeaderField[] {
     const name = item.name.trim().toLowerCase();
     if (!name || FORBIDDEN_SANDBOX_REQ_HEADERS.has(name)) continue;
     out.push({ name, value: item.value });
-    if (out.length >= MAX_HEADER_COUNT) break;
+    // Cap at MAX_HEADER_COUNT + 1 so memory stays bounded while encodeRequestHeaders()
+    // still detects the overflow and fails closed with HTTP 400 instead of silently truncating.
+    if (out.length > MAX_HEADER_COUNT) break;
   }
   return out;
 }

@@ -70,6 +70,7 @@ const SINGLE_VALUE_RESPONSE_HEADERS = new Set([
 ]);
 
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const utf8Encoder = new TextEncoder();
 
 function decodeUtf8ByteString(value: string): string {
   let hasNonAscii = false;
@@ -316,16 +317,29 @@ export function sanitizeResponseHeaderValue(name: string, value: string): string
   if (lower === 'content-disposition') {
     return sanitizeContentDisposition(value);
   }
+  const percentEncodeUri = lower === 'location';
   let out = '';
   for (const ch of value) {
     const cp = ch.codePointAt(0)!;
-    if (cp === 0x09 || (cp >= 0x20 && cp <= 0x7e) || (cp >= 0x80 && cp <= 0xff)) {
+    if (cp === 0x09 || (cp >= 0x20 && cp <= 0x7e)) {
       out += ch;
-    } else if (cp > 0xff) {
-      try {
-        out += encodeURIComponent(ch);
-      } catch {
-        out += '_';
+    } else if (cp >= 0x80) {
+      if (percentEncodeUri) {
+        // RFC 9110 §10.2.2: Location is an ASCII URI-reference (RFC 3986). Keep all non-ASCII
+        // code points (>= 0x80, including U+0080..U+00FF) percent-encoded so 3xx redirects never
+        // suffer Chromium SW Mojo UTF-8 doubling.
+        try {
+          out += encodeURIComponent(ch);
+        } catch {
+          out += '_';
+        }
+      } else {
+        // Restore UTF-8 bytes as Fetch ByteString (0x80..0xF4, never CR/LF/NUL) matching standard
+        // W3C Fetch / passthrough Service Worker `Response.headers` semantics across all U+0080+.
+        const bytes = utf8Encoder.encode(ch);
+        for (let i = 0; i < bytes.length; i++) {
+          out += String.fromCharCode(bytes[i]);
+        }
       }
     }
   }
@@ -1323,7 +1337,7 @@ export function buildCrossOriginRedirectInterstitial(
   originAgentCluster = false,
   coiMode = false
 ): Response | null {
-  const cleaned = rawLocation.replace(/[\t\r\n]/g, '').trim();
+  const cleaned = decodeUtf8ByteString(rawLocation).replace(/[\t\r\n]/g, '').trim();
   if (!cleaned) return null;
 
   let parsed: URL | null = null;

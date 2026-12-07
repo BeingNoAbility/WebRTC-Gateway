@@ -1260,3 +1260,103 @@ func TestRegression_Round3_NonOwnerCapReqRejectedExplicitly_And_FastCLIRevoke(t 
 		t.Fatal("expected hasActiveCapabilitySession() == false after revoked session closed")
 	}
 }
+
+func TestRound9_SecretHygieneAndRateLimitedRetryAfter(t *testing.T) {
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := proxy.NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Negative (R-05): Agent New() MUST reject leading/trailing whitespace & control chars in AccessSecret / TURNPass.
+	for _, bad := range []string{" change-me", "change-me ", "change-me\t", "change\x00me"} {
+		if _, err := New(Config{
+			NodeID:       "r9-sec",
+			Identity:     id,
+			AccessSecret: bad,
+			HTTPProxy:    hp,
+		}); err == nil {
+			t.Fatalf("R-05 regression: expected New() to reject AccessSecret %q", bad)
+		}
+		if _, err := New(Config{
+			NodeID:       "r9-sec",
+			Identity:     id,
+			AccessSecret: "clean-pass",
+			TURNURL:      "turn:turn.example.com:3478",
+			TURNUser:     "u1",
+			TURNPass:     bad,
+			HTTPProxy:    hp,
+		}); err == nil {
+			t.Fatalf("R-05 regression: expected New() to reject TURNPass %q", bad)
+		}
+	}
+
+	// 2. R-08: After 10 auth failures lock client IP, acceptOffer emits RATE_LIMITED with positive "(retry after Xs)".
+	ag, err := New(Config{
+		NodeID:       "r9-rl",
+		Identity:     id,
+		AccessSecret: "correct-pass",
+		HTTPProxy:    hp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	var sentMu sync.Mutex
+	var sentErrs []signaling.ErrorDTO
+	ag.sigMu.Lock()
+	ag.sigSend = func(msg any) error {
+		if dto, ok := msg.(signaling.ErrorDTO); ok {
+			sentMu.Lock()
+			sentErrs = append(sentErrs, dto)
+			sentMu.Unlock()
+		}
+		return nil
+	}
+	ag.sigMu.Unlock()
+
+	now := time.Now()
+	clientIP := "198.51.100.77"
+	for i := 0; i < visitorAuthMaxFailures; i++ {
+		ag.authLimiter.RecordFailure(clientIP, now)
+	}
+
+	validDesc := &signaling.SessionDescriptor{
+		FP:         strings.Repeat("a", 64),
+		IceUfrag:   "ufrag1234",
+		IcePwd:     "icepwd01234567890123456789",
+		Setup:      "actpass",
+		Mid:        "0",
+		SCTPPort:   5000,
+		MaxMsgSize: 262144,
+		SDPVer:     2,
+	}
+	_, _, ok := ag.prepareOffer(signaling.OfferRelayDTO{
+		Type:      signaling.TypeOffer,
+		SessionID: "sess-rl-11",
+		ClientIP:  clientIP,
+		Nonce:     "0123456789abcdef0123456789abcdef",
+		Desc:      validDesc,
+	})
+	if ok {
+		t.Fatal("R-08 regression: locked IP offer must be rejected")
+	}
+
+	sentMu.Lock()
+	defer sentMu.Unlock()
+	if len(sentErrs) != 1 || sentErrs[0].Code != "RATE_LIMITED" {
+		t.Fatalf("R-08 regression: expected single RATE_LIMITED ErrorDTO, got %+v", sentErrs)
+	}
+	msg := sentErrs[0].Error
+	if !strings.HasPrefix(msg, "too many failed authentication attempts (retry after ") || !strings.HasSuffix(msg, "s)") {
+		t.Fatalf("R-08 regression: expected retry-after suffix in RATE_LIMITED error, got %q", msg)
+	}
+}

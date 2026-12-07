@@ -203,3 +203,34 @@ func TestValidateBearerSecret(t *testing.T) {
 		t.Fatal("expected minBytes=0 trailing space to fail closed")
 	}
 }
+
+func TestValidateSecret(t *testing.T) {
+	// Clean passwords (including interior spaces and UTF-8) pass.
+	for _, good := range []string{"", "change-me", "my pass phrase", "密码-utf8-ok"} {
+		if err := ValidateSecret("ACCESS_SECRET", good, 0); err != nil {
+			t.Fatalf("expected valid secret %q to pass, got %v", good, err)
+		}
+	}
+	// Negative (R-05): whitespace-only, leading/trailing ASCII whitespace, control chars, or <minBytes fail closed.
+	for _, bad := range []string{
+		" ",
+		"\t",
+		" change-me",
+		"change-me ",
+		" change-me ",
+		"\tchange-me",
+		"change-me\t",
+		"change-me\r",
+		"change-me\n",
+		"change\x00me",
+		"change\x1fme",
+		"change\x7fme",
+	} {
+		if err := ValidateSecret("ACCESS_SECRET", bad, 0); err == nil {
+			t.Fatalf("R-05 regression: expected invalid secret %q to fail closed", bad)
+		}
+	}
+	if err := ValidateSecret("ACCESS_SECRET", "short", 8); err == nil {
+		t.Fatal("expected <minBytes secret to fail closed")
+	}
+}

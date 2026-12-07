@@ -50,7 +50,7 @@ flowchart LR
 
 - **零离线暴破预言机**：访客口令（`ACCESS_SECRET`，与 `-allow-public` 互斥）结合已校验的 `agent_pk` 与 `node_id` 经 `PBKDF2-HMAC-SHA256`（300,000 次）+ `HKDF-SHA256` 派生为 SPAKE2+ 验证子（`w0`, `L = w1·G`），并在 DTLS `p2pctrl` 内完成 **RFC 9383 SPAKE2+（P-256）双向零知识认证**，拒绝降级与认证前任何数据通道业务帧。
 - **先输密码后建联与短生命周期信令**：Portal 在建联前弹出密码框避免人类输入触发 10 秒 `UnauthSessionTimeout`；每条连接严格限 1 次认证尝试；认证完成后立即关闭信令 WebSocket。
-- **抗 IPv6 轮换与 Fail-Closed 限流**：`VisitorAuthLimiter` 先对 IPv4-mapped IPv6 调用 `Unmap()` 再将 IPv6 归一至 `/64`，同时实施单 IP 并发握手上限（`4`）、单 IP 认证串行化、活跃 5 分钟锁定不驱逐、表满 Fail-Closed 与全局失败上限（60 次/分钟）。
+- **抗 IPv6 轮换与 Fail-Closed 限流**：`VisitorAuthLimiter` 先对 IPv4-mapped IPv6 调用 `Unmap()` 再将 IPv6 归一至 `/64`，同时实施单 IP 并发握手上限（`4`）、单 IP 认证串行化、单 IP 累计 **10 次**认证失败触发活跃 **5 分钟**锁定（锁定期内不驱逐，Offer 阶段即返回 `RATE_LIMITED` 与剩余等待秒数）、表满 Fail-Closed 与全局失败上限（60 次/分钟）。
 - **静默重连与同标签刷新 Cookie 续用**：断连时复用当前标签页内存 `(w0, w1)` 静默完成 SPAKE2+ 重认证且不刷新 `appFrame`；`owner`/`public` 会话可凭绑定 `(nodeId, verifiedPkHash, role)` 的 `sessionStorage` 不透明 `cookie_resume_token` 在同标签刷新且 Agent 未重启时续用内存 `ProxyCookieJar`（能力分享永不写入，口令永不落盘）。
 
 ---
@@ -91,7 +91,7 @@ flowchart LR
   - `blob:` Worker 与 `about:srcdoc` 仅在归属唯一活跃会话后以 `isRoot = false` 绑定；同源 `<a download>` 经一次性 128 位令牌走 `/__p2p_gw__/download` 执行 O(1) 流式下载；按标签页隔离 `clientToTab` 配额防止子 iframe 驱逐根帧。
 - **双表独立配额 RFC 6265bis `ProxyCookieJar` 与纯内存 `CookieMirror`**：
   - 浏览器侧将 `document.cookie` 与 `window.cookieStore` 覆写为纯内存镜像，绝不写入真实浏览器 Cookie；
-  - Agent 侧 `ProxyCookieJar` 以 `httpOnly` / `visible` **双表独立配额**（每表上限 256 条）隔离受保护 Cookie，并严格依据虚拟目标源（`-target` 或 `-upstream-host`，而非浏览器沙箱域）校验 `Set-Cookie Domain` 属性，通过响应 TLV `opFlags` 位 6（`0x40`）仅下发**无值（`value == ""`）占位守卫**阻止同名 JS 覆写而不泄露任何 `HttpOnly` 值；双端统一执行 RFC 6265bis §5.6 单条 4096 B 上限、`credentials: 'omit'`、PSL、`SameSite` 与 400 天 `MaxAge` 上限。
+  - Agent 侧 `ProxyCookieJar` 以 `httpOnly` / `visible` **双表独立配额**（`httpOnly` 与服务端 `visible` 各设独立 256 条 / 64 KiB 上限，前端 JS 写另设独立 128 条 / 16 KiB 上限；池满时在各自独立池内按 LRU / 创建序确定性淘汰并向浏览器同步淘汰增量，可见 Cookie 洪泛永不驱逐 `HttpOnly`）隔离受保护 Cookie，并严格依据虚拟目标源（`-target` 或 `-upstream-host`，而非浏览器沙箱域）校验 `Set-Cookie Domain` 属性，通过响应 TLV `opFlags` 位 6（`0x40`）仅下发**无值（`value == ""`）占位守卫**阻止同名 JS 覆写而不泄露任何 `HttpOnly` 值；双端统一执行 RFC 6265bis §5.6 单条 4096 B 上限、`credentials: 'omit'`、PSL、`SameSite` 与 400 天 `MaxAge` 上限。
 
 ---
 

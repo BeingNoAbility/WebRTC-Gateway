@@ -321,7 +321,14 @@ test('fetch_router H-16/M-25: CSP directive rewriter preserves upstream CSP, ext
   assert.equal(headers.get('etag'), null, 'M-25: strong ETag must be stripped when response body is transformed');
   assert.equal(headers.get('service-worker-allowed'), null, 'service-worker-allowed must be stripped');
   assert.equal(headers.get('x-p2p-cookie-delta'), null, 'internal cookie delta header must be stripped');
-  assert.ok(headers.get('x-emoji-note')?.includes('%F0%9F%9A%80'));
+  const emojiRaw = headers.get('x-emoji-note');
+  assert.equal(
+    emojiRaw,
+    'Hello \u00f0\u009f\u009a\u0080 \u00e4\u00b8\u0096\u00e7\u0095\u008c!',
+    'R-01: non-ASCII response header must round-trip as exact UTF-8 Fetch ByteString'
+  );
+  const emojiBytes = Uint8Array.from(emojiRaw, (c) => c.charCodeAt(0));
+  assert.equal(new TextDecoder().decode(emojiBytes), 'Hello 🚀 世界!');
 
   // H-16: rewriteUpstreamCsp extracts nonce, maps backendOrigin -> 'self', strips frame-ancestors!
   const rewritten = fetchMod.rewriteUpstreamCsp(
@@ -5943,7 +5950,7 @@ test('Round 4 black-box regressions (Bugs 1, 5, 7, 9, 12, 13, 14, 15): SW 3xx co
     );
 
     const c1Val = fetchMod.sanitizeResponseHeaderValue('x-custom', 'a\u0080\u009fb');
-    assert.equal(c1Val, 'a\u0080\u009fb', 'Bug 15 polish: 0x80..0x9F valid Fetch ByteString bytes must be preserved');
+    assert.equal(c1Val, 'a\u00c2\u0080\u00c2\u009fb', 'R-01 P1-2: U+0080..U+00FF code points encode consistently as UTF-8 Fetch ByteString');
   }
 
   // 6. Bug 5: initial about:blank -> about:srcdoc reused-Window pagehide preserves active WS/SSE & re-arms listeners,
@@ -8670,5 +8677,337 @@ test('Round 8 black-box regressions (A1–A5, A7): least-privilege CSP, sync XHR
 
     // 6j. Negative: transport error after Z_SYNC_FLUSH bytes (not clean HTTP EOF) MUST reject!
     await assert.rejects(() => readStreamText([syncFlushVec], true), /tunnel reset/);
+  }
+});
+
+test('Round 9 black-box regressions (R-01, R-03, R-08, R-15): UTF-8 ByteString response headers, >1024 header 400 Fail-Closed, RATE_LIMITED UI & COI banner copy', async () => {
+  const swOrigin = 'https://sbx-r9.sandbox.example';
+  const portalOrigin = 'https://portal.example';
+
+  // 1. R-01: Non-ASCII response headers (including U+0080..U+00FF like `café` and >0xFF like `中文-Ω`)
+  //    preserve exact UTF-8 Fetch ByteString bytes, control chars are stripped, Content-Disposition keeps
+  //    RFC 5987, and Location percent-encodes ALL >=0x80 code points (RFC 3986) to prevent Chromium SW double-encoding.
+  {
+    const val = 'café-值-中文-Ω';
+    const bs = fetchMod.sanitizeResponseHeaderValue('x-utf8', val);
+    const bytes = Uint8Array.from(bs, (c) => c.charCodeAt(0));
+    assert.equal(Buffer.from(bytes).toString('hex'), '636166c3a92de580bc2de4b8ade696872dcea9');
+    assert.equal(new TextDecoder('utf-8', { fatal: true }).decode(bytes), val);
+    // Must be accepted by standard Fetch Headers without TypeError!
+    const h = new Headers();
+    h.set('x-utf8', bs);
+    assert.equal(h.get('x-utf8'), bs);
+
+    // Control chars (\r, \n, \0) MUST still be stripped while HTAB (0x09) passes and C1 U+0080..U+009F UTF-8 encodes cleanly.
+    assert.equal(fetchMod.sanitizeResponseHeaderValue('x-ctl', 'a\r\nb\x00\tc\u0080\u009f'), 'ab\tc\u00c2\u0080\u00c2\u009f');
+    // Lone surrogate MUST NOT throw in either generic header or Location.
+    const loneBs = fetchMod.sanitizeResponseHeaderValue('x-lone', 'a\uD800b');
+    assert.doesNotThrow(() => new Headers().set('x-lone', loneBs));
+    assert.equal(fetchMod.sanitizeResponseHeaderValue('Location', '/a\uD800b'), '/a_b');
+
+    // Content-Disposition MUST remain normalized via RFC 6266 / 5987.
+    const cd = fetchMod.sanitizeResponseHeaderValue('Content-Disposition', 'attachment; filename="中文名.txt"');
+    assert.ok(cd.includes("filename*=UTF-8''%E4%B8%AD%E6%96%87%E5%90%8D.txt"));
+
+    // Location MUST stay RFC 3986 ASCII percent-encoded for BOTH U+0080..U+00FF (`café`) AND >0xFF (`中文`).
+    const locAscii = fetchMod.sanitizeResponseHeaderValue('Location', 'https://other.example/café/中文/路径');
+    assert.equal(locAscii, 'https://other.example/caf%C3%A9/%E4%B8%AD%E6%96%87/%E8%B7%AF%E5%BE%84');
+    const inter = fetchMod.buildCrossOriginRedirectInterstitial(
+      locAscii,
+      `${swOrigin}/start`,
+      `${swOrigin}/`,
+      swOrigin,
+      portalOrigin
+    );
+    assert.ok(inter instanceof Response);
+    const html = await inter.text();
+    assert.ok(
+      html.includes('https://other.example/caf%C3%A9/%E4%B8%AD%E6%96%87/%E8%B7%AF%E5%BE%84'),
+      `expected single UTF-8 percent-encoded URL in interstitial, got: ${html.slice(0, 600)}`
+    );
+    // Also verify raw UTF-8 ByteString Location decodes cleanly without double-encoding.
+    const rawBsLoc = 'https://other.example/\u00e4\u00b8\u00ad\u00e6\u0096\u0087';
+    const interBs = fetchMod.buildCrossOriginRedirectInterstitial(
+      rawBsLoc,
+      `${swOrigin}/start`,
+      `${swOrigin}/`,
+      swOrigin,
+      portalOrigin
+    );
+    assert.ok((await interBs.text()).includes('https://other.example/%E4%B8%AD%E6%96%87'));
+  }
+
+  // 2. R-03: sanitizeSandboxHeaders bounds copy to MAX_HEADER_COUNT + 1 (1025) so TunnelBridge
+  //    fails closed with HTTP 400 instead of silently truncating >1024 request headers.
+  {
+    const mkHeaders = (n) => Array.from({ length: n }, (_, i) => ({ name: `x-h-${i}`, value: '1' }));
+    assert.equal(portalBridgeMod.sanitizeSandboxHeaders(mkHeaders(1024)).length, 1024);
+    assert.equal(portalBridgeMod.sanitizeSandboxHeaders(mkHeaders(1025)).length, 1025);
+    assert.equal(portalBridgeMod.sanitizeSandboxHeaders(mkHeaders(2000)).length, 1025);
+
+    // Forbidden headers stripped BEFORE counting: 1020 valid + 10 forbidden => 1020 (allowed).
+    const mixed = mkHeaders(1020).concat(Array.from({ length: 10 }, () => ({ name: 'x-p2p-upload-id', value: 'bad' })));
+    assert.equal(portalBridgeMod.sanitizeSandboxHeaders(mixed).length, 1020);
+
+    // End-to-end TunnelBridge.handleFetchRequest negative test: 1025 headers -> RESP_ERROR 400 & 0 mux calls!
+    let muxOpened = 0;
+    const bridge = new portalBridgeMod.TunnelBridge();
+    bridge.setContext(
+      {
+        isClosed: false,
+        async openHTTPStream() {
+          muxOpened++;
+          throw new Error('must not be called for >1024 headers');
+        },
+      },
+      swOrigin,
+      { nodeId: 'r9', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+      null
+    );
+    const ch = new MessageChannel();
+    try {
+      const respErrP = new Promise((resolve) => {
+        ch.port1.onmessage = (ev) => {
+          if (ev.data?.type === 'RESP_ERROR') resolve(ev.data);
+        };
+      });
+      await bridge.handleFetchRequest(
+        {
+          type: 'TUNNEL_FETCH_REQUEST',
+          reqId: 'r9-1025',
+          method: 'GET',
+          target: '/many',
+          headers: mkHeaders(1025),
+          fetchCtx: 0,
+          hasBody: false,
+        },
+        ch.port2
+      );
+      const errMsg = await respErrP;
+      assert.equal(errMsg.status, 400, 'R-03: >1024 headers MUST fail closed with HTTP 400');
+      assert.match(errMsg.message, /too many headers/i);
+      assert.equal(muxOpened, 0, 'R-03: >1024 headers MUST be rejected before opening P2P stream');
+    } finally {
+      ch.port1.close();
+      ch.port2.close();
+      bridge.destroy();
+    }
+  }
+
+  // 3. R-08 & R-15: localizeStatusNotice renders explicit rate-limit & busy notices (ZH/EN) instead of
+  //    generic network-disconnect copy, and COI banner informs visitors of reload + password re-entry.
+  {
+    const i18nMod = await loadTsModule('web/src/portal/i18n.ts');
+    const origLang = i18nMod.getLang();
+    try {
+      i18nMod.setLang('en');
+      const rlSecEn = i18nMod.localizeStatusNotice(
+        'error',
+        'homeserver',
+        '[RATE_LIMITED] too many failed authentication attempts (retry after 295s)'
+      );
+      assert.equal(rlSecEn.title, 'Too Many Failed Attempts');
+      assert.ok(rlSecEn.desc.includes('295s'), `expected 295s in EN desc, got: ${rlSecEn.desc}`);
+      assert.equal(rlSecEn.desc.includes('interrupted'), false);
+
+      const rlGenericEn = i18nMod.localizeStatusNotice('error', 'homeserver', '[OFFER_RATE_LIMITED] too many offers');
+      assert.equal(rlGenericEn.title, 'Too Many Connection Attempts');
+      assert.ok(rlGenericEn.desc.includes('rate-limited'));
+
+      // P2-2 negative: overflowing retry-after digits MUST NOT render "Infinitys".
+      const rlOverflowEn = i18nMod.localizeStatusNotice(
+        'error',
+        'homeserver',
+        `[RATE_LIMITED] locked (retry after ${'9'.repeat(320)}s)`
+      );
+      assert.equal(rlOverflowEn.title, 'Too Many Connection Attempts');
+      assert.equal(rlOverflowEn.desc.includes('Infinity'), false);
+
+      const busyEn = i18nMod.localizeStatusNotice('error', 'homeserver', '[AGENT_BUSY] too many concurrent offers');
+      assert.equal(busyEn.title, 'Node Currently Busy');
+
+      assert.ok(i18nMod.t('banner.coiRequired').toLowerCase().includes('password'));
+      assert.ok(i18nMod.t('banner.coiRequired').toLowerCase().includes('reload'));
+
+      i18nMod.setLang('zh');
+      const rlSecZh = i18nMod.localizeStatusNotice(
+        'error',
+        'homeserver',
+        '[RATE_LIMITED] too many failed authentication attempts (retry after 180s)'
+      );
+      assert.equal(rlSecZh.title, '验证失败次数过多');
+      assert.ok(rlSecZh.desc.includes('180'), `expected 180 in ZH desc, got: ${rlSecZh.desc}`);
+      const rlOfferZh = i18nMod.localizeStatusNotice('error', 'homeserver', '[OFFER_RATE_LIMITED] too many offers');
+      assert.equal(rlOfferZh.title, '连接尝试过于频繁');
+      assert.ok(i18nMod.t('banner.coiRequired').includes('密码'));
+      assert.ok(i18nMod.t('banner.coiRequired').includes('重载'));
+    } finally {
+      i18nMod.setLang(origLang);
+    }
+  }
+
+  // 4. R-08 real PeerSession: signaling ErrorDTO with code=RATE_LIMITED propagates `[RATE_LIMITED]`
+  //    through onStatus('error', detail) so Portal UI renders the localized rate-limit notice.
+  {
+    const peerMod = await loadTsModule('web/src/portal/core/peer_session.ts');
+    const i18nMod = await loadTsModule('web/src/portal/i18n.ts');
+    const sockets = [];
+    class MockWS {
+      static OPEN = 1;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = MockWS.OPEN;
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+      send() {}
+      close() {
+        this.readyState = MockWS.CLOSED;
+      }
+      _recv(obj) {
+        this.onmessage?.({ data: JSON.stringify(obj) });
+      }
+    }
+    const origWS = globalThis.WebSocket;
+    const origLoc = globalThis.location;
+    const origLang = i18nMod.getLang();
+    globalThis.WebSocket = MockWS;
+    globalThis.location = { origin: 'https://portal.example.com', protocol: 'https:', host: 'portal.example.com' };
+    let sess = null;
+    try {
+      const statuses = [];
+      sess = new peerMod.PeerSession(
+        'r9-rl',
+        'https://portal.example.com',
+        false,
+        '',
+        '',
+        { customStun: '', turnUrl: '', turnUser: '', turnPass: '', relayOnly: false },
+        {
+          onStatus: (st, detail) => statuses.push({ st, detail }),
+          onLog: () => {},
+          onAuthRequired: () => {},
+          onAuthFailed: () => {},
+          onKeyMismatch: () => {},
+          onAuthenticated: () => {},
+          onDisconnected: () => {},
+        }
+      );
+      void sess.connect();
+      await Promise.resolve();
+      assert.equal(sockets.length, 1);
+      sockets[0]._recv({
+        type: 'error',
+        code: 'RATE_LIMITED',
+        error: 'too many failed authentication attempts (retry after 240s)',
+      });
+      const errStatus = statuses.find((s) => s.st === 'error');
+      assert.ok(errStatus, 'expected PeerSession to emit error status on RATE_LIMITED');
+      assert.equal(
+        errStatus.detail,
+        '[RATE_LIMITED] too many failed authentication attempts (retry after 240s)'
+      );
+      i18nMod.setLang('en');
+      const notice = i18nMod.localizeStatusNotice('error', 'r9-rl', errStatus.detail);
+      assert.equal(notice.title, 'Too Many Failed Attempts');
+      assert.ok(notice.desc.includes('240s'));
+    } finally {
+      sess?.destroy();
+      i18nMod.setLang(origLang);
+      globalThis.WebSocket = origWS;
+      globalThis.location = origLoc;
+    }
+  }
+
+  // 5. SignalingClient joinTimer lifecycle & stale-onclose isolation (zero leaked timers, zero real sleep).
+  {
+    const sigMod = await loadTsModule('web/src/portal/core/signaling_client.ts');
+    const sockets = [];
+    class FakeWS {
+      static OPEN = 1;
+      static CLOSED = 3;
+      constructor() {
+        this.readyState = FakeWS.OPEN;
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+        sockets.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = FakeWS.CLOSED;
+      }
+    }
+    let nextTimerId = 1;
+    const activeTimers = new Map();
+    const origWS = globalThis.WebSocket;
+    const origLoc = globalThis.location;
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    globalThis.WebSocket = FakeWS;
+    globalThis.location = { origin: 'https://portal.example.com', protocol: 'https:', host: 'portal.example.com' };
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, { fn, ms });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      activeTimers.delete(id);
+    };
+    try {
+      // 5a. close() before joined clears joinTimer cleanly.
+      const sClose = new sigMod.SignalingClient('n-close', {});
+      void sClose.connect();
+      assert.equal(activeTimers.size, 1);
+      sClose.close();
+      assert.equal(activeTimers.size, 0, 'SignalingClient.close() must clear pending joinTimer');
+
+      // 5b. joined clears joinTimer cleanly.
+      const sJoin = new sigMod.SignalingClient('n-join', {});
+      const joinP = sJoin.connect();
+      assert.equal(activeTimers.size, 1);
+      sockets[sockets.length - 1].onmessage?.({
+        data: JSON.stringify({ type: 'joined', node_id: 'n-join', session_id: 's1', online: true }),
+      });
+      await joinP;
+      assert.equal(activeTimers.size, 0, 'SignalingClient joined must clear joinTimer');
+      sJoin.close();
+
+      // 5c. Negative: stale ws1.onclose arriving AFTER ws1.onerror + immediate connect() #2 MUST NOT disarm ws2's joinTimer!
+      const sRetry = new sigMod.SignalingClient('n-retry', {});
+      const p1 = sRetry.connect();
+      const ws1 = sockets[sockets.length - 1];
+      const staleOnClose = ws1.onclose;
+      assert.equal(activeTimers.size, 1);
+      ws1.onerror?.();
+      await assert.rejects(p1, /connection failed/i);
+      assert.equal(activeTimers.size, 0, 'ws1.onerror must clear timer1');
+
+      const p2 = sRetry.connect();
+      assert.equal(activeTimers.size, 1);
+      const timer2Id = [...activeTimers.keys()][0];
+      // Simulate delayed async WHATWG close event firing on stale ws1!
+      staleOnClose?.();
+      assert.equal(activeTimers.has(timer2Id), true, 'stale ws1.onclose MUST NOT clear newer connect() joinTimer');
+
+      // Firing timer2 still times out stalled connect() #2 cleanly.
+      const entry = activeTimers.get(timer2Id);
+      activeTimers.delete(timer2Id);
+      entry.fn();
+      await assert.rejects(p2, /join timeout/i);
+      assert.equal(activeTimers.size, 0);
+      sRetry.close();
+    } finally {
+      globalThis.WebSocket = origWS;
+      globalThis.location = origLoc;
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
   }
 });

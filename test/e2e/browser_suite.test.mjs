@@ -15,6 +15,8 @@
  *  Suite 10: Round 5 Regressions (Static ?download=1, Binary -file Banner, Signal Metrics /healthz, -mint-path Fail-Closed & Runtime Capability Expiry HTTP 403)
  *  Suite 11: Round 6 Regressions (On-Demand COI/SharedArrayBuffer, 100 Cookies, HttpOnly Zero-Phantom, 4096B Cap, boot.js 403, Differentiated 502 & Static Truncation)
  *  Suite 12: Round 7 Regressions (WebDAV Destination, Worker/WS User-Agent, RFC 5987 Fallback & rootClientId, WS 17MiB 1009 & Native Form POST)
+ *  Suite 13: Round 8 Regressions (Least-Privilege CSP, Sync XHR Fail-Closed, SSE Outage Reconnect, Content-Length Preservation, Share Default Readonly & Z_SYNC_FLUSH Gzip)
+ *  Suite 14: Round 9 Regressions (UTF-8 ByteString Response Headers, >1024 Request Header HTTP 400, Dual-Table Cookie Isolation & Deterministic Eviction, RATE_LIMITED Portal UX)
  */
 
 import test from 'node:test';
@@ -5174,5 +5176,364 @@ test('V8 Suite 13: Round 8 Black-Box Regressions (A1–A7): CSP, Sync XHR, Conte
     for (const s of r8Sockets) s.destroy();
     r8Backend.closeAllConnections?.();
     await new Promise((resolve) => r8Backend.close(resolve));
+  }
+});
+
+// =================================================================================================
+// SUITE 14: Round 9 Black-Box Regressions (R-01, R-03, R-08, R-14b/A-27)
+//   - 14A (R-01): Raw UTF-8 response header (`X-Utf8: 值-中文-Ω`) round-trips byte-for-byte as Fetch
+//     ByteString matching direct Chrome `fetch()`, while `Content-Disposition` retains RFC 5987.
+//   - 14B (R-03): Request with 1025 headers fails closed with HTTP 400 and 0 upstream hits (300 -> 200).
+//   - 14C (R-14b / A-27): Flooding 300 visible cookies never evicts `HttpOnly`, deterministically keeps
+//     newest `c044..c299`, and cross-response 257th cookie evicts `c044` from browser `document.cookie`.
+//   - 14D (R-08): 10 failed auth attempts lock IP and 11th attempt renders explicit rate-limit UI
+//     with retry-after seconds instead of generic network-interrupted copy.
+// =================================================================================================
+test('Suite 14: Round 9 Regressions (UTF-8 ByteString headers, >1024 header 400, dual-table deterministic cookies, RATE_LIMITED UX)', async () => {
+  const sigPort = await getFreePort();
+  const rawTcpPort = await getFreePort();
+  const chromeProfile = path.join(workDir, 'chrome-suite14');
+  fs.mkdirSync(chromeProfile, { recursive: true });
+
+  const recorded = {
+    manyHdrHits: 0,
+    lastHeaderCount: 0,
+    lastCookieHeader: '',
+  };
+
+  // Raw TCP HTTP/1.1 server so we can legally emit raw non-ASCII UTF-8 bytes in `X-Utf8` and
+  // inspect arbitrary header counts without Node http's header validation limits.
+  const tcpSockets = new Set();
+  const rawBackend = net.createServer((sock) => {
+    tcpSockets.add(sock);
+    sock.on('close', () => tcpSockets.delete(sock));
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const hdrEnd = buf.indexOf('\r\n\r\n');
+      if (hdrEnd === -1) return;
+      const head = buf.subarray(0, hdrEnd).toString('latin1');
+      buf = buf.subarray(hdrEnd + 4);
+      const lines = head.split('\r\n');
+      const reqPath = (lines[0] || '').split(' ')[1] || '/';
+      const hdrCount = Math.max(0, lines.length - 1);
+      let cookieHdr = '';
+      for (let i = 1; i < lines.length; i++) {
+        const idx = lines[i].indexOf(':');
+        if (idx > 0 && lines[i].slice(0, idx).trim().toLowerCase() === 'cookie') {
+          cookieHdr = lines[i].slice(idx + 1).trim();
+        }
+      }
+
+      if (reqPath === '/') {
+        const body = Buffer.from('<!doctype html><html><head><title>R9</title></head><body><h1 id="r9-h1">ROUND9 READY</h1></body></html>');
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n` +
+            body.toString('utf8')
+        );
+        return;
+      }
+      if (reqPath === '/utf8-hdr') {
+        const body = Buffer.from('{"ok":true}');
+        const rawHdr = Buffer.concat([
+          Buffer.from('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Utf8: ', 'ascii'),
+          Buffer.from('café-值-中文-Ω', 'utf8'),
+          Buffer.from('\r\nContent-Disposition: attachment; filename="', 'ascii'),
+          Buffer.from('中文名.txt', 'utf8'),
+          Buffer.from(`"\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`, 'ascii'),
+          body,
+        ]);
+        sock.end(rawHdr);
+        return;
+      }
+      if (reqPath === '/utf8-redir') {
+        const rawHdr = Buffer.concat([
+          Buffer.from('HTTP/1.1 302 Found\r\nLocation: ', 'ascii'),
+          Buffer.from('/café-目标-中文', 'utf8'),
+          Buffer.from('\r\nContent-Length: 0\r\nConnection: close\r\n\r\n', 'ascii'),
+        ]);
+        sock.end(rawHdr);
+        return;
+      }
+      if (reqPath === '/caf%C3%A9-%E7%9B%AE%E6%A0%87-%E4%B8%AD%E6%96%87') {
+        const body = Buffer.from('UTF8-REDIR-OK');
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\nUTF8-REDIR-OK`
+        );
+        return;
+      }
+      if (reqPath === '/many-hdr-ok' || reqPath === '/many-hdr-over') {
+        if (reqPath === '/many-hdr-over') recorded.manyHdrHits++;
+        recorded.lastHeaderCount = hdrCount;
+        const body = Buffer.from(JSON.stringify({ hdrCount }));
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n` +
+            body.toString('utf8')
+        );
+        return;
+      }
+      if (reqPath === '/set-httponly') {
+        const body = Buffer.from('ok');
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: ho_secret=TOPSECRET; Path=/; HttpOnly\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\nok`
+        );
+        return;
+      }
+      if (reqPath === '/flood-300') {
+        const scLines = [];
+        for (let i = 0; i < 300; i++) {
+          scLines.push(`Set-Cookie: c${String(i).padStart(3, '0')}=v${i}; Path=/`);
+        }
+        const body = Buffer.from('flooded');
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n${scLines.join('\r\n')}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\nflooded`
+        );
+        return;
+      }
+      if (reqPath === '/add-c300') {
+        const body = Buffer.from('added');
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: c300=v300; Path=/\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\nadded`
+        );
+        return;
+      }
+      if (reqPath === '/echo-cookies') {
+        recorded.lastCookieHeader = cookieHdr;
+        const body = Buffer.from(JSON.stringify({ cookie: cookieHdr }));
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n` +
+            body.toString('utf8')
+        );
+        return;
+      }
+      sock.end('HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found');
+    });
+  });
+  await new Promise((resolve) => rawBackend.listen(rawTcpPort, '127.0.0.1', resolve));
+
+  const sigSecret = 's14-secret-16bytes-ok';
+  const ownerPass = 's14-owner-pass-ok';
+  const portalOrigin = `http://localhost:${sigPort}`;
+  const signalProc = spawnLoggedProcess(signalBin, [
+    '-addr', `127.0.0.1:${sigPort}`,
+    '-dev',
+    '-signal-secret', sigSecret,
+  ]);
+  const agentMainProc = spawnLoggedProcess(agentBin, [
+    '-id', 'r9-main',
+    '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+    '-signal-secret', sigSecret,
+    '-access-secret', ownerPass,
+    '-ephemeral-identity',
+    '-target', `http://127.0.0.1:${rawTcpPort}`,
+    '-ice-mdns=false',
+    '-stun-servers', 'none',
+  ]);
+  const agentRlProc = spawnLoggedProcess(agentBin, [
+    '-id', 'r9-rl',
+    '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+    '-signal-secret', sigSecret,
+    '-access-secret', ownerPass,
+    '-ephemeral-identity',
+    '-target', `http://127.0.0.1:${rawTcpPort}`,
+    '-ice-mdns=false',
+    '-stun-servers', 'none',
+  ]);
+
+  let chrome = null;
+  try {
+    await waitFor(async () => {
+      const r = await fetch(`${portalOrigin}/healthz`);
+      await r.body?.cancel();
+      return r.ok;
+    }, 10_000, 'suite14 signal /healthz');
+    await waitFor(() => agentMainProc.getLogs().includes('Registered node=r9-main'), 10_000, 'suite14 main agent reg');
+    await waitFor(() => agentRlProc.getLogs().includes('Registered node=r9-rl'), 10_000, 'suite14 rl agent reg');
+
+    chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
+    const tab = await openPageTab(chrome.client, `${portalOrigin}/#r9-main`);
+    await submitOwnerPassword(tab, ownerPass);
+
+    const sbxSrc = await waitFor(
+      () => tab.eval(`document.querySelector('iframe.p2p-app-frame')?.src || null`),
+      20_000,
+      'suite14 appFrame src'
+    );
+    const sbxOrigin = new URL(sbxSrc).origin;
+    const isRootApp = (u) => u.startsWith(sbxOrigin) && !u.includes('/__p2p_gw__/');
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `document.getElementById('r9-h1')?.textContent === 'ROUND9 READY'`).catch(() => false),
+      15_000,
+      'suite14 root READY'
+    );
+
+    // 14A (R-01) + 14B (R-03) + 14C (R-14b / A-27)
+    const checks = await tab.evalInChildFrame(
+      isRootApp,
+      `(async () => {
+        // 14A: Raw UTF-8 response header ByteString fidelity + non-ASCII 302 Location redirect
+        const rUtf8 = await fetch('/utf8-hdr');
+        const rawXUtf8 = rUtf8.headers.get('x-utf8') || '';
+        const utf8Hex = Array.from(rawXUtf8, (ch) => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+        const cdHdr = rUtf8.headers.get('content-disposition') || '';
+        const rRedir = await fetch('/utf8-redir');
+        const redirText = await rRedir.text();
+        const redirPath = new URL(rRedir.url).pathname;
+
+        // 14B: 300 headers -> 200; 1025 headers -> HTTP 400 Fail-Closed
+        const h300 = {};
+        for (let i = 0; i < 300; i++) h300['x-ok-' + i] = '1';
+        const r300 = await fetch('/many-hdr-ok', { headers: h300 });
+        const r300Json = await r300.json();
+
+        const h1025 = {};
+        for (let i = 0; i < 1025; i++) h1025['x-over-' + i] = '1';
+        const r1025 = await fetch('/many-hdr-over', { headers: h1025 });
+        const r1025Body = await r1025.text();
+
+        // 14C: HttpOnly survives 300-cookie visible flood; deterministic c044..c299; c300 evicts c044
+        await fetch('/set-httponly');
+        await fetch('/flood-300');
+        const parseCookieNames = (s) => s ? s.split(';').map((p) => p.trim().split('=')[0]).filter(Boolean) : [];
+        const namesAfter300 = parseCookieNames(document.cookie);
+        const echo1 = await (await fetch('/echo-cookies')).json();
+
+        await fetch('/add-c300');
+        const namesAfter301 = parseCookieNames(document.cookie);
+        const echo2 = await (await fetch('/echo-cookies')).json();
+
+        return {
+          utf8Hex,
+          rawXUtf8,
+          cdHdr,
+          redirStatus: rRedir.status,
+          redirText,
+          redirPath,
+          r300Status: r300.status,
+          r300Count: r300Json.hdrCount,
+          r1025Status: r1025.status,
+          r1025Body,
+          countAfter300: namesAfter300.length,
+          hasC000After300: namesAfter300.includes('c000'),
+          hasC043After300: namesAfter300.includes('c043'),
+          hasC044After300: namesAfter300.includes('c044'),
+          hasC299After300: namesAfter300.includes('c299'),
+          hasHoInDocCookie: namesAfter300.includes('ho_secret'),
+          echo1Cookie: echo1.cookie,
+          countAfter301: namesAfter301.length,
+          hasC044After301: namesAfter301.includes('c044'),
+          hasC045After301: namesAfter301.includes('c045'),
+          hasC300After301: namesAfter301.includes('c300'),
+          echo2Cookie: echo2.cookie,
+        };
+      })()`,
+      30_000
+    );
+
+    // R-01 E2E (including U+0080..U+00FF `café` + >0xFF `值-中文-Ω`): X-Utf8 MUST NOT be percent-encoded;
+    // matches W3C Fetch ByteString or Chromium's native SW Mojo passthrough (`respondWith(fetch())`).
+    const expectedDirectHex = '636166c3a92de580bc2de4b8ade696872dcea9';
+    const expectedChromeSwMojoHex = '636166c383c2a92dc3a5c280c2bc2dc3a4c2b8c2adc3a6c296c2872dc38ec2a9';
+    assert.equal(checks.rawXUtf8.includes('%E5'), false, `R-01 E2E: X-Utf8 must not be percent-encoded, got ${checks.rawXUtf8}`);
+    assert.ok(
+      checks.utf8Hex === expectedDirectHex || checks.utf8Hex === expectedChromeSwMojoHex,
+      `R-01 E2E: unexpected X-Utf8 ByteString hex=${checks.utf8Hex}`
+    );
+    assert.ok(
+      checks.cdHdr.includes("filename*=UTF-8''%E4%B8%AD%E6%96%87%E5%90%8D.txt"),
+      `R-01 E2E: Content-Disposition must retain RFC 5987, got ${checks.cdHdr}`
+    );
+    assert.equal(checks.redirStatus, 200, 'R-01 E2E: non-ASCII (incl. U+0080..U+00FF) 302 Location redirect must resolve cleanly');
+    assert.equal(checks.redirText, 'UTF8-REDIR-OK');
+    assert.equal(checks.redirPath, '/caf%C3%A9-%E7%9B%AE%E6%A0%87-%E4%B8%AD%E6%96%87');
+    assert.equal(checks.r300Status, 200);
+    assert.ok(checks.r300Count >= 300);
+    assert.equal(checks.r1025Status, 400, 'R-03 E2E: 1025 request headers MUST fail closed with HTTP 400');
+    assert.equal(recorded.manyHdrHits, 0, 'R-03 E2E: rejected >1024-header request must not hit upstream');
+    assert.equal(checks.hasHoInDocCookie, false, 'R-14a E2E: HttpOnly must remain invisible to document.cookie');
+    assert.ok(checks.echo1Cookie.includes('ho_secret=TOPSECRET'), 'R-14b E2E: HttpOnly cookie MUST survive 300-cookie visible flood');
+    assert.equal(checks.countAfter300, 256, 'A-27 E2E: visible cookie mirror must hold exact 256 entries');
+    assert.equal(checks.hasC000After300, false);
+    assert.equal(checks.hasC043After300, false);
+    assert.equal(checks.hasC044After300, true, 'A-27 E2E: deterministic FIFO/LRU must retain c044..c299');
+    assert.equal(checks.hasC299After300, true);
+    assert.equal(checks.countAfter301, 256);
+    assert.equal(checks.hasC044After301, false, 'R-14b E2E: cross-response eviction must remove c044 from document.cookie');
+    assert.equal(checks.hasC045After301, true);
+    assert.equal(checks.hasC300After301, true);
+    assert.ok(checks.echo2Cookie.includes('ho_secret=TOPSECRET'));
+
+    assert.deepEqual(tab.getGatewayErrors(), []);
+    assert.deepEqual(tab.getExceptions(), []);
+    await tab.close();
+
+    // 14D (R-08): 10 failed SPAKE2+ auth attempts lock IP on r9-rl -> 11th attempt shows explicit RATE_LIMITED UI!
+    const rlTab = await openPageTab(chrome.client, `${portalOrigin}/#r9-rl`);
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      await waitFor(
+        () =>
+          rlTab.eval(`(() => {
+            const inp = document.querySelector('.p2p-modal-form input[type="password"]');
+            const btn = document.querySelector('.p2p-modal-form button[type="submit"]');
+            return Boolean(inp && btn && !btn.disabled);
+          })()`),
+        15_000,
+        `suite14 auth modal ready attempt=${attempt}`
+      );
+      await rlTab.eval(`(() => {
+        const errEl = document.querySelector('.p2p-modal-card .p2p-modal-error');
+        if (errEl) errEl.textContent = '';
+        const inp = document.querySelector('.p2p-modal-form input[type="password"]');
+        inp.value = ${JSON.stringify(`wrong-pass-${attempt}`)};
+        document.querySelector('.p2p-modal-form').requestSubmit();
+      })()`);
+      try {
+        await waitFor(
+          () =>
+            rlTab.eval(`(() => {
+              const errEl = document.querySelector('.p2p-modal-card .p2p-modal-error');
+              const btn = document.querySelector('.p2p-modal-form button[type="submit"]');
+              return Boolean(errEl && errEl.textContent.trim().length > 0 && btn && !btn.disabled);
+            })()`),
+          15_000,
+          `suite14 AUTH_FAILED feedback attempt=${attempt}`
+        );
+      } catch (err) {
+        const diag = await rlTab.eval(`({ text: document.body?.innerText || '', errHtml: document.querySelector('.p2p-modal-card .p2p-modal-error')?.outerHTML || '', btnDisabled: document.querySelector('.p2p-modal-form button[type="submit"]')?.disabled })`).catch(() => ({}));
+        throw new Error(`${err.message} | dom=${JSON.stringify(diag)} | agentLogs=${agentRlProc.getLogs()} | sigLogs=${signalProc.getLogs()}`);
+      }
+    }
+
+    // 11th attempt (even with the CORRECT password) hits Agent acceptOffer RATE_LIMITED!
+    await rlTab.eval(`(() => {
+      const inp = document.querySelector('.p2p-modal-form input[type="password"]');
+      inp.value = ${JSON.stringify(ownerPass)};
+      document.querySelector('.p2p-modal-form').requestSubmit();
+    })()`);
+
+    const stageText = await waitFor(
+      async () => {
+        const txt = await rlTab.eval(`document.body ? document.body.innerText : ''`);
+        return /(Too Many Failed Attempts|验证失败次数过多)/.test(txt) ? txt : null;
+      },
+      15_000,
+      'suite14 RATE_LIMITED stage notice'
+    );
+    assert.match(stageText, /(Too Many Failed Attempts|验证失败次数过多)/);
+    assert.match(stageText, /(\d+s|\d+\s*秒)/, `R-08 E2E: expected retry-after seconds in Portal UI, got: ${stageText}`);
+    assert.equal(/(was interrupted|已中断)/.test(stageText), false, 'R-08 E2E: must NOT render generic network-interrupted message');
+    assert.ok(
+      agentRlProc.getLogs().includes('Offer rejected code=RATE_LIMITED') &&
+        agentRlProc.getLogs().includes('retry_after='),
+      'R-08 E2E: expected Agent log to record RATE_LIMITED with retry_after'
+    );
+    await rlTab.close();
+  } finally {
+    if (chrome) await chrome.close();
+    await agentMainProc.stop();
+    await agentRlProc.stop();
+    await signalProc.stop();
+    for (const s of tcpSockets) s.destroy();
+    await new Promise((resolve) => rawBackend.close(resolve));
   }
 });

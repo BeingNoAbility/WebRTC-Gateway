@@ -19,7 +19,7 @@ import (
 
 var proxyCopyBufPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, protocol.DefaultChunkSize) // 32760 B — exact P2PMux V8 DATA chunk alignment
 		return &buf
 	},
 }

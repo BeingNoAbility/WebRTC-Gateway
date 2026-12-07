@@ -158,12 +158,7 @@ func ResolveSecret(cliVal string, cliSet bool, envName, fileEnvName, configVal s
 	return configVal, false, nil
 }
 
-// ValidateBearerSecret enforces Fail-Closed hygiene on secrets transmitted via HTTP
-// `Authorization: Bearer <secret>` (such as SIGNAL_SECRET and node_secrets entries).
-// Per RFC 9110 §5.5, HTTP header field values strip leading and trailing OWS (SP/HTAB)
-// on the wire, so any leading/trailing whitespace in the configured secret would silently
-// cause permanent 401 authentication mismatches across Agent and Signal.
-func ValidateBearerSecret(fieldName, secret string, minBytes int) error {
+func validateSecretCore(fieldName, secret string, minBytes int, whitespaceHint string) error {
 	if secret == "" {
 		return nil
 	}
@@ -174,7 +169,7 @@ func ValidateBearerSecret(fieldName, secret string, minBytes int) error {
 	last := secret[len(secret)-1]
 	if first == ' ' || first == '\t' || first == '\r' || first == '\n' ||
 		last == ' ' || last == '\t' || last == '\r' || last == '\n' {
-		return fmt.Errorf("%s must not have leading or trailing whitespace (HTTP Authorization Bearer headers trim outer whitespace; check for stray spaces/tabs in *_FILE) (Fail-Closed)", fieldName)
+		return fmt.Errorf("%s must not have leading or trailing whitespace (%s) (Fail-Closed)", fieldName, whitespaceHint)
 	}
 	for i := 0; i < len(secret); i++ {
 		c := secret[i]
@@ -186,6 +181,23 @@ func ValidateBearerSecret(fieldName, secret string, minBytes int) error {
 		return fmt.Errorf("%s must be at least %d bytes (Fail-Closed)", fieldName, minBytes)
 	}
 	return nil
+}
+
+// ValidateSecret enforces Fail-Closed hygiene on configured secrets/passwords (such as
+// ACCESS_SECRET and TURN_PASS, including values loaded from *_FILE): rejects whitespace-only
+// values, leading/trailing ASCII whitespace (which silently breaks interactive password entry or
+// credential matching), and ASCII control characters, while allowing interior spaces and UTF-8.
+func ValidateSecret(fieldName, secret string, minBytes int) error {
+	return validateSecretCore(fieldName, secret, minBytes, "check for stray spaces/tabs in *_FILE")
+}
+
+// ValidateBearerSecret enforces Fail-Closed hygiene on secrets transmitted via HTTP
+// `Authorization: Bearer <secret>` (such as SIGNAL_SECRET and node_secrets entries).
+// Per RFC 9110 §5.5, HTTP header field values strip leading and trailing OWS (SP/HTAB)
+// on the wire, so any leading/trailing whitespace in the configured secret would silently
+// cause permanent 401 authentication mismatches across Agent and Signal.
+func ValidateBearerSecret(fieldName, secret string, minBytes int) error {
+	return validateSecretCore(fieldName, secret, minBytes, "HTTP Authorization Bearer headers trim outer whitespace; check for stray spaces/tabs in *_FILE")
 }
 
 // ParseEnvBool strictly parses a boolean environment variable.

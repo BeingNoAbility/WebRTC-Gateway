@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"net/netip"
@@ -113,11 +114,15 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 		return "", nil, false
 	}
 	clientIP := normalizeClientIP(msg.ClientIP)
-	if allowed, _ := a.authLimiter.Allow(clientIP, time.Now()); !allowed {
-		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] Offer rejected code=RATE_LIMITED ip=%s (suppressed=%d)", sanitizeLogField(clientIP), sup)
+	if allowed, retryAfter := a.authLimiter.Allow(clientIP, time.Now()); !allowed {
+		retrySec := int(math.Ceil(retryAfter.Seconds()))
+		if retrySec < 1 {
+			retrySec = 1
 		}
-		a.sendSignalError(msg.SessionID, "RATE_LIMITED", "too many failed authentication attempts")
+		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
+			log.Printf("[Agent] Offer rejected code=RATE_LIMITED ip=%s retry_after=%ds (suppressed=%d)", sanitizeLogField(clientIP), retrySec, sup)
+		}
+		a.sendSignalError(msg.SessionID, "RATE_LIMITED", fmt.Sprintf("too many failed authentication attempts (retry after %ds)", retrySec))
 		return "", nil, false
 	}
 

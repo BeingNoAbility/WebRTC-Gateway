@@ -23,7 +23,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-id` | `NODE_ID` | `node_id` | `homeserver` | 节点代号（自动按 DNS 规范转为小写；仅允许小写字母、数字、点、连字符，禁止 `sbx-` 前缀） |
 | `-signal` | `SIGNAL_URL` | `signal_url` | `ws://127.0.0.1:8888/ws` | 信令服务基地址（携带密钥连非回环地址时默认要求 `wss://`） |
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | 信令集群或节点专属准入密钥（HTTP Upgrade Bearer；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
-| `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | 空 | 访客 DTLS 通道内 RFC 9383 SPAKE2+ 口令（未设且无 `-allow-public` 时拒绝启动；与 `-allow-public` 互斥） |
+| `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | 空 | 访客 DTLS 通道内 RFC 9383 SPAKE2+ 口令（未设且无 `-allow-public` 时拒绝启动；与 `-allow-public` 互斥；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
 | `-target` | `TARGET_URL` | `target_url` | 空 | 本地 HTTP/HTTPS 反代目标（与 `-dir`/`-file` 三选一） |
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | 空 | 只读静态目录或单文件分享（`os.Root` 适配器，与 `-target` 互斥） |
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | 跳过本地自签 HTTPS 目标证书校验（如 TrueNAS / Proxmox / 路由器后台） |
@@ -47,7 +47,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-sni` | `SNI` | `sni` | 空 | HTTPS 目标服务的 TLS SNI 覆盖 |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | 通过 mDNS 与 Fail-Closed 出站候选清洗隐藏内网 LAN/Docker/VPN 宿主 ICE IP |
 | `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | 自定义 STUN 列表（逗号分隔，仅限 `stun:`/`stuns:`；设为 `none`/`off` 禁用） |
-| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置（严格校验 RFC 7065 `turn:`/`turns:` 语法，拒绝 `//` 与非法 `transport`；设置 `-turn-url` 时须同时提供 `-turn-user` 与 `-turn-pass`，否则启动期 Fail-Closed 拒绝） |
+| `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置（严格校验 RFC 7065 `turn:`/`turns:` 语法，拒绝 `//` 与非法 `transport`；设置 `-turn-url` 时须同时提供 `-turn-user` 与 `-turn-pass`，且 `TURN_PASS(_FILE)` 同样 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
 | `-cross-origin-isolated` | `CROSS_ORIGIN_ISOLATED` | `cross_origin_isolated` | `false` | 显式宣告目标应用需要跨源隔离（Portal 在认证弹窗前自动切换至 `/?coi=1` 下发 `COOP`+`COEP: require-corp`，适配 `SharedArrayBuffer` / 多线程 WASM 应用） |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | 全局并发 P2PMux V8 流上限 |
 | `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址 |
@@ -75,7 +75,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-bound-keys-file` | `BOUND_KEYS_FILE` | `bound_keys_file` | 空 | 持久化各 `node_id` Ed25519 公钥绑定表的 JSON 文件（经 `pkg/state` `LatestFileWriter` / `WriteAtomic` 原子写入，重启防抢注） |
 | `-tls-cert` / `-tls-key` | `TLS_CERT` / `TLS_KEY` | `tls_cert` / `tls_key` | 空 | 正式 TLS 证书与私钥（`-check`、启动与热重载均校验有效期与配置源 SAN 覆盖；支持磁盘变更最长约 30 秒周期自动热重载，非法换证自动保留旧证书；前置 Nginx/Caddy 时留空） |
 | `-dev` | `DEV_MODE` | `dev` | `false` | 显式启用本地回环开发模式（`localhost` + `*.localhost`，仅限回环 `-addr` 且按 IPv4/IPv6 地址族隔离；回环监听且未配显式源时与默认 LocalDev 等价，显式传入可作防误配非回环/显式源的断言） |
-| `-check` | — | — | `false` | 校验配置、域名策略、端口冲突、外部 `-static` 完整性与 TLS 证书有效期/SAN，打印生效摘要后退出（不绑定端口） |
+| `-check` | — | — | `false` | 校验配置、域名策略、`-addr` 与 `-metrics-addr` 静态端口冲突、外部 `-static` 完整性与 TLS 证书有效期/SAN，打印生效摘要后退出（不绑定系统端口，不检测外部进程占用） |
 
 ### 2.2 进阶、反代与安全微调参数（通常保持默认即可）
 

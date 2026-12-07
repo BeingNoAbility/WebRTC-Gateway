@@ -250,9 +250,10 @@ export class PeerSession {
           this.teardownPeerConnection(`Signaling error: ${msg.error}`);
           this.scheduleSilentReconnect(`Signaling error: ${msg.error}`);
         } else {
-          this.teardownPeerConnection(`Signaling error: ${msg.error}`);
+          const detail = msg.code ? `[${msg.code}] ${msg.error}` : msg.error;
+          this.teardownPeerConnection(`Signaling error: ${detail}`);
           this.closeSignaling();
-          this.callbacks.onStatus('error', msg.error);
+          this.callbacks.onStatus('error', detail);
         }
       },
       onDisconnected: () => {
