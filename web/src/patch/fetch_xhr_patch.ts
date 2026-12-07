@@ -33,24 +33,33 @@ function isReadableStreamLike(val: unknown): boolean {
 }
 
 /**
- * Detects Gecko/Firefox browsers where `fetch(..., { keepalive: true })` bypasses Service Worker
- * interception and leaks same-origin requests straight to the signaling sandbox host (405/404).
+ * Detects the Gecko/Firefox browser engine from a User-Agent string. Kept neutral so
+ * independent engine-specific compatibility guards (keepalive SW bypass vs. main-thread
+ * sync XHR SW bypass) never semantically couple to one another.
  */
-export function isGeckoFetchKeepaliveSwBypass(userAgent?: string): boolean {
+export function isGeckoEngine(userAgent?: string): boolean {
   const ua =
     userAgent !== undefined
       ? userAgent
-      : typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+      : typeof navigator !== 'undefined' && navigator !== null && typeof navigator.userAgent === 'string'
         ? navigator.userAgent
         : '';
   return /\bGecko\/\d/i.test(ua) && !/\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\b/i.test(ua);
 }
 
 /**
+ * Detects Gecko/Firefox browsers where `fetch(..., { keepalive: true })` bypasses Service Worker
+ * interception and leaks same-origin requests straight to the signaling sandbox host (405/404).
+ */
+export function isGeckoFetchKeepaliveSwBypass(userAgent?: string): boolean {
+  return isGeckoEngine(userAgent);
+}
+
+/**
  * Detects main-thread Window environments whose browser engine bypasses Service Worker
  * interception for synchronous XMLHttpRequest (`open(..., false)`), which would otherwise leak
  * request paths, bodies, and `X-P2P-Cookie-Mutations` straight to the public signaling server.
- * - Chromium (Blink) and Safari (WebKit) bypass SW on main-thread Window sync XHR -> `true`.
+ * - Chromium (Blink), Safari (WebKit), and unknown engines fail closed -> `true`.
  * - Firefox (Gecko) intercepts main-thread sync XHR through SW -> `false`.
  * - Web Workers (`!isWindow`) are intercepted through SW -> `false`.
  */
@@ -59,7 +68,7 @@ export function isMainThreadSyncXhrSwBypass(
   isWindow = typeof window !== 'undefined' && typeof document !== 'undefined'
 ): boolean {
   if (!isWindow) return false;
-  return !isGeckoFetchKeepaliveSwBypass(userAgent);
+  return !isGeckoEngine(userAgent);
 }
 
 export function buildPatchedRequestInit(

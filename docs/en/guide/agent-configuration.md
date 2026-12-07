@@ -28,7 +28,7 @@ See tiered templates in [`configs/agent.example.yaml`](https://github.com/BeingN
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | empty | Read-only static directory or single file (`os.Root` adapter, mutually exclusive with `-target`) |
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | Skip TLS verification for self-signed local HTTPS targets (e.g. TrueNAS, Proxmox, router panels) |
 | `-identity-key` | `IDENTITY_KEY` | `identity_key` | user config dir | Persistent Ed25519 private key PEM path (atomically created with `0600`) |
-| `-check` | — | — | `false` | Validate config, credentials, and target/static paths read-only, print summary, and exit |
+| `-check` | — | — | `false` | Validate config, secret hygiene, target/static paths, and `-metrics-addr` / `-portal-url` syntax read-only, print summary, and exit without binding OS ports or creating files |
 
 ### 1.2 Advanced, Sharing, and Operations Flags (Defaults Recommended)
 

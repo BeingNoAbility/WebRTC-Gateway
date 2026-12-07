@@ -8072,10 +8072,67 @@ test('Round 8 black-box regressions (A1–A5, A7): least-privilege CSP, sync XHR
 
   // 2. A2: Main-thread sync XHR Fail-Closed on Chromium/WebKit Window (0 origSend calls, 0 cookie-header leaks).
   {
-    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36', true), true);
-    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 Version/18.0 Safari/605.1.15', true), true);
-    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 (X11; Linux x86_64; rv:138.0) Gecko/20100101 Firefox/138.0', true), false);
-    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36', false), false);
+    const firefoxUa = 'Mozilla/5.0 (X11; Linux x86_64; rv:138.0) Gecko/20100101 Firefox/138.0';
+    const chromeUa = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
+    const edgeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 Edg/137.0.0.0';
+    const safariUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+    const fxIosUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/138.0 Mobile/15E148 Safari/605.1.15';
+    const unknownUa = 'CustomEngine/1.0';
+
+    assert.equal(xhrMod.isGeckoEngine(firefoxUa), true);
+    assert.equal(xhrMod.isGeckoEngine(chromeUa), false);
+    assert.equal(xhrMod.isGeckoEngine(edgeUa), false);
+    assert.equal(xhrMod.isGeckoEngine(safariUa), false);
+    assert.equal(xhrMod.isGeckoEngine(fxIosUa), false, 'Firefox on iOS runs WebKit, not Gecko');
+    assert.equal(xhrMod.isGeckoEngine(unknownUa), false);
+    assert.equal(xhrMod.isGeckoEngine(''), false);
+
+    assert.equal(xhrMod.isGeckoFetchKeepaliveSwBypass(firefoxUa), true);
+    assert.equal(xhrMod.isGeckoFetchKeepaliveSwBypass(chromeUa), false);
+    assert.equal(xhrMod.isGeckoFetchKeepaliveSwBypass(edgeUa), false);
+    assert.equal(xhrMod.isGeckoFetchKeepaliveSwBypass(safariUa), false);
+    assert.equal(xhrMod.isGeckoFetchKeepaliveSwBypass(fxIosUa), false);
+    assert.equal(xhrMod.isGeckoFetchKeepaliveSwBypass(unknownUa), false);
+
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(chromeUa, true), true);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(edgeUa, true), true);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(safariUa, true), true);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(fxIosUa, true), true, 'WebKit-backed FxiOS must fail closed for main-thread sync XHR');
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(unknownUa, true), true, 'unknown engine must fail closed for main-thread sync XHR');
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass('', true), true, 'empty UA must fail closed for main-thread sync XHR');
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(firefoxUa, true), false);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(firefoxUa, false), false, 'Gecko Worker must allow sync XHR');
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(chromeUa, false), false);
+    assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(unknownUa, false), false);
+
+    // Fallback when userAgent is omitted (undefined) and when default isWindow auto-detects Window vs Worker.
+    const savedNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const savedWin0 = globalThis.window;
+    const savedDoc0 = globalThis.document;
+    try {
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: undefined });
+      assert.equal(xhrMod.isGeckoEngine(), false);
+      assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(undefined, true), true, 'missing navigator must fail closed on Window');
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: null });
+      assert.equal(xhrMod.isGeckoEngine(), false, 'null navigator must not throw');
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: firefoxUa } });
+      assert.equal(xhrMod.isGeckoEngine(), true);
+      assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(undefined, true), false);
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: chromeUa } });
+      delete globalThis.window;
+      delete globalThis.document;
+      assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(), false, 'Worker-like env without window/document defaults isWindow=false');
+      globalThis.window = {};
+      globalThis.document = {};
+      assert.equal(xhrMod.isMainThreadSyncXhrSwBypass(), true, 'Window env with Chromium navigator defaults isWindow=true and fails closed');
+    } finally {
+      if (savedNavDesc) Object.defineProperty(globalThis, 'navigator', savedNavDesc);
+      else delete globalThis.navigator;
+      if (savedWin0 === undefined) delete globalThis.window;
+      else globalThis.window = savedWin0;
+      if (savedDoc0 === undefined) delete globalThis.document;
+      else globalThis.document = savedDoc0;
+    }
 
     const savedXHR = globalThis.XMLHttpRequest;
     const savedLoc = globalThis.location;

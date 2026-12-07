@@ -15,8 +15,10 @@ import {
   generateConfigBundle,
   isPlaceholderSecret,
   shQuote,
+  validateSecretHygiene,
   yamlQuote,
 } from '../../docs/.vitepress/theme/config-generator/generator.mjs'
+import { MESSAGES } from '../../docs/.vitepress/theme/config-generator/i18n.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..', '..')
@@ -51,16 +53,21 @@ test('ConfigGenerator: all built-in presets produce zero validation errors when 
     assert.ok(out.server.yaml.includes('addr:'), `preset "${presetKey}" missing server addr`)
     assert.ok(out.agent.yaml.includes('node_id:'), `preset "${presetKey}" missing agent node_id`)
     assert.ok(out.meta.visitorUrl.includes(`#${out.meta.nodeId}`), `preset "${presetKey}" visitorUrl mismatch`)
-    // GW-04: Public Nginx reverse-proxy template MUST preserve non-443 ports via `$http_host` (never `$host`).
-    if (out.server.nginx) {
+    // GW-04: Public Nginx/Caddy reverse-proxy templates MUST preserve non-443 host:port.
+    if (out.meta.reverseProxyKind === 'nginx') {
       assert.ok(
-        out.server.nginx.includes('proxy_set_header Host $http_host;'),
+        out.server.reverseProxyConfig.includes('proxy_set_header Host $http_host;'),
         `preset "${presetKey}" Nginx template must use Host $http_host`
       )
       assert.equal(
-        out.server.nginx.includes('proxy_set_header Host $host;'),
+        out.server.reverseProxyConfig.includes('proxy_set_header Host $host;'),
         false,
         `preset "${presetKey}" Nginx template must not use port-stripping Host $host`
+      )
+    } else if (out.meta.reverseProxyKind === 'caddy') {
+      assert.ok(
+        out.server.reverseProxyConfig.includes('header_up Host {http.request.hostport}'),
+        `preset "${presetKey}" Caddy template must include non-443 hostport Host header guidance`
       )
     }
   }
@@ -160,6 +167,172 @@ test('ConfigGenerator: negative validation rejects empty/placeholder secrets and
     withTestSecrets('tier1-dual-domain', { accessMode: 'password', accessSecret: '   ' }),
   )
   assert.ok(emptyPass.issues.some((i) => i.code === 'empty_access_secret'))
+
+  // 6b. Secret hygiene Fail-Closed parity with Go pkg/config/loader.go:
+  // leading/trailing ASCII whitespace and ASCII control chars MUST be rejected on SIGNAL_SECRET, ACCESS_SECRET, TURN_PASS;
+  // interior spaces and multi-byte UTF-8 (>= 16 bytes for SIGNAL_SECRET) MUST be accepted.
+  assert.equal(validateSecretHygiene('   \t\r\n '), 'empty')
+  assert.equal(validateSecretHygiene('\u0085'.repeat(8)), 'empty', 'U+0085 NEL whitespace-only must match Go unicode.IsSpace')
+  assert.equal(validateSecretHygiene('\u00a0\u3000'), 'empty')
+  assert.equal(validateSecretHygiene('\f'), 'empty')
+  assert.equal(validateSecretHygiene(' 0123456789abcdef'), 'outer_whitespace')
+  assert.equal(validateSecretHygiene('0123456789abcdef '), 'outer_whitespace')
+  assert.equal(validateSecretHygiene('\t0123456789abcdef'), 'outer_whitespace')
+  assert.equal(validateSecretHygiene('0123456789abcdef\n'), 'outer_whitespace')
+  assert.equal(validateSecretHygiene('01234567\t89abcdef'), 'control_chars')
+  assert.equal(validateSecretHygiene('01234567\x0789abcdef'), 'control_chars')
+  assert.equal(validateSecretHygiene('01234567\x7f89abcdef'), 'control_chars')
+  assert.equal(validateSecretHygiene('\x0b0123456789abcdef'), 'control_chars')
+  assert.equal(validateSecretHygiene('0123456789abcdef\f'), 'control_chars')
+  assert.equal(validateSecretHygiene('valid interior space 1234'), '')
+  assert.equal(validateSecretHygiene('安全密钥六字'), '')
+
+  // U+0085 (NEL) whitespace-only MUST fail closed across SIGNAL_SECRET, ACCESS_SECRET, TURN_PASS
+  const nelOnly = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      signalSecret: '\u0085'.repeat(8),
+      accessSecret: '\u0085'.repeat(12),
+      enableTurn: true,
+      turnPass: '\u0085',
+    }),
+  )
+  assert.ok(nelOnly.issues.some((i) => i.level === 'error' && i.code === 'empty_signal_secret'))
+  assert.ok(nelOnly.issues.some((i) => i.level === 'error' && i.code === 'empty_access_secret'))
+  assert.ok(nelOnly.issues.some((i) => i.level === 'error' && i.code === 'incomplete_turn_credentials'))
+
+  // Placeholder vs whitespace interaction & mode gating
+  const paddedPlaceholder = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      signalSecret: ' change-me ',
+      accessSecret: '\u00a0change-me\u00a0',
+      enableTurn: true,
+      turnPass: '   ',
+    }),
+  )
+  assert.ok(paddedPlaceholder.issues.some((i) => i.level === 'error' && i.code === 'whitespace_signal_secret'))
+  assert.ok(paddedPlaceholder.issues.some((i) => i.level === 'error' && i.code === 'placeholder_access_secret'))
+  assert.ok(paddedPlaceholder.issues.some((i) => i.level === 'error' && i.code === 'incomplete_turn_credentials'))
+
+  // Public mode ignores accessSecret (and does not emit it); disabled TURN ignores turnPass
+  const modeGated = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      accessMode: 'public',
+      accessSecret: ' bad-access-secret\x07 ',
+      enableTurn: false,
+      turnPass: ' bad-turn-pass\x07 ',
+    }),
+  )
+  assert.deepEqual(modeGated.issues.filter((i) => i.level === 'error'), [])
+  assert.doesNotMatch(modeGated.agent.env, /ACCESS_SECRET/)
+  assert.doesNotMatch(modeGated.agent.env, /TURN_PASS/)
+
+  const outerWsCases = [
+    ' 0123456789abcdef',
+    '0123456789abcdef ',
+    '\t0123456789abcdef',
+    '0123456789abcdef\r\n',
+  ]
+  for (const bad of outerWsCases) {
+    const out = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        signalSecret: bad,
+        accessSecret: bad,
+        enableTurn: true,
+        turnPass: bad,
+      }),
+    )
+    for (const code of ['whitespace_signal_secret', 'whitespace_access_secret', 'whitespace_turn_pass']) {
+      assert.ok(
+        out.issues.some((i) => i.level === 'error' && i.code === code),
+        `expected ${code} for ${JSON.stringify(bad)}`,
+      )
+      assert.ok(MESSAGES.zh.issues[code], `missing zh i18n message for ${code}`)
+      assert.ok(MESSAGES.en.issues[code], `missing en i18n message for ${code}`)
+    }
+  }
+
+  const ctlCases = ['01234567\t89abcdef', '01234567\n89abcdef', '01234567\x0089abcdef', '01234567\x7f89abcdef', '0123456789abcdef\f']
+  for (const bad of ctlCases) {
+    const out = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        signalSecret: bad,
+        accessSecret: bad,
+        enableTurn: true,
+        turnPass: bad,
+      }),
+    )
+    for (const code of ['control_signal_secret', 'control_access_secret', 'control_turn_pass']) {
+      assert.ok(
+        out.issues.some((i) => i.level === 'error' && i.code === code),
+        `expected ${code} for ${JSON.stringify(bad)}`,
+      )
+      assert.ok(MESSAGES.zh.issues[code], `missing zh i18n message for ${code}`)
+      assert.ok(MESSAGES.en.issues[code], `missing en i18n message for ${code}`)
+    }
+  }
+
+  // Multi-byte UTF-8 byte-length parity with Go len(secret) >= 16:
+  // 5 CJK chars = 15 UTF-8 bytes & 3 emoji + 3 ASCII = 15 bytes -> rejected;
+  // 6 CJK chars = 18 UTF-8 bytes & 4 emoji = 16 bytes -> accepted; interior spaces accepted.
+  for (const shortUtf8 of ['安全密钥五', '🔑🔑🔑abc']) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { signalSecret: shortUtf8 }))
+    assert.ok(
+      out.issues.some((i) => i.level === 'error' && i.code === 'short_signal_secret'),
+      `15-byte UTF-8 SIGNAL_SECRET ${JSON.stringify(shortUtf8)} must fail closed`,
+    )
+  }
+  for (const okUtf8 of ['安全密钥六字', '🔑🔑🔑🔑']) {
+    const out = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        signalSecret: okUtf8,
+        accessSecret: 'my visitor pass 2026',
+        enableTurn: true,
+        turnPass: 'turn relay pass 2026',
+      }),
+    )
+    assert.deepEqual(out.issues.filter((i) => i.level === 'error'), [])
+  }
+
+  // Out-of-range TCP ports (matching Go isValidPortString 1..65535) and leading-zero ports MUST be rejected Fail-Closed
+  for (const badPort of ['0', '0443', '65536', '99999']) {
+    const badDomains = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        portalDomain: `portal.example.com:${badPort}`,
+        sandboxBaseDomain: `sandbox.example.net:${badPort}`,
+        upstreamHost: `app.internal.example:${badPort}`,
+      }),
+    )
+    assert.ok(
+      badDomains.issues.some((i) => i.level === 'error' && i.code === 'invalid_portal_domain'),
+      `portal port :${badPort} must be rejected`,
+    )
+    assert.ok(
+      badDomains.issues.some((i) => i.level === 'error' && i.code === 'invalid_sandbox_domain'),
+      `sandbox port :${badPort} must be rejected`,
+    )
+    assert.ok(
+      badDomains.issues.some((i) => i.level === 'error' && i.code === 'invalid_upstream_host'),
+      `upstreamHost port :${badPort} must be rejected`,
+    )
+    const badFixed = generateConfigBundle(
+      withTestSecrets('tier2-no-wildcard', {
+        sandboxFixedDomain: `app.example.net:${badPort}`,
+      }),
+    )
+    assert.ok(
+      badFixed.issues.some((i) => i.level === 'error' && i.code === 'invalid_sandbox_domain'),
+      `tier2_fixed sandbox port :${badPort} must be rejected`,
+    )
+    const badSameSite = generateConfigBundle(
+      withTestSecrets('tier2-single-domain', {
+        sameSiteSandboxBase: `sbx.example.com:${badPort}`,
+      }),
+    )
+    assert.ok(
+      badSameSite.issues.some((i) => i.level === 'error' && i.code === 'invalid_sandbox_domain'),
+      `tier2_samesite sandbox port :${badPort} must be rejected`,
+    )
+  }
 
   // 7. Invalid intranet reverse proxy backend / strip prefix / upstreamHost / sni
   const badProxy = generateConfigBundle(
@@ -339,11 +512,102 @@ test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, and escapin
   assert.match(sysdTier1.server.reverseProxyConfig, /server_name \*\.sandbox\.example\.net;/)
   assert.doesNotMatch(sysdTier1.server.reverseProxyConfig, /proxy_set_header Host \$host;/)
 
-  // Tier 2 same-site Nginx still uses a single server block; Caddy wildcard notes DNS plugin requirement.
+  // Tier 2 same-site Nginx still uses a single server block; Caddy wildcard notes DNS plugin & non-443 hostport.
   const sameSiteNginx = generateConfigBundle(withTestSecrets('tier2-single-domain', { tlsMode: 'nginx' }))
   assert.equal((sameSiteNginx.server.reverseProxyConfig.match(/^server \{$/gm) || []).length, 1)
   const caddyWildcard = generateConfigBundle(withTestSecrets('tier1-dual-domain', { tlsMode: 'caddy' }))
   assert.match(caddyWildcard.server.reverseProxyConfig, /xcaddy/)
+  assert.match(caddyWildcard.server.reverseProxyConfig, /# header_up Host \{http\.request\.hostport\}/)
+
+  // Non-443 Caddy deployment preserves explicit https://host:port on site labels and uncomments header_up Host {http.request.hostport}.
+  const caddyNon443 = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      tlsMode: 'caddy',
+      portalDomain: 'portal.example.com:8443',
+      sandboxBaseDomain: 'sandbox.example.net:8443',
+    }),
+  )
+  assert.deepEqual(caddyNon443.issues.filter((i) => i.level === 'error'), [])
+  assert.match(caddyNon443.server.reverseProxyConfig, /^https:\/\/portal\.example\.com:8443, https:\/\/\*\.sandbox\.example\.net:8443 \{/m)
+  assert.match(caddyNon443.server.reverseProxyConfig, /^\s+header_up Host \{http\.request\.hostport\}$/m)
+  assert.doesNotMatch(caddyNon443.server.reverseProxyConfig, /# header_up Host \{http\.request\.hostport\}/)
+
+  // Explicit :443 behaves identically to default 443 (strips :443, emits commented guidance).
+  const caddyExplicit443 = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      tlsMode: 'caddy',
+      portalDomain: 'portal.example.com:443',
+      sandboxBaseDomain: 'sandbox.example.net:443',
+    }),
+  )
+  assert.deepEqual(caddyExplicit443.issues.filter((i) => i.level === 'error'), [])
+  assert.match(caddyExplicit443.server.reverseProxyConfig, /^portal\.example\.com, \*\.sandbox\.example\.net \{/m)
+  assert.match(caddyExplicit443.server.reverseProxyConfig, /# header_up Host \{http\.request\.hostport\}/)
+
+  // Mixed-port (portal :8443 + sandbox 443) and non-443/non-80 custom port (:8080) keep explicit https:// + active hostport.
+  const caddyMixed = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      tlsMode: 'caddy',
+      portalDomain: 'portal.example.com:8443',
+      sandboxBaseDomain: 'sandbox.example.net',
+    }),
+  )
+  assert.deepEqual(caddyMixed.issues.filter((i) => i.level === 'error'), [])
+  assert.match(caddyMixed.server.reverseProxyConfig, /^https:\/\/portal\.example\.com:8443, \*\.sandbox\.example\.net \{/m)
+  assert.match(caddyMixed.server.reverseProxyConfig, /^\s+header_up Host \{http\.request\.hostport\}$/m)
+
+  const caddyPort8080 = generateConfigBundle(
+    withTestSecrets('tier2-no-wildcard', {
+      tlsMode: 'caddy',
+      portalDomain: 'portal.example.com:8080',
+      sandboxFixedDomain: 'app.example.net:8080',
+    }),
+  )
+  assert.deepEqual(caddyPort8080.issues.filter((i) => i.level === 'error'), [])
+  assert.match(caddyPort8080.server.reverseProxyConfig, /^https:\/\/portal\.example\.com:8080, https:\/\/app\.example\.net:8080 \{/m)
+  assert.match(caddyPort8080.server.reverseProxyConfig, /^\s+header_up Host \{http\.request\.hostport\}$/m)
+
+  // Caddy v2 rejects `https://<host>:80` ("scheme and port violate convention") -> MUST fail closed.
+  for (const overrides of [
+    { portalDomain: 'portal.example.com:80', sandboxFixedDomain: 'app.example.net' },
+    { portalDomain: 'portal.example.com', sandboxFixedDomain: 'app.example.net:80' },
+  ]) {
+    const caddyPort80 = generateConfigBundle(
+      withTestSecrets('tier2-no-wildcard', {
+        tlsMode: 'caddy',
+        ...overrides,
+      }),
+    )
+    assert.ok(
+      caddyPort80.issues.some((i) => i.level === 'error' && i.code === 'caddy_https_port_80'),
+      `Caddy HTTPS on port :80 must fail closed (${JSON.stringify(overrides)})`,
+    )
+  }
+  assert.ok(MESSAGES.zh.issues.caddy_https_port_80)
+  assert.ok(MESSAGES.en.issues.caddy_https_port_80)
+
+  // Non-443 tier2_fixed and auto-derived tier2_samesite Caddy deployments preserve https://host:port and active hostport.
+  const caddyFixedNon443 = generateConfigBundle(
+    withTestSecrets('tier2-no-wildcard', {
+      tlsMode: 'caddy',
+      portalDomain: 'portal.example.com:8443',
+      sandboxFixedDomain: 'app.example.net:8443',
+    }),
+  )
+  assert.deepEqual(caddyFixedNon443.issues.filter((i) => i.level === 'error'), [])
+  assert.match(caddyFixedNon443.server.reverseProxyConfig, /^https:\/\/portal\.example\.com:8443, https:\/\/app\.example\.net:8443 \{/m)
+  assert.match(caddyFixedNon443.server.reverseProxyConfig, /^\s+header_up Host \{http\.request\.hostport\}$/m)
+
+  const caddySameSiteAutoNon443 = generateConfigBundle(
+    withTestSecrets('tier2-single-domain', {
+      tlsMode: 'caddy',
+      portalDomain: 'portal.example.com:8443',
+      sameSiteSandboxBase: '',
+    }),
+  )
+  assert.deepEqual(caddySameSiteAutoNon443.issues.filter((i) => i.level === 'error'), [])
+  assert.match(caddySameSiteAutoNon443.server.reverseProxyConfig, /^https:\/\/portal\.example\.com:8443, https:\/\/\*\.sbx\.example\.com:8443 \{/m)
+  assert.match(caddySameSiteAutoNon443.server.reverseProxyConfig, /^\s+header_up Host \{http\.request\.hostport\}$/m)
 })
 
 test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes strict KnownFields & Fail-Closed validation', (t) => {
@@ -465,6 +729,16 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
         crossOriginIsolated: true,
       }),
     },
+    {
+      name: 'caddy-non443-custom-port',
+      input: withTestSecrets('tier1-dual-domain', {
+        tlsMode: 'caddy',
+        serverRuntime: 'systemd',
+        agentRuntime: 'systemd',
+        portalDomain: 'portal.example.com:8443',
+        sandboxBaseDomain: 'sandbox.example.net:8443',
+      }),
+    },
   ]
 
   for (const sc of scenarios) {
@@ -550,4 +824,109 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
     },
     stdio: 'pipe',
   })
+
+  // Cross-runtime secret hygiene parity: valid UTF-8 (>= 16 bytes) & interior-space secrets accepted by
+  // ConfigGenerator MUST pass real Go `-check`, while short UTF-8, U+0085 NEL, trailing-space, and
+  // control-char secrets rejected by ConfigGenerator MUST fail real Go `-check` too.
+  for (const okSig of ['安全密钥六字', '🔑🔑🔑🔑']) {
+    execFileSync(signalBin, ['-config', exServerPath, '-check'], {
+      env: { PATH: process.env.PATH || '', HOME: tmpDir, SIGNAL_SECRET: okSig },
+      stdio: 'pipe',
+    })
+  }
+  const exTurnAgentPath = path.join(tmpDir, 'agent.turn.yaml')
+  fs.writeFileSync(
+    exTurnAgentPath,
+    `${exAgentYaml}\nturn_url: "turn:turn.example.com:3478?transport=udp"\nturn_user: "relay"\n`,
+    { mode: 0o600 },
+  )
+  execFileSync(agentBin, ['-config', exTurnAgentPath, '-check'], {
+    env: {
+      PATH: process.env.PATH || '',
+      HOME: tmpDir,
+      SIGNAL_SECRET: '安全密钥六字',
+      ACCESS_SECRET: 'my visitor pass 2026',
+      TURN_PASS: 'turn relay pass 2026',
+    },
+    stdio: 'pipe',
+  })
+
+  const expectFailClosed = (fieldRe) => (err) => {
+    const stderr = String(err?.stderr || err?.message || '')
+    assert.match(stderr, /Fail-Closed/i, `expected Fail-Closed in stderr, got: ${stderr}`)
+    assert.match(stderr, fieldRe, `expected ${fieldRe} in stderr, got: ${stderr}`)
+    return true
+  }
+
+  // 15-byte UTF-8 SIGNAL_SECRET rejected by Go signal -check
+  assert.throws(
+    () =>
+      execFileSync(signalBin, ['-config', exServerPath, '-check'], {
+        env: { PATH: process.env.PATH || '', HOME: tmpDir, SIGNAL_SECRET: '安全密钥五' },
+        stdio: 'pipe',
+      }),
+    expectFailClosed(/SIGNAL_SECRET/),
+    'signal -check must reject 15-byte UTF-8 SIGNAL_SECRET',
+  )
+
+  for (const badSecret of [
+    '0123456789abcdef ',
+    ' 0123456789abcdef',
+    '01234567\t89abcdef',
+    '01234567\x7f89abcdef',
+    '\u0085'.repeat(8),
+  ]) {
+    assert.throws(
+      () =>
+        execFileSync(signalBin, ['-config', exServerPath, '-check'], {
+          env: { PATH: process.env.PATH || '', HOME: tmpDir, SIGNAL_SECRET: badSecret },
+          stdio: 'pipe',
+        }),
+      expectFailClosed(/SIGNAL_SECRET/),
+      `signal -check must reject unhygienic SIGNAL_SECRET ${JSON.stringify(badSecret)}`,
+    )
+    assert.throws(
+      () =>
+        execFileSync(agentBin, ['-config', exAgentPath, '-check'], {
+          env: {
+            PATH: process.env.PATH || '',
+            HOME: tmpDir,
+            SIGNAL_SECRET: badSecret,
+            ACCESS_SECRET: TEST_SECRETS.accessSecret,
+          },
+          stdio: 'pipe',
+        }),
+      expectFailClosed(/SIGNAL_SECRET/),
+      `agent -check must reject unhygienic SIGNAL_SECRET ${JSON.stringify(badSecret)}`,
+    )
+    assert.throws(
+      () =>
+        execFileSync(agentBin, ['-config', exAgentPath, '-check'], {
+          env: {
+            PATH: process.env.PATH || '',
+            HOME: tmpDir,
+            SIGNAL_SECRET: TEST_SECRETS.signalSecret,
+            ACCESS_SECRET: badSecret,
+          },
+          stdio: 'pipe',
+        }),
+      expectFailClosed(/ACCESS_SECRET/),
+      `agent -check must reject unhygienic ACCESS_SECRET ${JSON.stringify(badSecret)}`,
+    )
+    assert.throws(
+      () =>
+        execFileSync(agentBin, ['-config', exTurnAgentPath, '-check'], {
+          env: {
+            PATH: process.env.PATH || '',
+            HOME: tmpDir,
+            SIGNAL_SECRET: TEST_SECRETS.signalSecret,
+            ACCESS_SECRET: TEST_SECRETS.accessSecret,
+            TURN_PASS: badSecret,
+          },
+          stdio: 'pipe',
+        }),
+      expectFailClosed(/TURN_PASS/),
+      `agent -check must reject unhygienic TURN_PASS ${JSON.stringify(badSecret)}`,
+    )
+  }
 })
