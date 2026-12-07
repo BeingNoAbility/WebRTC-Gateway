@@ -8,6 +8,10 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 
 ## [Unreleased]
 
+### Fixed
+- **Gecko Engine Guard Decoupling**: Extracted neutral `isGeckoEngine()` in `web/src/patch/fetch_xhr_patch.ts` (with null-safe `navigator` check) so `isGeckoFetchKeepaliveSwBypass` and `isMainThreadSyncXhrSwBypass` no longer negate each other while preserving Fail-Closed main-thread sync XHR blocking.
+- **ConfigGenerator Parity with Go & Caddy v2**: Aligned `docs/.vitepress/theme/config-generator/generator.mjs` (and ZH/EN `i18n.mjs`) with Go `pkg/config/loader.go` (`ValidateSecret` / `ValidateBearerSecret`) and `pkg/signaling/origin.go` (`1..65535` ports): rejects Unicode whitespace-only (including `U+0085` NEL), leading/trailing ASCII whitespace, ASCII control chars, out-of-range/leading-zero ports, and Caddy HTTPS port `:80`, measures `SIGNAL_SECRET` length in UTF-8 bytes, and emits `header_up Host {http.request.hostport}` guidance (or active `https://<host>:<port>` directive on custom non-443 ports) in Caddyfile snippets.
+
 ## [v5.0.2] - 2026-12-08
 
 ### Fixed

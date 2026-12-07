@@ -11,6 +11,8 @@ export const DEFAULT_IMAGE_TAG = 'v5.0.2'
 const NODE_ID_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/
 const HOST_PORT_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$/
 const PROXY_PREFIX_RE = /^\/[^\s"'`\\;{}]*$/
+const OUTER_ASCII_WS_RE = /^[ \t\r\n]|[ \t\r\n]$/
+const ASCII_CTL_RE = /[\x00-\x1f\x7f]/
 const PLACEHOLDER_SECRET_PATTERNS = [
   /^replace[-_ ]?with[-_ ]?/i,
   /^change[-_ ]?me$/i,
@@ -18,6 +20,59 @@ const PLACEHOLDER_SECRET_PATTERNS = [
   /^(?:example|sample|demo|test|default)[-_ ]?(?:secret|password|pass|token)$/i,
   /^(?:password|passw0rd|secret|admin|123456|12345678|qwerty)$/i,
 ]
+
+function isValidHostPort(value) {
+  if (!HOST_PORT_RE.test(value)) return false
+  const idx = value.lastIndexOf(':')
+  if (idx < 0) return true
+  const portStr = value.slice(idx + 1)
+  if (portStr.startsWith('0')) return false
+  const port = Number(portStr)
+  return Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
+function utf8ByteLength(value) {
+  const s = String(value ?? '')
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(s).byteLength
+  }
+  let bytes = 0
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code <= 0x7f) {
+      bytes += 1
+    } else if (code <= 0x7ff) {
+      bytes += 2
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4
+        i++
+      } else {
+        bytes += 3
+      }
+    } else {
+      bytes += 3
+    }
+  }
+  return bytes
+}
+
+/**
+ * Mirrors Go `pkg/config/loader.go` (`ValidateSecret` / `ValidateBearerSecret`) Fail-Closed
+ * secret hygiene checks: rejects whitespace-only values, leading/trailing ASCII whitespace
+ * (SP/HTAB/CR/LF), and ASCII control characters (< 0x20 or 0x7f), while allowing interior spaces
+ * and UTF-8.
+ */
+export function validateSecretHygiene(value) {
+  const s = String(value ?? '')
+  // Include Unicode White_Space (notably U+0085 NEL, omitted by JS String.prototype.trim())
+  // so whitespace-only detection matches Go strings.TrimSpace / unicode.IsSpace Fail-Closed.
+  if (s.trim().length === 0 || /^\p{White_Space}*$/u.test(s)) return 'empty'
+  if (OUTER_ASCII_WS_RE.test(s)) return 'outer_whitespace'
+  if (ASCII_CTL_RE.test(s)) return 'control_chars'
+  return ''
+}
 
 export function isPlaceholderSecret(value) {
   const trimmed = String(value ?? '').trim()
@@ -352,8 +407,22 @@ function buildServerNginxSnippet({
   ].join('\n')
 }
 
-function buildServerCaddySnippet({ portalHost, sandboxServerName, isWildcard, upstreamAddr }) {
-  const lines = [`${portalHost}, ${sandboxServerName} {`]
+function buildServerCaddySnippet({
+  portalHost,
+  portalPort = '',
+  sandboxServerName,
+  sandboxPort = '',
+  isWildcard,
+  upstreamAddr,
+}) {
+  const hasCustomPortalPort = Boolean(portalPort && portalPort !== '443')
+  const hasCustomSandboxPort = Boolean(sandboxPort && sandboxPort !== '443')
+  // Prefix non-443 custom ports (e.g. :8443, :8080) with explicit `https://` so Caddy enables TLS on them.
+  const portalAddr = hasCustomPortalPort ? `https://${portalHost}:${portalPort}` : portalHost
+  const sandboxAddr = hasCustomSandboxPort ? `https://${sandboxServerName}:${sandboxPort}` : sandboxServerName
+  const hasNon443Port = hasCustomPortalPort || hasCustomSandboxPort
+
+  const lines = [`${portalAddr}, ${sandboxAddr} {`]
   if (isWildcard) {
     lines.push('    tls {')
     lines.push('        # Note: wildcard DNS-01 requires a Caddy build with your DNS plugin')
@@ -361,7 +430,15 @@ function buildServerCaddySnippet({ portalHost, sandboxServerName, isWildcard, up
     lines.push('        dns cloudflare {env.CF_API_TOKEN}')
     lines.push('    }')
   }
-  lines.push(`    reverse_proxy ${upstreamAddr}`)
+  lines.push(`    reverse_proxy ${upstreamAddr} {`)
+  if (hasNon443Port) {
+    lines.push('        # Preserve non-443 host:port so signal Host allowlist does not return 421:')
+    lines.push('        header_up Host {http.request.hostport}')
+  } else {
+    lines.push('        # On non-443 ports (e.g. :8443), explicitly preserve host:port:')
+    lines.push('        # header_up Host {http.request.hostport}')
+  }
+  lines.push('    }')
   lines.push('}')
   return lines.join('\n')
 }
@@ -751,21 +828,32 @@ export function generateConfigBundle(rawInput = {}) {
     issues.push({ level: 'error', code: 'invalid_node_id' })
   }
 
-  // Secret Fail-Closed validation (reject empty, placeholder, and weak machine secrets)
-  if (signalSecret.trim().length === 0) {
+  // Secret Fail-Closed validation aligned with Go pkg/config/loader.go
+  // (reject empty, leading/trailing ASCII whitespace, ASCII control chars, placeholders, and short machine secrets)
+  const signalHygiene = validateSecretHygiene(signalSecret)
+  if (signalHygiene === 'empty') {
     issues.push({ level: 'error', code: 'empty_signal_secret' })
+  } else if (signalHygiene === 'outer_whitespace') {
+    issues.push({ level: 'error', code: 'whitespace_signal_secret' })
+  } else if (signalHygiene === 'control_chars') {
+    issues.push({ level: 'error', code: 'control_signal_secret' })
   } else if (isPlaceholderSecret(signalSecret)) {
     issues.push({ level: 'error', code: 'placeholder_signal_secret' })
-  } else if (signalSecret.trim().length < 16) {
+  } else if (utf8ByteLength(signalSecret) < 16) {
     issues.push({ level: 'error', code: 'short_signal_secret' })
   }
 
   if (input.accessMode === 'password') {
-    if (accessSecret.trim().length === 0) {
+    const accessHygiene = validateSecretHygiene(accessSecret)
+    if (accessHygiene === 'empty') {
       issues.push({ level: 'error', code: 'empty_access_secret' })
+    } else if (accessHygiene === 'outer_whitespace') {
+      issues.push({ level: 'error', code: 'whitespace_access_secret' })
+    } else if (accessHygiene === 'control_chars') {
+      issues.push({ level: 'error', code: 'control_access_secret' })
     } else if (isPlaceholderSecret(accessSecret)) {
       issues.push({ level: 'error', code: 'placeholder_access_secret' })
-    } else if (accessSecret.trim().length < 12) {
+    } else if (accessSecret.length < 12) {
       issues.push({ level: 'warning', code: 'weak_access_secret' })
     }
   }
@@ -780,22 +868,25 @@ export function generateConfigBundle(rawInput = {}) {
   let sandboxOrigin = ''
   let allowSameSiteSandbox = false
   let sandboxServerName = ''
+  let sandboxPort = ''
   let isWildcardSandbox = true
   let dnsRecords = []
   let certRequirementCode = 'local_none'
 
   if (!isLocal) {
-    if (!HOST_PORT_RE.test(portalHostPort) || !portalHostPort.includes('.')) {
+    if (!isValidHostPort(portalHostPort) || !portalHostPort.includes('.')) {
       issues.push({ level: 'error', code: 'invalid_portal_domain' })
     }
     portalOrigin = `https://${portalHostPort}`
 
     if (input.domainTier === 'tier1') {
-      if (!HOST_PORT_RE.test(sandboxWildcardBase) || !sandboxWildcardBase.includes('.')) {
+      if (!isValidHostPort(sandboxWildcardBase) || !sandboxWildcardBase.includes('.')) {
         issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
       }
       sandboxOrigin = `https://*.${sandboxWildcardBase}`
-      sandboxServerName = `*.${splitHostAndPort(sandboxWildcardBase).host}`
+      const sbxParts = splitHostAndPort(sandboxWildcardBase)
+      sandboxServerName = `*.${sbxParts.host}`
+      sandboxPort = sbxParts.port
       isWildcardSandbox = true
       certRequirementCode = 'tier1_wildcard'
       if (approximateRegistrableDomain(portalHostPort) === approximateRegistrableDomain(sandboxWildcardBase)) {
@@ -803,14 +894,16 @@ export function generateConfigBundle(rawInput = {}) {
       }
       dnsRecords = [
         { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
-        { host: `*.${splitHostAndPort(sandboxWildcardBase).host}`, type: 'A / AAAA', role: 'sandbox_wildcard' },
+        { host: `*.${sbxParts.host}`, type: 'A / AAAA', role: 'sandbox_wildcard' },
       ]
     } else if (input.domainTier === 'tier2_fixed') {
-      if (!HOST_PORT_RE.test(sandboxFixedHostPort) || !sandboxFixedHostPort.includes('.')) {
+      if (!isValidHostPort(sandboxFixedHostPort) || !sandboxFixedHostPort.includes('.')) {
         issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
       }
       sandboxOrigin = `https://${sandboxFixedHostPort}`
-      sandboxServerName = splitHostAndPort(sandboxFixedHostPort).host
+      const sbxParts = splitHostAndPort(sandboxFixedHostPort)
+      sandboxServerName = sbxParts.host
+      sandboxPort = sbxParts.port
       isWildcardSandbox = false
       certRequirementCode = 'tier2_fixed'
       issues.push({ level: 'warning', code: 'tier2_fixed_notice' })
@@ -819,22 +912,24 @@ export function generateConfigBundle(rawInput = {}) {
       }
       dnsRecords = [
         { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
-        { host: splitHostAndPort(sandboxFixedHostPort).host, type: 'A / AAAA', role: 'sandbox_fixed' },
+        { host: sbxParts.host, type: 'A / AAAA', role: 'sandbox_fixed' },
       ]
     } else {
       // tier2_samesite
-      if (!HOST_PORT_RE.test(sameSiteBase) || !sameSiteBase.includes('.')) {
+      if (!isValidHostPort(sameSiteBase) || !sameSiteBase.includes('.')) {
         issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
       }
       sandboxOrigin = `https://*.${sameSiteBase}`
-      sandboxServerName = `*.${splitHostAndPort(sameSiteBase).host}`
+      const sbxParts = splitHostAndPort(sameSiteBase)
+      sandboxServerName = `*.${sbxParts.host}`
+      sandboxPort = sbxParts.port
       allowSameSiteSandbox = true
       isWildcardSandbox = true
       certRequirementCode = 'tier2_samesite'
       issues.push({ level: 'warning', code: 'tier2_samesite_notice' })
       dnsRecords = [
         { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
-        { host: `*.${splitHostAndPort(sameSiteBase).host}`, type: 'A / AAAA', role: 'sandbox_samesite' },
+        { host: `*.${sbxParts.host}`, type: 'A / AAAA', role: 'sandbox_samesite' },
       ]
     }
   }
@@ -951,9 +1046,15 @@ export function generateConfigBundle(rawInput = {}) {
     })
   } else if (!isLocal && input.tlsMode === 'caddy') {
     reverseProxyKind = 'caddy'
+    const portalParts = splitHostAndPort(portalHostPort)
+    if (portalParts.port === '80' || sandboxPort === '80') {
+      issues.push({ level: 'error', code: 'caddy_https_port_80' })
+    }
     reverseProxyConfig = buildServerCaddySnippet({
-      portalHost: splitHostAndPort(portalHostPort).host,
+      portalHost: portalParts.host,
+      portalPort: portalParts.port,
       sandboxServerName,
+      sandboxPort,
       isWildcard: isWildcardSandbox,
       upstreamAddr: '127.0.0.1:8888',
     })
@@ -1021,8 +1122,13 @@ export function generateConfigBundle(rawInput = {}) {
     if (!/^turns?:/i.test(turnUrl)) {
       issues.push({ level: 'error', code: 'invalid_turn_url' })
     }
-    if (!turnUser || !turnPass.trim()) {
+    const turnPassHygiene = validateSecretHygiene(turnPass)
+    if (!turnUser || turnPassHygiene === 'empty') {
       issues.push({ level: 'error', code: 'incomplete_turn_credentials' })
+    } else if (turnPassHygiene === 'outer_whitespace') {
+      issues.push({ level: 'error', code: 'whitespace_turn_pass' })
+    } else if (turnPassHygiene === 'control_chars') {
+      issues.push({ level: 'error', code: 'control_turn_pass' })
     } else if (isPlaceholderSecret(turnPass)) {
       issues.push({ level: 'error', code: 'placeholder_turn_pass' })
     }
@@ -1032,10 +1138,10 @@ export function generateConfigBundle(rawInput = {}) {
   const sni = isTargetMode && targetIsHttps ? String(input.sni || '').trim() : ''
   const proxyUrl = isTargetMode ? String(input.proxyUrl || '').trim() : ''
 
-  if (upstreamHost && !HOST_PORT_RE.test(upstreamHost.toLowerCase())) {
+  if (upstreamHost && !isValidHostPort(upstreamHost.toLowerCase())) {
     issues.push({ level: 'error', code: 'invalid_upstream_host' })
   }
-  if (sni && !HOST_PORT_RE.test(sni.toLowerCase())) {
+  if (sni && !isValidHostPort(sni.toLowerCase())) {
     issues.push({ level: 'error', code: 'invalid_sni' })
   }
 
