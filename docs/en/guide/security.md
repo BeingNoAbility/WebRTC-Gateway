@@ -8,7 +8,7 @@
 
 | Actor / Scenario | What They Can See | What They Cannot See or Do | Best Practice |
 | :--- | :--- | :--- | :--- |
-| **Public Signaling Server (`signal`)** | Online node status, visitor IPs, handshake metadata; serves the static Portal/SW frontend (part of the frontend TCB) | **Cannot** read or relay app HTML, files, or cookies; **cannot** read or offline brute-force your access password | Harden the VPS, enforce HTTPS, and persist `-bound-keys-file` |
+| **Public Signaling Server (`signal`)** | Online node status, visitor IPs, handshake metadata; delivers the static browser UI and scripts (trusted for frontend delivery) | **Cannot** read or relay app HTML, files, or cookies; **cannot** read or offline brute-force your access password | Harden the VPS, enforce HTTPS, and persist `-bound-keys-file` |
 | **Self-Hosted TURN Relay (strict NAT only)** | Outer UDP/TCP addresses, packet timing, and ciphertext volume | **Cannot** read plaintext payloads (forwards end-to-end DTLS ciphertext only) | Run your own `coturn` rather than untrusted third-party TURN |
 | **Temporary Share-Link Guest** | Only the allowed path prefix, TTL, and read-only scope | Cannot escape path bounds, read your owner password, or share cookies with other guests | Use short TTLs, narrow paths, read-only mode, and revoke promptly |
 | **Proxied Intranet App** | Pages and cookies inside its own sandbox origin | Cannot access Portal controls or steal another node's cookies (full cross-site isolation in Tier 1) | Use Tier 1 dual-root wildcard isolation for multi-app or guest setups |

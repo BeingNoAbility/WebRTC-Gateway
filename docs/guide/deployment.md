@@ -33,9 +33,14 @@ WebRTC Gateway 以单一权威 Go 信令服务（`cmd/signal`）内嵌全部前�
 
 无论是直接运行二进制还是使用独立容器（完整配置可从 [交互式配置生成器](./config-generator) 导出，进阶场景模板见 [服务端部署用例](./server-use-cases)），上线前请核对以下 4 项：
 
-1. **反代必须透传原始 `Host`、WebSocket 与真实 IP**：使用 Nginx / Caddy 终止 HTTPS 时，保留 `Host`（Nginx 务必写 `proxy_set_header Host $http_host;`，Caddy 非 443 端口写 `header_up Host {http.request.hostport}`）、`X-Forwarded-For` 与 WebSocket `Upgrade` 头，并把反代网段填进 `-trusted-proxies`（通过 Docker `-p` 端口映射发布容器时，容器看到的对端 IP 为宿主机 Docker 网桥网关地址，须把对应网桥 CIDR 如 `172.17.0.0/16` 加入 `-trusted-proxies`，`-client-ip-header` 与 `X-Forwarded-For` 才会被采信），否则所有访客会共享同一个 IP 限流配额。建议在反代端开启 TLS 1.3 与混合后量子密钥交换（如 `X25519MLKEM768`），与内置 Go 1.26 TLS 保持一致的抗截获基线。
+1. **反代必须透传原始 `Host`、WebSocket 与真实 IP**：
+   - 使用 Nginx 终止 HTTPS 时保留 `proxy_set_header Host $http_host;`、使用 Caddy 非 443 端口时配置 `header_up Host {http.request.hostport}`，并完整透传 `X-Forwarded-For` 与 WebSocket `Upgrade` 头；
+   - 将反代网段加入 `-trusted-proxies`（通过 Docker `-p` 映射端口发布容器时，容器看到的来源 IP 为宿主机 Docker 网桥网关，须加入网桥 CIDR 如 `172.17.0.0/16`，`-client-ip-header` 与 `X-Forwarded-For` 才会生效，避免全部访客共用同一 IP 限流）；
+   - 建议在反代开启 TLS 1.3 与混合后量子密钥交换（如 `X25519MLKEM768`），与内置 Go 1.26 TLS 保持一致的抗截获基线。
 2. **持久化密钥与绑定状态**：公网端配置 `bound_keys_file`（如 `/var/lib/webrtc-gateway/bound-keys.json`）防止重启后节点名被抢注；内网 Agent 持久化 `identity_key` 与 `state_file` 防止重启后浏览器提示密钥变更或已撤销的分享链接失效。
-3. **非特权端口、内置健康检查与密钥文件**：官方容器镜像默认以 `UID 10001`、只读根文件系统与 `cap_drop: [ALL]` 运行。若容器直出 HTTPS，容器内监听 `0.0.0.0:8443` 并由宿主机映射 `443:8443`，且应通过环境变量 `ADDR=0.0.0.0:8443`、`TLS_CERT`/`TLS_KEY`（或 `TLS_AUTO=true`）配置——而非仅传 CLI 参数——以确保镜像内置 `HEALTHCHECK`（`/app/server -health`）与实际监听地址和协议一致；热重载换证时须保证新证书对 `UID 10001` 可读。多节点集群推荐用 `-node-secrets-file` 给每个节点单独配密钥。
+3. **非特权端口、内置健康检查与密钥文件**：
+   - 官方容器镜像默认以 `UID 10001`、只读根文件系统与 `cap_drop: [ALL]` 运行，多节点集群推荐用 `-node-secrets-file` 给每个节点单独配密钥；
+   - 容器直出 HTTPS 时，在容器内监听 `0.0.0.0:8443` 并由宿主机映射 `443:8443`，且须通过环境变量 `ADDR=0.0.0.0:8443`、`TLS_CERT`/`TLS_KEY`（或 `TLS_AUTO=true`）传入——避免仅传 CLI 参数导致镜像内置 `HEALTHCHECK`（`/app/server -health`）与实际监听地址协议不一致；热重载换证时确保新证书对 `UID 10001` 可读。
 4. **上线前执行 `-check` 预检**：
 
 ```bash

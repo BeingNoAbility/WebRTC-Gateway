@@ -56,7 +56,7 @@ The following five decisions reflect **engineering bets under today's browser AP
 
 ### 4. Zero-Dependency Native Primitives vs Third-Party JS / WASM Codecs and Parsers
 
-- **Current choice**: Prefer browser-native streaming compression (`DecompressionStream`) and standard libraries (Go Proxy uses a zero-transitive-dependency pure-Go Brotli decoder only when upstreams return non-negotiated `br`), keeping HTML injection and the entire browser runtime free of third-party JS/WASM dependencies.
+- **Current choice**: Prefer browser-native streaming compression (`DecompressionStream`) and standard libraries (Go Proxy uses zero-transitive-dependency pure-Go decoders only when upstreams return non-negotiated `br` or `zstd`), keeping HTML injection and the entire browser runtime free of third-party JS/WASM dependencies.
 - **Why not third-party JS/WASM libraries today**: Pure-JS decompressors and heavy WASM parsers increase Service Worker bundle size, cold-start latency, OOM exposure on hostile compressed streams, and supply-chain surface.
 - **Revisit via RFC when**: Standard Web Platform APIs provide superior built-in capabilities (such as native streaming HTML rewriters or additional native codecs), or a strictly bounded, negligible-overhead module closes a verified spec gap that native JS cannot cleanly cover.
 

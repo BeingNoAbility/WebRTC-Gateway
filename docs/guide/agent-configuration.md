@@ -28,7 +28,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | 空 | 只读静态目录或单文件分享（`os.Root` 适配器，与 `-target` 互斥） |
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | 跳过本地自签 HTTPS 目标证书校验（如 TrueNAS / Proxmox / 路由器后台） |
 | `-identity-key` | `IDENTITY_KEY` | `identity_key` | 用户配置目录 | 持久化 Ed25519 私钥 PEM 路径（自动以 `0600` 原子创建） |
-| `-check` | — | — | `false` | 只读校验配置、凭据与目标/静态路径，打印摘要后退出（不创建文件） |
+| `-check` | — | — | `false` | 只读校验配置、凭据空白卫生、目标/静态路径与 `-metrics-addr` / `-portal-url` 语法，打印摘要后退出（不绑定系统端口，不创建文件） |
 
 ### 1.2 进阶、分享与运维参数（通常保持默认即可）
 
