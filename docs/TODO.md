@@ -42,8 +42,13 @@
 
 ### 2. 结构化日志、运维指标与 CLI 体验
 
-- **`TD-GO-04` 迁移至 `log/slog` 结构化日志并完善 Prometheus 指标**：为 `signal` 与 `agent` 引入标准库 `log/slog`（支持 `-log-level debug|info|warn|error` 与 `-log-format text|json`）；统一监控指标前缀并补齐 `signaling_connected`、`signaling_reconnects_total`、`ice_failed_total`、`upstream_errors_total`、信令拒绝码细分计数与 `build_info`。
-- **`TD-GO-05` CLI 帮助分组与配置校验一致性**：为 `cmd/agent` 与 `cmd/signal` 实现按“核心 / 进阶 / 一次性命令”分组的自定义 `-h` 输出；对齐 Agent 与 Signal 的 `SIGNAL_SECRET` 16 字节最小长度预检（兼容既有测试）；将 YAML `max_streams` 改为 `*int` 使 `max_streams: 0` 与 CLI `-max-streams 0` 保持一致的 Fail-Closed 行为。
+- **`TD-GO-04` 迁移至 `log/slog` 结构化日志并完善 Prometheus 指标**：为 `signal` 与 `agent` 引入标准库 `log/slog`（支持 `-log-level debug|info|warn|error` 与 `-log-format text|json`，且以 `TD-GO-06` 的机器可读就绪契约为前置条件，防止日志格式迁移破坏下游编排器）；统一监控指标前缀并补齐 `webrtc_agent_tx_bytes_total` / `webrtc_agent_rx_bytes_total`（DataChannel 帧层无锁 `atomic.Uint64` 累计字节计数器）、`signaling_connected`、`signaling_reconnects_total`、`ice_failed_total`、`upstream_errors_total`、信令拒绝码细分计数与 `build_info`。
+- **`TD-GO-05` CLI 帮助分组、配置校验一致性与共享校验向量**：为 `cmd/agent` 与 `cmd/signal` 实现按“核心 / 进阶 / 一次性命令”分组的自定义 `-h` 输出；对齐 Agent 与 Signal 的 `SIGNAL_SECRET` 16 字节最小长度预检（兼容既有测试）；将 YAML `max_streams` 改为 `*int` 使 `max_streams: 0` 与 CLI `-max-streams 0` 保持一致的 Fail-Closed 行为；评估将 `node_id`、`portal_url`、`secret`、`turn_url` 与 `cap_path` 等规则的合法/非法黄金向量抽离至单一可执行 `test/fixtures/config_validation_vectors.json`，同时驱动 Go 单测与 `test/docs/config_generator.test.mjs` 自动拦截校验漂移（不维护脱离源码的手工字段清单或版本兼容矩阵）。
+- **`TD-GO-06` 面向进程编排器与外部 UI 的稳定 CLI / 生命周期契约（`TD-GO-04` 前置）**：
+  - **机器可读就绪与身份契约**：为 `agent` 与 `signal` 新增 `-ready-file <path>`（与一次性命令 Fail-Closed 互斥；`signal` 须先同步 `net.Listen` 绑定主监听与指标口后，再经 `pkg/state.WriteAtomic` 写入 `0600` 紧凑 JSON，优雅退出时尽力清理；明确 `agent` 就绪文件代表本地初始化与指标口就绪，信令注册态仍以 `/healthz` 为准）；在 Agent `/healthz` JSON 中增量追加公开非敏 `pk_hash`（不向可能非回环暴露的 `/healthz` 输出 `pinned_portal_url`）；
+  - **跨平台孤儿进程回收**：新增仅限 CLI Flag（严禁入 YAML、默认关闭、与一次性命令互斥）的 `-exit-on-stdin-eof`，统一 `cmd/signal` 与 `cmd/agent` 退出 `context`，使 stdin EOF 触发与 `SIGTERM` 一致的优雅停机（退出码 `0`）；
+  - **严格只读状态查询命令（依赖 `TD-GO-01` 拆解 `commands.go`）**：为 `agent` 新增纯只读不落盘的 `-list-caps`（须走独立只读加载路径，不触发 `state.CheckWritable`，同时覆盖活跃/历史记录与独立离线吊销墓碑且绝不回显签名/Token 原文）与 `-print-identity`（复用 `LoadIdentityIfExists`，不提供写盘创建参数），配合面向一次性只读命令的 `-json` 输出（常驻服务模式传 `-json` 须 Fail-Closed 拒绝，避免与 `-log-format json` 混淆）；
+  - **既有稳定面契约锁定**：在文档与 `cmd/*_test.go` 中显式固化 `-version` 单行输出格式、`-check` 严格只读不落盘语义（不引入细粒度字段级 `-check -json` 错误码表）、`signal` 指标监听器 `/healthz` 路由及 `SIGNAL_SECRET` / `ACCESS_SECRET` / `TURN_PASS` 环境变量键名与优先级。
 
 ---
 
