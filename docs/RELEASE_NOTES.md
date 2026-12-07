@@ -1,28 +1,28 @@
 # WebRTC Gateway Release Notes
 
-## [v5.0.1] - 2026-12-07
+## [v5.0.2] - 2026-12-08
 
-> 稳定维护版本（Patch）：零线协议变更，同时更新 `:v5.0.1` 与 `:latest` 多架构容器镜像标签。完整逐项变更见 [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md)。
+> 稳定维护版本（Patch）：零线协议变更，同时更新 `:v5.0.2` 与 `:latest` 多架构容器镜像标签。完整逐项变更见 [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md)。
 
 ### 中文摘要
 
-- **19 架构路由与老旧设备预编译支持**：GitHub Releases 预编译静态包（`CGO_ENABLED=0`）由 6 个扩展至 **19 个**，新增 `linux_386`、`linux_armv7/v6/v5`、`linux_mipsle_softfloat` / `mips_softfloat` / `mips64_softfloat` / `mips64le_softfloat`（适配 MT7621 / AR9331 等无 FPU OpenWrt 路由器）、`linux_riscv64`、`linux_loong64`、`freebsd_amd64/arm64`（pfSense / OPNsense / TrueNAS CORE）及 `windows_386`，并纳入 CI 持续交叉编译守卫。
-- **浏览器沙箱安全与兼容性加固**：SW CSP 改写不再将 `script-src 'none'` / `default-src 'none'` 放宽为 `'self'`（仅放行精确双网关脚本 URL 或每响应随机 128-bit `nonce`）；在 Chromium / WebKit 主线程 Fail-Closed 拦截同源同步 XHR 消除信令泄漏；为隧道断连 `502/503/504` 注入防伪造内部标记恢复 SSE 自动重连与未确认 Cookie 保护；Portal 分享弹窗默认勾选「仅只读」。
-- **压缩与进度协议补齐**：Agent 新增零传递依赖纯 Go `zstd` 非协商解压（复用 1024× 炸弹守卫）；透明隧道 Gzip 在正文未改写时保留明文 `Content-Length` 恢复下载进度；SW 为上游 `Z_SYNC_FLUSH` 无尾 Gzip 流补齐有界 `deflate-raw` 回退与 `FHCRC` 强校验。
-- **服务端与 CLI Fail-Closed 加固**：消除 HTTP/2 响应携带 `Connection`/`Upgrade` 导致的 `PROTOCOL_ERROR`；在 `-check`/启动/热重载全链路校验 TLS 证书有效期与配置源 SAN；收紧 `-addr`/`-metrics-addr` 端口碰撞、`-static` 资产完整性、`-revoke-cap` 零密钥生成、RFC 7065 TURN URI、`-portal-url` 严格源与 JSON `-health` 校验。
+- **HTTP 请求头超限 Fail-Closed 与非 ASCII 响应头保真**：Portal `TunnelBridge` 超过 1024 条请求头不再静默截断，改为有界拒绝并返回 `HTTP 400`；Service Worker 对普通非 ASCII 响应头（含 `U+0080..U+00FF` 如 `café` 与中文/Emoji）恢复标准 UTF-8 Fetch ByteString 透传，同时保留 `Content-Disposition` RFC 5987 下载文件名归一化与 `Location` RFC 3986 ASCII 百分号编码。
+- **Agent 三池独立 `ProxyCookieJar` 与确定性淘汰同步**：彻底拆分 `httpOnly`（256 / 64 KiB）、服务端 `visible`（256 / 64 KiB）与前端 JS（128 / 16 KiB）三池独立配额（可见 Cookie 洪泛永不驱逐 `HttpOnly`），同时间戳按 `createSeq` 确定性淘汰，并在服务端响应与客户端写入路径精确同步淘汰/兄弟恢复增量至浏览器 `CookieMirror`。
+- **密钥空白 Fail-Closed、限流倒计时提示与定时器收敛**：`ACCESS_SECRET` / `TURN_PASS`（含 `*_FILE`）与 `SIGNAL_SECRET` 统一在 `-check` 与启动期拒绝首尾空白与控制字符；10 次认证失败锁定后 Portal 直接显示剩余等待秒数与限流/繁忙提示（并明确 COI 切换重载重输密码预期）；修复 `SignalingClient.joinTimer` 泄漏及旧连接 `onclose` 竞态。
+- **数据面拷贝帧对齐与验证覆盖**：将 Go `proxyCopyBufPool` 对齐至 `protocol.DefaultChunkSize`（`32760 B`）消除 8 B 微帧分裂；新增 Chrome CDP E2E Suite 14 与 Go/TS 确定性负向单测，并同步 6 组中英文文档及 `docs/TODO.md`。
 
 ### English Summary
 
-- **19-Target Prebuilt Binaries for Routers, Legacy & BSD Hosts**: Expanded zero-dependency static GitHub Release archives (`CGO_ENABLED=0`) from 6 to **19** targets — adding `linux_386`, `linux_armv7/v6/v5`, `linux_mipsle_softfloat` / `mips_softfloat` / `mips64_softfloat` / `mips64le_softfloat` (safe on FPU-less OpenWrt/Padavan/EdgeRouter devices), `linux_riscv64`, `linux_loong64`, `freebsd_amd64/arm64` (pfSense/OPNsense/TrueNAS CORE), and `windows_386`, guarded continuously by CI cross-compilation.
-- **Browser Sandbox Security & Compatibility Hardening**: SW CSP rewriting never widens `script-src 'none'` / `default-src 'none'` to `'self'` (permitting only exact gateway script URLs or a per-response 128-bit WebCrypto `nonce`); Fail-Closed blocks same-origin main-thread sync XHR on Chromium/WebKit to prevent signaling cookie/path leakage; marks gateway outage `502/503/504` responses to restore SSE `Last-Event-ID` reconnect and cookie retention; defaults Portal Share Modal to read-only.
-- **Compression & Progress Parity**: Added bounded pure-Go non-negotiated upstream `zstd` decompression on Agent, preserved plaintext `Content-Length` across transparent tunnel gzip when bodies are unmodified, and added bounded RFC 1952 (with `FHCRC` CRC16) `Z_SYNC_FLUSH` gzip fallback in SW.
-- **Signaling & CLI Fail-Closed Hardening**: Guarded HTTP/1.1 `Connection`/`Upgrade` headers against HTTP/2 `PROTOCOL_ERROR`; enforced leaf TLS expiry and SAN checks on `-check`, startup, and hot-reload; tightened `-addr`/`-metrics-addr` port collision, `-static` asset checks, pre-keygen `-revoke-cap`, RFC 7065 TURN URI normalization, `-portal-url` origin checks, and JSON `-health` validation.
+- **Fail-Closed `>1024` Request Header Guard & Non-ASCII Response Header Fidelity**: Portal `TunnelBridge` now fails closed with `HTTP 400` instead of silently truncating requests with `>1024` headers; Service Worker restores standard UTF-8 Fetch ByteStrings across all `U+0080+` non-ASCII response headers (including `U+0080..U+00FF` such as `café` and CJK/Emoji) while preserving RFC 6266/5987 `Content-Disposition` normalization and RFC 3986 ASCII `Location` encoding.
+- **Truly Independent Split-Pool `ProxyCookieJar` & Deterministic Eviction Sync**: Separated `httpOnly` (256 / 64 KiB), server-authored `visible` (256 / 64 KiB), and client-JS (128 / 16 KiB) quotas so visible cookie floods can never evict `HttpOnly` entries; added deterministic `createSeq` tie-breaking and coherent eviction/sibling delta sync across both `SaveResponseCookies` and `ApplyClientMutations`.
+- **Fail-Closed Secret Hygiene, Rate-Limit Countdown UX & Timer Lifecycle**: Extended outer-whitespace and control-character Fail-Closed validation to `ACCESS_SECRET` and `TURN_PASS` (`*_FILE`, env, CLI, `-check`, and `agent.New()`); surfaced remaining lockout seconds on `RATE_LIMITED`, distinct `OFFER_RATE_LIMITED`/`AGENT_BUSY` notices, and clearer COI reload copy in Portal; fixed `SignalingClient.joinTimer` leaks and stale `onclose` races.
+- **Stream Frame Alignment & Regression Coverage**: Aligned Go `proxyCopyBufPool` to `protocol.DefaultChunkSize` (`32760 B`) to eliminate 8-byte trailing micro-frames; added Chrome CDP E2E Suite 14, deterministic Go/TS negative tests, and synchronized 6 bilingual guide pairs plus `docs/TODO.md`.
 
 ### 容器镜像拉取 / Docker Images
 
 ```bash
-docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.1
-docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.1
+docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.2
+docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.2
 # 或拉取最新稳定版 / Or pull the latest stable release tag
 docker pull ghcr.io/beingnoability/webrtc-p2p-server:latest
 docker pull ghcr.io/beingnoability/webrtc-p2p-agent:latest

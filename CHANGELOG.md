@@ -8,6 +8,20 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 
 ## [Unreleased]
 
+## [v5.0.2] - 2026-12-08
+
+### Fixed
+- **Fail-Closed Request Header Ceiling (>1024 → HTTP 400)**: Raised `TunnelBridge.sanitizeSandboxHeaders` (`web/src/portal/core/bridge.ts`) copy cap from `MAX_HEADER_COUNT` (1024) to `MAX_HEADER_COUNT + 1` (1025) so memory stays bounded while `encodeRequestHeaders()` rejects requests with `> 1024` headers with HTTP `400 Bad Request` (zero silent truncation, zero wasted P2P stream opens).
+- **Non-ASCII Response Header UTF-8 ByteString Parity & RFC 3986 `Location`**: Updated SW `sanitizeResponseHeaderValue` (`web/src/sw/fetch_router.ts`) to emit raw UTF-8 Fetch ByteStrings (`0x80..0xF4`) for all `U+0080+` code points (including `U+0080..U+00FF` such as `café` and `>0xFF` such as CJK/Greek/Emoji) matching native Service Worker `respondWith(fetch())` semantics while keeping `Content-Disposition` on RFC 6266/5987 normalization and percent-encoding all `>= 0x80` code points in `Location` (preventing Chromium SW Mojo double-encoding on 3xx redirects); decoded raw UTF-8 ByteString locations in `buildCrossOriginRedirectInterstitial`.
+- **Fail-Closed `ACCESS_SECRET` & `TURN_PASS` Secret Hygiene**: Added `config.ValidateSecret` (`pkg/config/loader.go`) and enforced it symmetrically across `cmd/agent` (`-check` and startup) and `pkg/agent.New()` so `ACCESS_SECRET`, `TURN_PASS`, and their `*_FILE` sources reject whitespace-only values, leading/trailing ASCII whitespace, and control characters while continuing to allow interior spaces and UTF-8.
+- **Auth Rate-Limit UX (`RATE_LIMITED`), `SignalingClient` Timer Cleanup & COI Banner Copy**:
+  - Included remaining lockout seconds (`retry after %ds`) in Agent `prepareOffer` `RATE_LIMITED` signaling errors (`pkg/agent/handshake.go`, zero DTO/wire change), preserved `[CODE]` prefixes in `PeerSession` (`web/src/portal/core/peer_session.ts`), and rendered localized ZH/EN auth-lockout countdowns, connection-rate-limit (`OFFER_RATE_LIMITED`), and `AGENT_BUSY` notices in `web/src/portal/i18n.ts` with `Number.isSafeInteger` bounds.
+  - Fixed a 10-second `SignalingClient.joinTimer` leak on `close()` and guarded stale `ws.onclose` events (`if (this.ws !== ws) return;`) against disarming a newer `connect()` timer (`web/src/portal/core/signaling_client.ts`).
+  - Clarified Portal `banner.coiRequired` (ZH/EN) so visitors know switching to Cross-Origin Isolation reloads the page and prompts for the gateway password once (with app cookies auto-resuming).
+- **Independent Dual-Table `ProxyCookieJar` Quotas, Deterministic Eviction & Full Eviction Sync**: Split Agent `ProxyCookieJar` (`pkg/proxy/cookie_jar.go`) into three truly isolated quota pools — `httpOnly` (256 / 64 KiB), server-authored `visible` (256 / 64 KiB), and client-JS `visible` (128 / 16 KiB) — so visible cookie floods can never evict `HttpOnly` cookies; broke `lastAccessed` ties deterministically via monotonic `createSeq`; synced cross-response evictions and sibling restorations coherently across both `SaveResponseCookies` and `ApplyClientMutations` without wasting response delta slots on transient intra-response victims.
+- **HTTP/Static Copy Buffer P2PMux V8 Frame Alignment**: Aligned `proxyCopyBufPool` (`pkg/proxy/http_proxy.go`) from `32768 B` to `protocol.DefaultChunkSize` (`32760 B`), eliminating 8-byte trailing micro-frames on large HTTP and static-file binary streams.
+- **Regression Coverage & Bilingual Docs**: Added deterministic Go/TS negative tests and Chrome CDP E2E Suite 14, tracked `TD-COMPAT-02` (`v5.1` Cookie TLV `SameSite` flags) and `TD-COMPAT-03` (WebKit/Safari `libwebrtc` SCTP throughput profiling) in `docs/{,en/}TODO.md`, and calibrated 6 CN ↔ EN guide pairs.
+
 ## [v5.0.1] - 2026-12-07
 
 ### Added
