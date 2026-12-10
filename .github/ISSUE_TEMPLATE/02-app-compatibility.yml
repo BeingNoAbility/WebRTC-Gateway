@@ -21,7 +21,7 @@ body:
     id: gateway_version
     attributes:
       label: "Gateway 版本与访客浏览器 / Gateway Version & Browser"
-      placeholder: "e.g. v5.0.2; Chrome 137 (Win11) / Safari 18 (iOS)"
+      placeholder: "e.g. v5.0.3; Chrome 137 (Win11) / Safari 18 (iOS)"
     validations:
       required: true
 
