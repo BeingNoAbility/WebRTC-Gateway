@@ -167,6 +167,7 @@ export function installVirtualWebSocket(
     private sendQueue: Promise<void> = Promise.resolve();
     private closeQueued = false;
     private closeFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    private pendingMutationMaxSeq = 0;
 
     private readonly idlHandlers: HandlerMap = { open: null, message: null, error: null, close: null };
     private readonly idlWrappers: Record<keyof HandlerMap, EventListener | null> = {
@@ -246,6 +247,7 @@ export function installVirtualWebSocket(
       ensureTargetUnloadHook();
 
       const pendingMuts = getPendingMutations();
+      this.pendingMutationMaxSeq = pendingMuts.maxSeq;
       const openPayload = {
         type: 'SW_WS_OPEN',
         target,
@@ -262,9 +264,7 @@ export function installVirtualWebSocket(
         }
         try {
           sw.postMessage(openPayload, [ch.port2]);
-          if (pendingMuts.maxSeq > 0) {
-            onMutationsSent(pendingMuts.maxSeq);
-          }
+          // Defer onMutationsSent() until WS_OPEN confirms the SW/Portal handshake accepted them (CA-07).
         } catch {
           ch.port2.close();
           queueMicrotask(() => this.dispatchErrorAndClose('Failed to post SW_WS_OPEN'));
@@ -406,17 +406,19 @@ export function installVirtualWebSocket(
           try {
             this.port?.postMessage({ type: 'WS_CLOSE', code: safeCode, reason: safeReason });
           } catch {
-            this.finalizeClose(safeCode, safeReason, false);
+            this.finalizeClose(1006, '', false);
             return;
           }
           if (!this.closeFallbackTimer) {
+            // Must exceed Portal TunnelBridge WS_CLOSE_ACK_TIMEOUT_MS (2s) so bridge.ts delivers
+            // RFC 6455 §7.1.5 abnormal closure (1006, wasClean: false) first in normal operation.
             this.closeFallbackTimer = setTimeout(() => {
-              this.finalizeClose(safeCode, safeReason, false);
-            }, 2_000);
+              this.finalizeClose(1006, '', false);
+            }, 4_000);
           }
         })
         .catch(() => {
-          this.finalizeClose(safeCode, safeReason, false);
+          this.finalizeClose(1006, '', false);
         });
     }
 
@@ -445,6 +447,11 @@ export function installVirtualWebSocket(
           if (this.readyState !== VirtualWebSocket.CONNECTING) return;
           this.readyState = VirtualWebSocket.OPEN;
           this.protocol = msg.protocol || '';
+          if (this.pendingMutationMaxSeq > 0) {
+            const ackSeq = this.pendingMutationMaxSeq;
+            this.pendingMutationMaxSeq = 0;
+            onMutationsSent(ackSeq);
+          }
           if (Array.isArray(msg.cookieDeltas) && msg.cookieDeltas.length > 0) {
             onCookieDeltas(msg.cookieDeltas.filter(isCookieDelta));
           }
@@ -474,7 +481,8 @@ export function installVirtualWebSocket(
         case 'WS_CLOSE': {
           const code = typeof msg.code === 'number' ? msg.code : 1000;
           const reason = typeof msg.reason === 'string' ? msg.reason : '';
-          this.finalizeClose(code, reason, code !== 1006);
+          const wasClean = typeof msg.wasClean === 'boolean' ? msg.wasClean : code !== 1006;
+          this.finalizeClose(code, reason, wasClean);
           break;
         }
       }

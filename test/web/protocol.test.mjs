@@ -766,3 +766,127 @@ test('P2PMux V8 TS Round 7: WSStream mid-message 1009 close & >16MiB self-check 
     mux.close();
   }
 });
+
+test('EXT-01 / CA-12: WSStream callback-order-invariant close (onMessage before onClose), sendTextBytes, and multi-fragment HEADERS RESET', async () => {
+  const frameMod = await loadTsBundle('web/src/protocol/frame.ts');
+  const tlvMod = await loadTsBundle('web/src/protocol/tlv.ts');
+  const muxMod = await loadTsBundle('web/src/protocol/mux.ts');
+
+  const makeMux = (opts = {}) => {
+    const sent = [];
+    let sendCount = 0;
+    const dc = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      binaryType: 'arraybuffer',
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      onbufferedamountlow: null,
+      send(data) {
+        sendCount++;
+        if (opts.failOnSend && sendCount === opts.failOnSend) {
+          throw new Error('simulated second-chunk send failure');
+        }
+        sent.push(frameMod.decodeFrame(new Uint8Array(data)));
+      },
+      close() {
+        this.readyState = 'closed';
+      },
+    };
+    const ctrl = { ...dc, send() {}, close() {} };
+    const mux = new muxMod.PoolMux(1, {});
+    mux.attachControlDC(ctrl);
+    mux.attachLaneDC(0, dc);
+    return { mux, dc, sent };
+  };
+
+  // 1a. Production callback order (onMessage BEFORE onClose) with 101 + M1 + M2 + WS_CLOSE(4001)
+  {
+    const { mux, dc } = makeMux();
+    const wsReq = tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.WS, method: 'GET', target: '/ws-fast', headers: [] });
+    const ws = await mux.openWSStream(wsReq);
+    const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+    dc.onmessage({ data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer });
+    const enc = new TextEncoder();
+    dc.onmessage({ data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.WS_TEXT, frameMod.FrameFlag.MSG_FIN, enc.encode('M1')).buffer });
+    dc.onmessage({ data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.WS_TEXT, frameMod.FrameFlag.MSG_FIN, enc.encode('M2')).buffer });
+    dc.onmessage({
+      data: frameMod.encodeFrame(
+        ws.streamId,
+        frameMod.FrameType.WS_CLOSE,
+        frameMod.FrameFlag.NONE,
+        frameMod.encodeWSClosePayload(4001, 'session expired')
+      ).buffer,
+    });
+    await ws.waitResponseHeaders();
+
+    const msgs = [];
+    const closes = [];
+    // Attach onMessage FIRST (mirrors bridge.ts production order), then onClose.
+    ws.onMessage((m) => msgs.push(m.data));
+    assert.deepEqual(msgs, ['M1', 'M2']);
+    ws.onClose((code, reason, wasClean) => closes.push({ code, reason, wasClean }));
+    assert.deepEqual(closes, [{ code: 4001, reason: 'session expired', wasClean: true }]);
+    assert.equal(mux.sessionMemUsed, 0);
+    mux.close();
+  }
+
+  // 1b. Production callback order (onMessage BEFORE onClose) with 101 + immediate WS_CLOSE(4001) and zero messages
+  {
+    const { mux, dc } = makeMux();
+    const wsReq = tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.WS, method: 'GET', target: '/ws-unauth', headers: [] });
+    const ws = await mux.openWSStream(wsReq);
+    const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+    dc.onmessage({ data: frameMod.encodeFrame(ws.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer });
+    dc.onmessage({
+      data: frameMod.encodeFrame(
+        ws.streamId,
+        frameMod.FrameType.WS_CLOSE,
+        frameMod.FrameFlag.NONE,
+        frameMod.encodeWSClosePayload(4001, 'unauthorized')
+      ).buffer,
+    });
+    await ws.waitResponseHeaders();
+
+    const closes = [];
+    ws.onMessage(() => {});
+    ws.onClose((code, reason, wasClean) => closes.push({ code, reason, wasClean }));
+    assert.deepEqual(closes, [{ code: 4001, reason: 'unauthorized', wasClean: true }]);
+    assert.equal(mux.sessionMemUsed, 0);
+    mux.close();
+  }
+
+  // 2. CA-12: sendTextBytes transmits WS_TEXT frames without re-encoding UTF-8
+  {
+    const { mux, sent } = makeMux();
+    const wsReq = tlvMod.encodeRequestHeaders({ kind: tlvMod.StreamKind.WS, method: 'GET', target: '/ws-txt', headers: [] });
+    const ws = await mux.openWSStream(wsReq);
+    const bytes = new TextEncoder().encode('你好-ws-bytes');
+    await ws.sendTextBytes(bytes);
+    const txtFrame = sent.find((f) => f.type === frameMod.FrameType.WS_TEXT);
+    assert.ok(txtFrame, 'sendTextBytes must emit FrameType.WS_TEXT');
+    assert.equal(new TextDecoder().decode(txtFrame.payload), '你好-ws-bytes');
+    mux.close();
+  }
+
+  // 3. Multi-fragment HEADERS mid-flight failure sends RESET(CANCEL) so Go Agent releases half-open stream
+  {
+    const { mux, sent } = makeMux({ failOnSend: 2 });
+    mux.setMaxMessageSize(4096); // chunkSize = 4088, forces >1 HEADERS fragment
+    const bigReq = tlvMod.encodeRequestHeaders({
+      kind: tlvMod.StreamKind.HTTP,
+      method: 'GET',
+      target: '/big',
+      headers: [{ name: 'x-pad', value: 'p'.repeat(6000) }],
+    });
+    await assert.rejects(() => mux.openHTTPStream(bigReq, false), /simulated second-chunk send failure/);
+    const hdrFrames = sent.filter((f) => f.type === frameMod.FrameType.HEADERS);
+    const resetFrames = sent.filter((f) => f.type === frameMod.FrameType.RESET);
+    assert.equal(hdrFrames.length, 1, 'first HEADERS fragment must have been sent before chunk 2 failed');
+    assert.equal(resetFrames.length, 1, 'mid-flight multi-fragment HEADERS failure must emit RESET(CANCEL)');
+    assert.equal(frameMod.decodeResetPayload(resetFrames[0].payload), frameMod.ErrorCode.CANCEL);
+    mux.close();
+  }
+});

@@ -22,6 +22,8 @@ export interface TabSession {
   cookieMirror: CookieMirror;
   rootClientId: string;
   prevRootClientId: string;
+  rootClientNoScriptNoFrame: boolean;
+  prevRootClientNoScriptNoFrame: boolean;
   interstitialClientId: string;
   expectRootNavUntil: number;
   clientIds: Set<string>;
@@ -333,6 +335,8 @@ export class SessionRegistry {
       cookieMirror,
       rootClientId,
       prevRootClientId: existing?.prevRootClientId ?? '',
+      rootClientNoScriptNoFrame: existing?.rootClientNoScriptNoFrame ?? false,
+      prevRootClientNoScriptNoFrame: existing?.prevRootClientNoScriptNoFrame ?? false,
       interstitialClientId: existing?.interstitialClientId ?? '',
       expectRootNavUntil: existing?.expectRootNavUntil ?? 0,
       clientIds,
@@ -502,17 +506,20 @@ export class SessionRegistry {
       const prevSess = this.sessions.get(prevTab);
       if (prevSess) {
         prevSess.clientIds.delete(clientId);
-        if (prevSess.rootClientId === clientId) {
-          prevSess.rootClientId = '';
-        }
+        this.clearClientRootRefs(prevSess, clientId);
       }
     }
 
     if (isRoot) {
-      if (sess.rootClientId && sess.rootClientId !== clientId) {
-        sess.prevRootClientId = sess.rootClientId;
+      if (sess.rootClientId !== clientId) {
+        if (sess.rootClientId) {
+          sess.prevRootClientId = sess.rootClientId;
+          sess.prevRootClientNoScriptNoFrame = sess.rootClientNoScriptNoFrame;
+        }
+        sess.rootClientId = clientId;
+        // Reset until the newly navigating root response commits its actual CSP.
+        sess.rootClientNoScriptNoFrame = false;
       }
-      sess.rootClientId = clientId;
     }
 
     // Enforce per-tab quota strictly within THIS tab (never touches sibling tabs!).
@@ -549,6 +556,17 @@ export class SessionRegistry {
       if (!largest || !this.evictOldestNonRootInSession(largest)) {
         break;
       }
+    }
+  }
+
+  private clearClientRootRefs(sess: TabSession, cid: string): void {
+    if (sess.rootClientId === cid) {
+      sess.rootClientId = '';
+      sess.rootClientNoScriptNoFrame = false;
+    }
+    if (sess.prevRootClientId === cid) {
+      sess.prevRootClientId = '';
+      sess.prevRootClientNoScriptNoFrame = false;
     }
   }
 
@@ -670,6 +688,9 @@ export class SessionRegistry {
     if (s.rootClientId && s.rootClientId !== clientId) return;
     s.expectRootNavUntil = 0;
     s.rootClientId = clientId;
+    // A client firing `pageshow` -> P2P_CLEAR_EXPECT_NAV is executing patch.js and is never
+    // a scriptless sandbox document; always clear any stale flag before restoring root ownership.
+    s.rootClientNoScriptNoFrame = false;
     this.cancelRootNavWaiters(mapped);
   }
 
@@ -710,6 +731,19 @@ export class SessionRegistry {
   }
 
   /**
+   * Records whether the currently committed root document enforces a CSP that simultaneously
+   * blocks same-origin script execution AND blocks subframes (e.g. `-dir`/`-file` static sandbox).
+   * Only in that strict case can an iframe navigation from `rootClientId` synchronously inherit
+   * `rootClientId` without `beforeunload` / `replacesClientId`, since no child iframe can exist.
+   */
+  setRootClientSandboxState(tabId: string, clientId: string, noScriptNoFrame: boolean): void {
+    if (!tabId || !clientId) return;
+    const s = this.sessions.get(tabId);
+    if (!s || s.rootClientId !== clientId) return;
+    s.rootClientNoScriptNoFrame = noScriptNoFrame;
+  }
+
+  /**
    * Restores the previous live `rootClientId` when a root iframe navigation yields a
    * non-committing response (`204`, `205`, or attachment/`application/octet-stream` download)
    * so subsequent clicks in the still-mounted root document retain `isRootNavigation === true`.
@@ -728,6 +762,8 @@ export class SessionRegistry {
     ) {
       s.rootClientId = s.prevRootClientId;
       s.prevRootClientId = '';
+      s.rootClientNoScriptNoFrame = s.prevRootClientNoScriptNoFrame;
+      s.prevRootClientNoScriptNoFrame = false;
     }
   }
 
@@ -767,6 +803,10 @@ export class SessionRegistry {
               isIframeNavigate &&
               !this.engineSupportsReplacesClientId &&
               (returningFromInterstitial ||
+                (clientId === s.rootClientId && s.rootClientNoScriptNoFrame) ||
+                (s.prevRootClientId !== '' &&
+                  clientId === s.prevRootClientId &&
+                  s.prevRootClientNoScriptNoFrame) ||
                 (hadPendingRootNav &&
                   (clientId === s.rootClientId ||
                     (s.prevRootClientId !== '' && clientId === s.prevRootClientId) ||
@@ -842,6 +882,8 @@ export class SessionRegistry {
     sess.clientIds.clear();
     sess.rootClientId = '';
     sess.prevRootClientId = '';
+    sess.rootClientNoScriptNoFrame = false;
+    sess.prevRootClientNoScriptNoFrame = false;
     sess.wsByClient.clear();
     for (const [nonce, entry] of this.enterNonces) {
       if (entry.tabId === tabId) {
@@ -1458,7 +1500,7 @@ export class SessionRegistry {
         if (!alive) {
           sess.wsByClient.delete(cid);
           sess.clientIds.delete(cid);
-          if (sess.rootClientId === cid) sess.rootClientId = '';
+          this.clearClientRootRefs(sess, cid);
           this.clientToTab.delete(cid);
           this.clientBoundAt.delete(cid);
           for (const wsId of wsIds) {
@@ -1498,7 +1540,7 @@ export class SessionRegistry {
               : Boolean(await swScope.clients.get(cid).catch(() => undefined));
           if (!alive) {
             sess.clientIds.delete(cid);
-            if (sess.rootClientId === cid) sess.rootClientId = '';
+            this.clearClientRootRefs(sess, cid);
             if (this.clientToTab.get(cid) === tabId) {
               this.clientToTab.delete(cid);
               this.clientBoundAt.delete(cid);
@@ -1551,7 +1593,7 @@ export class SessionRegistry {
         const s = this.sessions.get(tabId);
         if (s) {
           s.clientIds.delete(cid);
-          if (s.rootClientId === cid) s.rootClientId = '';
+          this.clearClientRootRefs(s, cid);
         }
       }
     }

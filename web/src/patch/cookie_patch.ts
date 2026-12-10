@@ -140,10 +140,9 @@ export function parseDocumentCookieAssignment(
     } else if (aName === 'domain') {
       hasDomainAttr = true;
       const dom = aVal.replace(/^\.+/, '').toLowerCase();
-      if (!dom) return null;
-      if (allowedHosts.length > 0) {
-        const matches = allowedHosts.some((h) => h === dom || h.endsWith(`.${dom}`));
-        if (!matches) return null;
+      if (!dom || /[\s;\x00-\x1f\x7f]/.test(dom)) return null;
+      if (allowedHosts.length > 0 && !matchesAllowedCookieDomain(dom, allowedHosts)) {
+        return null;
       }
     } else if (aName === 'path' && aVal.startsWith('/')) {
       if (textEncoder.encode(aVal).byteLength > 1024) return null;
@@ -261,6 +260,17 @@ function isIpLiteralHost(host: string): boolean {
   return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h);
 }
 
+function matchesAllowedCookieDomain(dom: string, allowedHosts: string[]): boolean {
+  return allowedHosts.some((h) => {
+    if (h === dom) return true;
+    // Suffix matching requires non-IP host, multi-label domain (blocks TLD `'net'`, `'localhost'`, `'1'`),
+    // and refuses `.localhost` parent suffix per RFC 6761 (aligned across document.cookie & cookieStore).
+    if (isIpLiteralHost(h) || isIpLiteralHost(dom)) return false;
+    if (!dom.includes('.') || dom.endsWith('.localhost')) return false;
+    return h.endsWith(`.${dom}`);
+  });
+}
+
 function validateCookieDomainOrThrow(rawDomain: unknown, allowedHosts: string[]): boolean {
   if (rawDomain === undefined || rawDomain === null || rawDomain === '') {
     return false;
@@ -277,18 +287,8 @@ function validateCookieDomainOrThrow(rawDomain: unknown, allowedHosts: string[])
   if (!dom || /[\s;\x00-\x1f\x7f]/.test(dom)) {
     throw new TypeError("Failed to execute on 'CookieStore': Cookie domain is malformed");
   }
-  if (allowedHosts.length > 0) {
-    const matches = allowedHosts.some((h) => {
-      if (h === dom) return true;
-      // Suffix matching requires non-IP host, multi-label domain (blocks TLD `'net'`, `'localhost'`, `'1'`),
-      // and refuses `.localhost` parent suffix per RFC 6761.
-      if (isIpLiteralHost(h) || isIpLiteralHost(dom)) return false;
-      if (!dom.includes('.') || dom.endsWith('.localhost')) return false;
-      return h.endsWith(`.${dom}`);
-    });
-    if (!matches) {
-      throw new TypeError("Failed to execute on 'CookieStore': Cookie domain must domain-match current host");
-    }
+  if (allowedHosts.length > 0 && !matchesAllowedCookieDomain(dom, allowedHosts)) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie domain must domain-match current host");
   }
   return true;
 }

@@ -138,6 +138,7 @@ abstract class BaseStream implements ManagedStream {
   protected localFin = false;
   protected remoteFin = false;
   protected headerHadFin = false;
+  protected headersSentAny = false;
   protected terminated = false;
   protected abortReason: Error | null = null;
   protected detached = false;
@@ -154,6 +155,10 @@ abstract class BaseStream implements ManagedStream {
 
   get hasResponseBody(): boolean {
     return !this.headerHadFin;
+  }
+
+  hasSentAnyHeaderFrame(): boolean {
+    return this.headersSentAny;
   }
 
   waitResponseHeaders(): Promise<Uint8Array> {
@@ -271,6 +276,7 @@ abstract class BaseStream implements ManagedStream {
       let flags: number = isLast ? FrameFlag.NONE : FrameFlag.MORE;
       if (isLast && fin) flags |= FrameFlag.FIN;
       this.mux.sendLaneFrame(this.lane, this.streamId, FrameType.HEADERS, flags, raw.subarray(off, end));
+      this.headersSentAny = true;
     }
     if (fin) {
       this.localFin = true;
@@ -585,7 +591,7 @@ export class WSStream extends BaseStream {
     deferredCreditBytes: number;
     deferredCreditChunks: number;
   }> = [];
-  private pendingClose: { code: number; reason: string; wasClean: boolean } | null = null;
+  private terminalClose: { code: number; reason: string; wasClean: boolean; delivered: boolean } | null = null;
   private remoteCloseReceived = false;
   private consumedBytes = 0;
   private consumedChunks = 0;
@@ -637,23 +643,17 @@ export class WSStream extends BaseStream {
       this.asmDeferredCreditChunks = 0;
       this.recordConsumed(dBytes, dChunks);
     }
-    if (this.pendingClose && this.pendingMsgs.length === 0 && !this.terminated) {
-      const cl = this.pendingClose;
-      this.pendingClose = null;
-      this.finishAfterCloseDelivery(cl.code, cl.reason, cl.wasClean);
-    }
+    this.tryDeliverClose();
   }
 
   onClose(cb: (code: number, reason: string, wasClean: boolean) => void): void {
     this.closeCb = cb;
-    if (this.terminated) {
-      cb(1006, this.abortReason?.message || 'P2P stream reset', false);
+    if (this.terminalClose) {
+      this.tryDeliverClose();
       return;
     }
-    if (this.pendingClose && this.pendingMsgs.length === 0) {
-      const cl = this.pendingClose;
-      this.pendingClose = null;
-      this.finishAfterCloseDelivery(cl.code, cl.reason, cl.wasClean);
+    if (this.terminated) {
+      cb(1006, this.abortReason?.message || 'P2P stream reset', false);
     }
   }
 
@@ -663,6 +663,17 @@ export class WSStream extends BaseStream {
     }
     const isBinary = data instanceof Uint8Array;
     const raw = isBinary ? data : utf8Enc.encode(data);
+    return this.enqueueSend(isBinary, raw);
+  }
+
+  sendTextBytes(utf8Bytes: Uint8Array): Promise<void> {
+    return this.enqueueSend(false, utf8Bytes);
+  }
+
+  private enqueueSend(isBinary: boolean, raw: Uint8Array): Promise<void> {
+    if (this.terminated || this.localFin || this.closeRequested) {
+      return Promise.reject(new Error('WebSocket stream closed'));
+    }
     if (raw.byteLength > MAX_WS_MESSAGE_BYTES) {
       return Promise.reject(new RangeError('WebSocket message exceeds 16 MiB'));
     }
@@ -786,11 +797,10 @@ export class WSStream extends BaseStream {
         this.asmDeferredCreditChunks = 0;
       }
       this.maybeDetach();
-      if (this.pendingMsgs.length === 0 && this.closeCb) {
-        this.finishAfterCloseDelivery(1009, 'message exceeds 16 MiB', true);
-      } else {
-        this.pendingClose = { code: 1009, reason: 'message exceeds 16 MiB', wasClean: true };
+      if (!this.terminalClose) {
+        this.terminalClose = { code: 1009, reason: 'message exceeds 16 MiB', wasClean: true, delivered: false };
       }
+      this.tryDeliverClose();
       return;
     }
     const memCost = plen + INBOUND_CHUNK_OVERHEAD;
@@ -891,21 +901,26 @@ export class WSStream extends BaseStream {
       this.asmDeferredCreditChunks = 0;
     }
     this.maybeDetach();
-
-    if (this.pendingMsgs.length === 0 && this.closeCb) {
-      this.finishAfterCloseDelivery(code, reason, true);
-    } else {
-      this.pendingClose = { code, reason, wasClean: true };
+    if (!this.terminalClose) {
+      this.terminalClose = { code, reason, wasClean: true, delivered: false };
     }
+    this.tryDeliverClose();
   }
 
-  private finishAfterCloseDelivery(code: number, reason: string, wasClean: boolean): void {
-    if (this.terminated) return;
+  private tryDeliverClose(): void {
+    const cl = this.terminalClose;
+    if (!cl || cl.delivered || !this.closeCb || this.pendingMsgs.length > 0) {
+      return;
+    }
+    cl.delivered = true;
+    const wasTerminated = this.terminated;
     this.terminated = true;
-    this.failWindowWaiters(new Error('WebSocket stream closed'));
-    this.cleanupInbound();
-    this.detach();
-    this.closeCb?.(code, reason, wasClean);
+    if (!wasTerminated) {
+      this.failWindowWaiters(new Error('WebSocket stream closed'));
+      this.cleanupInbound();
+      this.detach();
+    }
+    this.closeCb(cl.code, cl.reason, cl.wasClean);
   }
 
   protected cleanupInbound(): void {
@@ -921,12 +936,18 @@ export class WSStream extends BaseStream {
       freed += item.memCost;
     }
     this.pendingMsgs = [];
-    this.pendingClose = null;
     if (freed > 0) this.mux.releaseSessionBytes(freed);
   }
 
   protected notifyAbort(reason: Error): void {
-    this.closeCb?.(1006, reason.message, false);
+    // Hard abort/reset supersedes any undelivered remote close because unread messages may have been dropped.
+    this.terminalClose = {
+      code: 1006,
+      reason: reason.message || 'P2P stream reset',
+      wasClean: false,
+      delivered: false,
+    };
+    this.tryDeliverClose();
   }
 }
 
@@ -1301,7 +1322,11 @@ export class PoolMux {
       await st.openWithHeaders(headersRaw, hasBody);
       return st;
     } catch (err) {
-      st.abortLocal(err instanceof Error ? err : new Error(String(err)));
+      if (st.hasSentAnyHeaderFrame()) {
+        st.reset(ErrorCode.CANCEL);
+      } else {
+        st.abortLocal(err instanceof Error ? err : new Error(String(err)));
+      }
       throw err;
     }
   }
@@ -1325,7 +1350,11 @@ export class PoolMux {
       await st.openWithHeaders(headersRaw);
       return st;
     } catch (err) {
-      st.abortLocal(err instanceof Error ? err : new Error(String(err)));
+      if (st.hasSentAnyHeaderFrame()) {
+        st.reset(ErrorCode.CANCEL);
+      } else {
+        st.abortLocal(err instanceof Error ? err : new Error(String(err)));
+      }
       throw err;
     }
   }
