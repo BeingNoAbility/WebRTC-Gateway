@@ -4394,7 +4394,7 @@ test('Round 2 black-box regressions (Tickets 4, 5, 8a, 9, 10, 11 & 12-A): multi-
     const wsEmptyClose = await runWsBridgeCase(['chat.v2'], [{ name: 'sec-websocket-protocol', value: 'chat.v2' }], 1005);
     assert.equal(wsEmptyClose.msgs[0]?.type, 'WS_OPEN');
     assert.equal(wsEmptyClose.msgs[0]?.protocol, 'chat.v2');
-    assert.deepEqual(wsEmptyClose.msgs[1], { type: 'WS_CLOSE', code: 1005, reason: '' });
+    assert.deepEqual(wsEmptyClose.msgs[1], { type: 'WS_CLOSE', code: 1005, reason: '', wasClean: true });
 
     // 3. Ticket 8a & P1-2: AuthClient persists opaque cookieResumeToken bound strictly to (nodeId, verifiedPkHash, role) — never capability, never cross-Agent!
     const origSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
@@ -8963,8 +8963,12 @@ test('Round 9 black-box regressions (R-01, R-03, R-08, R-15): UTF-8 ByteString r
         code: 'RATE_LIMITED',
         error: 'too many failed authentication attempts (retry after 240s)',
       });
-      const errStatus = statuses.find((s) => s.st === 'error');
-      assert.ok(errStatus, 'expected PeerSession to emit error status on RATE_LIMITED');
+      // EXT-08 regression: flush microtasks so closeSignaling()'s rejected connectPromise settles,
+      // and verify PeerSession.connect() catch does NOT overwrite [RATE_LIMITED] with 'Signaling client closed'.
+      await new Promise((r) => setTimeout(r, 0));
+      const errStatuses = statuses.filter((s) => s.st === 'error');
+      assert.equal(errStatuses.length, 1, `expected single error status, got ${JSON.stringify(errStatuses)}`);
+      const errStatus = errStatuses[0];
       assert.equal(
         errStatus.detail,
         '[RATE_LIMITED] too many failed authentication attempts (retry after 240s)'
@@ -9018,12 +9022,13 @@ test('Round 9 black-box regressions (R-01, R-03, R-08, R-15): UTF-8 ByteString r
       activeTimers.delete(id);
     };
     try {
-      // 5a. close() before joined clears joinTimer cleanly.
+      // 5a. EXT-08: close() before joined clears joinTimer AND rejects pending connectPromise (no hang/leak).
       const sClose = new sigMod.SignalingClient('n-close', {});
-      void sClose.connect();
+      const closeP = sClose.connect();
       assert.equal(activeTimers.size, 1);
       sClose.close();
       assert.equal(activeTimers.size, 0, 'SignalingClient.close() must clear pending joinTimer');
+      await assert.rejects(closeP, /Signaling client closed/i, 'SignalingClient.close() must reject pending connect()');
 
       // 5b. joined clears joinTimer cleanly.
       const sJoin = new sigMod.SignalingClient('n-join', {});
@@ -9065,6 +9070,934 @@ test('Round 9 black-box regressions (R-01, R-03, R-08, R-15): UTF-8 ByteString r
       globalThis.location = origLoc;
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;
+    }
+  }
+});
+
+test('Audit Phase 3 regressions: EXT-01 TunnelBridge fast WS close, CA-06 wasClean/close-ACK timeout, CA-07 WS cookie trim, CA-11 document.cookie domain', async () => {
+  const portalBridgeMod = await loadTsModule('web/src/portal/core/bridge.ts');
+  const muxMod = await loadTsModule('web/src/protocol/mux.ts');
+  const frameMod = await loadTsModule('web/src/protocol/frame.ts');
+  const tlvMod = await loadTsModule('web/src/protocol/tlv.ts');
+  const wsPatchMod = await loadTsModule('web/src/patch/ws_client_patch.ts');
+  const cookiePatchMod = await loadTsModule('web/src/patch/cookie_patch.ts');
+
+  const swOrigin = 'https://sandbox.example';
+  const makeMuxEnv = () => {
+    const sent = [];
+    const dc = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      binaryType: 'arraybuffer',
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      onbufferedamountlow: null,
+      send(data) {
+        const frame = frameMod.decodeFrame(new Uint8Array(data));
+        sent.push(frame);
+        this._onClientFrame?.(frame);
+      },
+      close() {
+        this.readyState = 'closed';
+      },
+      _onClientFrame: null,
+    };
+    const ctrl = { ...dc, send() {}, close() {} };
+    const mux = new muxMod.PoolMux(1, {});
+    mux.attachControlDC(ctrl);
+    mux.attachLaneDC(0, dc);
+    return { mux, dc, sent };
+  };
+
+  // 1. EXT-01 end-to-end: real TunnelBridge.handleWsOpen + real PoolMux/WSStream when server sends
+  //    101 + immediate WS_CLOSE(4001, 'unauthorized') in the same burst.
+  {
+    const { mux, dc } = makeMuxEnv();
+    dc._onClientFrame = (frame) => {
+      if (frame.type === frameMod.FrameType.HEADERS) {
+        const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+        dc.onmessage({
+          data: frameMod.encodeFrame(frame.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer,
+        });
+        dc.onmessage({
+          data: frameMod.encodeFrame(
+            frame.streamId,
+            frameMod.FrameType.WS_CLOSE,
+            frameMod.FrameFlag.NONE,
+            frameMod.encodeWSClosePayload(4001, 'unauthorized')
+          ).buffer,
+        });
+      }
+    };
+    const bridge = new portalBridgeMod.TunnelBridge({});
+    bridge.setContext(
+      mux,
+      swOrigin,
+      { nodeId: 'demo', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+      null
+    );
+    const ch = new MessageChannel();
+    const got = [];
+    const closeSeen = new Promise((resolve) => {
+      ch.port1.onmessage = (ev) => {
+        got.push(ev.data);
+        if (ev.data?.type === 'WS_CLOSE') resolve(ev.data);
+      };
+    });
+    try {
+      await bridge.handleWsOpen(
+        { type: 'TUNNEL_WS_OPEN', wsId: 'ws-ext01', tabId: 'tab-1', target: '/ws-auth', protocols: [] },
+        ch.port2
+      );
+      const closeMsg = await closeSeen;
+      assert.equal(got[0]?.type, 'WS_OPEN');
+      assert.deepEqual(closeMsg, { type: 'WS_CLOSE', code: 4001, reason: 'unauthorized', wasClean: true });
+    } finally {
+      ch.port1.onmessage = null;
+      ch.port1.close();
+      ch.port2.close();
+      bridge.destroy();
+      mux.close();
+    }
+  }
+
+  // 2. CA-06: Client closes WS cleanly (1000), peer never echoes Close -> closeAckTimer must report
+  //    abnormal closure (code 1006, wasClean: false) instead of fake clean 1000.
+  {
+    const { mux, dc, sent } = makeMuxEnv();
+    dc._onClientFrame = (frame) => {
+      if (frame.type === frameMod.FrameType.HEADERS) {
+        const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+        dc.onmessage({
+          data: frameMod.encodeFrame(frame.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer,
+        });
+      }
+    };
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const timers = [];
+    globalThis.setTimeout = (fn, ms) => {
+      const id = timers.length + 1;
+      timers.push({ id, fn, ms, cleared: false });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      const t = timers.find((x) => x.id === id);
+      if (t) t.cleared = true;
+    };
+    const bridge = new portalBridgeMod.TunnelBridge({});
+    bridge.setContext(
+      mux,
+      swOrigin,
+      { nodeId: 'demo', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+      null
+    );
+    const ch = new MessageChannel();
+    const got = [];
+    const openSeen = new Promise((resolve) => {
+      ch.port1.onmessage = (ev) => {
+        got.push(ev.data);
+        if (ev.data?.type === 'WS_OPEN') resolve(ev.data);
+      };
+    });
+    try {
+      await bridge.handleWsOpen(
+        { type: 'TUNNEL_WS_OPEN', wsId: 'ws-ca06', tabId: 'tab-1', target: '/ws-silent', protocols: [] },
+        ch.port2
+      );
+      await openSeen;
+
+      // Also verify CA-12 text send emits WS_TEXT without double UTF-8 corruption.
+      const ackSeen = new Promise((resolve) => {
+        ch.port1.onmessage = (ev) => {
+          got.push(ev.data);
+          if (ev.data?.type === 'WS_ACK') resolve(ev.data);
+        };
+      });
+      ch.port1.postMessage({ type: 'WS_SEND', opcode: 1, data: 'hello-世界' });
+      const ack = await ackSeen;
+      assert.equal(ack.bytes, new TextEncoder().encode('hello-世界').byteLength);
+      const txtFrame = sent.find((f) => f.type === frameMod.FrameType.WS_TEXT);
+      assert.ok(txtFrame && new TextDecoder().decode(txtFrame.payload) === 'hello-世界');
+
+      const closeSeen = new Promise((resolve) => {
+        ch.port1.onmessage = (ev) => {
+          got.push(ev.data);
+          if (ev.data?.type === 'WS_CLOSE') resolve(ev.data);
+        };
+      });
+      ch.port1.postMessage({ type: 'WS_CLOSE', code: 1000, reason: 'bye' });
+      // Wait for MessagePort delivery & writeChain promise resolution.
+      for (let i = 0; i < 20 && timers.length === 0; i++) {
+        await new Promise((r) => origSetTimeout(r, 5));
+      }
+      const ackTimer = timers.find((t) => !t.cleared && t.ms === 2000);
+      assert.ok(ackTimer, 'expected 2000ms closeAckTimer scheduled after WS_CLOSE');
+      ackTimer.fn();
+      const closeMsg = await closeSeen;
+      assert.deepEqual(closeMsg, { type: 'WS_CLOSE', code: 1006, reason: '', wasClean: false });
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      ch.port1.onmessage = null;
+      ch.port1.close();
+      ch.port2.close();
+      bridge.destroy();
+      mux.close();
+    }
+  }
+
+  // 3. CA-07 & CA-06 in VirtualWebSocket: WS_ERROR (SW evicted) must NOT trim pending cookie mutations;
+  //    WS_OPEN trims them once; explicit wasClean: false on WS_CLOSE is honored verbatim.
+  {
+    const postedToSw = [];
+    const fakeSw = {
+      postMessage(payload, transfer) {
+        postedToSw.push({ payload, port: transfer[0] });
+      },
+    };
+    const fakeSwHandle = {
+      getController: () => fakeSw,
+      getReady: async () => ({ active: fakeSw }),
+    };
+    class FakeCloseEvent extends Event {
+      constructor(type, init = {}) {
+        super(type);
+        this.code = init.code ?? 1000;
+        this.reason = init.reason ?? '';
+        this.wasClean = Boolean(init.wasClean);
+      }
+    }
+    class FakeNativeWS {}
+    const fakeWin = {
+      WebSocket: FakeNativeWS,
+      EventTarget,
+      Event,
+      MessageEvent,
+      CloseEvent: FakeCloseEvent,
+      DOMException,
+      Blob,
+      ArrayBuffer,
+      location: { href: 'https://sandbox.example/app', origin: 'https://sandbox.example', protocol: 'https:', host: 'sandbox.example' },
+      document: { baseURI: 'https://sandbox.example/app' },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const origLoc = globalThis.location;
+    globalThis.location = fakeWin.location;
+    let trimmedSeqs = [];
+    try {
+      wsPatchMod.installVirtualWebSocket(
+        { swOrigin: 'https://sandbox.example', backendOrigin: 'http://app.local', allowedCookieHosts: [] },
+        fakeSwHandle,
+        () => ({ list: [{ op: 'set', name: 'k', value: 'v', path: '/' }], maxSeq: 7 }),
+        (seq) => trimmedSeqs.push(seq),
+        () => {},
+        { targetWin: fakeWin, ownerWin: fakeWin, registerUnloadCleanup: () => {} }
+      );
+
+      // 3a. SW replies WS_ERROR -> onMutationsSent must NOT be called (cookies kept for retry).
+      const wsFail = new fakeWin.WebSocket('wss://sandbox.example/ws');
+      assert.equal(postedToSw.length, 1);
+      assert.deepEqual(trimmedSeqs, [], 'CA-07: posting SW_WS_OPEN must NOT trim cookies before WS_OPEN');
+      const failCloseP = new Promise((resolve) => {
+        wsFail.onclose = (ev) => resolve(ev);
+      });
+      postedToSw[0].port.postMessage({ type: 'WS_ERROR', message: 'SW evicted' });
+      const failEv = await failCloseP;
+      assert.equal(failEv.code, 1006);
+      assert.equal(failEv.wasClean, false);
+      assert.deepEqual(trimmedSeqs, [], 'CA-07: WS_ERROR must leave unsynced cookie mutations intact');
+      postedToSw[0].port.close();
+
+      // 3b. Retry succeeds with WS_OPEN -> onMutationsSent(7) called once; WS_CLOSE honors explicit wasClean: false.
+      const wsOk = new fakeWin.WebSocket('wss://sandbox.example/ws');
+      assert.equal(postedToSw.length, 2);
+      const openP = new Promise((resolve) => {
+        wsOk.onopen = () => resolve();
+      });
+      const closeP = new Promise((resolve) => {
+        wsOk.onclose = (ev) => resolve(ev);
+      });
+      postedToSw[1].port.postMessage({ type: 'WS_OPEN', protocol: '', cookieDeltas: [] });
+      await openP;
+      assert.deepEqual(trimmedSeqs, [7], 'CA-07: WS_OPEN must acknowledge pending cookie mutations');
+      postedToSw[1].port.postMessage({ type: 'WS_CLOSE', code: 1000, reason: '', wasClean: false });
+      const closeEv = await closeP;
+      assert.equal(closeEv.code, 1000);
+      assert.equal(closeEv.wasClean, false, 'CA-06: VirtualWebSocket must honor explicit msg.wasClean=false');
+      postedToSw[1].port.close();
+
+      // 3c. Adversarial Finding #2: VirtualWebSocket.close(1000, 'bye') wired end-to-end into real TunnelBridge
+      //     with a silent peer -> bridge's 2000ms closeAckTimer fires BEFORE patch's 4000ms fallback timer and
+      //     delivers RFC 6455 §7.1.5 abnormal closure { code: 1006, reason: '', wasClean: false }!
+      //     And even if Portal never replies (4000ms fallback fires), VirtualWebSocket still emits 1006/wasClean=false.
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
+      const scheduled = [];
+      globalThis.setTimeout = (fn, ms) => {
+        const id = scheduled.length + 1;
+        scheduled.push({ id, fn, ms, cleared: false });
+        return id;
+      };
+      globalThis.clearTimeout = (id) => {
+        const t = scheduled.find((x) => x.id === id);
+        if (t) t.cleared = true;
+      };
+      const { mux: silentMux, dc: silentDc } = makeMuxEnv();
+      silentDc._onClientFrame = (frame) => {
+        if (frame.type === frameMod.FrameType.HEADERS) {
+          const resp101 = tlvMod.encodeResponseHeaders({ status: 101, headers: [] });
+          silentDc.onmessage({
+            data: frameMod.encodeFrame(frame.streamId, frameMod.FrameType.HEADERS, frameMod.FrameFlag.NONE, resp101).buffer,
+          });
+        }
+      };
+      const silentBridge = new portalBridgeMod.TunnelBridge({});
+      silentBridge.setContext(
+        silentMux,
+        swOrigin,
+        { nodeId: 'demo', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+        null
+      );
+      try {
+        const wsWired = new fakeWin.WebSocket('wss://sandbox.example/ws-wired-timeout');
+        const reqPort = postedToSw[2].port;
+        const wiredOpenP = new Promise((resolve) => {
+          wsWired.onopen = () => resolve();
+        });
+        const wiredCloseP = new Promise((resolve) => {
+          wsWired.onclose = (ev) => resolve(ev);
+        });
+        await silentBridge.handleWsOpen(
+          { type: 'TUNNEL_WS_OPEN', wsId: 'ws-wired', tabId: 'tab-1', target: '/ws-wired-timeout', protocols: [] },
+          reqPort
+        );
+        await wiredOpenP;
+        wsWired.close(1000, 'bye');
+        // Wait for both timers (patch 4000ms + bridge 2000ms) to be scheduled.
+        for (let i = 0; i < 30 && scheduled.filter((t) => !t.cleared).length < 2; i++) {
+          await new Promise((r) => origSetTimeout(r, 5));
+        }
+        const active = scheduled.filter((t) => !t.cleared).sort((a, b) => a.ms - b.ms);
+        assert.equal(active.length, 2, `expected bridge (2000ms) & patch (4000ms) timers, got ${JSON.stringify(active.map((t) => t.ms))}`);
+        assert.equal(active[0].ms, 2000, 'bridge closeAckTimer must fire strictly before patch closeFallbackTimer');
+        assert.ok(active[1].ms > active[0].ms, 'patch closeFallbackTimer must exceed bridge closeAckTimer');
+        // Fire earliest timer (bridge 2000ms) -> patch must receive 1006, '', false and clear its 4000ms timer.
+        active[0].fn();
+        const wiredCloseEv = await wiredCloseP;
+        assert.equal(wiredCloseEv.code, 1006);
+        assert.equal(wiredCloseEv.reason, '');
+        assert.equal(wiredCloseEv.wasClean, false);
+        assert.equal(active[1].cleared, true, 'patch closeFallbackTimer must be cleared once bridge delivers WS_CLOSE');
+
+        // Standalone dead-Portal fallback (only patch's 4000ms timer fires) must also report 1006, '', false.
+        scheduled.length = 0;
+        const wsDead = new fakeWin.WebSocket('wss://sandbox.example/ws-dead-portal');
+        const deadOpenP = new Promise((resolve) => {
+          wsDead.onopen = () => resolve();
+        });
+        const deadCloseP = new Promise((resolve) => {
+          wsDead.onclose = (ev) => resolve(ev);
+        });
+        postedToSw[3].port.postMessage({ type: 'WS_OPEN', protocol: '', cookieDeltas: [] });
+        await deadOpenP;
+        wsDead.close(1000, 'bye');
+        for (let i = 0; i < 20 && scheduled.filter((t) => !t.cleared).length === 0; i++) {
+          await new Promise((r) => origSetTimeout(r, 5));
+        }
+        const patchFallback = scheduled.find((t) => !t.cleared);
+        assert.ok(patchFallback && patchFallback.ms >= 3500);
+        patchFallback.fn();
+        const deadCloseEv = await deadCloseP;
+        assert.equal(deadCloseEv.code, 1006);
+        assert.equal(deadCloseEv.reason, '');
+        assert.equal(deadCloseEv.wasClean, false);
+        postedToSw[3].port.close();
+      } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        silentBridge.destroy();
+        silentMux.close();
+      }
+    } finally {
+      globalThis.location = origLoc;
+    }
+  }
+
+  // 4. CA-11: parseDocumentCookieAssignment aligns with CookieStore domain suffix rules.
+  {
+    assert.equal(
+      cookiePatchMod.parseDocumentCookieAssignment('a=1; Domain=com', { allowedHosts: ['app.example.com'] }),
+      null,
+      'CA-11: single-label TLD suffix must be rejected in document.cookie'
+    );
+    assert.equal(
+      cookiePatchMod.parseDocumentCookieAssignment('a=1; Domain=1', { allowedHosts: ['127.0.0.1'] }),
+      null,
+      'CA-11: IP literal suffix must be rejected in document.cookie'
+    );
+    assert.equal(
+      cookiePatchMod.parseDocumentCookieAssignment('a=1; Domain=localhost', { allowedHosts: ['app.localhost'] }),
+      null,
+      'CA-11: .localhost parent suffix must be rejected in document.cookie'
+    );
+    const valid = cookiePatchMod.parseDocumentCookieAssignment('a=1; Domain=.example.com', {
+      allowedHosts: ['app.example.com'],
+    });
+    assert.ok(valid && valid.name === 'a' && valid.value === '1', 'valid parent domain must still be accepted');
+  }
+});
+
+test('Audit Phase 4 regressions: EXT-02 Sandbox CSP, EXT-04 static no-script/no-frame root inheritance, EXT-07 download 3xx, CA-03 DeadBridgePortError', async () => {
+  const fetchMod = await loadTsModule('web/src/sw/fetch_router.ts');
+  const sessionRegMod = await loadTsModule('web/src/sw/session_registry.ts');
+
+  const swOrigin = 'https://sandbox.example';
+  const portalOrigin = 'https://portal.example';
+  const enc = new TextEncoder();
+
+  // 1. EXT-02: Fine-grained Sandbox CSP analysis, multi-policy intersection, nonce preservation & frame-ancestors stripping.
+  {
+    // 1a. `sandbox allow-scripts allow-same-origin; frame-ancestors 'none'` allows gateway script injection & strips frame-ancestors.
+    const r1 = fetchMod.buildSafeResponseHeaders(
+      [
+        { name: 'content-type', value: 'text/html; charset=utf-8' },
+        { name: 'content-security-policy', value: "sandbox allow-scripts allow-same-origin; frame-ancestors 'none'" },
+      ],
+      {
+        stripContentLength: true,
+        rewriteCsp: true,
+        frameAncestorsOrigin: portalOrigin,
+        swOrigin,
+        backendOrigin: 'http://app.local',
+      }
+    );
+    assert.equal(r1.preserveFileSandboxCSP, false, 'EXT-02: allow-scripts+allow-same-origin must not suppress patch injection');
+    const csp1 = r1.headers.get('content-security-policy') || '';
+    assert.ok(csp1.includes('sandbox allow-scripts allow-same-origin'), `sandbox tokens must be preserved: ${csp1}`);
+    assert.equal(csp1.includes("frame-ancestors 'none'"), false, `upstream frame-ancestors 'none' must be stripped: ${csp1}`);
+    assert.ok(csp1.includes(`frame-ancestors 'self' ${portalOrigin}`), `gateway frame-ancestors must be appended: ${csp1}`);
+
+    // 1b. Multi-header intersection: no-script sandbox header + allow-scripts sandbox header with frame-ancestors 'none'.
+    const r2 = fetchMod.buildSafeResponseHeaders(
+      [
+        { name: 'content-type', value: 'text/html; charset=utf-8' },
+        { name: 'content-security-policy', value: "sandbox allow-same-origin allow-downloads; default-src 'none'" },
+        { name: 'content-security-policy', value: "sandbox allow-scripts allow-same-origin; frame-ancestors 'none'" },
+      ],
+      {
+        stripContentLength: false,
+        rewriteCsp: true,
+        frameAncestorsOrigin: portalOrigin,
+        swOrigin,
+        backendOrigin: 'http://app.local',
+      }
+    );
+    assert.equal(r2.preserveFileSandboxCSP, true, 'EXT-02: multi-header intersection must block patch injection when any header omits allow-scripts');
+    assert.equal(r2.blocksSubframes, true, 'EXT-02: default-src none must report blocksSubframes=true');
+    const csp2 = r2.headers.get('content-security-policy') || '';
+    assert.equal(csp2.includes("frame-ancestors 'none'"), false, `frame-ancestors 'none' must be stripped even under no-script sandbox: ${csp2}`);
+    assert.ok(csp2.includes("sandbox allow-same-origin allow-downloads; default-src 'none'"), `no-script sandbox header must stay intact: ${csp2}`);
+    assert.ok(csp2.includes('sandbox allow-scripts allow-same-origin'), `second sandbox header must preserve sandbox directive: ${csp2}`);
+
+    // 1c. Nonce extraction works when sandbox allows scripts + same-origin.
+    const r3 = fetchMod.buildSafeResponseHeaders(
+      [
+        { name: 'content-type', value: 'text/html; charset=utf-8' },
+        { name: 'content-security-policy', value: "sandbox allow-scripts allow-same-origin; script-src 'nonce-xyz123'" },
+      ],
+      {
+        stripContentLength: true,
+        rewriteCsp: true,
+        frameAncestorsOrigin: portalOrigin,
+        swOrigin,
+        backendOrigin: 'http://app.local',
+      }
+    );
+    assert.equal(r3.preserveFileSandboxCSP, false);
+    assert.equal(r3.scriptNonce, 'xyz123', 'EXT-02: nonce must be extracted from script-enabled sandbox CSP');
+
+    // 1d. W3C CSP3 first-directive-wins on duplicate directives.
+    const dup = fetchMod.analyzeSandboxCsp([
+      "sandbox allow-same-origin; sandbox allow-scripts allow-same-origin; default-src 'none'; default-src *",
+    ]);
+    assert.deepEqual(dup, { hasSandbox: true, blocksSameOriginScripts: true, blocksSubframes: true });
+  }
+
+  // Helper to spin up a controlled SessionRegistry + mock Portal responder for handleFetchEvent / handleDownloadRequest.
+  const makeSwEnv = (responder) => {
+    const reg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const ch = new MessageChannel();
+    const portalMsgs = [];
+    const reqLog = [];
+    ch.port2.onmessage = (ev) => {
+      const m = ev.data;
+      if (m?.type === 'TUNNEL_FETCH_REQUEST') {
+        const reqPort = ev.ports[0];
+        reqLog.push(m);
+        const reply = responder(m);
+        reqPort.postMessage({ type: 'REQ_ACK' });
+        if (reply.body) {
+          const bytes = typeof reply.body === 'string' ? enc.encode(reply.body) : reply.body;
+          const bodyStream = new ReadableStream({
+            start(c) {
+              c.enqueue(bytes);
+              c.close();
+            },
+          });
+          reqPort.postMessage(
+            {
+              type: 'RESP_START',
+              status: reply.status,
+              respFlags: 0,
+              headers: reply.headers,
+              cookieDeltas: [],
+              hasBody: true,
+              bodyStream,
+            },
+            [bodyStream]
+          );
+        } else {
+          reqPort.postMessage({
+            type: 'RESP_START',
+            status: reply.status,
+            respFlags: 0,
+            headers: reply.headers,
+            cookieDeltas: [],
+            hasBody: false,
+          });
+        }
+        reqPort.postMessage({ type: 'RESP_DONE' });
+        reqPort.close();
+      } else {
+        portalMsgs.push(m);
+      }
+    };
+    ch.port2.start?.();
+    reg.attachPort(
+      'tab-p4',
+      portalOrigin,
+      { nodeId: 'p4node', backendOrigin: 'http://app.local', isStaticMode: true, sameSiteMode: false },
+      ch.port1
+    );
+    return {
+      reg,
+      ch,
+      portalMsgs,
+      reqLog,
+      close() {
+        ch.port1.onmessage = null;
+        ch.port2.onmessage = null;
+        ch.port1.close();
+        ch.port2.close();
+      },
+    };
+  };
+
+  // 2. EXT-02 + EXT-04 end-to-end via handleFetchEvent:
+  //    - Script-enabled sandbox HTML gets boot.js + patch.js injected.
+  //    - `-dir` no-script/no-frame root page synchronously inherits rootClientId in <20ms (zero 80ms stall),
+  //      retains Sec-Fetch-Dest: document, emits PORTAL_DOWNLOAD_STARTED on binary file clicks, and preserves
+  //      rootClientNoScriptNoFrame across uncommitted downloads.
+  //    - Negative anti-hijack: `sandbox allow-same-origin; default-src 'self'` (subframes allowed) keeps
+  //      rootClientNoScriptNoFrame=false so child iframes cannot hijack rootClientId.
+  {
+    const staticDirCSP =
+      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; sandbox allow-same-origin allow-downloads";
+    const env = makeSwEnv((m) => {
+      if (m.target === '/sandbox-scripted') {
+        return {
+          status: 200,
+          headers: [
+            { name: 'content-type', value: 'text/html; charset=utf-8' },
+            { name: 'content-security-policy', value: "sandbox allow-scripts allow-same-origin; frame-ancestors 'none'" },
+          ],
+          body: '<!doctype html><html><head><title>S</title></head><body>ok</body></html>',
+        };
+      }
+      if (m.target === '/' || m.target === '/subdir/') {
+        return {
+          status: 200,
+          headers: [
+            { name: 'content-type', value: 'text/html; charset=utf-8' },
+            { name: 'content-security-policy', value: staticDirCSP },
+          ],
+          body: '<!doctype html><html><body><a href="/subdir/">subdir</a></body></html>',
+        };
+      }
+      if (m.target === '/subdir/app.bin' || m.target === '/subdir/second.bin') {
+        return {
+          status: 200,
+          headers: [
+            { name: 'content-type', value: 'application/octet-stream' },
+            { name: 'content-disposition', value: `attachment; filename="${m.target.split('/').pop()}"` },
+          ],
+          body: new Uint8Array([1, 2, 3, 4]),
+        };
+      }
+      if (m.target === '/allows-subframes') {
+        return {
+          status: 200,
+          headers: [
+            { name: 'content-type', value: 'text/html; charset=utf-8' },
+            { name: 'content-security-policy', value: "sandbox allow-same-origin; default-src 'self'" },
+          ],
+          body: '<!doctype html><html><body><iframe src="/child"></iframe></body></html>',
+        };
+      }
+      return {
+        status: 200,
+        headers: [{ name: 'content-type', value: 'text/html; charset=utf-8' }],
+        body: '<!doctype html><html><body>child</body></html>',
+      };
+    });
+
+    const swScope = {
+      location: { origin: swOrigin },
+      clients: { get: async () => undefined, matchAll: async () => [] },
+    };
+    const makeNavEvent = (urlPath, clientId, resultingClientId) => ({
+      request: {
+        url: `${swOrigin}${urlPath}`,
+        method: 'GET',
+        mode: 'navigate',
+        destination: 'iframe',
+        referrer: `${swOrigin}/`,
+        headers: new Headers(),
+        body: null,
+      },
+      clientId,
+      resultingClientId,
+      replacesClientId: '',
+      waitUntil() {},
+    });
+
+    try {
+      // 2a. EXT-02 end-to-end: script-enabled sandbox HTML gets boot.js injected.
+      env.reg.bindClient('c0', 'tab-p4', true);
+      const resScripted = await fetchMod.handleFetchEvent(
+        swScope,
+        env.reg,
+        makeNavEvent('/sandbox-scripted', '', 'c0')
+      );
+      const htmlScripted = await resScripted.text();
+      assert.ok(htmlScripted.includes('/__p2p_gw__/boot.js'), 'EXT-02: script-enabled sandbox HTML must inject boot.js');
+      assert.equal(env.reg.getSessionByTabId('tab-p4').rootClientNoScriptNoFrame, false);
+
+      // 2b. EXT-04: Enter `/` with staticDirSandboxCSP -> sets rootClientNoScriptNoFrame = true.
+      env.reg.bindClient('c1', 'tab-p4', true);
+      const resRoot = await fetchMod.handleFetchEvent(swScope, env.reg, makeNavEvent('/', '', 'c1'));
+      const htmlRoot = await resRoot.text();
+      assert.equal(htmlRoot.includes('/__p2p_gw__/boot.js'), false, 'static dir sandbox must not inject boot.js');
+      assert.equal(env.reg.getSessionByTabId('tab-p4').rootClientNoScriptNoFrame, true);
+
+      // 2c. EXT-04: Click `/subdir/` without replacesClientId or beforeunload -> zero 80ms stall & root advances to c2.
+      const t0 = Date.now();
+      const resSub = await fetchMod.handleFetchEvent(swScope, env.reg, makeNavEvent('/subdir/', 'c1', 'c2'));
+      const elapsedMs = Date.now() - t0;
+      await resSub.text();
+      assert.ok(elapsedMs < 60, `EXT-04: static dir navigation must inherit root synchronously without 80ms stall (took ${elapsedMs}ms)`);
+      assert.equal(env.reg.getSessionByTabId('tab-p4').rootClientId, 'c2');
+      assert.equal(env.reg.getSessionByTabId('tab-p4').rootClientNoScriptNoFrame, true);
+      const subReq = env.reqLog[env.reqLog.length - 1];
+      const subDest = subReq.headers.find((h) => h.name === 'sec-fetch-dest');
+      assert.equal(subDest?.value, 'document', 'EXT-04: inherited root navigation must send Sec-Fetch-Dest: document');
+
+      // 2d. EXT-04: Click binary `/subdir/app.bin` -> PORTAL_DOWNLOAD_STARTED emitted & rootClientId + noScriptNoFrame restored to c2.
+      const resBin1 = await fetchMod.handleFetchEvent(swScope, env.reg, makeNavEvent('/subdir/app.bin', 'c2', 'c3'));
+      await resBin1.arrayBuffer();
+      assert.equal(env.reg.getSessionByTabId('tab-p4').rootClientId, 'c2', 'uncommitted download must restore rootClientId to c2');
+      assert.equal(env.reg.getSessionByTabId('tab-p4').rootClientNoScriptNoFrame, true, 'uncommitted download must restore rootClientNoScriptNoFrame');
+      assert.ok(
+        env.portalMsgs.some((m) => m?.type === 'PORTAL_DOWNLOAD_STARTED' && m.filename === 'app.bin'),
+        'EXT-04: binary download from static dir must emit PORTAL_DOWNLOAD_STARTED'
+      );
+
+      // 2e. Second binary click from c2 still emits PORTAL_DOWNLOAD_STARTED.
+      const resBin2 = await fetchMod.handleFetchEvent(swScope, env.reg, makeNavEvent('/subdir/second.bin', 'c2', 'c4'));
+      await resBin2.arrayBuffer();
+      assert.ok(
+        env.portalMsgs.some((m) => m?.type === 'PORTAL_DOWNLOAD_STARTED' && m.filename === 'second.bin'),
+        'EXT-04: repeated binary downloads from static dir must continue emitting PORTAL_DOWNLOAD_STARTED'
+      );
+
+      // 2e-bis. Adversarial Finding #3: Interrupted slow link click or BFCache Back on still-mounted
+      //         no-script/no-frame prevRootClientId (c2 -> slow c-slow, then click c-fast from c2)
+      //         MUST still synchronously inherit rootClientId without stranding it on c-slow!
+      const boundSlow = env.reg.getBoundSession('c2', 'c-slow', '', true);
+      assert.ok(boundSlow && env.reg.getSessionByTabId('tab-p4').rootClientId === 'c-slow');
+      assert.equal(env.reg.getSessionByTabId('tab-p4').prevRootClientId, 'c2');
+      assert.equal(env.reg.getSessionByTabId('tab-p4').prevRootClientNoScriptNoFrame, true);
+      const boundFast = env.reg.getBoundSession('c2', 'c-fast', '', true);
+      assert.ok(boundFast);
+      assert.equal(
+        env.reg.getSessionByTabId('tab-p4').rootClientId,
+        'c-fast',
+        'EXT-04: second click from still-mounted no-script/no-frame prevRootClientId must inherit rootClientId'
+      );
+
+      // 2f. Negative anti-hijack: root doc allowing subframes (`sandbox allow-same-origin; default-src 'self'`)
+      //     MUST set rootClientNoScriptNoFrame = false so a child iframe cannot synchronously hijack rootClientId!
+      env.reg.bindClient('c-allow-frame', 'tab-p4', true);
+      const resAllow = await fetchMod.handleFetchEvent(swScope, env.reg, makeNavEvent('/allows-subframes', '', 'c-allow-frame'));
+      await resAllow.text();
+      assert.equal(env.reg.getSessionByTabId('tab-p4').rootClientNoScriptNoFrame, false);
+      const boundAfterChild = env.reg.getBoundSession('c-allow-frame', 'child-iframe-1', '', true);
+      assert.ok(boundAfterChild);
+      assert.equal(
+        env.reg.getSessionByTabId('tab-p4').rootClientId,
+        'c-allow-frame',
+        'EXT-04 negative: child iframe under subframe-allowing sandbox MUST NOT hijack rootClientId'
+      );
+
+      // 2g. Final adversarial sign-off negative: pruning a dead no-script/no-frame rootClientId via
+      //     maybePruneClosedClients() MUST clear rootClientNoScriptNoFrame AND prevRootClientNoScriptNoFrame,
+      //     and clearExpectedRootNav(interactiveClient) MUST NOT inherit stale rootClientNoScriptNoFrame=true!
+      {
+        const origNow = Date.now;
+        let fakeNow = origNow() + 60_000;
+        Date.now = () => fakeNow;
+        try {
+          const pReg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+          const pCh = new MessageChannel();
+          pReg.attachPort(
+            'tab-prune-sbx',
+            portalOrigin,
+            { nodeId: 'p4prune', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+            pCh.port1
+          );
+          try {
+            pReg.bindClient('static-root-1', 'tab-prune-sbx', true);
+            pReg.setRootClientSandboxState('tab-prune-sbx', 'static-root-1', true);
+            pReg.bindClient('interactive-win-2', 'tab-prune-sbx', false);
+            // Advance clock past CLIENT_PRUNE_GRACE_MS & CLIENT_PRUNE_INTERVAL_MS so maybePruneClosedClients runs.
+            fakeNow += 60_000;
+            const pruneScope = {
+              location: { origin: swOrigin },
+              clients: {
+                get: async (id) =>
+                  id === 'interactive-win-2'
+                    ? { id, type: 'window', frameType: 'nested', url: `${swOrigin}/app` }
+                    : undefined,
+                matchAll: async () => [
+                  { id: 'interactive-win-2', type: 'window', frameType: 'nested', url: `${swOrigin}/app` },
+                ],
+              },
+            };
+            await pReg.maybePruneClosedClients(pruneScope);
+            const sessAfterPrune = pReg.getSessionByTabId('tab-prune-sbx');
+            assert.equal(sessAfterPrune.rootClientId, '', 'dead static root must be pruned');
+            assert.equal(
+              sessAfterPrune.rootClientNoScriptNoFrame,
+              false,
+              'pruning dead static root MUST clear rootClientNoScriptNoFrame'
+            );
+
+            // Interactive client fires pageshow -> clearExpectedRootNav; subsequent child iframe MUST NOT hijack rootClientId!
+            pReg.clearExpectedRootNav('interactive-win-2');
+            assert.equal(sessAfterPrune.rootClientId, 'interactive-win-2');
+            assert.equal(sessAfterPrune.rootClientNoScriptNoFrame, false);
+            pReg.getBoundSession('interactive-win-2', 'child-hijack-attempt', '', true);
+            assert.equal(
+              sessAfterPrune.rootClientId,
+              'interactive-win-2',
+              'child iframe from interactive client restored via clearExpectedRootNav MUST NOT hijack rootClientId'
+            );
+          } finally {
+            pCh.port1.onmessage = null;
+            pCh.port1.close();
+            pCh.port2.close();
+          }
+        } finally {
+          Date.now = origNow;
+        }
+      }
+    } finally {
+      env.close();
+    }
+  }
+
+  // 3. EXT-07: handleDownloadRequest 3xx same-origin absolute URL & relative path redirects (positive + Fail-Closed negative).
+  {
+    assert.equal(
+      fetchMod.resolveSameOriginDownloadRedirect(`${swOrigin}/files/final.zip?v=1`, '/dl/start.zip', swOrigin),
+      '/files/final.zip?v=1'
+    );
+    assert.equal(
+      fetchMod.resolveSameOriginDownloadRedirect('../final.zip?a=2', '/a/b/start.zip', swOrigin),
+      '/a/final.zip?a=2'
+    );
+    for (const badLoc of [
+      'https://evil.example/a.zip',
+      '//evil.example/a.zip',
+      `${swOrigin}/__p2p_gw__/bridge.html`,
+      'javascript:alert(1)',
+      `https://user:pass@sandbox.example/a.zip`,
+      '/\\evil.example/a.zip',
+    ]) {
+      assert.equal(
+        fetchMod.resolveSameOriginDownloadRedirect(badLoc, '/a/b/start.zip', swOrigin),
+        null,
+        `EXT-07 negative: unsafe redirect ${badLoc} must be rejected`
+      );
+    }
+
+    // End-to-end handleDownloadRequest redirect test for absolute same-origin & relative paths.
+    const env = makeSwEnv((m) => {
+      if (m.target === '/dl/abs') {
+        return { status: 302, headers: [{ name: 'location', value: `${swOrigin}/files/final.zip?v=1` }] };
+      }
+      if (m.target === '/a/b/rel') {
+        return { status: 302, headers: [{ name: 'location', value: '../final.zip' }] };
+      }
+      if (m.target === '/dl/evil') {
+        return { status: 302, headers: [{ name: 'location', value: 'https://evil.example/pwn.zip' }] };
+      }
+      return { status: 200, headers: [{ name: 'content-type', value: 'application/octet-stream' }], body: 'ZIPDATA' };
+    });
+    const dlSwScope = {
+      location: { origin: swOrigin },
+      clients: { get: async () => undefined, matchAll: async () => [] },
+    };
+    const makeDlEvt = (token) => ({
+      request: {
+        url: `${swOrigin}/__p2p_gw__/download?token=${encodeURIComponent(token)}`,
+        method: 'GET',
+        mode: 'navigate',
+        destination: 'iframe',
+        credentials: 'include',
+        referrer: `${swOrigin}/`,
+        headers: new Headers(),
+      },
+      clientId: '',
+      resultingClientId: '',
+      waitUntil() {},
+    });
+    try {
+      const tokAbs = env.reg.registerDownloadToken('tab-p4', '/dl/abs', 'final.zip');
+      const rAbs = await fetchMod.handleDownloadRequest(dlSwScope, env.reg, makeDlEvt(tokAbs));
+      assert.equal(rAbs.status, 302, 'EXT-07: same-origin absolute URL download redirect must return 302');
+      const nextTokAbs = new URL(rAbs.headers.get('location'), swOrigin).searchParams.get('token');
+      const consumedAbs = env.reg.consumeDownloadToken(nextTokAbs);
+      assert.equal(consumedAbs?.target, '/files/final.zip?v=1');
+
+      const tokRel = env.reg.registerDownloadToken('tab-p4', '/a/b/rel', 'final.zip');
+      const rRel = await fetchMod.handleDownloadRequest(dlSwScope, env.reg, makeDlEvt(tokRel));
+      assert.equal(rRel.status, 302, 'EXT-07: relative download redirect must return 302');
+      const nextTokRel = new URL(rRel.headers.get('location'), swOrigin).searchParams.get('token');
+      const consumedRel = env.reg.consumeDownloadToken(nextTokRel);
+      assert.equal(consumedRel?.target, '/a/final.zip');
+
+      const tokEvil = env.reg.registerDownloadToken('tab-p4', '/dl/evil', 'pwn.zip');
+      const rEvil = await fetchMod.handleDownloadRequest(dlSwScope, env.reg, makeDlEvt(tokEvil));
+      assert.equal(rEvil.status, 403, 'EXT-07 negative: cross-origin download redirect must return 403');
+    } finally {
+      env.close();
+    }
+  }
+
+  // 4. CA-03: handleFetchEvent DeadBridgePortError recovery for empty-clientId navigations AND Worker subresources
+  //    (strictly isolated to dead tab, never touching healthy sibling Tier 2 tabs).
+  {
+    const reg = new sessionRegMod.SessionRegistry(new Set([portalOrigin]));
+    const chDead = new MessageChannel();
+    const chHealthy = new MessageChannel();
+    reg.attachPort(
+      'tab-dead',
+      portalOrigin,
+      { nodeId: 'n1', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+      chDead.port1
+    );
+    reg.attachPort(
+      'tab-healthy',
+      portalOrigin,
+      { nodeId: 'n2', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+      chHealthy.port1
+    );
+    reg.bindClient('win-dead', 'tab-dead', true);
+    reg.bindClient('worker-dead', 'tab-dead', false);
+    reg.bindClient('win-healthy', 'tab-healthy', true);
+
+    const deadWinMsgs = [];
+    const deadWorkerMsgs = [];
+    const healthyWinMsgs = [];
+    const swScope = {
+      location: { origin: swOrigin },
+      clients: {
+        get: async (id) => {
+          if (id === 'win-dead') {
+            return { id, type: 'window', frameType: 'nested', url: `${swOrigin}/app`, postMessage: (m) => deadWinMsgs.push(m) };
+          }
+          if (id === 'worker-dead') {
+            return { id, type: 'worker', frameType: 'none', url: `${swOrigin}/sw-worker.js`, postMessage: (m) => deadWorkerMsgs.push(m) };
+          }
+          if (id === 'win-healthy') {
+            return { id, type: 'window', frameType: 'nested', url: `${swOrigin}/other`, postMessage: (m) => healthyWinMsgs.push(m) };
+          }
+          return undefined;
+        },
+        matchAll: async () => [
+          { id: 'win-healthy', type: 'window', frameType: 'nested', url: `${swOrigin}/other`, postMessage: (m) => healthyWinMsgs.push(m) },
+        ],
+      },
+    };
+
+    try {
+      // 4a. Worker subresource hits DeadBridgePortError -> notifies owning tab's window client (win-dead),
+      //     NEVER notifies healthy sibling tab (win-healthy), returns 503 + x-p2p-sw-evicted: 1.
+      reg.getSessionByTabId('tab-dead').port = null;
+      const workerResp = await fetchMod.handleFetchEvent(swScope, reg, {
+        request: new Request(`${swOrigin}/api/data`, { method: 'GET' }),
+        clientId: 'worker-dead',
+        resultingClientId: '',
+        replacesClientId: '',
+        waitUntil() {},
+      });
+      assert.equal(workerResp.status, 503);
+      assert.equal(workerResp.headers.get('x-p2p-sw-evicted'), '1');
+      assert.equal(deadWinMsgs.length, 1, 'CA-03: Worker DeadBridgePortError must notify owning tab window client');
+      assert.equal(deadWinMsgs[0]?.type, 'P2P_SW_EVICTED');
+      assert.equal(healthyWinMsgs.length, 0, 'CA-03: Worker DeadBridgePortError must NOT notify healthy sibling tab');
+
+      // 4b. Empty-clientId navigation (reload / /enter) hits DeadBridgePortError -> returns auto-recovery eviction HTML.
+      const chDead2 = new MessageChannel();
+      reg.attachPort(
+        'tab-dead-nav',
+        portalOrigin,
+        { nodeId: 'n3', backendOrigin: 'http://app.local', isStaticMode: false, sameSiteMode: false },
+        chDead2.port1
+      );
+      reg.bindClient('nav-target-1', 'tab-dead-nav', true);
+      reg.getSessionByTabId('tab-dead-nav').port = null;
+      const navResp = await fetchMod.handleFetchEvent(swScope, reg, {
+        request: {
+          url: `${swOrigin}/dashboard`,
+          method: 'GET',
+          mode: 'navigate',
+          destination: 'iframe',
+          referrer: '',
+          headers: new Headers(),
+          body: null,
+        },
+        clientId: '',
+        resultingClientId: 'nav-target-1',
+        replacesClientId: '',
+        waitUntil() {},
+      });
+      assert.equal(navResp.status, 503);
+      assert.equal(navResp.headers.get('x-p2p-sw-evicted'), '1');
+      const navHtml = await navResp.text();
+      assert.ok(navHtml.includes('P2P_SW_EVICTED'), 'CA-03: empty-clientId navigate DeadBridgePortError must return auto-recovery HTML');
+      chDead2.port1.close();
+      chDead2.port2.close();
+    } finally {
+      chDead.port1.close();
+      chDead.port2.close();
+      chHealthy.port1.close();
+      chHealthy.port2.close();
     }
   }
 });

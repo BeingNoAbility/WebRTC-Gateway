@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"webrtc-gateway/pkg/protocol"
 )
 
 func FuzzApplyClientMutations(f *testing.F) {
@@ -90,6 +92,106 @@ func FuzzResolveSafeRootPath(f *testing.F) {
 		}
 		if strings.ContainsAny(dest.URL.Path, "\\\x00") {
 			t.Fatalf("forbidden char in resolved path: %q", dest.URL.Path)
+		}
+	})
+}
+
+func FuzzAllowsDestinationHeader(f *testing.F) {
+	f.Add("/sub/docs/file.txt")
+	f.Add("http://127.0.0.1:8080/sub/docs/file.txt")
+	f.Add("/sub/docs/../secret")
+	f.Add("/sub/%2e%2e/etc/passwd")
+	f.Add("/sub/docs/a%2fb")
+	f.Add("http://127.0.0.1:8080//sub/docs/./x")
+	f.Add("http://evil.example/sub/docs/x")
+	f.Add("/sub/docs/\r\nX-Injected: 1")
+	f.Add("/other/file.txt")
+
+	pol, err := NewDestinationPolicy("http://127.0.0.1:8080/sub", "")
+	if err != nil {
+		f.Fatal(err)
+	}
+	scope := &CapabilityScope{PathPrefix: "/sub/docs"}
+	f.Fuzz(func(t *testing.T, rawDest string) {
+		hdrs := []protocol.HeaderField{{Name: "Destination", Value: rawDest}}
+		allowed := pol.AllowsDestinationHeader(hdrs, scope)
+		if !allowed {
+			return
+		}
+		// Invariant: any allowed Destination MUST stay within both TargetSubpath ("/sub") and
+		// CapabilityScope ("/sub/docs") without CR/LF/NUL/fragment/dot-segments.
+		trimmed := strings.Trim(rawDest, " \t")
+		if trimmed == "" || strings.ContainsRune(trimmed, '#') {
+			t.Fatalf("allowed empty or fragment Destination: %q", rawDest)
+		}
+		for i := 0; i < len(trimmed); i++ {
+			if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+				t.Fatalf("allowed CTL in Destination: %q", rawDest)
+			}
+		}
+		var rawPath string
+		if strings.HasPrefix(trimmed, "/") {
+			if strings.HasPrefix(trimmed, "//") {
+				t.Fatalf("allowed protocol-relative Destination: %q", rawDest)
+			}
+			rawPath = trimmed
+		} else {
+			u, uerr := url.Parse(trimmed)
+			if uerr != nil {
+				t.Fatalf("allowed unparseable Destination %q: %v", rawDest, uerr)
+			}
+			rawPath = u.RawPath
+			if rawPath == "" {
+				rawPath = u.EscapedPath()
+			}
+		}
+		resolved, rerr := pol.Resolve(rawPath, false)
+		if rerr != nil {
+			t.Fatalf("allowed Destination failed Resolve(%q): %v", rawPath, rerr)
+		}
+		if !isUnderSubpath(resolved.CanonicalPath, "/sub") || !isUnderSubpath(resolved.CanonicalPath, "/sub/docs") {
+			t.Fatalf("Destination escaped scope: raw=%q -> canonical=%q", rawDest, resolved.CanonicalPath)
+		}
+	})
+}
+
+func FuzzRewriteLocationHeader(f *testing.F) {
+	f.Add("http://127.0.0.1:8080/app/next?k=1#top")
+	f.Add("http://127.0.0.1:8080//evil.example/path")
+	f.Add("/\t/evil.example/path")
+	f.Add("/\\evil.example/path")
+	f.Add("\\evil.example/path")
+	f.Add("https://external.example/ok")
+	f.Add("/relative/path?x=1\r\nSet-Cookie: a=1")
+	f.Add("javascript:alert(1)")
+
+	pol, err := NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		f.Fatal(err)
+	}
+	curDest, err := pol.Resolve("/app/index", false)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Fuzz(func(t *testing.T, rawLoc string) {
+		out := pol.RewriteLocationHeader(rawLoc, curDest)
+		// Invariant 1: Output NEVER contains control characters (CR/LF/NUL/HTAB/etc.).
+		for i := 0; i < len(out); i++ {
+			if out[i] < 0x20 || out[i] == 0x7f {
+				t.Fatalf("RewriteLocationHeader leaked CTL byte 0x%02x: in=%q out=%q", out[i], rawLoc, out)
+			}
+		}
+		// Invariant 2: Backslash or tab-smuggled leading-`//` MUST NEVER survive as protocol-relative redirect.
+		origTrimmed := strings.TrimSpace(rawLoc)
+		if strings.HasPrefix(out, "\\") || strings.HasPrefix(out, "/\\") {
+			t.Fatalf("RewriteLocationHeader produced backslash-prefixed redirect: in=%q out=%q", rawLoc, out)
+		}
+		if strings.HasPrefix(out, "//") && !strings.HasPrefix(origTrimmed, "//") {
+			t.Fatalf("RewriteLocationHeader smuggled protocol-relative redirect: in=%q out=%q", rawLoc, out)
+		}
+		// Invariant 3: Target-origin inputs MUST rewrite to single-slash relative paths (never `//`).
+		if strings.HasPrefix(strings.ToLower(origTrimmed), "http://127.0.0.1:8080/") && strings.HasPrefix(out, "//") {
+			t.Fatalf("RewriteLocationHeader failed to collapse target-origin double slash: in=%q out=%q", rawLoc, out)
 		}
 	})
 }

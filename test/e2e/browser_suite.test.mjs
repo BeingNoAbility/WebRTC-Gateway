@@ -2624,10 +2624,35 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       res.writeHead(206, {
         'Content-Type': 'text/plain',
         'Content-Encoding': 'gzip',
+        'ETag': '"r5-206-strong"',
         'Content-Range': `bytes 0-${gz.length - 1}/${gz.length}`,
         'Content-Length': String(gz.length),
       });
       res.end(gz);
+      return;
+    }
+    if (rawUrl === '/r5-range-id') {
+      res.writeHead(206, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Range': 'bytes 0-9/36',
+        'Content-Length': '10',
+        'X-Upstream-Accept-Encoding': req.headers['accept-encoding'] || '',
+      });
+      res.end('0123456789');
+      return;
+    }
+    if (rawUrl === '/r5-sandbox-scripted') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "sandbox allow-scripts allow-same-origin; frame-ancestors 'none'",
+      });
+      res.end(
+        '<!doctype html><html><head><title>sbx-scripted</title></head><body>' +
+          '<h1 id="sbx-ok">SANDBOX-SCRIPTED-OK</h1>' +
+          '<script>document.cookie="sbx_ck=ok; Path=/";' +
+          'window.__sbxProbe={swCtrl:navigator.serviceWorker?navigator.serviceWorker.controller:null,cookie:document.cookie};</script>' +
+          '</body></html>'
+      );
       return;
     }
     if (rawUrl === '/r5-double-gzip') {
@@ -2862,8 +2887,22 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       `Sec-WebSocket-Accept: ${accept}`,
     ];
     // Deliberately omit Sec-WebSocket-Protocol on both /ws/no-subproto and /ws/empty-close.
-    socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    const upgradeHead = Buffer.from(`${lines.join('\r\n')}\r\n\r\n`, 'utf8');
     socket.on('error', () => {});
+    if (req.url === '/ws/fast-close-4001') {
+      // EXT-01 E2E: coalesce HTTP 101 + Close(4001, "unauthorized") in one TCP write.
+      const reasonBuf = Buffer.from('unauthorized', 'utf8');
+      const payload = Buffer.concat([Buffer.from([0x0f, 0xa1]), reasonBuf]);
+      const closeFrame = Buffer.concat([Buffer.from([0x88, payload.length]), payload]);
+      try {
+        socket.write(Buffer.concat([upgradeHead, closeFrame]));
+      } catch {
+        // ignore
+      }
+      setTimeout(() => socket.destroy(), 150);
+      return;
+    }
+    socket.write(upgradeHead);
     if (req.url === '/ws/empty-close') {
       setTimeout(() => {
         try {
@@ -3537,6 +3576,13 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
         const getOrigin = await fetch('/r5-origin').then(r => r.json());
         const r206 = await fetch('/r5-206full');
         const r206Text = await r206.text();
+        const rRange = await fetch('/r5-range-id', { headers: { Range: 'bytes=0-9' } });
+        const rRangeText = await rRange.text();
+        const wsFast4001 = await new Promise((resolve) => {
+          const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+          const ws = new WebSocket(proto + '//' + location.host + '/ws/fast-close-4001');
+          ws.onclose = (ev) => resolve({ code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
+        });
         const rDG = await fetch('/r5-double-gzip');
         const rDGText = await rDG.text();
         const r300 = await fetch('/r5-hdr300');
@@ -3547,8 +3593,15 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
           postOrigin,
           getOrigin,
           r206Status: r206.status,
+          r206ContentRange: r206.headers.get('content-range'),
+          r206ETag: r206.headers.get('etag'),
           r206Len: r206Text.length,
           r206Prefix: r206Text.slice(0, 10),
+          rRangeStatus: rRange.status,
+          rRangeAE: rRange.headers.get('x-upstream-accept-encoding'),
+          rRangeCR: rRange.headers.get('content-range'),
+          rRangeText,
+          wsFast4001,
           rDGStatus: rDG.status,
           rDGText,
           r300Status: r300.status,
@@ -3563,9 +3616,20 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
     );
     assert.equal(r5.postOrigin.origin, `http://127.0.0.1:${backendPort}`, `GW-06: POST must deliver synthesized Origin rewritten to backend origin: ${JSON.stringify(r5.postOrigin)}`);
     assert.equal(r5.getOrigin.origin, null, `GW-06: GET must not synthesize Origin: ${JSON.stringify(r5.getOrigin)}`);
-    assert.equal(r5.r206Status, 206);
+    assert.equal(r5.r206Status, 200, 'GW-07/EXT-03: decompressed complete-range 206+gzip must normalize to 200 OK');
+    assert.equal(r5.r206ContentRange, null, 'EXT-03: compressed-space Content-Range must be stripped after decompression');
+    assert.equal(r5.r206ETag, 'W/"r5-206-strong"', 'EXT-03: strong ETag must be weakened when complete 206+gzip is decoded');
     assert.equal(r5.r206Len, 4000, `GW-07: complete 206+gzip must deliver 4000 plaintext bytes, got ${r5.r206Len}`);
     assert.equal(r5.r206Prefix, '0123456789');
+    assert.equal(r5.rRangeStatus, 206, 'EXT-03: Range request must preserve native uncompressed 206');
+    assert.equal(r5.rRangeAE, 'identity', 'EXT-03: Range request must force upstream Accept-Encoding=identity');
+    assert.equal(r5.rRangeCR, 'bytes 0-9/36');
+    assert.equal(r5.rRangeText, '0123456789');
+    assert.deepEqual(
+      r5.wsFast4001,
+      { code: 4001, reason: 'unauthorized', wasClean: true },
+      'EXT-01 E2E: immediate server Close(4001) after 101 must preserve exact code/reason/wasClean in browser'
+    );
     assert.equal(r5.rDGStatus, 200);
     assert.equal(r5.rDGText, 'R5-DOUBLE-GZIP-OK', 'GW-12: stacked gzip, gzip must decode cleanly');
     assert.equal(r5.r300Status, 200);
@@ -3639,6 +3703,26 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       10_000,
       'GW-02: Return button on interstitial must navigate cleanly back to /r4-dash with synced Set-Cookie'
     );
+
+    // EXT-02 E2E: HTML with `CSP: sandbox allow-scripts allow-same-origin; frame-ancestors 'none'`
+    // MUST render inside appFrame (frame-ancestors stripped) AND receive patch.js (virtual cookie + hidden SW controller).
+    await tab.evalInChildFrame(
+      (u) => isS9Frame(u) && u.includes('/r4-dash'),
+      `location.href = '/r5-sandbox-scripted'`
+    );
+    const sbxProbe = await waitFor(
+      () =>
+        tab
+          .evalInChildFrame(
+            (u) => isS9Frame(u) && u.includes('/r5-sandbox-scripted'),
+            `document.getElementById('sbx-ok')?.textContent === 'SANDBOX-SCRIPTED-OK' ? window.__sbxProbe : null`
+          )
+          .catch(() => null),
+      10_000,
+      'EXT-02 E2E: script-enabled sandbox HTML must render and run patch.js inside appFrame'
+    );
+    assert.equal(sbxProbe.swCtrl, null, 'EXT-02 E2E: patch.js must hide navigator.serviceWorker.controller under script-enabled sandbox CSP');
+    assert.ok(sbxProbe.cookie.includes('sbx_ck=ok'), `EXT-02 E2E: virtual document.cookie must work under script-enabled sandbox CSP, got ${sbxProbe.cookie}`);
 
     assert.deepEqual(tab.getGatewayErrors(), []);
     assert.deepEqual(tab.getExceptions(), []);

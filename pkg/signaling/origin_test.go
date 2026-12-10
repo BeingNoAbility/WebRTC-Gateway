@@ -536,3 +536,32 @@ func TestSignal_TLSAndClientIPExtraction(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckWSOrigin_RejectsForceQuery(t *testing.T) {
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:          "0.0.0.0:8888",
+		SignalSecret:  testStrongSecret,
+		PortalOrigin:  "https://portal.example.com",
+		SandboxOrigin: "https://*.sandbox.example.net",
+		StaticFS:      testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+	pol := srv.Policy
+	req := httptest.NewRequest("GET", "https://portal.example.com/ws/client/nas", nil)
+	req.Host = "portal.example.com"
+	req.Header.Set("Origin", "https://portal.example.com?")
+	if pol.CheckWSOrigin(req) {
+		t.Fatal("CA-13 regression: CheckWSOrigin must reject Origin with trailing '?' (ForceQuery)")
+	}
+	req.Header.Set("Origin", "https://portal.example.com#")
+	if pol.CheckWSOrigin(req) {
+		t.Fatal("CA-13 regression: CheckWSOrigin must reject Origin with trailing '#'")
+	}
+	req.Header.Set("Origin", "https://portal.example.com")
+	if !pol.CheckWSOrigin(req) {
+		t.Fatal("expected exact Portal Origin without '?' to be accepted")
+	}
+}

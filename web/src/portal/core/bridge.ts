@@ -703,7 +703,13 @@ export class TunnelBridge {
     const queuedWsMsgs: WsPortToPortalMsg[] = [];
     const wsId = typeof msg.wsId === 'string' && msg.wsId.length > 0 ? msg.wsId : '';
 
-    const finishWs = (code: number, reason: string, notifyPort: boolean, resetStream: boolean) => {
+    const finishWs = (
+      code: number,
+      reason: string,
+      notifyPort: boolean,
+      resetStream: boolean,
+      wasClean: boolean = code !== 1006
+    ) => {
       if (closed) return;
       closed = true;
       if (closeAckTimer) {
@@ -723,7 +729,7 @@ export class TunnelBridge {
       }
       if (notifyPort) {
         try {
-          wsPort.postMessage({ type: 'WS_CLOSE', code, reason });
+          wsPort.postMessage({ type: 'WS_CLOSE', code, reason, wasClean });
         } catch {
           // ignore
         }
@@ -746,34 +752,36 @@ export class TunnelBridge {
       switch (m.type) {
         case 'WS_SEND': {
           const isBinary = m.opcode === 2;
-          const payload: Uint8Array | string = isBinary
+          const rawBytes = isBinary
             ? m.data instanceof ArrayBuffer
               ? new Uint8Array(m.data)
               : new Uint8Array(0)
-            : typeof m.data === 'string'
-              ? m.data
-              : '';
-          const ackLen = typeof payload === 'string' ? textEncoder.encode(payload).byteLength : payload.byteLength;
+            : textEncoder.encode(typeof m.data === 'string' ? m.data : '');
+          const ackLen = rawBytes.byteLength;
           if (ackLen > MAX_WS_MESSAGE_BYTES) {
-            finishWs(1009, 'Outbound WebSocket frame exceeds 16 MiB limit', true, true);
+            finishWs(1009, 'Outbound WebSocket frame exceeds 16 MiB limit', true, true, false);
             return;
           }
           if (pendingWsWriteBytes + ackLen > MAX_PENDING_WS_WRITE_BYTES) {
-            finishWs(1008, 'Outbound WebSocket send queue limit exceeded', true, true);
+            finishWs(1008, 'Outbound WebSocket send queue limit exceeded', true, true, false);
             return;
           }
           pendingWsWriteBytes += ackLen;
           writeChain = writeChain.then(async () => {
             try {
               if (closed || activeWS.isClosed) return;
-              await activeWS.sendMessage(payload);
+              if (isBinary) {
+                await activeWS.sendMessage(rawBytes);
+              } else {
+                await activeWS.sendTextBytes(rawBytes);
+              }
               if (!closed) {
                 wsPort.postMessage({ type: 'WS_ACK', bytes: ackLen });
               }
             } catch (err) {
               const raw = err instanceof Error ? err.message : 'WS write failed';
               this.callbacks.onLog?.(`[Bridge] WS send failed: ${raw}`);
-              finishWs(1006, '', true, true);
+              finishWs(1006, '', true, true, false);
             } finally {
               pendingWsWriteBytes = Math.max(0, pendingWsWriteBytes - ackLen);
             }
@@ -791,7 +799,8 @@ export class TunnelBridge {
             }
             if (!closeAckTimer) {
               closeAckTimer = setTimeout(() => {
-                finishWs(safeCode, safeReason, true, true);
+                // RFC 6455 §7.1.5: peer did not echo Close within timeout -> abnormal closure (1006, wasClean: false).
+                finishWs(1006, '', true, true, false);
               }, WS_CLOSE_ACK_TIMEOUT_MS);
             }
           });
@@ -813,7 +822,7 @@ export class TunnelBridge {
         } else {
           const est = estimateWsMsgBytes(m);
           if (queuedWsMsgs.length >= 64 || queuedWsBytes + est > MAX_PENDING_WS_WRITE_BYTES) {
-            finishWs(1008, 'WebSocket pre-open queue limit exceeded', true, Boolean(wsStream));
+            finishWs(1008, 'WebSocket pre-open queue limit exceeded', true, Boolean(wsStream), false);
             return;
           }
           queuedWsBytes += est;
@@ -944,10 +953,10 @@ export class TunnelBridge {
         if (reason) {
           this.callbacks.onLog?.(`[Bridge] WS stream closed abnormally: ${reason}`);
         }
-        finishWs(1006, '', true, false);
+        finishWs(1006, '', true, false, false);
         return;
       }
-      finishWs(code || 1000, reason || '', true, false);
+      finishWs(code || 1000, reason || '', true, false, wasClean);
     });
 
     for (const queued of queuedWsMsgs.splice(0)) {

@@ -346,6 +346,12 @@ export function sanitizeResponseHeaderValue(name: string, value: string): string
   return out;
 }
 
+export interface SandboxCspAnalysis {
+  hasSandbox: boolean;
+  blocksSameOriginScripts: boolean;
+  blocksSubframes: boolean;
+}
+
 export function hasSandboxCspDirective(cspValue: string): boolean {
   for (const policy of cspValue.split(',')) {
     for (const rawDir of policy.split(';')) {
@@ -358,6 +364,100 @@ export function hasSandboxCspDirective(cspValue: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Analyzes one or more Content-Security-Policy header values under W3C CSP3 multi-policy
+ * intersection and first-directive-wins semantics:
+ * - `blocksSameOriginScripts`: true if ANY policy's `sandbox` omits `allow-scripts` or `allow-same-origin`.
+ * - `blocksSubframes`: true if ANY policy's effective frame directive (`frame-src` > `child-src` > `default-src`)
+ *   is empty or strictly `'none'`.
+ */
+export function analyzeSandboxCsp(cspValues: string[]): SandboxCspAnalysis {
+  let hasSandbox = false;
+  let blocksSameOriginScripts = false;
+  let blocksSubframes = false;
+
+  for (const rawValue of cspValues) {
+    for (const rawPolicy of rawValue.split(',')) {
+      const seenDirNames = new Set<string>();
+      const dirs = new Map<string, string[]>();
+      for (const rawDir of rawPolicy.split(';')) {
+        const trimmed = rawDir.trim();
+        if (!trimmed) continue;
+        const parts = trimmed.split(/\s+/);
+        const name = parts[0].toLowerCase();
+        // W3C CSP3 §2.2.1: duplicate directive names within a policy are ignored (first wins).
+        if (seenDirNames.has(name)) continue;
+        seenDirNames.add(name);
+        dirs.set(name, parts.slice(1).map((t) => t.toLowerCase()));
+      }
+
+      const sandboxTokens = dirs.get('sandbox');
+      if (sandboxTokens !== undefined) {
+        hasSandbox = true;
+        if (!sandboxTokens.includes('allow-scripts') || !sandboxTokens.includes('allow-same-origin')) {
+          blocksSameOriginScripts = true;
+        }
+      }
+
+      const frameTokens = dirs.get('frame-src') ?? dirs.get('child-src') ?? dirs.get('default-src');
+      if (frameTokens !== undefined) {
+        const blocksInPolicy =
+          frameTokens.length === 0 || frameTokens.every((t) => t === "'none'");
+        if (blocksInPolicy) {
+          blocksSubframes = true;
+        }
+      }
+    }
+  }
+
+  return { hasSandbox, blocksSameOriginScripts, blocksSubframes };
+}
+
+/**
+ * Strips only conflicting `frame-ancestors` (and HTTP-mode `upgrade-insecure-requests`) from a
+ * no-script sandbox CSP while preserving all other directives and tokens (returns `rawValue`
+ * verbatim when neither conflicting directive is present).
+ */
+function stripFrameAncestorsFromSandboxCsp(rawValue: string, isHttpSw: boolean): string {
+  const policies = rawValue.split(',');
+  let needsStrip = false;
+  for (const rawPolicy of policies) {
+    for (const rawDir of rawPolicy.split(';')) {
+      const trimmed = rawDir.trim();
+      if (!trimmed) continue;
+      const name = trimmed.split(/\s+/, 1)[0].toLowerCase();
+      if (name === 'frame-ancestors' || (isHttpSw && name === 'upgrade-insecure-requests')) {
+        needsStrip = true;
+        break;
+      }
+    }
+    if (needsStrip) break;
+  }
+  if (!needsStrip) {
+    return rawValue;
+  }
+
+  const outPolicies: string[] = [];
+  for (const rawPolicy of policies) {
+    const keptDirs: string[] = [];
+    const seenNames = new Set<string>();
+    for (const rawDir of rawPolicy.split(';')) {
+      const trimmed = rawDir.trim();
+      if (!trimmed) continue;
+      const name = trimmed.split(/\s+/, 1)[0].toLowerCase();
+      if (seenNames.has(name)) continue;
+      seenNames.add(name);
+      if (name === 'frame-ancestors') continue;
+      if (isHttpSw && name === 'upgrade-insecure-requests') continue;
+      keptDirs.push(trimmed);
+    }
+    if (keptDirs.length > 0) {
+      outPolicies.push(keptDirs.join('; '));
+    }
+  }
+  return outPolicies.join(', ');
 }
 
 function generateGatewayCspNonce(): string {
@@ -381,7 +481,7 @@ function gatewayScriptSources(swOrigin?: string): string[] {
 
 function extractPreferredCspNonce(cspValues: string[], forWorker = false): string | undefined {
   for (const rawValue of cspValues) {
-    if (hasSandboxCspDirective(rawValue)) continue;
+    if (analyzeSandboxCsp([rawValue]).blocksSameOriginScripts) continue;
     for (const rawPolicy of rawValue.split(',')) {
       const dirs: Array<{ name: string; tokens: string[] }> = [];
       const seenNames = new Set<string>();
@@ -645,31 +745,30 @@ export function buildSafeResponseHeaders(
 ): {
   headers: Headers;
   preserveFileSandboxCSP: boolean;
+  blocksSubframes: boolean;
   scriptNonce?: string;
 } {
   const headers = new Headers();
-  let preserveFileSandboxCSP = false;
   const cspValues: string[] = [];
 
   for (const f of fields) {
-    const k = f.name.toLowerCase();
-    if (k === 'content-security-policy') {
-      if (hasSandboxCspDirective(f.value)) {
-        preserveFileSandboxCSP = true;
-      } else {
-        cspValues.push(f.value);
-      }
+    if (f.name.toLowerCase() === 'content-security-policy') {
+      cspValues.push(f.value);
     }
   }
+  const sandboxInfo = analyzeSandboxCsp(cspValues);
+  const preserveFileSandboxCSP = sandboxInfo.blocksSameOriginScripts;
+  const isHttpSw = Boolean(opts.swOrigin && opts.swOrigin.startsWith('http://'));
 
   const stripCE = opts.stripContentEncoding ?? opts.stripContentLength;
   const stripEtag = opts.stripEtag ?? opts.stripContentLength;
   const shouldRewriteCsp = opts.rewriteCsp !== false;
   // Pre-scan all upstream CSP headers for an existing reusable script nonce so multi-header
   // policies are completely order-independent.
-  let scriptNonce: string | undefined = shouldRewriteCsp
-    ? extractPreferredCspNonce(cspValues, Boolean(opts.forWorker))
-    : undefined;
+  let scriptNonce: string | undefined =
+    shouldRewriteCsp && !preserveFileSandboxCSP
+      ? extractPreferredCspNonce(cspValues, Boolean(opts.forWorker))
+      : undefined;
 
   for (const f of fields) {
     const k = f.name.toLowerCase();
@@ -679,8 +778,13 @@ export function buildSafeResponseHeaders(
     if (stripEtag && k === 'etag') continue;
 
     if (k === 'content-security-policy') {
-      if (!shouldRewriteCsp || hasSandboxCspDirective(f.value)) {
+      if (!shouldRewriteCsp) {
         headers.append(k, sanitizeResponseHeaderValue(k, f.value));
+      } else if (preserveFileSandboxCSP) {
+        const stripped = stripFrameAncestorsFromSandboxCsp(f.value, isHttpSw);
+        if (stripped) {
+          headers.append(k, sanitizeResponseHeaderValue(k, stripped));
+        }
       } else {
         const rewritten = rewriteUpstreamCsp(f.value, {
           swOrigin: opts.swOrigin,
@@ -720,7 +824,12 @@ export function buildSafeResponseHeaders(
     headers.set('referrer-policy', 'same-origin');
   }
 
-  return { headers, preserveFileSandboxCSP, scriptNonce };
+  return {
+    headers,
+    preserveFileSandboxCSP,
+    blocksSubframes: sandboxInfo.blocksSubframes,
+    scriptNonce,
+  };
 }
 
 export function parseCoepPolicy(headers: Headers): 'require-corp' | 'credentialless' | null {
@@ -1458,6 +1567,88 @@ function buildSwEvictedResponse(isNavigate: boolean): Response {
 }
 
 /**
+ * Shared DeadBridgePortError recovery helper for both `/__p2p_gw__/download` and normal
+ * `handleFetchEvent` requests. Notifies only live clients snapshotted from THIS tab before
+ * eviction (never touching healthy sibling Tier 2 tabs), ensures Workers/srcdoc callers also
+ * wake their owning window client, and unconditionally returns auto-recovering eviction HTML
+ * for navigations even when `event.clientId === ''` (reload / `/enter`).
+ */
+async function recoverFromDeadBridgePort(
+  swScope: ServiceWorkerGlobalScope,
+  registry: SessionRegistry,
+  sessionClientIds: string[],
+  callerClientId: string,
+  isNavigate: boolean
+): Promise<Response> {
+  const candidateIds = new Set<string>(sessionClientIds);
+  if (callerClientId) candidateIds.add(callerClientId);
+
+  let notifiedWindow = false;
+  for (const cid of candidateIds) {
+    const c = await registry.isLiveNestedAppClient(swScope, cid);
+    if (!c) continue;
+    const isTopAppWindow =
+      c.type === 'window' && c.url !== 'about:srcdoc' && c.url !== 'about:blank';
+    if (isTopAppWindow || cid === callerClientId) {
+      try {
+        c.postMessage({ type: 'P2P_SW_EVICTED' });
+        if (isTopAppWindow) notifiedWindow = true;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (!notifiedWindow && registry.getActiveSessionCount() === 0) {
+    const liveWin = await registry.findAnyLiveNestedAppClient(swScope);
+    if (liveWin) {
+      try {
+        liveWin.postMessage({ type: 'P2P_SW_EVICTED' });
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return buildSwEvictedResponse(isNavigate);
+}
+
+/**
+ * Resolves a 3xx `Location` header from `/__p2p_gw__/download` against `(currentTarget, swOrigin)`
+ * so same-origin absolute URLs and directory-relative redirects (`../final.zip`) work cleanly
+ * while rejecting cross-origin, credentialed, gateway-internal, non-HTTP(S), backslash, and
+ * control-character targets Fail-Closed.
+ */
+export function resolveSameOriginDownloadRedirect(
+  rawLocation: string,
+  currentTarget: string,
+  swOrigin: string
+): string | null {
+  if (!rawLocation || typeof rawLocation !== 'string') return null;
+  const cleaned = decodeUtf8ByteString(rawLocation).trim();
+  if (!cleaned) return null;
+  for (let i = 0; i < cleaned.length; i++) {
+    const c = cleaned.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 0x5c) {
+      return null;
+    }
+  }
+  try {
+    const base = new URL(currentTarget || '/', swOrigin);
+    const parsed = new URL(cleaned, base);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.origin !== swOrigin ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    return sanitizeGatewaySubTarget(`${parsed.pathname}${extractRawSearch(parsed)}`);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Serves SW-synthesized `/__p2p_gw__/boot.js` exclusively to bound sandbox appFrame clients.
  */
 export async function handleBootScriptRequest(
@@ -1610,29 +1801,7 @@ export async function handleDownloadRequest(
     tunnelResp = res.response;
   } catch (err) {
     if (err instanceof DeadBridgePortError) {
-      let notified = false;
-      for (const cid of sessionClientIds) {
-        const c = await registry.isLiveNestedAppClient(swScope, cid);
-        if (c && c.type === 'window') {
-          try {
-            c.postMessage({ type: 'P2P_SW_EVICTED' });
-            notified = true;
-          } catch {
-            // ignore
-          }
-        }
-      }
-      if (!notified && registry.getActiveSessionCount() === 0) {
-        const liveWin = await registry.findAnyLiveNestedAppClient(swScope);
-        if (liveWin) {
-          try {
-            liveWin.postMessage({ type: 'P2P_SW_EVICTED' });
-          } catch {
-            // ignore
-          }
-        }
-      }
-      return buildSwEvictedResponse(false);
+      return recoverFromDeadBridgePort(swScope, registry, sessionClientIds, event.clientId, false);
     }
     const msg = err instanceof Error ? err.message : 'Tunnel download failed';
     return new Response(msg, {
@@ -1680,7 +1849,11 @@ export async function handleDownloadRequest(
           headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
         });
       }
-      const nextTarget = sanitizeGatewaySubTarget(locField.value);
+      const nextTarget = resolveSameOriginDownloadRedirect(
+        locField.value,
+        target,
+        swScope.location.origin
+      );
       if (!nextTarget) {
         return new Response('Forbidden: cross-origin download redirect blocked', {
           status: 403,
@@ -2043,6 +2216,11 @@ export async function handleFetchEvent(
 
   let activeSession = session;
   let tunnelResp;
+  // Snapshot this tab's bound clients BEFORE executeTunnelRequest may evict a dead bridgePort,
+  // so DeadBridgePortError recovery notifies only this tab's window clients (never sibling Tier 2 tabs).
+  const sessionClientIds = Array.from(
+    new Set([session.rootClientId, ...session.clientIds].filter(Boolean))
+  );
   const inFlightNavClientId =
     req.mode === 'navigate' && event.resultingClientId ? event.resultingClientId : '';
   if (inFlightNavClientId) {
@@ -2066,17 +2244,13 @@ export async function handleFetchEvent(
       tunnelResp = res.response;
     } catch (err) {
       if (err instanceof DeadBridgePortError) {
-        const liveCaller = event.clientId
-          ? await registry.isLiveNestedAppClient(swScope, event.clientId)
-          : null;
-        if (liveCaller) {
-          try {
-            liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
-          } catch {
-            // ignore
-          }
-          return buildSwEvictedResponse(req.mode === 'navigate');
-        }
+        return recoverFromDeadBridgePort(
+          swScope,
+          registry,
+          sessionClientIds,
+          event.clientId,
+          req.mode === 'navigate'
+        );
       }
       const msg = err instanceof Error ? err.message : 'Tunnel fetch failed';
       const isNav = req.mode === 'navigate';
@@ -2124,17 +2298,17 @@ export async function handleFetchEvent(
       let contentType = '';
       let contentDisposition = '';
       const contentEncodingValues: string[] = [];
+      const cspValues: string[] = [];
       const decompressGzip = (tunnelResp.respFlags & RespFlag.DECOMPRESS_GZIP) !== 0;
-      let preserveSandbox = false;
       for (const f of tunnelResp.headers) {
         const k = f.name.toLowerCase();
         if (k === 'content-type') contentType = f.value;
         else if (k === 'content-disposition') contentDisposition = f.value;
         else if (k === 'content-encoding') contentEncodingValues.push(f.value);
-        else if (k === 'content-security-policy' && hasSandboxCspDirective(f.value)) {
-          preserveSandbox = true;
-        }
+        else if (k === 'content-security-policy') cspValues.push(f.value);
       }
+      const respSandbox = analyzeSandboxCsp(cspValues);
+      const preserveSandbox = respSandbox.blocksSameOriginScripts;
 
       const hasUndecodedEncoding = hasUndecodedContentEncoding(contentEncodingValues, decompressGzip);
       const isAttachment = isAttachmentContentDisposition(contentDisposition);
@@ -2289,6 +2463,23 @@ export async function handleFetchEvent(
         (isAttachment || primaryMime === 'application/octet-stream');
       if (isRootNavigation && event.resultingClientId && (isRootDownload || status === 204 || status === 205)) {
         registry.restoreRootClientIfUncommitted(activeSession.tabId, event.resultingClientId);
+      } else if (
+        isRootNavigation &&
+        !(status >= 300 && status < 400) &&
+        !isRootDownload &&
+        status !== 204 &&
+        status !== 205
+      ) {
+        const committedRootClientId =
+          event.resultingClientId ||
+          (replacesClientId && replacesClientId === activeSession.rootClientId ? replacesClientId : '');
+        if (committedRootClientId) {
+          registry.setRootClientSandboxState(
+            activeSession.tabId,
+            committedRootClientId,
+            respSandbox.blocksSameOriginScripts && respSandbox.blocksSubframes
+          );
+        }
       }
       if (isRootDownload) {
         const dlName =

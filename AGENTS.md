@@ -34,7 +34,7 @@ Always uphold `docs/CONSTITUTION.md`. For targeted changes, read only the docume
 | **Signaling server** (`pkg/signaling`, `cmd/signal`) | `docs/guide/security.md`, `docs/guide/deployment.md`, `docs/REVIEW_GUIDELINES.md` | Pass `test/conformance/signaling_conformance.test.mjs` and `scripts/gate.sh --full` |
 | **Browser runtime** (`web/src/portal`, `bridge`, `sw`, `patch`) | `docs/guide/architecture.md`, `docs/guide/security.md`, `docs/guide/browser-compatibility.md` | Never track `web/dist/`; run `npm --prefix web run build && npm --prefix web test` and `scripts/gate.sh --full` |
 | **Docs / Governance / RFCs / Backlog** (`docs/`, `README*.md`) | `docs/STYLE_GUIDE.md`, `docs/TODO.md` (and `docs/rfcs/index.md` for RFCs) | Bilingual CN ↔ EN mirror parity (`npm --prefix docs run docs:lint && npm --prefix docs run docs:build`); prune completed items & record newly deferred debt in `docs/TODO.md` (+ `docs/en/`) |
-| **Release / Version bump** | `docs/RELEASE_CHECKLIST.md`, `docs/TODO.md` | Prune finished backlog items, use `node scripts/bump-version.mjs <X.Y.Z>`, update `CHANGELOG.md` & `docs/RELEASE_NOTES.md`, run `scripts/gate.sh --full` |
+| **Release / Version bump** | `docs/RELEASE_CHECKLIST.md`, `docs/STYLE_GUIDE.md`, `docs/TODO.md` | Prune finished backlog items, commit detailed technical bodies first, use `node scripts/bump-version.mjs <X.Y.Z>`, update `CHANGELOG.md` & `docs/RELEASE_NOTES.md` (one-line user-facing bullets linking commits), run `scripts/gate.sh --full` |
 
 ## Machine gate & AI accountability
 

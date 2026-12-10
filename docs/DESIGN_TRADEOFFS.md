@@ -89,13 +89,13 @@
 
 ### 4. 浏览器合成执行与标准代理的语义落差
 
-- **通用机理**：Service Worker 构造的合成响应失去浏览器部分默认处理——不会自动解压、遇到空体响应启动解压会抛异常、Fetch `Headers` 严格要求 ByteString、按文本块替换 HTML 会截断多字节 UTF-8 或把 `<meta charset>` 挤出预扫描窗口、在 `<!DOCTYPE>` 前插入标签会触发 Quirks Mode；对未知结果的非幂等请求自动重试还会引发重复写入。
-- **防御原则**：按 W3C / IETF 规范显式处理空载荷、编码协商、RFC 5987 文件名净化与字节级 HTML5 状态机分词；自动重试严格限定于无体幂等请求；对 SSE、`206 Range` 与强 `ETag` 保持透明旁路。
+- **通用机理**：Service Worker 构造的合成响应失去浏览器部分默认处理——不会自动解压、遇到空体响应启动解压会抛异常、Fetch `Headers` 严格要求 ByteString、按文本块替换 HTML 会截断多字节 UTF-8 或把 `<meta charset>` 挤出预扫描窗口、在 `<!DOCTYPE>` 前插入标签会触发 Quirks Mode、ESM Worker 的静态 `import` 提升会早于前置内联补丁执行（待 `TD-FE-07` 以静态 `import` 打包产物收敛）；对未知结果的非幂等请求自动重试还会引发重复写入。
+- **防御原则**：按 W3C / IETF 规范显式处理空载荷、编码协商、RFC 5987 文件名净化与字节级 HTML5 状态机分词；自动重试严格限定于无体幂等请求；对携带 `Range` 的上游请求强制发送 `Accept-Encoding: identity` 使字节范围留在明文空间，若顽固上游仍返回完整范围 `206 + Content-Encoding` 则解压后剥离压缩态 `Content-Range`、弱化强 `ETag` 并归一化为 `200 OK`（RFC 9110 §14.4），对其余 SSE、非零偏移 `206` 与透传强 `ETag` 保持透明旁路。
 
 ### 5. 同源/同站权限混淆与不可信租户污染
 
-- **通用机理**：将交互应用与不受信静态文档混用同套 CSP 会导致静态 HTML/SVG 存储型 XSS；让不可信页面脚本与服务端受保护会话共享单一 Cookie 池，会遭遇分号注入、同名覆盖或泛洪驱逐；在本地开发或跨站场景放宽 Origin/Fetch 校验会引入 CSRF 与跨站 WebSocket 劫持（CSWSH）。
-- **防御原则**：始终将应用沙箱源视为不可信租户——对全部静态文件默认下发沙箱 CSP、按 RFC 6265bis 将服务端与客户端 Cookie 分池隔离、以 W3C Fetch 原生属性与精确 Origin 白名单实施抗 CSRF / CSWSH 门禁。
+- **通用机理**：将交互应用与不受信静态文档混用同套 CSP 会导致静态 HTML/SVG 存储型 XSS；让不可信页面脚本与服务端受保护会话共享单一 Cookie 池，会遭遇分号注入、同名覆盖或泛洪驱逐；在本地开发、跨站场景或无脚本静态页放宽 Origin / Fetch 校验会引入 CSRF 与跨站 WebSocket 劫持（CSWSH）。
+- **防御原则**：始终将应用沙箱源视为不可信租户——对全部静态文件默认下发沙箱 CSP、按 RFC 6265bis 将服务端与客户端 Cookie 分池隔离、以 W3C Fetch 原生属性与精确 Origin 白名单实施抗 CSRF / CSWSH 门禁；仅当已提交根文档的 CSP 同时禁止同源脚本与禁止子框架（如 `-dir`/`-file` 静态沙箱）时允许同帧导航同步继承 `rootClientId`（杜绝子 iframe 劫持），在不支持 `replacesClientId` 的浏览器（Firefox / Safari）中对此类无脚本静态页执行“iframe 内右键重载框架”保持 Fail-Closed 403（门户整页 F5 或 SmartPill 重连不受影响）。
 
 ### 6. 限流饱和失效与非原子持久化丢写
 

@@ -17,7 +17,7 @@ node scripts/bump-version.mjs X.Y.Z
 Then update the human-authored release notes and verify full parity:
 
 - `CHANGELOG.md`: fold `[Unreleased]` into `## [vX.Y.Z] - YYYY-MM-DD` above prior entries;
-- `docs/RELEASE_NOTES.md`: keep only the current single-version summary and `vX.Y.Z` `docker pull` commands;
+- `docs/RELEASE_NOTES.md`: keep only the current single-version summary and `vX.Y.Z` `docker pull` commands; each bullet MUST be a **single plain-language user-facing line** stating what was fixed or added and end with a GitHub commit link (`https://github.com/BeingNoAbility/WebRTC-Gateway/commit/<sha>`) pointing to the full technical details recorded in the commit message body (always commit feature/fix commits first before authoring `docs/RELEASE_NOTES.md` in `release: vX.Y.Z`);
 - `docs/TODO.md` (and `docs/en/TODO.md`): prune items shipped in this release and review next-milestone priorities;
 - When transitioning between pre-release and stable, verify the release-status banner wording in `README.md` and `README_en.md`.
 

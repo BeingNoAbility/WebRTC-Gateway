@@ -125,39 +125,65 @@ type persistedCapState struct {
 // WithFileLock on mutating calls.
 type CapabilityStore struct {
 	stateFile string
+	readOnly  bool
 
-	mu          sync.Mutex
-	fileInfo    os.FileInfo
-	records     map[string]*CapabilityRecord
-	revoked     map[string]int64
-	active      map[string]int
-	revokedSnap atomic.Pointer[map[string]int64]
+	mu             sync.Mutex
+	fileInfo       os.FileInfo
+	records        map[string]*CapabilityRecord
+	revoked        map[string]int64
+	pendingRevoked map[string]struct{}
+	active         map[string]int
+	revokedSnap    atomic.Pointer[map[string]int64]
 }
 
 func NewCapabilityStore() *CapabilityStore {
-	s, _ := NewCapabilityStoreWithFile("")
+	s, _ := newCapabilityStore("", false)
 	return s
 }
 
 func NewCapabilityStoreWithFile(stateFile string) (*CapabilityStore, error) {
-	if stateFile != "" {
+	return newCapabilityStore(stateFile, false)
+}
+
+// NewCapabilityStoreWithFileReadOnly loads and validates an existing capability state file
+// strictly read-only without probing directory writability or creating a `.lock` file.
+// Safe for dry-run validation (`agent -check`) and future read-only inspection commands (`-list-caps`)
+// on read-only mounts because writers always persist via atomic same-directory rename.
+func NewCapabilityStoreWithFileReadOnly(stateFile string) (*CapabilityStore, error) {
+	return newCapabilityStore(stateFile, true)
+}
+
+func newCapabilityStore(stateFile string, readOnly bool) (*CapabilityStore, error) {
+	if stateFile != "" && !readOnly {
 		if err := state.CheckWritable(stateFile); err != nil {
 			return nil, err
 		}
 	}
 	s := &CapabilityStore{
-		stateFile: stateFile,
-		records:   make(map[string]*CapabilityRecord),
-		revoked:   make(map[string]int64),
-		active:    make(map[string]int),
+		stateFile:      stateFile,
+		readOnly:       readOnly,
+		records:        make(map[string]*CapabilityRecord),
+		revoked:        make(map[string]int64),
+		pendingRevoked: make(map[string]struct{}),
+		active:         make(map[string]int),
 	}
 	emptySnap := make(map[string]int64)
 	s.revokedSnap.Store(&emptySnap)
 
 	if stateFile != "" {
-		if err := s.loadFromDisk(); err != nil {
-			return nil, err
+		if readOnly {
+			if err := s.loadFromDiskReadOnly(); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := s.loadFromDisk(); err != nil {
+				return nil, err
+			}
 		}
+		// Historical revocations loaded at cold startup have no resident RAM cookie jars yet.
+		s.mu.Lock()
+		clear(s.pendingRevoked)
+		s.mu.Unlock()
 	}
 	return s, nil
 }
@@ -199,7 +225,13 @@ func (s *CapabilityStore) mergeStateLocked(st *persistedCapState, nowUnix int64)
 		if exp > 0 && nowUnix >= exp {
 			continue
 		}
-		if prevExp, exists := s.revoked[jti]; !exists || (prevExp > 0 && (exp == 0 || exp > prevExp)) {
+		prevExp, exists := s.revoked[jti]
+		if !exists {
+			s.revoked[jti] = exp
+			if len(s.pendingRevoked) < maxCapabilityRevoked {
+				s.pendingRevoked[jti] = struct{}{}
+			}
+		} else if prevExp > 0 && (exp == 0 || exp > prevExp) {
 			s.revoked[jti] = exp
 		}
 		if r, ok := s.records[jti]; ok {
@@ -225,31 +257,58 @@ func (s *CapabilityStore) mergeStateLocked(st *persistedCapState, nowUnix int64)
 	s.publishRevokedLocked()
 }
 
+func (s *CapabilityStore) loadFromDiskBody() error {
+	raw, err := os.ReadFile(s.stateFile) // #nosec G304 -- operator-configured state file path
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	st, err := parsePersistedCapState(raw)
+	if err != nil {
+		return fmt.Errorf("agent: corrupt capability state file %q: %w", s.stateFile, err)
+	}
+	fi, serr := os.Stat(s.stateFile)
+	s.mu.Lock()
+	s.mergeStateLocked(st, time.Now().Unix())
+	if serr == nil {
+		s.fileInfo = fi
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *CapabilityStore) loadFromDiskReadOnly() error {
+	if s.stateFile == "" {
+		return nil
+	}
+	return s.loadFromDiskBody()
+}
+
 func (s *CapabilityStore) loadFromDisk() error {
 	if s.stateFile == "" {
 		return nil
 	}
-	return state.WithFileLock(s.lockPath(), func() error {
-		raw, err := os.ReadFile(s.stateFile) // #nosec G304 -- operator-configured state file path
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		st, err := parsePersistedCapState(raw)
-		if err != nil {
-			return fmt.Errorf("agent: corrupt capability state file %q: %w", s.stateFile, err)
-		}
-		fi, serr := os.Stat(s.stateFile)
-		s.mu.Lock()
-		s.mergeStateLocked(st, time.Now().Unix())
-		if serr == nil {
-			s.fileInfo = fi
-		}
+	return state.WithFileLock(s.lockPath(), s.loadFromDiskBody)
+}
+
+// DrainPendingRevoked returns and clears JTIs newly merged from disk revocations (e.g. external
+// CLI `-revoke-cap`), allowing Agent sweep loops to immediately purge any resident SessionCookieManager
+// jars outside of all locks without racing against other MaybeReload() callers.
+func (s *CapabilityStore) DrainPendingRevoked() []string {
+	s.mu.Lock()
+	if len(s.pendingRevoked) == 0 {
 		s.mu.Unlock()
 		return nil
-	})
+	}
+	out := make([]string, 0, len(s.pendingRevoked))
+	for jti := range s.pendingRevoked {
+		out = append(out, jti)
+	}
+	clear(s.pendingRevoked)
+	s.mu.Unlock()
+	return out
 }
 
 // MaybeReload checks stat (inode/SameFile + mtime + size) and merges external disk updates
@@ -271,8 +330,14 @@ func (s *CapabilityStore) MaybeReload() {
 	if unchanged {
 		return
 	}
-	if err := s.loadFromDisk(); err != nil {
-		log.Printf("[Agent] Reload capability state failed: %v", err)
+	var loadErr error
+	if s.readOnly {
+		loadErr = s.loadFromDiskReadOnly()
+	} else {
+		loadErr = s.loadFromDisk()
+	}
+	if loadErr != nil {
+		log.Printf("[Agent] Reload capability state failed: %v", loadErr)
 	}
 }
 
@@ -320,6 +385,9 @@ func (s *CapabilityStore) buildSnapshotLocked(nowUnix int64) *persistedCapState 
 }
 
 func (s *CapabilityStore) applyRevokeAndPersist(mutate func(nowUnix int64) error) error {
+	if s.readOnly {
+		return errors.New("agent: capability store is read-only")
+	}
 	if s.stateFile == "" {
 		s.mu.Lock()
 		err := mutate(time.Now().Unix())
@@ -375,6 +443,9 @@ func (s *CapabilityStore) applyRevokeAndPersist(mutate func(nowUnix int64) error
 }
 
 func (s *CapabilityStore) Track(p CapabilityPayload) error {
+	if s.readOnly {
+		return errors.New("agent: capability store is read-only")
+	}
 	jti := strings.TrimSpace(p.JTI)
 	if jti == "" || len(jti) > maxCapabilityJTILen {
 		return errors.New("agent: invalid capability jti")

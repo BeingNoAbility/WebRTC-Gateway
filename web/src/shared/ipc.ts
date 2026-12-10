@@ -145,7 +145,7 @@ export type WsPortFromPortalMsg =
   | { type: 'WS_OPEN'; protocol: string; cookieDeltas?: CookieDelta[] }
   | { type: 'WS_MSG'; opcode: 1 | 2; data: ArrayBuffer | string }
   | { type: 'WS_ACK'; bytes: number }
-  | { type: 'WS_CLOSE'; code: number; reason: string }
+  | { type: 'WS_CLOSE'; code: number; reason: string; wasClean?: boolean }
   | { type: 'WS_ERROR'; message: string };
 
 export function isRecord(v: unknown): v is Record<string, unknown> {

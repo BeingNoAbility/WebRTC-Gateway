@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"webrtc-gateway/pkg/agent"
 	"webrtc-gateway/pkg/config"
 )
 
@@ -635,5 +636,92 @@ func TestRound9_SecretHygieneFailClosed(t *testing.T) {
 	turnArgs := append(append([]string(nil), baseArgs...), "-turn-url", "turn:turn.example.com:3478", "-turn-user", "u1")
 	if err := runAgent(turnArgs); err == nil {
 		t.Fatal("R-05 regression: TURN_PASS_FILE with trailing space must fail -check")
+	}
+}
+
+func TestYAML_MaxStreamsZeroFailsClosed(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("ACCESS_SECRET", "clean-pass")
+	t.Setenv("ACCESS_SECRET_FILE", "")
+	t.Setenv("MAX_STREAMS", "")
+	t.Setenv("CONFIG_FILE", "")
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "agent-zero-streams.yaml")
+	yamlBody := "node_id: yaml-zero-node\nsignal_url: ws://127.0.0.1:8888/ws\ntarget_url: http://127.0.0.1:8080\nephemeral_identity: true\nmax_streams: 0\n"
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAgent([]string{"-config", cfgPath, "-check"}); err == nil {
+		t.Fatal("CA-02/TD-GO-05 regression: YAML max_streams: 0 must fail closed instead of falling back to default")
+	}
+	// Explicit CLI override wins over YAML 0.
+	if err := runAgent([]string{"-config", cfgPath, "-max-streams", "128", "-check"}); err != nil {
+		t.Fatalf("expected CLI -max-streams 128 to override YAML 0, got: %v", err)
+	}
+}
+
+func TestAgentCheck_StrictlyReadOnlyWithExistingStateFile(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("ACCESS_SECRET", "clean-pass")
+	t.Setenv("ACCESS_SECRET_FILE", "")
+	t.Setenv("CONFIG_FILE", "")
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "node.ed25519.key")
+	statePath := filepath.Join(dir, "agent.state.json")
+	if _, err := agent.LoadOrCreateIdentity(keyPath); err != nil {
+		t.Fatalf("seed identity: %v", err)
+	}
+	_ = os.Remove(keyPath + ".lock")
+	if err := os.WriteFile(statePath, []byte(`{"records":{},"revoked":{"cap-old":0}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	args := []string{
+		"-id", "ro-check-node",
+		"-signal", "ws://127.0.0.1:8888/ws",
+		"-target", "http://127.0.0.1:8080",
+		"-identity-key", keyPath,
+		"-state-file", statePath,
+		"-check",
+	}
+
+	// Case A: writable directory with existing state file MUST NOT create .lock or any extra file.
+	if err := runAgent(args); err != nil {
+		t.Fatalf("expected -check with valid existing state file to pass, got: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("EXT-06 regression: agent -check created unexpected files on disk: %v", names)
+	}
+
+	// Case B: read-only directory (0555) with existing state file MUST still pass -check.
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatalf("chmod 0555: %v", err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+	if err := runAgent(args); err != nil {
+		t.Fatalf("EXT-06 regression: agent -check on read-only 0555 dir must pass, got: %v", err)
+	}
+
+	// Case C: corrupt existing state file MUST fail closed during -check.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{corrupt`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAgent(args); err == nil {
+		t.Fatal("expected -check to fail closed when existing state file is corrupt JSON")
 	}
 }

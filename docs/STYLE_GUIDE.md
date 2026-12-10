@@ -92,10 +92,11 @@ flowchart LR
 
 ## 五、单版本发布说明与双语同步
 
-### 1. `docs/RELEASE_NOTES.md` 与 `CHANGELOG.md` 分工
+### 1. `docs/RELEASE_NOTES.md`、`CHANGELOG.md` 与 Commit 提交说明分工
 
-- **`docs/RELEASE_NOTES.md`**：单版本快照，只包含当前待发布的单一 `## [vX.Y.Z]` 章节（由 `release.yml` 作为 GitHub Release 正文），控制在 60 行以内，含面向用户的**中英双语摘要**、核心亮点与对应版本的 `docker pull` 命令（并链接至 `CHANGELOG.md` 查看完整工程变更）。
-- **`CHANGELOG.md`**：按 Keep a Changelog 记录全生命周期历史演进。
+- **`docs/RELEASE_NOTES.md`**：单版本快照，只包含当前待发布的单一 `## [vX.Y.Z]` 章节（由 `release.yml` 作为 GitHub Release 正文），控制在 60 行以内；面向使用者的**中英双语摘要**每条**必须压缩为一行自然语言**，直白说明修复或新增了什么，不堆砌内部函数名或实现细节，并在行末链接至对应 GitHub commit（``[`<short-sha>`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/<full-sha>)``）供查阅技术细节；文末附对应版本的 `docker pull` 命令与 `CHANGELOG.md` 链接。
+- **Commit 提交说明正文**：承载对应改动的完整技术细节（根因、边界条件、涉及模块与验证口径），供开发者与审计人员从 Release Notes 链接直达查阅。
+- **`CHANGELOG.md`**：按 Keep a Changelog 记录全生命周期版本历史演进。
 
 ### 2. 文件命名与中英文同步
 

@@ -64,6 +64,7 @@ export interface SignalingClientCallbacks {
 export class SignalingClient {
   private ws: WebSocket | null = null;
   private connectPromise: Promise<SignalJoinedMsg> | null = null;
+  private cancelPendingConnect: ((err: Error) => void) | null = null;
   private closedManually = false;
   private sessionId = '';
   private online = false;
@@ -132,9 +133,11 @@ export class SignalingClient {
         if (!settled) {
           settled = true;
           this.connectPromise = null;
+          this.cancelPendingConnect = null;
           reject(err);
         }
       };
+      this.cancelPendingConnect = failConnect;
 
       this.clearJoinTimer();
       const timer = setTimeout(() => {
@@ -180,6 +183,7 @@ export class SignalingClient {
             if (!settled) {
               settled = true;
               this.connectPromise = null;
+              this.cancelPendingConnect = null;
               resolve(msg);
             }
             this.callbacks.onJoined?.(msg);
@@ -291,6 +295,8 @@ export class SignalingClient {
   close(): void {
     this.closedManually = true;
     this.clearJoinTimer();
+    const cancel = this.cancelPendingConnect;
+    this.cancelPendingConnect = null;
     this.connectPromise = null;
     if (this.ws) {
       const ws = this.ws;
@@ -305,5 +311,6 @@ export class SignalingClient {
         // ignore
       }
     }
+    cancel?.(new Error('Signaling client closed'));
   }
 }

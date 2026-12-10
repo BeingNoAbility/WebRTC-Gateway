@@ -19,7 +19,7 @@
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E7%88%B1%E5%8F%91%E7%94%B5-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
 
 > [!IMPORTANT]
-> **版本状态**：当前为 **v5.0.2** 正式稳定版本（GA）。版本亮点见 [发布说明](docs/RELEASE_NOTES.md)，完整变更记录见 [CHANGELOG](CHANGELOG.md)。
+> **版本状态**：当前为 **v5.0.3** 正式稳定版本（GA）。版本亮点见 [发布说明](docs/RELEASE_NOTES.md)，完整变更记录见 [CHANGELOG](CHANGELOG.md)。
 
 ---
 

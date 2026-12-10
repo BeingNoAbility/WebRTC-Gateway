@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -1358,5 +1359,267 @@ func TestRound9_SecretHygieneAndRateLimitedRetryAfter(t *testing.T) {
 	msg := sentErrs[0].Error
 	if !strings.HasPrefix(msg, "too many failed authentication attempts (retry after ") || !strings.HasSuffix(msg, "s)") {
 		t.Fatalf("R-08 regression: expected retry-after suffix in RATE_LIMITED error, got %q", msg)
+	}
+}
+
+func TestCapRespList_BoundedControlFrameNoOwnerKill(t *testing.T) {
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := proxy.NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCase := func(t *testing.T, count int, prefixBuilder func(i int) string, reqLimit int) {
+		t.Helper()
+		ag, err := New(Config{
+			NodeID:       "cap-list-bounded",
+			Identity:     id,
+			AccessSecret: "owner-secret-1234",
+			HTTPProxy:    hp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ag.Close()
+
+		expBase := time.Now().Unix() + 7200
+		for i := 0; i < count; i++ {
+			jti := fmt.Sprintf("cap-%04d-%s", i, strings.Repeat("x", 96))
+			if err := ag.capStore.Track(CapabilityPayload{
+				V:          CapabilityVersion,
+				JTI:        jti,
+				Node:       "cap-list-bounded",
+				Exp:        expBase + int64(i),
+				PathPrefix: prefixBuilder(i),
+			}); err != nil {
+				t.Fatalf("Track %d: %v", i, err)
+			}
+		}
+
+		respCh := make(chan []byte, 8)
+		cm, sm := newAgentTestMuxPair(t, func(f *protocol.Frame) {
+			if f.Type == protocol.TypeCapResp {
+				respCh <- append([]byte(nil), f.Payload...)
+			}
+		})
+		_ = cm
+
+		sess := &VisitorSession{
+			signalSessionID: "owner-sess-bounded",
+			state:           StateAuthenticated,
+			role:            "owner",
+			mux:             sm,
+		}
+		sess.authDone.Store(true)
+		ag.sessMu.Lock()
+		ag.sessions[sess.signalSessionID] = sess
+		ag.sessMu.Unlock()
+
+		// Paginate through ALL seeded records using the server's bounded responses.
+		seen := make(map[string]bool, count)
+		offset := 0
+		for page := 0; page < 10; page++ {
+			reqRaw, _ := json.Marshal(capReqEnvelope{
+				ReqID:  fmt.Sprintf("req-%d", page),
+				Action: "list",
+				Offset: offset,
+				Limit:  reqLimit,
+			})
+			ag.handleCapabilityRPC(sess, reqRaw)
+
+			var payload []byte
+			select {
+			case payload = <-respCh:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for CAP_RESP page %d (session may have been killed)", page)
+			}
+			if len(payload) > protocol.MaxControlJSONSize {
+				t.Fatalf("CAP_RESP page %d exceeded MaxControlJSONSize: %d", page, len(payload))
+			}
+
+			var env struct {
+				ReqID   string             `json:"req_id"`
+				OK      bool               `json:"ok"`
+				Error   string             `json:"error"`
+				Items   []CapabilityRecord `json:"items"`
+				Total   int                `json:"total"`
+				Offset  int                `json:"offset"`
+				Limit   int                `json:"limit"`
+				HasMore bool               `json:"has_more"`
+			}
+			if err := json.Unmarshal(payload, &env); err != nil {
+				t.Fatalf("unmarshal CAP_RESP page %d: %v", page, err)
+			}
+			if !env.OK {
+				t.Fatalf("CAP_RESP page %d failed: %s", page, env.Error)
+			}
+			if env.Total != count {
+				t.Fatalf("CAP_RESP page %d total=%d, want %d", page, env.Total, count)
+			}
+			if len(env.Items) == 0 {
+				t.Fatalf("CAP_RESP page %d returned 0 items at offset=%d", page, offset)
+			}
+			for _, rec := range env.Items {
+				seen[rec.Payload.JTI] = true
+			}
+			offset += len(env.Items)
+			if !env.HasMore {
+				break
+			}
+		}
+
+		if len(seen) != count {
+			t.Fatalf("pagination covered %d/%d unique capabilities", len(seen), count)
+		}
+		sess.mu.Lock()
+		st := sess.state
+		sess.mu.Unlock()
+		if st != StateAuthenticated {
+			t.Fatalf("CA-01/EXT-05 regression: Owner session killed (state=%v)", st)
+		}
+
+		// Direct negative test: sendRawCapResp on oversized payload returns clean error CAP_RESP without killing Owner session.
+		oversized := make([]byte, protocol.MaxControlJSONSize+128)
+		for i := range oversized {
+			oversized[i] = 'a'
+		}
+		ag.sendRawCapResp(sess, sm, "req-oversized", oversized)
+		select {
+		case payload := <-respCh:
+			var env struct {
+				ReqID string `json:"req_id"`
+				OK    bool   `json:"ok"`
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(payload, &env); err != nil {
+				t.Fatalf("unmarshal fallback error: %v", err)
+			}
+			if env.ReqID != "req-oversized" || env.OK || !strings.Contains(env.Error, "exceeds control limit") {
+				t.Fatalf("unexpected oversized fallback CAP_RESP: %+v", env)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for oversized fallback CAP_RESP")
+		}
+		sess.mu.Lock()
+		st = sess.state
+		sess.mu.Unlock()
+		if st != StateAuthenticated {
+			t.Fatalf("oversized CAP_RESP fallback must not kill Owner session (state=%v)", st)
+		}
+	}
+
+	t.Run("200-pure-ascii-512B-prefix", func(t *testing.T) {
+		runCase(t, 200, func(i int) string {
+			return "/" + strings.Repeat("p", 500)
+		}, MaxCapListLimit)
+	})
+
+	t.Run("50-default-limit-with-html-chars", func(t *testing.T) {
+		runCase(t, DefaultCapListLimit, func(i int) string {
+			return "/" + strings.Repeat("<>&", 160)
+		}, DefaultCapListLimit)
+	})
+}
+
+func TestOfflineRevokeCap_PurgesSessionCookieJars(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := dir + "/cap-state.json"
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := proxy.NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Config{
+		NodeID:       "offline-revoke-cookie",
+		Identity:     id,
+		AccessSecret: "owner-secret-1234",
+		StateFile:    stateFile,
+		HTTPProxy:    hp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	now := time.Now()
+	jtiActive := "cap-offline-active"
+	jtiIdle := "cap-offline-idle"
+	for _, jti := range []string{jtiActive, jtiIdle} {
+		if err := ag.capStore.Track(CapabilityPayload{
+			V:    CapabilityVersion,
+			JTI:  jti,
+			Node: "offline-revoke-cookie",
+			Exp:  now.Unix() + 3600,
+		}); err != nil {
+			t.Fatalf("Track %s: %v", jti, err)
+		}
+	}
+
+	// Seed resident cookie jars for both active and already-disconnected idle capability sessions
+	// using the exact production prefix `"cap:" + jti` (matches ctrl_auth.go).
+	targetURL, _ := url.Parse("http://127.0.0.1:8080/")
+	activeCookieKey, activeTok, jarActive := ag.cookieMgr.AcquireOrMint("cap:"+jtiActive, "")
+	jarActive.SaveResponseCookies(targetURL, []string{"sid=secret-active; Path=/; HttpOnly"})
+	idleCookieKey, idleTok, jarIdle := ag.cookieMgr.AcquireOrMint("cap:"+jtiIdle, "")
+	jarIdle.SaveResponseCookies(targetURL, []string{"sid=secret-idle; Path=/; HttpOnly"})
+	ag.cookieMgr.Release(idleCookieKey) // Idle jar remains cached in RAM (refCount=0) until TTL or DeleteByPrefix.
+
+	capMux := mux.New(mux.Config{PoolSize: 1})
+	defer capMux.Close()
+	activeSess := &VisitorSession{
+		signalSessionID: "sess-cap-offline-cookie",
+		state:           StateAuthenticated,
+		role:            "capability",
+		capJTI:          jtiActive,
+		capExp:          now.Unix() + 3600,
+		cookieKey:       activeCookieKey,
+		cookieJar:       jarActive,
+		mux:             capMux,
+	}
+	activeSess.authDone.Store(true)
+	ag.sessMu.Lock()
+	ag.sessions[activeSess.signalSessionID] = activeSess
+	ag.sessMu.Unlock()
+
+	// Simulate external CLI `-revoke-cap` revoking BOTH JTIs on disk.
+	cliStore, err := NewCapabilityStoreWithFile(stateFile)
+	if err != nil {
+		t.Fatalf("open cliStore: %v", err)
+	}
+	if err := cliStore.Revoke(jtiActive); err != nil {
+		t.Fatalf("cliStore.Revoke(active): %v", err)
+	}
+	if err := cliStore.Revoke(jtiIdle); err != nil {
+		t.Fatalf("cliStore.Revoke(idle): %v", err)
+	}
+
+	// Even if ListPage() calls MaybeReload() BEFORE sweepCapabilitySessions(), pendingRevoked must not be lost!
+	_, _, _ = ag.capStore.ListPage(now, 0, 10)
+	ag.sweepCapabilitySessions(now, true)
+
+	// Attempting to resume either token must yield a brand-new empty jar (old cookies purged immediately from RAM!).
+	freshActiveKey, _, freshActive := ag.cookieMgr.AcquireOrMint("cap:"+jtiActive, activeTok)
+	defer ag.cookieMgr.Release(freshActiveKey)
+	if got := freshActive.BuildCookieHeaderWithContext(targetURL, proxy.CookieRequestContext{Method: "GET", SameOriginClient: true}); got != "" {
+		t.Fatalf("CA-04 regression: active revoked capability cookie jar was not purged: %q", got)
+	}
+	freshIdleKey, _, freshIdle := ag.cookieMgr.AcquireOrMint("cap:"+jtiIdle, idleTok)
+	defer ag.cookieMgr.Release(freshIdleKey)
+	if got := freshIdle.BuildCookieHeaderWithContext(targetURL, proxy.CookieRequestContext{Method: "GET", SameOriginClient: true}); got != "" {
+		t.Fatalf("CA-04 regression: idle revoked capability cookie jar was not purged: %q", got)
 	}
 }

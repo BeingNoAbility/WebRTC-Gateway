@@ -173,9 +173,10 @@ export class PeerSession {
   }
 
   private closeSignaling(): void {
-    if (this.signaling) {
-      this.signaling.close();
-      this.signaling = null;
+    const sig = this.signaling;
+    this.signaling = null;
+    if (sig) {
+      sig.close();
     }
   }
 
@@ -271,7 +272,7 @@ export class PeerSession {
     try {
       await sig.connect();
     } catch (err) {
-      if (this.generation !== gen || this.destroyed) return;
+      if (this.generation !== gen || this.destroyed || this.signaling !== sig) return;
       const msg = err instanceof Error ? err.message : 'Signaling failed';
       if (this.everAuthenticated) {
         this.scheduleSilentReconnect(msg);

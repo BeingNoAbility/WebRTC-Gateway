@@ -775,6 +775,7 @@ func TestHTTPProxy_StackedEncoding_Partial206Gzip_AndHeaderLimit502(t *testing.T
 		case "/r206-full":
 			w.Header().Set("Content-Type", "text/plain")
 			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"strong-206"`)
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(gz4k)-1, len(gz4k)))
 			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(gz4k)))
 			w.WriteHeader(http.StatusPartialContent)
@@ -932,15 +933,35 @@ func TestHTTPProxy_StackedEncoding_Partial206Gzip_AndHeaderLimit502(t *testing.T
 		t.Fatalf("P1-1 regression: intermediate zero-output stacked bomb bypassed guard: isEmpty=%v err=%v", zEmpty, zerr)
 	}
 
-	// 2. GW-07: zero-offset 206+gzip decompresses to exact plaintext; non-zero-offset 206+gzip stays raw.
+	// 2. GW-07 / EXT-03: complete-range 206+gzip normalizes to RFC-compliant 200 OK
+	// (stripped Content-Range/Content-Encoding/Content-Length, weakened strong ETag, exact plaintext);
+	// non-zero-offset 206+gzip stays raw passthrough.
+	assertNormalized206 := func(label string, hdr *protocol.ResponseHeaders, body []byte) {
+		t.Helper()
+		if hdr.Status != http.StatusOK || !bytes.Equal(body, payload4k) {
+			t.Fatalf("%s failed: status=%d len=%d", label, hdr.Status, len(body))
+		}
+		var sawWeakETag bool
+		for _, f := range hdr.Headers {
+			switch f.Name {
+			case "content-range", "content-encoding", "content-length":
+				t.Fatalf("%s: expected %q stripped after complete-range 206 decode, got %q", label, f.Name, f.Value)
+			case "etag":
+				if f.Value == `W/"strong-206"` {
+					sawWeakETag = true
+				} else {
+					t.Fatalf("%s: expected weakened ETag W/\"strong-206\", got %q", label, f.Value)
+				}
+			}
+		}
+		if !sawWeakETag {
+			t.Fatalf("%s: missing weakened ETag in headers=%v", label, hdr.Headers)
+		}
+	}
 	hdr206, body206 := doReq("/r206-full", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
-	if hdr206.Status != http.StatusPartialContent || !bytes.Equal(body206, payload4k) {
-		t.Fatalf("GW-07 r206-full failed: status=%d len=%d", hdr206.Status, len(body206))
-	}
+	assertNormalized206("GW-07 r206-full (sw-passthrough)", hdr206, body206)
 	hdr206NoGzip, body206NoGzip := doReq("/r206-full", protocol.FetchCtxSameOriginClient)
-	if hdr206NoGzip.Status != http.StatusPartialContent || !bytes.Equal(body206NoGzip, payload4k) {
-		t.Fatalf("GW-07 r206-full (agent-side decode) failed: status=%d len=%d", hdr206NoGzip.Status, len(body206NoGzip))
-	}
+	assertNormalized206("GW-07 r206-full (agent-side decode)", hdr206NoGzip, body206NoGzip)
 	hdr206NZ, body206NZ := doReq("/r206-nonzero", protocol.FetchCtxSameOriginClient|protocol.FetchCtxClientDecompressGzip)
 	if hdr206NZ.Status != http.StatusPartialContent || hdr206NZ.RespFlags != 0 || !bytes.Equal(body206NZ, gz4k[10:25]) {
 		t.Fatalf("GW-07 non-zero-offset 206 should remain raw passthrough: status=%d flags=%d len=%d", hdr206NZ.Status, hdr206NZ.RespFlags, len(body206NZ))
@@ -1613,5 +1634,229 @@ func TestRound9_ProxyCopyBufChunkAlignment(t *testing.T) {
 		if sz == 8 {
 			t.Fatalf("R-02 regression: observed 8-byte split micro-frame at index %d (all sizes=%v)", i, sizes)
 		}
+	}
+}
+
+func TestRangeRequestForcesIdentityAcceptEncoding(t *testing.T) {
+	var seenAcceptEncoding string
+	var seenRange string
+	fullBody := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAcceptEncoding = r.Header.Get("Accept-Encoding")
+		seenRange = r.Header.Get("Range")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("ETag", `"plain-range"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-9/%d", len(fullBody)))
+		w.Header().Set("Content-Length", "10")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(fullBody[:10])
+	}))
+	defer backend.Close()
+
+	pol, err := NewDestinationPolicy(backend.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, sm := newTestMuxPair(t)
+	go func() {
+		st, aerr := sm.AcceptStream(context.Background())
+		if aerr != nil {
+			return
+		}
+		reqHdr, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+		if derr != nil {
+			return
+		}
+		hp.HandleStream(st, reqHdr, "198.51.100.9", nil, nil)
+	}()
+
+	reqTLV, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind:     protocol.StreamKindHTTP,
+		FetchCtx: protocol.FetchCtxSameOriginClient | protocol.FetchCtxClientDecompressGzip,
+		Method:   http.MethodGet,
+		Target:   "/media.bin",
+		Headers: []protocol.HeaderField{
+			{Name: "range", Value: "bytes=0-9"},
+			{Name: "accept-encoding", Value: "gzip, deflate"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := cm.OpenStream(reqTLV, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rawHdr, err := st.ReadResponseHeaders(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := protocol.DecodeResponseHeaders(rawHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if seenRange != "bytes=0-9" {
+		t.Fatalf("expected Range forwarded to upstream, got %q", seenRange)
+	}
+	if seenAcceptEncoding != "identity" {
+		t.Fatalf("EXT-03 regression: expected Range request to force upstream Accept-Encoding=identity, got %q", seenAcceptEncoding)
+	}
+	if hdr.Status != http.StatusPartialContent || hdr.RespFlags != 0 || string(body) != "0123456789" {
+		t.Fatalf("expected native uncompressed 206 preserved, got status=%d flags=%d body=%q", hdr.Status, hdr.RespFlags, string(body))
+	}
+	var gotCR, gotETag string
+	for _, f := range hdr.Headers {
+		if f.Name == "content-range" {
+			gotCR = f.Value
+		}
+		if f.Name == "etag" {
+			gotETag = f.Value
+		}
+	}
+	if gotCR != fmt.Sprintf("bytes 0-9/%d", len(fullBody)) {
+		t.Fatalf("expected Content-Range preserved on native 206, got %q", gotCR)
+	}
+	if gotETag != `"plain-range"` {
+		t.Fatalf("expected strong ETag preserved on native 206, got %q", gotETag)
+	}
+}
+
+func TestSimpleErrorPreservesCookieRollbackDeltas(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/too-many-hdrs" {
+			w.Header().Add("Set-Cookie", "srv_ok=1; Path=/")
+			for i := 0; i < 1030; i++ {
+				w.Header().Add(fmt.Sprintf("X-Overflow-%04d", i), "1")
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	backendURL := backend.URL
+	defer backend.Close()
+
+	pol, err := NewDestinationPolicy(backendURL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar := NewProxyCookieJar()
+	seedDest, err := pol.Resolve("/", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar.SaveResponseCookies(pol.CookieURL(seedDest.URL), []string{"sid=secret_ho; Path=/; HttpOnly"})
+
+	cm, sm := newTestMuxPair(t)
+	go func() {
+		for {
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			go func() {
+				reqHdr, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+				if derr != nil {
+					return
+				}
+				hp.HandleStream(st, reqHdr, "198.51.100.10", jar, nil)
+			}()
+		}
+	}()
+
+	runReq := func(method, target string, hdrs []protocol.HeaderField, muts []protocol.CookieEntry) *protocol.ResponseHeaders {
+		t.Helper()
+		reqTLV, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:            protocol.StreamKindHTTP,
+			FetchCtx:        protocol.FetchCtxSameOriginClient,
+			Method:          method,
+			Target:          target,
+			Headers:         hdrs,
+			CookieMutations: muts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := cm.OpenStream(reqTLV, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		rawHdr, err := st.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatalf("ReadResponseHeaders(%s %s): %v", method, target, err)
+		}
+		respHdr, err := protocol.DecodeResponseHeaders(rawHdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(st)
+		return respHdr
+	}
+
+	hasHttpOnlyGuard := func(deltas []protocol.CookieEntry, name string) bool {
+		for _, d := range deltas {
+			if d.Name == name && d.HttpOnly && d.Value == "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	overwriteSid := []protocol.CookieEntry{
+		{Op: protocol.CookieOpSet, Name: "sid", Value: "attacker", Path: "/"},
+	}
+
+	// 1. 400 Bad Request (missing request body for declared Content-Length) preserves rollbackDeltas.
+	resp400 := runReq(http.MethodPost, "/missing-body", []protocol.HeaderField{
+		{Name: "content-length", Value: "10"},
+	}, overwriteSid)
+	if resp400.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", resp400.Status)
+	}
+	if !hasHttpOnlyGuard(resp400.CookieDeltas, "sid") {
+		t.Fatalf("CA-05 regression: 400 error dropped HttpOnly rollback CookieDelta, got %+v", resp400.CookieDeltas)
+	}
+
+	// 2. 502 Bad Gateway after SaveResponseCookies (>1024 upstream headers) preserves both rollback and saved Set-Cookie.
+	resp502Hdrs := runReq(http.MethodGet, "/too-many-hdrs", nil, overwriteSid)
+	if resp502Hdrs.Status != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", resp502Hdrs.Status)
+	}
+	if !hasHttpOnlyGuard(resp502Hdrs.CookieDeltas, "sid") {
+		t.Fatalf("CA-05 regression: 502 header-limit error dropped HttpOnly rollback CookieDelta, got %+v", resp502Hdrs.CookieDeltas)
+	}
+	sawSrvCookie := false
+	for _, d := range resp502Hdrs.CookieDeltas {
+		if d.Name == "srv_ok" && d.Value == "1" {
+			sawSrvCookie = true
+		}
+	}
+	if !sawSrvCookie {
+		t.Fatalf("CA-05 regression: 502 header-limit error dropped upstream Set-Cookie delta, got %+v", resp502Hdrs.CookieDeltas)
+	}
+
+	// 3. 502 Bad Gateway (upstream unreachable) preserves rollbackDeltas.
+	backend.Close()
+	resp502Dial := runReq(http.MethodGet, "/unreachable", nil, overwriteSid)
+	if resp502Dial.Status != http.StatusBadGateway {
+		t.Fatalf("expected 502 on closed upstream, got %d", resp502Dial.Status)
+	}
+	if !hasHttpOnlyGuard(resp502Dial.CookieDeltas, "sid") {
+		t.Fatalf("CA-05 regression: 502 dial-failure error dropped HttpOnly rollback CookieDelta, got %+v", resp502Dial.CookieDeltas)
 	}
 }

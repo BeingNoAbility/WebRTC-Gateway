@@ -96,7 +96,21 @@ func ResolveBool(cliVal, cliSet bool, envName string, cfgPtr *bool, cfgBool, def
 
 // ResolveInt merges an integer flag with strict priority: CLI flag > Env > YAML > defaultVal,
 // validating minVal <= v <= maxVal (when maxVal > 0) whenever an explicit value is supplied.
+// Prefer ResolveIntPtr with a `*int` YAML struct field so an explicit `0` in YAML is validated
+// Fail-Closed instead of silently falling back to defaultVal.
 func ResolveInt(cliVal int, cliSet bool, envName string, cfgVal, defaultVal, minVal, maxVal int) (int, error) {
+	var cfgPtr *int
+	if cfgVal != 0 {
+		v := cfgVal
+		cfgPtr = &v
+	}
+	return ResolveIntPtr(cliVal, cliSet, envName, cfgPtr, defaultVal, minVal, maxVal)
+}
+
+// ResolveIntPtr merges an integer flag with strict priority: CLI flag > Env > YAML (*int) > defaultVal,
+// validating minVal <= v <= maxVal (when maxVal > 0) whenever an explicit value is supplied
+// (including an explicit YAML `0` or negative value).
+func ResolveIntPtr(cliVal int, cliSet bool, envName string, cfgPtr *int, defaultVal, minVal, maxVal int) (int, error) {
 	var val int
 	var set bool
 	switch {
@@ -111,12 +125,12 @@ func ResolveInt(cliVal int, cliSet bool, envName string, cfgVal, defaultVal, min
 		if envSet {
 			return n, nil
 		}
-		if cfgVal != 0 {
-			val = cfgVal
+		if cfgPtr != nil {
+			val = *cfgPtr
 			set = true
 		}
-	case cfgVal != 0:
-		val = cfgVal
+	case cfgPtr != nil:
+		val = *cfgPtr
 		set = true
 	}
 	if !set {

@@ -408,3 +408,33 @@ func TestRound8_SignalPreflightChecks(t *testing.T) {
 		t.Fatalf("expected valid matching -tls-cert to pass -check, got: %v", err)
 	}
 }
+
+func TestYAML_MaxIPZeroFailsClosed(t *testing.T) {
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("MAX_IP_CONNS", "")
+	t.Setenv("MAX_IP_MSGS", "")
+	t.Setenv("CONFIG_FILE", "")
+
+	dir := t.TempDir()
+	connsZeroCfg := filepath.Join(dir, "signal-conns-zero.yaml")
+	if err := os.WriteFile(connsZeroCfg, []byte("addr: 127.0.0.1:18111\ndev: true\nallow_anonymous_agents: true\nmax_ip_conns: 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-config", connsZeroCfg, "-check"}); err == nil {
+		t.Fatal("CA-02 regression: YAML max_ip_conns: 0 must fail closed instead of falling back to default")
+	}
+
+	msgsZeroCfg := filepath.Join(dir, "signal-msgs-zero.yaml")
+	if err := os.WriteFile(msgsZeroCfg, []byte("addr: 127.0.0.1:18112\ndev: true\nallow_anonymous_agents: true\nmax_ip_msgs: 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-config", msgsZeroCfg, "-check"}); err == nil {
+		t.Fatal("CA-02 regression: YAML max_ip_msgs: 0 must fail closed instead of falling back to default")
+	}
+
+	// Explicit CLI override wins over YAML 0.
+	if err := runSignal([]string{"-config", connsZeroCfg, "-max-ip-conns", "32", "-check"}); err != nil {
+		t.Fatalf("expected CLI -max-ip-conns 32 to override YAML 0, got: %v", err)
+	}
+}
