@@ -172,7 +172,11 @@ func (p *HTTPProxy) HandleStream(
 	upstreamHeaders := p.policy.SanitizeRequestHeaders(
 		reqHdr.Headers, reqHdr.FetchCtx, method, dest, clientIP, jar, false, readonly,
 	)
-	if clientAcceptsGzip && !clientAcceptsSSE && !hasRangeHeader && !isHead && upstreamHeaders.Get("Accept-Encoding") == "" {
+	if hasRangeHeader {
+		// RFC 9110 §14.2/§14.4: force identity representation so byte ranges stay in
+		// plaintext space instead of colliding with Content-Encoding decompression.
+		upstreamHeaders.Set("Accept-Encoding", "identity")
+	} else if clientAcceptsGzip && !clientAcceptsSSE && !isHead && upstreamHeaders.Get("Accept-Encoding") == "" {
 		upstreamHeaders.Set("Accept-Encoding", "gzip")
 	}
 
@@ -188,7 +192,7 @@ func (p *HTTPProxy) HandleStream(
 		bodyReader = io.NopCloser(stream)
 	} else if declaredContentLen > 0 {
 		// M-15: Non-GET/HEAD with Content-Length > 0 and no request body is 400 Bad Request, not 502.
-		p.writeSimpleError(stream, isHead, http.StatusBadRequest, "missing request body for declared Content-Length")
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadRequest, "missing request body for declared Content-Length", rollbackDeltas)
 		return
 	}
 
@@ -198,7 +202,7 @@ func (p *HTTPProxy) HandleStream(
 	}
 	httpReq, err := http.NewRequestWithContext(reqCtx, method, dest.URL.String(), bodyReader)
 	if err != nil {
-		p.writeSimpleError(stream, isHead, http.StatusBadRequest, "invalid request")
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadRequest, "invalid request", rollbackDeltas)
 		return
 	}
 	httpReq.Header = upstreamHeaders
@@ -213,7 +217,7 @@ func (p *HTTPProxy) HandleStream(
 			return
 		}
 		logUpstreamFailure(&p.errLogGate, "HTTPProxy", p.policy.TargetHostPort, err)
-		p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream request failed")
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream request failed", rollbackDeltas)
 		return
 	}
 	stopCancelClose := context.AfterFunc(stream.Context(), func() {
@@ -276,7 +280,7 @@ func (p *HTTPProxy) HandleStream(
 		}
 		if allSupported {
 			if len(ceTokens) > maxStackedContentEncodings {
-				p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream response has too many Content-Encoding layers")
+				p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream response has too many Content-Encoding layers", cookieDeltas)
 				return
 			}
 			agentDecompressEncs = ceTokens
@@ -291,7 +295,7 @@ func (p *HTTPProxy) HandleStream(
 			if stream.Context().Err() != nil {
 				return
 			}
-			p.writeSimpleError(stream, isHead, http.StatusBadGateway, "upstream compressed response invalid")
+			p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream compressed response invalid", cookieDeltas)
 			return
 		}
 		if isEmpty {
@@ -314,6 +318,7 @@ func (p *HTTPProxy) HandleStream(
 		}
 	}
 	swDecompressGzip := passthroughGzip || compressGzip
+	decompressedPartial := isPartial && (passthroughGzip || len(agentDecompressEncs) > 0)
 	stripContentEncoding := swDecompressGzip || len(agentDecompressEncs) > 0
 	// Upstream Content-Length represents compressed bytes when upstream sent Content-Encoding
 	// (passthroughGzip or agentDecompressEncs), so it MUST be stripped. When Agent applies
@@ -335,13 +340,18 @@ func (p *HTTPProxy) HandleStream(
 		if stripContentLength && lk == "content-length" {
 			continue
 		}
+		if decompressedPartial && lk == "content-range" {
+			// RFC 9110 §14.4: compressed-space Content-Range is invalid once decoded to plaintext.
+			continue
+		}
 		for _, v := range vals {
 			if lk == "location" {
 				v = p.policy.RewriteLocationHeader(v, dest)
-			} else if lk == "etag" && len(agentDecompressEncs) > 0 {
+			} else if lk == "etag" && (len(agentDecompressEncs) > 0 || decompressedPartial) {
 				// RFC 9110 §8.8.3.3 / §13.1.5: weaken strong ETag when Agent permanently removes
-				// non-negotiated Content-Encoding so If-None-Match 304 still works while preventing
-				// If-Range + 206 byte-range splicing of compressed bytes onto decoded plaintext.
+				// non-negotiated Content-Encoding or normalizes a decompressed complete-range 206,
+				// so If-None-Match 304 still works while preventing If-Range + 206 byte-range splicing
+				// of compressed bytes onto decoded plaintext.
 				trimmed := strings.TrimSpace(v)
 				if strings.HasPrefix(trimmed, "\"") {
 					v = "W/" + trimmed
@@ -360,10 +370,15 @@ func (p *HTTPProxy) HandleStream(
 		respFlags |= protocol.RespFlagDecompressGzip
 	}
 	if resp.StatusCode < 100 || resp.StatusCode > 599 {
-		p.writeSimpleError(stream, isHead, http.StatusBadGateway, "invalid upstream HTTP status")
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "invalid upstream HTTP status", cookieDeltas)
 		return
 	}
 	statusCode := uint16(resp.StatusCode)
+	if decompressedPartial && statusCode == http.StatusPartialContent {
+		// RFC 9110 §14.4: a decompressed complete-range 206 no longer carries Content-Range;
+		// normalize status to 200 OK so status, headers, and full plaintext body are consistent.
+		statusCode = http.StatusOK
+	}
 	cookieEntries := prepareResponseCookieEntries(cookieDeltas)
 	respTLV, err := encodeBoundedResponseHeaders(statusCode, respFlags, outFields, cookieEntries)
 	if err != nil {
@@ -373,7 +388,7 @@ func (p *HTTPProxy) HandleStream(
 		} else if errors.Is(err, protocol.ErrTLVTooManyHeaders) {
 			msg = "upstream response headers exceed gateway limit (1024 headers)"
 		}
-		p.writeSimpleError(stream, isHead, http.StatusBadGateway, msg)
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, msg, cookieDeltas)
 		return
 	}
 
@@ -498,15 +513,24 @@ func (p *HTTPProxy) WriteForbidden(stream *mux.Stream, isHead bool, msg string) 
 }
 
 func (p *HTTPProxy) writeSimpleError(stream *mux.Stream, isHead bool, status uint16, msg string) {
+	p.writeSimpleErrorWithCookies(stream, isHead, status, msg, nil)
+}
+
+func (p *HTTPProxy) writeSimpleErrorWithCookies(stream *mux.Stream, isHead bool, status uint16, msg string, deltas []CookieDelta) {
 	body := []byte(msg + "\n")
-	respTLV, err := protocol.EncodeResponseHeaders(&protocol.ResponseHeaders{
-		Status: status,
-		Headers: []protocol.HeaderField{
-			{Name: "content-type", Value: "text/plain; charset=utf-8"},
-			{Name: "content-length", Value: fmt.Sprintf("%d", len(body))},
-			{Name: "cache-control", Value: "no-store"},
-		},
-	})
+	headers := []protocol.HeaderField{
+		{Name: "content-type", Value: "text/plain; charset=utf-8"},
+		{Name: "content-length", Value: fmt.Sprintf("%d", len(body))},
+		{Name: "cache-control", Value: "no-store"},
+	}
+	cookieEntries := prepareResponseCookieEntries(deltas)
+	respTLV, err := encodeBoundedResponseHeaders(status, 0, headers, cookieEntries)
+	if err != nil && len(cookieEntries) > 0 {
+		respTLV, err = protocol.EncodeResponseHeaders(&protocol.ResponseHeaders{
+			Status:  status,
+			Headers: headers,
+		})
+	}
 	if err != nil {
 		stream.Reset(protocol.ErrCodeInternalError)
 		return
