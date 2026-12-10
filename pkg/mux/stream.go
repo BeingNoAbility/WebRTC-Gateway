@@ -241,7 +241,6 @@ func (s *Stream) onInboundHeaders(flags uint8, payload []byte) {
 	s.hdrComplete = true
 	fin := (flags & protocol.FlagFin) != 0
 	s.hasReqBody = !fin
-	s.hdrReadyOnce.Do(func() { close(s.hdrReadyCh) })
 	s.hdrMu.Unlock()
 
 	if fin {
@@ -249,7 +248,11 @@ func (s *Stream) onInboundHeaders(flags uint8, payload []byte) {
 		s.remoteFin = true
 		s.inMu.Unlock()
 		s.signalInbound()
+		s.maybeDetachIfBothClosed()
 	}
+	// Close hdrReadyCh strictly AFTER updating remoteFin and detaching completed streams so
+	// callers unblocking from ReadResponseHeaders observe happens-before slot release.
+	s.hdrReadyOnce.Do(func() { close(s.hdrReadyCh) })
 
 	if !s.isClient {
 		s.mux.deliverAcceptedStream(s)

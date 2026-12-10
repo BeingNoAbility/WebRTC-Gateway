@@ -863,3 +863,47 @@ func TestOpenStreamLimitReachedReturnsSentinel(t *testing.T) {
 		t.Fatalf("expected ErrStreamLimitReached on second stream, got %v", err)
 	}
 }
+
+func TestAttachControlDC_AfterCloseClosesDC(t *testing.T) {
+	m := New(Config{PoolSize: 1})
+	m.Close()
+	dc, _ := newMockDCPair()
+	m.AttachControlDC(dc)
+	if !dc.closed.Load() {
+		t.Fatal("CA-09 regression: AttachControlDC after Mux.Close must close the late control DataChannel")
+	}
+}
+
+func TestStream_ClientHeadersFinDetachesImmediately(t *testing.T) {
+	cm, sm, _, _ := newPair(t, 1, Config{}, Config{})
+
+	reqTLV, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind: protocol.StreamKindHTTP, Method: "HEAD", Target: "/head-only",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := cm.OpenStream(reqTLV, false) // localFin=true on HEADERS
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srvSt, err := sm.AcceptStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	respTLV, err := protocol.EncodeResponseHeaders(&protocol.ResponseHeaders{Status: 204})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvSt.WriteHeaders(respTLV, true); err != nil { // remoteFin=true on HEADERS
+		t.Fatal(err)
+	}
+	if _, err := st.ReadResponseHeaders(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Both sides sent FlagFin on HEADERS -> client stream MUST already be detached without waiting for st.Close().
+	if got := cm.activeStreams.Load(); got != 0 {
+		t.Fatalf("CA-10 regression: expected client stream detached after HEADERS+FlagFin, active=%d", got)
+	}
+}

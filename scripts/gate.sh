@@ -115,7 +115,7 @@ step "Go unit & integration tests (-race -short -tags embedweb)"
 go test -race -short -tags embedweb ./...
 
 step "Go fuzz smoke tests"
-for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling; do
+for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling ./pkg/agent; do
   fuzz_tests=$(go test -list '^Fuzz' "$pkg" 2>/dev/null | grep '^Fuzz' || true)
   for ft in $fuzz_tests; do
     go test -run='^$' -fuzz="^${ft}\$" -fuzztime=20000x "$pkg"

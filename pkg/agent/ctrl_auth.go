@@ -435,8 +435,14 @@ func (a *Agent) handleCapabilityRPC(sess *VisitorSession, raw []byte) {
 
 	var req capReqEnvelope
 	if err := json.Unmarshal(raw, &req); err != nil {
+		if len(req.ReqID) > maxCapReqIDLen {
+			req.ReqID = ""
+		}
 		a.sendCapResp(sess, m, req.ReqID, false, "invalid cap request", nil)
 		return
+	}
+	if len(req.ReqID) > maxCapReqIDLen {
+		req.ReqID = ""
 	}
 
 	now := time.Now()
@@ -497,13 +503,12 @@ func (a *Agent) handleCapabilityRPC(sess *VisitorSession, raw []byte) {
 			limit = MaxCapListLimit
 		}
 		items, total, hasMore := a.capStore.ListPage(now, offset, limit)
-		a.sendCapResp(sess, m, req.ReqID, true, "", map[string]any{
-			"items":    items,
-			"total":    total,
-			"offset":   offset,
-			"limit":    limit,
-			"has_more": hasMore,
-		})
+		raw, merr := marshalBoundedCapListResp(req.ReqID, items, total, offset, limit, hasMore)
+		if merr != nil {
+			a.sendCapResp(sess, m, req.ReqID, false, "response payload exceeds control limit", nil)
+			return
+		}
+		a.sendRawCapResp(sess, m, req.ReqID, raw)
 
 	case "revoke":
 		jti := strings.TrimSpace(req.JTI)
@@ -529,6 +534,57 @@ func (a *Agent) handleCapabilityRPC(sess *VisitorSession, raw []byte) {
 	}
 }
 
+// marshalBoundedCapListResp serializes CAP_RESP(list) without HTML escaping and trims the page
+// tail via binary search whenever the serialized payload would exceed MaxControlJSONSize (128 KiB),
+// accurately adjusting `limit` and `has_more` so Owners can paginate cleanly without killing their session.
+func marshalBoundedCapListResp(reqID string, items []CapabilityRecord, total, offset, requestedLimit int, baseHasMore bool) ([]byte, error) {
+	build := func(slice []CapabilityRecord, lim int, hasMore bool) ([]byte, error) {
+		if slice == nil {
+			slice = []CapabilityRecord{}
+		}
+		return marshalNoHTMLEscape(map[string]any{
+			"req_id":   reqID,
+			"ok":       true,
+			"items":    slice,
+			"total":    total,
+			"offset":   offset,
+			"limit":    lim,
+			"has_more": hasMore,
+		})
+	}
+
+	raw, err := build(items, requestedLimit, baseHasMore)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) <= protocol.MaxControlJSONSize {
+		return raw, nil
+	}
+	if len(items) == 0 {
+		return nil, protocol.ErrInvalidPayloadSize
+	}
+
+	lo, hi := 1, len(items)-1
+	var best []byte
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		cand, cerr := build(items[:mid], mid, true)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if len(cand) <= protocol.MaxControlJSONSize {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best != nil {
+		return best, nil
+	}
+	return nil, protocol.ErrInvalidPayloadSize
+}
+
 func (a *Agent) sendCapResp(sess *VisitorSession, m *mux.Mux, reqID string, ok bool, errMsg string, data map[string]any) {
 	out := map[string]any{
 		"req_id": reqID,
@@ -540,8 +596,35 @@ func (a *Agent) sendCapResp(sess *VisitorSession, m *mux.Mux, reqID string, ok b
 	for k, v := range data {
 		out[k] = v
 	}
-	raw, _ := json.Marshal(out)
+	raw, err := marshalNoHTMLEscape(out)
+	if err != nil {
+		fallback, _ := marshalNoHTMLEscape(map[string]any{
+			"req_id": reqID,
+			"ok":     false,
+			"error":  "failed to encode capability response",
+		})
+		a.sendRawCapResp(sess, m, reqID, fallback)
+		return
+	}
+	a.sendRawCapResp(sess, m, reqID, raw)
+}
+
+func (a *Agent) sendRawCapResp(sess *VisitorSession, m *mux.Mux, reqID string, raw []byte) {
 	if err := m.SendControlFrame(protocol.TypeCapResp, raw); err != nil {
+		if errors.Is(err, protocol.ErrInvalidPayloadSize) {
+			safeReqID := reqID
+			if len(safeReqID) > maxCapReqIDLen {
+				safeReqID = ""
+			}
+			fallback, ferr := marshalNoHTMLEscape(map[string]any{
+				"req_id": safeReqID,
+				"ok":     false,
+				"error":  "response payload exceeds control limit",
+			})
+			if ferr == nil && m.SendControlFrame(protocol.TypeCapResp, fallback) == nil {
+				return
+			}
+		}
 		go a.closeSession(sess)
 	}
 }

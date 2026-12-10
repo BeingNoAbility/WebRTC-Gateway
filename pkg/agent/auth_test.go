@@ -929,3 +929,51 @@ func newAgentTestMuxPair(t *testing.T, onClientCtrl func(*protocol.Frame)) (*mux
 	})
 	return cm, sm
 }
+
+func TestCapabilityStoreReadOnly_NoDiskWritesAndRejectsMutators(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	seed, err := NewCapabilityStoreWithFile(stateFile)
+	if err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+	now := time.Now()
+	if err := seed.Track(CapabilityPayload{V: CapabilityVersion, JTI: "cap-ro-1", Node: "nas", Exp: now.Unix() + 3600}); err != nil {
+		t.Fatalf("seed Track: %v", err)
+	}
+	if err := seed.Revoke("cap-ro-rev"); err != nil {
+		t.Fatalf("seed Revoke: %v", err)
+	}
+	// Remove .lock created by writer so we can prove ReadOnly never recreates it.
+	_ = os.Remove(stateFile + ".lock")
+
+	ro, err := NewCapabilityStoreWithFileReadOnly(stateFile)
+	if err != nil {
+		t.Fatalf("NewCapabilityStoreWithFileReadOnly: %v", err)
+	}
+	if !ro.IsRevoked("cap-ro-rev") {
+		t.Fatal("expected read-only store to load persisted revocation tombstone")
+	}
+	items, total, _ := ro.ListPage(now, 0, 10)
+	if total != 1 || len(items) != 1 || items[0].Payload.JTI != "cap-ro-1" {
+		t.Fatalf("expected 1 tracked record in read-only store, got total=%d items=%+v", total, items)
+	}
+	if _, statErr := os.Stat(stateFile + ".lock"); !os.IsNotExist(statErr) {
+		t.Fatalf("EXT-06 regression: NewCapabilityStoreWithFileReadOnly created %s.lock", stateFile)
+	}
+	if err := ro.Track(CapabilityPayload{V: CapabilityVersion, JTI: "cap-ro-write", Node: "nas", Exp: now.Unix() + 3600}); err == nil {
+		t.Fatal("expected Track on read-only CapabilityStore to fail closed")
+	}
+	if err := ro.Revoke("cap-ro-1"); err == nil {
+		t.Fatal("expected Revoke on read-only CapabilityStore to fail closed")
+	}
+
+	// Corrupt state file must still fail closed in read-only mode.
+	corruptFile := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptFile, []byte("{bad json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCapabilityStoreWithFileReadOnly(corruptFile); err == nil {
+		t.Fatal("expected NewCapabilityStoreWithFileReadOnly to fail closed on corrupt JSON")
+	}
+}

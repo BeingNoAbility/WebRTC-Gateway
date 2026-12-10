@@ -488,7 +488,7 @@ func (dp *DomainPolicy) CheckWSOrigin(r *http.Request) bool {
 	}
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-		u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(origin, "#") {
 		return false
 	}
 	oHost := strings.ToLower(u.Hostname())

@@ -62,7 +62,7 @@ type agentFileConfig struct {
 	TURNURL             string `yaml:"turn_url"`
 	TURNUser            string `yaml:"turn_user"`
 	TURNPass            string `yaml:"turn_pass"`
-	MaxStreams          int    `yaml:"max_streams"`
+	MaxStreams          *int   `yaml:"max_streams"`
 	MetricsAddr         string `yaml:"metrics_addr"`
 	PortalURL           string `yaml:"portal_url"`
 	CrossOriginIsolated bool   `yaml:"cross_origin_isolated"`
@@ -212,8 +212,8 @@ func runAgent(args []string) error {
 		*ptr = v
 		return nil
 	}
-	resolveInt := func(flagName, envName string, fileVal, defaultVal, minVal, maxVal int, ptr *int) error {
-		v, err := config.ResolveInt(*ptr, explicit[flagName], envName, fileVal, defaultVal, minVal, maxVal)
+	resolveInt := func(flagName, envName string, fileVal *int, defaultVal, minVal, maxVal int, ptr *int) error {
+		v, err := config.ResolveIntPtr(*ptr, explicit[flagName], envName, fileVal, defaultVal, minVal, maxVal)
 		if err != nil {
 			return err
 		}
@@ -601,6 +601,7 @@ func runAgent(args []string) error {
 		TURNPass:            resolvedTurnPass,
 		MaxGlobalStream:     *maxStreams,
 		CrossOriginIsolated: *crossOriginIsolated,
+		ReadOnly:            *checkFlag,
 	})
 	if err != nil {
 		return fmt.Errorf("startup rejected: %w", err)

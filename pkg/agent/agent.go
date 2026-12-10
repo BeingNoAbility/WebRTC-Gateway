@@ -91,6 +91,7 @@ type Config struct {
 	MaxGlobalStream     int
 	PoolSize            int
 	CrossOriginIsolated bool                // Opt-in: advertise COOP/COEP isolation preference to Portal
+	ReadOnly            bool                // Dry-run (-check): strictly read-only state validation, zero disk writes/locks
 	SendSignal          func(msg any) error // Injectable signaling sender for tests
 }
 
@@ -295,7 +296,13 @@ func New(cfg Config) (*Agent, error) {
 	if statePath == "" && cfg.Identity.KeyPath != "" {
 		statePath = cfg.Identity.KeyPath + ".state.json"
 	}
-	capStore, err := NewCapabilityStoreWithFile(statePath)
+	var capStore *CapabilityStore
+	var err error
+	if cfg.ReadOnly {
+		capStore, err = NewCapabilityStoreWithFileReadOnly(statePath)
+	} else {
+		capStore, err = NewCapabilityStoreWithFile(statePath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("agent: load capability state: %w", err)
 	}
@@ -338,7 +345,9 @@ func New(cfg Config) (*Agent, error) {
 		sigSend:       cfg.SendSignal,
 		sessions:      make(map[string]*VisitorSession),
 	}
-	go a.expirySweepLoop()
+	if !cfg.ReadOnly {
+		go a.expirySweepLoop()
+	}
 	return a, nil
 }
 
@@ -401,8 +410,14 @@ func (a *Agent) sweepCapabilitySessions(now time.Time, fullSweep bool) {
 	}
 	// Reload external CLI changes OUTSIDE a.sessMu so no disk I/O or flock runs under session locks.
 	a.capStore.MaybeReload()
+	// Purge SessionCookieManager jars immediately for any JTIs newly revoked via external CLI
+	// `-revoke-cap` (even if the capability session already disconnected and left an idle jar in RAM).
+	for _, jti := range a.capStore.DrainPendingRevoked() {
+		a.cookieMgr.DeleteByPrefix("cap:" + jti + ":")
+	}
 	nowUnix := now.Unix()
 	var victims []*VisitorSession
+	var revokedJTIs []string
 	a.sessMu.Lock()
 	for _, s := range a.sessions {
 		s.mu.Lock()
@@ -410,10 +425,16 @@ func (a *Agent) sweepCapabilitySessions(now time.Time, fullSweep bool) {
 		revoked := s.state == StateAuthenticated && s.capJTI != "" && a.capStore.IsRevoked(s.capJTI)
 		if (expired || revoked) && !s.capCloseScheduled.Load() {
 			victims = append(victims, s)
+			if revoked {
+				revokedJTIs = append(revokedJTIs, s.capJTI)
+			}
 		}
 		s.mu.Unlock()
 	}
 	a.sessMu.Unlock()
+	for _, jti := range revokedJTIs {
+		a.cookieMgr.DeleteByPrefix("cap:" + jti + ":")
+	}
 	for _, s := range victims {
 		a.closeSession(s)
 	}

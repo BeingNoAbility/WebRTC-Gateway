@@ -42,8 +42,8 @@ type serverFileConfig struct {
 	DevMode              bool   `yaml:"dev"`
 	AllowSameSiteSandbox bool   `yaml:"allow_same_site_sandbox"`
 	AllowAllOrigins      bool   `yaml:"allow_all_origins"`
-	MaxIPConns           int    `yaml:"max_ip_conns"`
-	MaxIPMessages        int    `yaml:"max_ip_msgs"`
+	MaxIPConns           *int   `yaml:"max_ip_conns"`
+	MaxIPMessages        *int   `yaml:"max_ip_msgs"`
 	TrustedProxies       string `yaml:"trusted_proxies"`
 	ClientIPHeader       string `yaml:"client_ip_header"`
 	MetricsAddr          string `yaml:"metrics_addr"`
@@ -177,11 +177,11 @@ func runSignal(args []string) error {
 	if err != nil {
 		return err
 	}
-	maxIPConns, err := config.ResolveInt(*maxIPConnsFlag, explicit["max-ip-conns"], "MAX_IP_CONNS", fileCfg.MaxIPConns, signaling.DefaultMaxIPConns, 1, 10000)
+	maxIPConns, err := config.ResolveIntPtr(*maxIPConnsFlag, explicit["max-ip-conns"], "MAX_IP_CONNS", fileCfg.MaxIPConns, signaling.DefaultMaxIPConns, 1, 10000)
 	if err != nil {
 		return err
 	}
-	maxIPMsgs, err := config.ResolveInt(*maxIPMsgsFlag, explicit["max-ip-msgs"], "MAX_IP_MSGS", fileCfg.MaxIPMessages, signaling.DefaultMaxIPMessages, 1, 100000)
+	maxIPMsgs, err := config.ResolveIntPtr(*maxIPMsgsFlag, explicit["max-ip-msgs"], "MAX_IP_MSGS", fileCfg.MaxIPMessages, signaling.DefaultMaxIPMessages, 1, 100000)
 	if err != nil {
 		return err
 	}

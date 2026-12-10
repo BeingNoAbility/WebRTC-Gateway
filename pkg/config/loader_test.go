@@ -113,6 +113,22 @@ func TestResolveHelpers_Precedence(t *testing.T) {
 	if n, err := ResolveInt(0, false, "TEST_INT_P", 0, 64, 1, 100); err != nil || n != 64 {
 		t.Fatalf("expected default 64, got (%d, %v)", n, err)
 	}
+
+	// ResolveIntPtr distinguishes absent YAML (nil -> default) from explicit YAML 0 (Fail-Closed).
+	zeroVal := 0
+	if _, err := ResolveIntPtr(0, false, "TEST_INT_P", &zeroVal, 64, 1, 100); err == nil {
+		t.Fatal("expected explicit YAML *int=0 to fail closed")
+	}
+	if n, err := ResolveIntPtr(0, false, "TEST_INT_P", nil, 64, 1, 100); err != nil || n != 64 {
+		t.Fatalf("expected nil YAML *int to fall back to default 64, got (%d, %v)", n, err)
+	}
+	t.Setenv("TEST_INT_P", "42")
+	if n, err := ResolveIntPtr(0, false, "TEST_INT_P", &zeroVal, 64, 1, 100); err != nil || n != 42 {
+		t.Fatalf("expected env 42 to override YAML *int=0, got (%d, %v)", n, err)
+	}
+	if n, err := ResolveIntPtr(88, true, "TEST_INT_P", &zeroVal, 64, 1, 100); err != nil || n != 88 {
+		t.Fatalf("expected CLI 88 to override env and YAML, got (%d, %v)", n, err)
+	}
 }
 
 func TestResolveSecret_FileEnvPriority(t *testing.T) {

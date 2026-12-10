@@ -242,6 +242,13 @@ func (m *Mux) ChunkSize() int {
 
 func (m *Mux) AttachControlDC(dc DataChannel) {
 	m.ctrlSendMu.Lock()
+	if m.closed.Load() {
+		m.ctrlSendMu.Unlock()
+		if dc != nil {
+			_ = dc.Close()
+		}
+		return
+	}
 	m.ctrlDC = dc
 	m.ctrlSendMu.Unlock()
 }

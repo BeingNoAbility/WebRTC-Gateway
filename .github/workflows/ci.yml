@@ -77,7 +77,7 @@ jobs:
 
       - name: Run Go Fuzz Smoke Tests
         run: |
-          for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling; do
+          for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling ./pkg/agent; do
             fuzz_tests=$(go test -list '^Fuzz' "$pkg" 2>/dev/null | grep '^Fuzz' || true)
             for ft in $fuzz_tests; do
               go test -run='^$' -fuzz="^${ft}\$" -fuzztime=20000x "$pkg"
