@@ -17,7 +17,7 @@ node scripts/bump-version.mjs X.Y.Z
 随后人工更新两处发布正文，并核验全部版本一致性：
 
 - `CHANGELOG.md`：将 `[Unreleased]` 折叠为 `## [vX.Y.Z] - YYYY-MM-DD`（保留历史条目）；
-- `docs/RELEASE_NOTES.md`：仅保留当前单一版本摘要与对应 `vX.Y.Z` 的 `docker pull` 命令；
+- `docs/RELEASE_NOTES.md`：仅保留当前单一版本摘要与对应 `vX.Y.Z` 的 `docker pull` 命令；每条变更**必须用一行面向使用者的简明描述**说明修复或新增了什么，并在行末链接至对应 GitHub commit（所有技术细节写在对应 commit 的提交说明正文中，因此须先提交功能/修复 commit 再编写 `docs/RELEASE_NOTES.md` 并提交 `release: vX.Y.Z`）；
 - `docs/TODO.md`（含 `docs/en/TODO.md`）：清理本版本已完成的演进待办条目，核对下一里程碑优先级；
 - 若在预发布与正式版之间切换，同步核对 `README.md` 与 `README_en.md` 顶部的版本状态描述。
 

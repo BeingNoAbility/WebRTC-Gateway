@@ -16,7 +16,7 @@
 
 ### 1. Service Worker 与补丁巨石拆解
 
-- **`TD-FE-01` 拆解 `web/src/sw/fetch_router.ts`（约 2,360 行）**：按职责拆分为 `csp_rewriter.ts`（CSP 解析与 nonce 改写）、`response_headers.ts`（状态码表 / 头净化 / RFC 5987）、`request_headers.ts`（请求头与 Fetch Metadata / WebDAV 改写）、`fetch_auth.ts`（抗 CSRF 门禁）、`gateway_pages.ts`（网关合成错误与跨源提示页）、`download_handler.ts`（复主路由通用隧道辅助，消除重复逻辑），使 `fetch_router.ts` 收敛至 ~350–400 行纯编排层。
+- **`TD-FE-01` 拆解 `web/src/sw/fetch_router.ts`（约 2,360 行）**：按职责拆分为 `csp_rewriter.ts`（CSP 解析与 nonce 改写，拆解时顺带支持带路径的 `backendOrigin/path` 源表达式改写）、`response_headers.ts`（状态码表 / 头净化 / RFC 5987）、`request_headers.ts`（请求头与 Fetch Metadata / WebDAV 改写）、`fetch_auth.ts`（抗 CSRF 门禁）、`gateway_pages.ts`（网关合成错误与跨源提示页）、`download_handler.ts`（复主路由通用隧道辅助，消除重复逻辑），使 `fetch_router.ts` 收敛至 ~350–400 行纯编排层。
 - **`TD-FE-02` 拆解 `web/src/sw/session_registry.ts`（约 1,670 行）**：抽离 `enter_nonce_store.ts`、`download_token_store.ts`、`child_nav_queue.ts` 与 `client_pruner.ts`，统一泛型有界 TTL 集合淘汰逻辑，让 `SessionRegistry` 专注 `TabSession` 生命周期与 `clientId ↔ tabId` 绑定。
 - **`TD-FE-03` 拆解 `web/src/patch/cookie_patch.ts`（约 1,084 行）与 `nav_patch.ts`（约 635 行）**：将 `cookie_patch.ts` 按 3 层拆为 `cookie_parser.ts`、`cookie_store.ts`（W3C CookieStore Polyfill）与 `cookie_patch.ts`；将 `nav_patch.ts` 单一 553 行闭包拆分为 `download_patch.ts`、`form_iframe_patch.ts`、`worker_patch.ts`、`route_sync_patch.ts`；并将 `child_iframe_patch.ts`（约 790 行）中的约 360 行 `patchChildWindow` 闭包提炼为 `ChildRealmBridge` 类。
 - **`TD-FE-04` 拆解 `web/src/portal/core/bridge.ts`（约 1,030 行）、`sw/stream_bridge.ts`（约 810 行）与 `portal/ui/modals.ts`（约 550 行）**：`TunnelBridge` 拆出 `http_bridge.ts` 与 `ws_bridge.ts`；`stream_bridge.ts` 拆出 `request_body.ts`；`modals.ts` 按认证 / TOFU / 分享 / 网络设置四个弹窗独立拆分。
@@ -25,8 +25,8 @@
 ### 2. 跨边界类型契约、构建产物与测试治理
 
 - **`TD-FE-06` 统一前端 IPC 契约与全局声明**：将 Portal ↔ Bridge ↔ SW ↔ Patch 之间 25+ 种未入契约的 `postMessage` 载荷纳入 `web/src/shared/ipc.ts` 的可辨识联合类型与运行期守卫（移除 `bridge.ts` 中的 `as unknown as` 强转）；在 `web/src/env.d.ts` 中显式声明全部 7 个 `__P2P_GW_*` 运行期全局变量；提取重复工具（`MessageChannel` 带超时 RPC、RFC 9110 `tchar` 正则、属性描述符保存恢复、`setIdlHandler`、内部 `x-p2p-*` 头常量以及 `RealmWindow` 类型以消除 30+ 处 `as unknown as` 强转）。
-- **`TD-FE-07` 用真实打包产物替代 ESM Worker 字符串补丁并加固前端构建**：在 `web/esbuild.config.mjs` 中新增独立 ESM Worker 补丁入口，替代 `web/src/sw/html_injector.ts` 内联压缩 JS 字符串，彻底杜绝与 `fetch_xhr_patch.ts` 的漂移；开启 `portal.css` 压缩并修复 `npm run watch` 下 HTML/CSS 变更不复制的问题；补充 `tsconfig.worker.json` 校验 Worker 路径零 DOM 误引用，并评估开启 `noUnusedLocals` / `noUncheckedIndexedAccess`。
-- **`TD-FE-08` 按领域拆分前端测试并加速执行**：将编年体追加至 9,000+ 行的 `test/web/frontend.test.mjs` 与 5,500+ 行的 `test/e2e/browser_suite.test.mjs` 按模块拆分；在 `test/web/_loader.mjs` 中为 `loadTsModule()` 增加构建缓存（避免单次运行重复执行 75 次 `esbuild.build`）；补充移动端视口（390px）与键盘无障碍 CDP 自动化断言。
+- **`TD-FE-07` 用真实打包产物替代 ESM Worker 字符串补丁并加固前端构建**：在 `web/esbuild.config.mjs` 中新增独立 ESM Worker 补丁入口并产出内容哈希资产，在 SW 侧改为单行静态 `import "/__p2p_gw__/assets/worker_esm_patch.<hash>.js";`（严禁采用会破坏 `import.meta.url` 的 `?__raw=1` 二次转发壳），彻底消除与 `fetch_xhr_patch.ts` 的漂移及 ESM 静态 `import` 提升边界；开启 `portal.css` 压缩并修复 `npm run watch` 下 HTML/CSS 变更不复制的问题；补充 `tsconfig.worker.json` 校验 Worker 路径零 DOM 误引用，并评估开启 `noUnusedLocals` / `noUncheckedIndexedAccess`。
+- **`TD-FE-08` 按领域拆分前端测试并加速执行**：将编年体追加至 9,000+ 行的 `test/web/frontend.test.mjs` 与 5,500+ 行的 `test/e2e/browser_suite.test.mjs` 按模块拆分；在 `test/web/_loader.mjs` 中为 `loadTsModule()` 增加构建缓存（避免单次运行重复执行 75 次 `esbuild.build`）；补充移动端视口（390px）、键盘无障碍 CDP 自动化断言及夜间/发版前 Playwright Firefox & WebKit 跨引擎冒烟套件。
 
 ---
 
@@ -38,16 +38,16 @@
 
 - **`TD-GO-01` 拆解 `cmd/agent/main.go`（约 975 行）与 `cmd/signal/main.go`（约 440 行）**：将约 610 行的 `runAgent` 与约 270 行的 `runSignal` 拆分为 `config.go`、`commands.go`（`-check` / `-health` / `-mint-link` / `-revoke-cap`）、`metrics_server.go` 与轻量 `main.go`，并抽取共享的 CLI 脱敏错误与指标服务初始化代码。
 - **`TD-GO-02` 拆解 `pkg/proxy/` 高复杂度文件**：将 `ws_proxy.go` 中约 495 行的 `HandleStream` 重构为 `wsBridge` 结构体方法（`dialUpstream` / `pumpBackendToMux` / `pumpMuxToBackend` / `closeBackend`）；拆解 `http_proxy.go` 约 320 行 `HandleStream` 中的请求准备与编码协商；将 `policy.go`（约 1,140 行）按能力范围、URL/WebDAV 策略、请求头净化、Cookie TLV 适配 4 个关注点拆文件；将 `SessionCookieManager` 从 `cookie_jar.go` 独立为 `cookie_sessions.go`。
-- **`TD-GO-03` 解除 `pkg/agent` / `cmd/agent` 对 `pkg/signaling` HTTP 服务包的耦合**：将共享线 DTO、转录辅助函数、`AuthLockoutTable`、`RateLimitKey` 与 `IsLoopbackBindAddr` 下沉至轻量共享包（如 `pkg/sigproto` / 内部包），避免 Agent 二进制链接信令 HTTP 服务、自签证书生成器与前端资源预渲染器；合并 `CapabilityStore.Track` 与 `applyRevokeAndPersist` 重复锁盘流程，统一 `sanitizeLogField`，清理源码中残留的过时 `V7` / `p2pws` / `WS_CONT` 注释。
+- **`TD-GO-03` 解除 `pkg/agent` / `cmd/agent` 对 `pkg/signaling` HTTP 服务包的耦合**：将共享线 DTO、转录辅助函数、`AuthLockoutTable`（抽离时解除 `AuthScopeKey` 与 `RateLimitKey` 的隐式耦合）、`RateLimitKey` 与 `IsLoopbackBindAddr` 下沉至轻量共享包（如 `pkg/sigproto` / 内部包），避免 Agent 二进制链接信令 HTTP 服务、自签证书生成器与前端资源预渲染器；合并 `CapabilityStore.Track` 与 `applyRevokeAndPersist` 重复锁盘流程，统一 `sanitizeLogField`，清理源码中残留的过时 `V7` / `p2pws` / `WS_CONT` 注释。
 
 ### 2. 结构化日志、运维指标与 CLI 体验
 
 - **`TD-GO-04` 迁移至 `log/slog` 结构化日志并完善 Prometheus 指标**：为 `signal` 与 `agent` 引入标准库 `log/slog`（支持 `-log-level debug|info|warn|error` 与 `-log-format text|json`，且以 `TD-GO-06` 的机器可读就绪契约为前置条件，防止日志格式迁移破坏下游编排器）；统一监控指标前缀并补齐 `webrtc_agent_tx_bytes_total` / `webrtc_agent_rx_bytes_total`（DataChannel 帧层无锁 `atomic.Uint64` 累计字节计数器）、`signaling_connected`、`signaling_reconnects_total`、`ice_failed_total`、`upstream_errors_total`、信令拒绝码细分计数与 `build_info`。
-- **`TD-GO-05` CLI 帮助分组、配置校验一致性与共享校验向量**：为 `cmd/agent` 与 `cmd/signal` 实现按“核心 / 进阶 / 一次性命令”分组的自定义 `-h` 输出；对齐 Agent 与 Signal 的 `SIGNAL_SECRET` 16 字节最小长度预检（兼容既有测试）；将 YAML `max_streams` 改为 `*int` 使 `max_streams: 0` 与 CLI `-max-streams 0` 保持一致的 Fail-Closed 行为；评估将 `node_id`、`portal_url`、`secret`、`turn_url` 与 `cap_path` 等规则的合法/非法黄金向量抽离至单一可执行 `test/fixtures/config_validation_vectors.json`，同时驱动 Go 单测与 `test/docs/config_generator.test.mjs` 自动拦截校验漂移（不维护脱离源码的手工字段清单或版本兼容矩阵）。
+- **`TD-GO-05` CLI 帮助分组、配置校验一致性与共享校验向量**：为 `cmd/agent` 与 `cmd/signal` 实现按“核心 / 进阶 / 一次性命令”分组的自定义 `-h` 输出；对齐 Agent 与 Signal 的 `SIGNAL_SECRET` 16 字节最小长度预检（兼容既有测试）；评估将 `node_id`、`portal_url`、`secret`、`turn_url` 与 `cap_path` 等规则的合法/非法黄金向量抽离至单一可执行 `test/fixtures/config_validation_vectors.json`，同时驱动 Go 单测与 `test/docs/config_generator.test.mjs` 自动拦截校验漂移（不维护脱离源码的手工字段清单或版本兼容矩阵）。
 - **`TD-GO-06` 面向进程编排器与外部 UI 的稳定 CLI / 生命周期契约（`TD-GO-04` 前置）**：
   - **机器可读就绪与身份契约**：为 `agent` 与 `signal` 新增 `-ready-file <path>`（与一次性命令 Fail-Closed 互斥；`signal` 须先同步 `net.Listen` 绑定主监听与指标口后，再经 `pkg/state.WriteAtomic` 写入 `0600` 紧凑 JSON，优雅退出时尽力清理；明确 `agent` 就绪文件代表本地初始化与指标口就绪，信令注册态仍以 `/healthz` 为准）；在 Agent `/healthz` JSON 中增量追加公开非敏 `pk_hash`（不向可能非回环暴露的 `/healthz` 输出 `pinned_portal_url`）；
-  - **跨平台孤儿进程回收**：新增仅限 CLI Flag（严禁入 YAML、默认关闭、与一次性命令互斥）的 `-exit-on-stdin-eof`，统一 `cmd/signal` 与 `cmd/agent` 退出 `context`，使 stdin EOF 触发与 `SIGTERM` 一致的优雅停机（退出码 `0`）；
-  - **严格只读状态查询命令（依赖 `TD-GO-01` 拆解 `commands.go`）**：为 `agent` 新增纯只读不落盘的 `-list-caps`（须走独立只读加载路径，不触发 `state.CheckWritable`，同时覆盖活跃/历史记录与独立离线吊销墓碑且绝不回显签名/Token 原文）与 `-print-identity`（复用 `LoadIdentityIfExists`，不提供写盘创建参数），配合面向一次性只读命令的 `-json` 输出（常驻服务模式传 `-json` 须 Fail-Closed 拒绝，避免与 `-log-format json` 混淆）；
+  - **跨平台孤儿进程回收**：新增仅限 CLI Flag（严禁入 YAML、默认关闭、与一次性命令互斥）的 `-exit-on-stdin-eof`，并通过 `signal.NotifyContext` 统一 `cmd/signal` 与 `cmd/agent` 退出 `context`（同步消除信号监听通道泄漏），使 stdin EOF 触发与 `SIGTERM` 一致的优雅停机（退出码 `0`）；
+  - **严格只读状态查询命令（依赖 `TD-GO-01` 拆解 `commands.go`）**：复用已落地的零落盘只读加载器（`NewCapabilityStoreWithFileReadOnly`，`-check` 已接入验证）为 `agent` 新增纯只读不落盘的 `-list-caps`（同时覆盖活跃/历史记录与独立离线吊销墓碑且绝不回显签名/Token 原文）与 `-print-identity`（复用 `LoadIdentityIfExists`，不提供写盘创建参数），配合面向一次性只读命令的 `-json` 输出（常驻服务模式传 `-json` 须 Fail-Closed 拒绝，避免与 `-log-format json` 混淆）；
   - **既有稳定面契约锁定**：在文档与 `cmd/*_test.go` 中显式固化 `-version` 单行输出格式、`-check` 严格只读不落盘语义（不引入细粒度字段级 `-check -json` 错误码表）、`signal` 指标监听器 `/healthz` 路由及 `SIGNAL_SECRET` / `ACCESS_SECRET` / `TURN_PASS` 环境变量键名与优先级。
 
 ---

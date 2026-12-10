@@ -92,10 +92,11 @@ flowchart LR
 
 ## 5. Single-Version Release Notes and Bilingual Parity
 
-### 1. `docs/RELEASE_NOTES.md` vs `CHANGELOG.md`
+### 1. `docs/RELEASE_NOTES.md`, `CHANGELOG.md`, and Commit Messages
 
-- **`docs/RELEASE_NOTES.md`**: Single-version snapshot containing exactly one `## [vX.Y.Z]` section (used directly as the GitHub Release body by `release.yml`), kept under 60 lines with a **user-facing bilingual (CN + EN) summary**, key highlights, versioned `docker pull` commands, and a link to `CHANGELOG.md` for full engineering diffs.
-- **`CHANGELOG.md`**: Full chronological history following Keep a Changelog.
+- **`docs/RELEASE_NOTES.md`**: Single-version snapshot containing exactly one `## [vX.Y.Z]` section (used directly as the GitHub Release body by `release.yml`), kept under 60 lines. Each bullet in the **user-facing bilingual (CN + EN) summary** MUST be a **single plain-language line** stating what was fixed or added for end users (without piling up internal symbol names or implementation minutiae) and link to its GitHub commit (``[`<short-sha>`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/<full-sha>)``) for technical details, followed by versioned `docker pull` commands and a link to `CHANGELOG.md`.
+- **Commit message bodies**: Hold the complete engineering details for each change (root cause, boundary conditions, touched modules, and verification scope) so developers and auditors following commit links from Release Notes get full technical context.
+- **`CHANGELOG.md`**: Full chronological release history following Keep a Changelog.
 
 ### 2. Naming and Bilingual Synchronization
 
