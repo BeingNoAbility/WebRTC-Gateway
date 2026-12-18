@@ -718,9 +718,9 @@ test('V7 Suite 1: Embedded DistFS & Deployment Tiers (Local / Tier 2 Fixed / Tie
       '-ice-mdns=false',
     ], { env: proxyEnv });
 
-    await waitFor(() => localAgent.getLogs().includes('Registered node=localnode'), 10_000, 'localnode reg');
-    await waitFor(() => tier1Agent.getLogs().includes('Registered node=tier1node'), 10_000, 'tier1node reg');
-    await waitFor(() => tier3Agent.getLogs().includes('Registered node=tier3node'), 10_000, 'tier3node reg');
+    await waitFor(() => localAgent.getLogs().includes('msg="Agent registered" component=agent node=localnode'), 10_000, 'localnode reg');
+    await waitFor(() => tier1Agent.getLogs().includes('msg="Agent registered" component=agent node=tier1node'), 10_000, 'tier1node reg');
+    await waitFor(() => tier3Agent.getLogs().includes('msg="Agent registered" component=agent node=tier3node'), 10_000, 'tier3node reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, chromeHttpsArgs());
 
@@ -858,7 +858,7 @@ test('V7 Suites 2 & 3: SPAKE2+, 40x 204 POST, WS send+close/1008/1011/2.5MiB, Sp
       '-target', `http://127.0.0.1:${backend.port}`,
       '-ice-mdns=false',
     ]);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=demo'), 10_000, 'agent demo reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=demo'), 10_000, 'agent demo reg');
 
     chrome = await launchHeadlessChrome(chromeProfile);
     const tab = await openPageTab(chrome.client, `${portalOrigin}/#demo`);
@@ -1220,7 +1220,7 @@ test('V7 Suite 4: Adversarial CSRF Matrix, Worker/Back/Reload, top.location Bloc
       'tier1 signal /healthz'
     );
     agentProc = startDemoAgent();
-    await waitFor(() => agentProc.getLogs().includes('Registered node=demo'), 10_000, 's4 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=demo'), 10_000, 's4 agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, chromeHttpsArgs());
     const tab = await openPageTab(chrome.client, `${portalOrigin}/#demo`);
@@ -1467,7 +1467,7 @@ test('V7 Suite 4: Adversarial CSRF Matrix, Worker/Back/Reload, top.location Bloc
     await tab.evalInChildFrame(isDemoFrame, `window.__FRAME_SURVIVED_RECONNECT__ = 'yes';`);
     await agentProc.stop();
     agentProc = startDemoAgent();
-    await waitFor(() => agentProc.getLogs().includes('Registered node=demo'), 10_000, 'restarted s4 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=demo'), 10_000, 'restarted s4 agent reg');
 
     let lastReconnectStatus = null;
     let lastReconnectErr = null;
@@ -1608,9 +1608,9 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
       '-file', path.join(staticDir, '100%_report.txt'),
       '-ice-mdns=false',
     ]);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=demo'), 10_000, 's5 demo reg');
-    await waitFor(() => staticAgentProc.getLogs().includes('Registered node=staticnode'), 10_000, 's5 static reg');
-    await waitFor(() => singleFileAgentProc.getLogs().includes('Registered node=filenode'), 10_000, 's5 file reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=demo'), 10_000, 's5 demo reg');
+    await waitFor(() => staticAgentProc.getLogs().includes('msg="Agent registered" component=agent node=staticnode'), 10_000, 's5 static reg');
+    await waitFor(() => singleFileAgentProc.getLogs().includes('msg="Agent registered" component=agent node=filenode'), 10_000, 's5 file reg');
 
     chrome = await launchHeadlessChrome(chromeProfile);
     const ownerTab = await openPageTab(chrome.client, `${portalOrigin}/#demo`);
@@ -1645,6 +1645,31 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
     );
     assert.ok(shareLink.includes('#demo?pk=') && shareLink.includes('&cap='));
 
+    // TD-UX-01 live Chrome CDP check: Share Modal renders CSP-safe inline <svg> QR (zero inline style, non-zero size).
+    const qrCheck = await ownerTab.eval(`(() => {
+      const svg = document.querySelector('.p2p-share-qr-box svg.p2p-share-qr-svg');
+      if (!svg) return null;
+      const r = svg.getBoundingClientRect();
+      return {
+        ns: svg.namespaceURI,
+        role: svg.getAttribute('role'),
+        hasInlineStyle: svg.hasAttribute('style'),
+        hasRect: Boolean(svg.querySelector('rect')),
+        pathLen: (svg.querySelector('path')?.getAttribute('d') || '').length,
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        ownerDiagExpanded: document.querySelector('.p2p-pill-diag-toggle')?.getAttribute('aria-expanded'),
+      };
+    })()`);
+    assert.ok(qrCheck, 'Share Modal must render inline SVG QR in live Chrome');
+    assert.equal(qrCheck.ns, 'http://www.w3.org/2000/svg');
+    assert.equal(qrCheck.role, 'img');
+    assert.equal(qrCheck.hasInlineStyle, false, 'QR SVG must have zero inline style attribute under strict CSP');
+    assert.equal(qrCheck.hasRect, true);
+    assert.ok(qrCheck.pathLen > 100, `expected non-trivial QR path data, got len=${qrCheck.pathLen}`);
+    assert.ok(qrCheck.width >= 150 && qrCheck.height >= 150, `expected visible QR box, got ${qrCheck.width}x${qrCheck.height}`);
+    assert.equal(qrCheck.ownerDiagExpanded, 'true', 'Owner SmartPill diagnostics must default to expanded');
+
     const capTab = await openPageTab(chrome.client, `${shareLink}&path=%2Fpublic%2Fok`);
     const capSbxSrc = await waitFor(
       () => capTab.eval(`document.querySelector('iframe.p2p-app-frame')?.src || null`),
@@ -1654,6 +1679,35 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
     const capOrigin = new URL(capSbxSrc).origin;
     assert.notEqual(capOrigin, ownerOrigin, 'Capability visitor must get isolated ephemeral sandbox origin');
     assert.ok(!(await capTab.eval(`location.hash`)).includes('cap='), 'cap= MUST be scrubbed from location.hash');
+
+    // TD-UX-01 live Chrome CDP check: Guest SmartPill defaults diagnostics collapsed, toggles cleanly,
+    // and records benign sessionStorage marker (zero tokens stored).
+    const guestUx = await capTab.eval(`(() => {
+      document.querySelector('.p2p-pill-btn')?.click();
+      const btn = document.querySelector('.p2p-pill-diag-toggle');
+      const panel = document.querySelector('#p2pPillDiag');
+      const before = {
+        expanded: btn?.getAttribute('aria-expanded'),
+        hidden: Boolean(panel?.hidden),
+      };
+      btn?.click();
+      const after = {
+        expanded: btn?.getAttribute('aria-expanded'),
+        hidden: Boolean(panel?.hidden),
+      };
+      const marker = sessionStorage.getItem('p2p_gw_was_cap:demo');
+      const anySecretInStorage = Object.keys(sessionStorage).some((k) => {
+        const v = sessionStorage.getItem(k) || '';
+        return v.includes('cap-') || v.length > 64;
+      });
+      return { before, after, marker, anySecretInStorage };
+    })()`);
+    assert.equal(guestUx.before.expanded, 'false', 'Guest SmartPill diagnostics must collapse by default');
+    assert.equal(guestUx.before.hidden, true);
+    assert.equal(guestUx.after.expanded, 'true', 'Guest SmartPill toggle must expand diagnostics');
+    assert.equal(guestUx.after.hidden, false);
+    assert.equal(guestUx.marker, '1', 'Capability session must record benign p2p_gw_was_cap:demo marker');
+    assert.equal(guestUx.anySecretInStorage, false, 'sessionStorage must never store capability tokens or secrets');
 
     const isCapFrame = (u) => u.startsWith(capOrigin) && !u.includes('/__p2p_gw__/');
     const capResults = await waitFor(
@@ -1697,12 +1751,25 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
       revokedOutcome && (revokedOutcome.kind === 'network-error' || [403, 502, 503].includes(revokedOutcome.status)),
       `Revoked capability MUST return 403/502/503 or reset stream, got ${JSON.stringify(revokedOutcome)}`
     );
+    // TD-UX-01 live Chrome CDP check: F5 reload on cap=-scrubbed tab renders emphasized share-link hint in Auth modal.
+    await capTab.reload();
+    const capReloadHint = await waitFor(
+      () => capTab.eval(`(() => {
+        const el = document.querySelector('.p2p-modal-hint.p2p-modal-hint-emphasized');
+        return el && el.style.display !== 'none' ? (el.textContent || '') : null;
+      })()`),
+      15_000,
+      'emphasized cap= reload hint in Auth modal after F5'
+    );
+    assert.ok(capReloadHint && capReloadHint.length > 10, 'expected non-empty emphasized F5 cap= hint');
+    assert.deepEqual(capTab.getGatewayErrors(), []);
+    assert.deepEqual(capTab.getExceptions(), []);
     await capTab.close();
 
     // 5C. Agent Restart Persistence: restart Agent with same -state-file -> revoked token stays permanently rejected.
     await agentProc.stop();
     agentProc = startDemoAgent(keyPath1);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=demo'), 10_000, 'restarted s5 demo reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=demo'), 10_000, 'restarted s5 demo reg');
 
     const capTabAfterRestart = await openPageTab(chrome.client, `${shareLink}&path=%2Fpublic%2Fok`);
     const restartErrorShown = await waitFor(
@@ -1725,7 +1792,7 @@ test('V7 Suite 5: Capability Live Revocation, Restart Persistence, StaticFS Hard
     // 5D. Ed25519 TOFU Key Rotation Red-Screen Hard Block
     await agentProc.stop();
     agentProc = startDemoAgent(keyPath2, ['-force-rekey']);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=demo'), 10_000, 'rekeyed demo reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=demo'), 10_000, 'rekeyed demo reg');
 
     await ownerTab.reload();
     const tofuBlocked = await waitFor(
@@ -1903,7 +1970,7 @@ test('V8 Suite 6: Safari 17-26.x Chunked ArrayBuffer Stream Fallback (Download, 
       '-target', `http://127.0.0.1:${backend.port}`,
       '-ice-mdns=false',
     ]);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=safarinode'), 10_000, 's6 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=safarinode'), 10_000, 's6 agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile);
 
@@ -2125,9 +2192,9 @@ test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subap
       'none',
       '-ephemeral-identity',
     ]);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=subnode'), 15_000, 'suite7 agent registered');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=subnode'), 15_000, 'suite7 agent registered');
     await waitFor(
-      () => signalProc.getLogs().includes('[Signal] Agent online node=subnode pk='),
+      () => signalProc.getLogs().includes('msg="Agent online" component=signal node=subnode pk='),
       10_000,
       'suite7 signal Agent online log'
     );
@@ -2196,7 +2263,7 @@ test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subap
     );
 
     await waitFor(
-      () => /\[Agent\] Visitor connected session=\S+ remote=127\.0\.0\.1 role=public/.test(agentProc.getLogs()),
+      () => /msg="Visitor connected" component=agent session=\S+ remote=127\.0\.0\.1 role=public/.test(agentProc.getLogs()),
       10_000,
       'suite7 agent Visitor connected log'
     );
@@ -2208,11 +2275,11 @@ test('Suite 7: Accept-Language Propagation, Subpath SPA Entry (-target .../subap
     const finalAgentLogs = agentProc.getLogs();
     assert.match(
       finalAgentLogs,
-      /\[Agent\] Visitor disconnected session=\S+ remote=127\.0\.0\.1 role=public duration=/,
+      /msg="Visitor disconnected" component=agent session=\S+ remote=127\.0\.0\.1 role=public duration=/,
       `agent must log Visitor disconnected on close; got:\n${finalAgentLogs}`
     );
     await waitFor(
-      () => /\[Signal\] Agent offline node=subnode pk=\S+ remote=127\.0\.0\.1 reason=disconnected uptime=/.test(signalProc.getLogs()),
+      () => /msg="Agent offline" component=signal node=subnode pk=\S+ remote=127\.0\.0\.1 reason=disconnected uptime=/.test(signalProc.getLogs()),
       10_000,
       'suite7 signal Agent offline log'
     );
@@ -2371,7 +2438,7 @@ test('V7 Suite 8: Non-Negotiated br/deflate, Blob Workers/srcdoc, Child Iframes,
         },
       }
     );
-    await waitFor(() => agentProc.getLogs().includes('Registered node=suite8'), 10_000, 'suite8 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=suite8'), 10_000, 'suite8 agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, chromeHttpsArgs());
     const dlEvents = [];
@@ -3023,7 +3090,7 @@ test('V8 Suite 9: Wire Paths, Multi-Value Headers/statusText, Portal Reload Cook
       '-ice-mdns=false',
       '-stun-servers', 'none',
     ]);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=suite9'), 10_000, 'suite9 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=suite9'), 10_000, 'suite9 agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
     const tab = await openPageTab(chrome.client, `${portalOrigin}/#suite9`);
@@ -3860,9 +3927,9 @@ test('V7 Suite 10: Round 5 Static ?download=1, Binary -file Banner, Signal Metri
     ]);
     await waitFor(
       () =>
-        dirAgent.getLogs().includes('Registered node=s10-dir') &&
-        fileAgent.getLogs().includes('Registered node=s10-file') &&
-        capAgent.getLogs().includes('Registered node=s10-cap'),
+        dirAgent.getLogs().includes('msg="Agent registered" component=agent node=s10-dir') &&
+        fileAgent.getLogs().includes('msg="Agent registered" component=agent node=s10-file') &&
+        capAgent.getLogs().includes('msg="Agent registered" component=agent node=s10-cap'),
       15_000,
       'suite10 agents registered'
     );
@@ -4170,7 +4237,7 @@ test('V8 Suite 11: Round 6 COI/SharedArrayBuffer, 100-Cookie Delta, Static Trunc
         ...extraArgs,
       ]);
       agents.push(proc);
-      await waitFor(() => proc.getLogs().includes(`Registered node=${nodeId}`), 10_000, `${nodeId} reg`);
+      await waitFor(() => proc.getLogs().includes(`msg="Agent registered" component=agent node=${nodeId}`), 10_000, `${nodeId} reg`);
       return proc;
     };
 
@@ -4656,7 +4723,7 @@ test('V8 Suite 12: Round 7 Regressions (WebDAV Destination, Worker/WS UA, RFC 59
       '-ice-mdns=false',
       '-stun-servers', 'none',
     ]);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=r7-node'), 10_000, 'suite12 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=r7-node'), 10_000, 'suite12 agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
     await chrome.client.send('Browser.setDownloadBehavior', {
@@ -5064,7 +5131,7 @@ test('V8 Suite 13: Round 8 Black-Box Regressions (A1–A7): CSP, Sync XHR, Conte
     }, 10_000, 'suite13 signal /healthz');
 
     agentProc = startR8Agent();
-    await waitFor(() => agentProc.getLogs().includes('Registered node=r8-node'), 10_000, 'suite13 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=r8-node'), 10_000, 'suite13 agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
     const tab = await openPageTab(chrome.client, `${portalOrigin}/#r8-node`);
@@ -5212,7 +5279,7 @@ test('V8 Suite 13: Round 8 Black-Box Regressions (A1–A7): CSP, Sync XHR, Conte
       'suite13 SSE outage error observed'
     );
     agentProc = startR8Agent();
-    await waitFor(() => agentProc.getLogs().includes('Registered node=r8-node'), 10_000, 'suite13 restarted agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=r8-node'), 10_000, 'suite13 restarted agent reg');
 
     const sseAfter = await waitFor(
       async () => {
@@ -5445,8 +5512,8 @@ test('Suite 14: Round 9 Regressions (UTF-8 ByteString headers, >1024 header 400,
       await r.body?.cancel();
       return r.ok;
     }, 10_000, 'suite14 signal /healthz');
-    await waitFor(() => agentMainProc.getLogs().includes('Registered node=r9-main'), 10_000, 'suite14 main agent reg');
-    await waitFor(() => agentRlProc.getLogs().includes('Registered node=r9-rl'), 10_000, 'suite14 rl agent reg');
+    await waitFor(() => agentMainProc.getLogs().includes('msg="Agent registered" component=agent node=r9-main'), 10_000, 'suite14 main agent reg');
+    await waitFor(() => agentRlProc.getLogs().includes('msg="Agent registered" component=agent node=r9-rl'), 10_000, 'suite14 rl agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
     const tab = await openPageTab(chrome.client, `${portalOrigin}/#r9-main`);
@@ -5621,7 +5688,7 @@ test('Suite 14: Round 9 Regressions (UTF-8 ByteString headers, >1024 header 400,
     assert.match(stageText, /(\d+s|\d+\s*秒)/, `R-08 E2E: expected retry-after seconds in Portal UI, got: ${stageText}`);
     assert.equal(/(was interrupted|已中断)/.test(stageText), false, 'R-08 E2E: must NOT render generic network-interrupted message');
     assert.ok(
-      agentRlProc.getLogs().includes('Offer rejected code=RATE_LIMITED') &&
+      agentRlProc.getLogs().includes('msg="Offer rejected" component=agent code=RATE_LIMITED') &&
         agentRlProc.getLogs().includes('retry_after='),
       'R-08 E2E: expected Agent log to record RATE_LIMITED with retry_after'
     );
@@ -6267,7 +6334,7 @@ test('V8 Suite 15: v5.0.4 Sweep Regressions (F-06 <object>/<embed> Zero-Leak, F-
       '-ice-mdns=false',
       '-stun-servers', 'none',
     ]);
-    await waitFor(() => agentProc.getLogs().includes('Registered node=s15-node'), 10_000, 'suite15 agent reg');
+    await waitFor(() => agentProc.getLogs().includes('msg="Agent registered" component=agent node=s15-node'), 10_000, 'suite15 agent reg');
 
     chrome = await launchHeadlessChrome(chromeProfile, ['--host-resolver-rules=MAP *.localhost 127.0.0.1']);
     await chrome.client.send('Browser.setDownloadBehavior', {

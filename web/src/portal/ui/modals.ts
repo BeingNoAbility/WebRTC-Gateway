@@ -16,6 +16,7 @@ import {
 } from '../core/config';
 import type { CapMintResult, CapabilityRecordDTO } from '../core/auth_client';
 import { getLang, setLang, t, type Lang } from '../i18n';
+import { renderQrSvgElement } from './qr_svg';
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -47,6 +48,11 @@ export function formatPortalShareLink(
 
 export interface PortalModalsOptions {
   onOpenChange?: (isOpen: boolean) => void;
+}
+
+export interface AuthModalOptions {
+  showCapReloadHint?: boolean;
+  emphasizedCapHint?: boolean;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -96,6 +102,7 @@ export class PortalModals {
   private activeDismissible = false;
   private previousFocus: HTMLElement | null = null;
   private authErrBox: HTMLElement | null = null;
+  private authHintBox: HTMLElement | null = null;
   private authSubmitBtn: HTMLButtonElement | null = null;
   private authInput: HTMLInputElement | null = null;
   private readonly boundOnKeyDown: (ev: KeyboardEvent) => void;
@@ -160,6 +167,7 @@ export class PortalModals {
     this.activeKind = null;
     this.activeDismissible = false;
     this.authErrBox = null;
+    this.authHintBox = null;
     this.authSubmitBtn = null;
     this.authInput = null;
     if (finalizeClose) {
@@ -245,12 +253,30 @@ export class PortalModals {
     nodeId: string,
     errorMsg: string | null,
     onSubmit: (secret: string) => Promise<void>,
-    onCancel: () => void
+    onCancel: () => void,
+    opts?: AuthModalOptions
   ): void {
+    const showCapHint = Boolean(opts?.showCapReloadHint);
+    const emphasizedCapHint = Boolean(opts?.emphasizedCapHint);
+    const applyHintState = (hintEl: HTMLElement) => {
+      if (!showCapHint) {
+        hintEl.style.display = 'none';
+        hintEl.textContent = '';
+        hintEl.className = 'p2p-modal-hint';
+        return;
+      }
+      hintEl.textContent = emphasizedCapHint ? t('auth.capReloadHintEmphasized') : t('auth.capReloadHint');
+      hintEl.className = emphasizedCapHint ? 'p2p-modal-hint p2p-modal-hint-emphasized' : 'p2p-modal-hint';
+      hintEl.style.display = 'block';
+    };
+
     // Update error in-place when auth modal is already open to prevent jarring DOM flash.
     if (this.activeKind === 'auth' && this.authErrBox && this.authSubmitBtn && this.authInput) {
       this.authErrBox.textContent = errorMsg || '';
       this.authErrBox.style.display = errorMsg ? 'block' : 'none';
+      if (this.authHintBox) {
+        applyHintState(this.authHintBox);
+      }
       this.authSubmitBtn.disabled = false;
       this.authSubmitBtn.textContent = t('auth.submit');
       this.authInput.value = '';
@@ -310,8 +336,13 @@ export class PortalModals {
     };
 
     card.appendChild(form);
+    const hintBox = createEl('p', 'p2p-modal-hint');
+    applyHintState(hintBox);
+    card.appendChild(hintBox);
+
     this.openOverlay(card, false, 'auth');
     this.authErrBox = errBox;
+    this.authHintBox = hintBox;
     this.authSubmitBtn = submitBtn;
     this.authInput = input;
     setTimeout(() => input.focus(), 10);
@@ -432,6 +463,7 @@ export class PortalModals {
 
     const outWrap = createEl('div', 'p2p-share-result');
     outWrap.style.display = 'none';
+    const linkRow = createEl('div', 'p2p-share-link-row');
     const outInput = createEl('input', 'p2p-input');
     outInput.readOnly = true;
     const copyBtn = createEl('button', 'p2p-btn p2p-btn-secondary', t('share.copyBtn'));
@@ -447,7 +479,9 @@ export class PortalModals {
         outInput.select();
       }
     };
-    outWrap.append(outInput, copyBtn);
+    linkRow.append(outInput, copyBtn);
+    const qrWrap = createEl('div', 'p2p-share-qr-wrap');
+    outWrap.append(linkRow, qrWrap);
 
     const mintBtn = createEl('button', 'p2p-btn p2p-btn-primary', t('share.mintBtn'));
     mintBtn.type = 'submit';
@@ -533,7 +567,16 @@ export class PortalModals {
         if (!res.ok || !res.token || !res.pkHash) {
           throw new Error(res.error || 'Failed to mint share capability');
         }
-        outInput.value = formatPortalShareLink(portalOrigin, nodeId, res.pkHash, res.token, pathPrefix);
+        const shareLink = formatPortalShareLink(portalOrigin, nodeId, res.pkHash, res.token, pathPrefix);
+        outInput.value = shareLink;
+        const qrSvg = renderQrSvgElement(document, shareLink, t('share.qrAria'));
+        if (qrSvg) {
+          const qrBox = createEl('div', 'p2p-share-qr-box');
+          qrBox.appendChild(qrSvg);
+          qrWrap.replaceChildren(qrBox, createEl('div', 'p2p-share-qr-caption', t('share.qrCaption')));
+        } else {
+          qrWrap.replaceChildren(createEl('div', 'p2p-share-qr-fallback', t('share.qrTooLong')));
+        }
         outWrap.style.display = 'flex';
         await refreshList();
       } catch (err) {

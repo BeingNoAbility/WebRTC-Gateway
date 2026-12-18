@@ -136,6 +136,34 @@ let lastStageRender: (() => void) | null = null;
 
 const UNCONTROLLED_NAV_RECOVERY_WINDOW_MS = 10_000;
 const MAX_UNCONTROLLED_NAV_RECOVERIES = 2;
+const CAP_SESSION_MARKER_PREFIX = 'p2p_gw_was_cap:';
+
+function capMarkerKey(nodeId: string): string {
+  return `${CAP_SESSION_MARKER_PREFIX}${nodeId}`;
+}
+
+function readCapSessionMarker(nodeId: string): boolean {
+  if (!nodeId) return false;
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(capMarkerKey(nodeId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeCapSessionMarker(nodeId: string, active: boolean): void {
+  if (!nodeId) return;
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    if (active) {
+      sessionStorage.setItem(capMarkerKey(nodeId), '1');
+    } else {
+      sessionStorage.removeItem(capMarkerKey(nodeId));
+    }
+  } catch {
+    // ignore restricted storage contexts
+  }
+}
 
 function isGeckoPortal(): boolean {
   const ua = typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
@@ -1048,6 +1076,10 @@ function startRouteConnection(): void {
           },
           () => {
             location.hash = '';
+          },
+          {
+            showCapReloadHint: true,
+            emphasizedCapHint: readCapSessionMarker(nodeId),
           }
         );
       },
@@ -1076,6 +1108,10 @@ function startRouteConnection(): void {
             },
             () => {
               location.hash = '';
+            },
+            {
+              showCapReloadHint: true,
+              emphasizedCapHint: readCapSessionMarker(activeNodeId),
             }
           );
         }
@@ -1102,6 +1138,11 @@ function startRouteConnection(): void {
       },
       onAuthenticated: (info, _mux) => {
         pendingRawRouteHash = '';
+        if (isCap || info.role === 'capability') {
+          writeCapSessionMarker(activeNodeId, true);
+        } else if (info.role === 'owner') {
+          writeCapSessionMarker(activeNodeId, false);
+        }
         modals.closeAuthModal();
         pill.setStatus('connected', activeNodeId);
         pill.setSessionInfo({

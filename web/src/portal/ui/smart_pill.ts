@@ -90,6 +90,8 @@ export class SmartPill {
   private readonly drawerHideBtn: HTMLButtonElement;
   private readonly metaEl: HTMLElement;
   private readonly statsEl: HTMLElement;
+  private readonly diagnosticsToggleBtn: HTMLButtonElement;
+  private readonly diagnosticsPanel: HTMLElement;
   private readonly shareBtn: HTMLButtonElement;
   private readonly settingsBtn: HTMLButtonElement;
   private readonly reconnectBtn: HTMLButtonElement;
@@ -98,6 +100,8 @@ export class SmartPill {
   private readonly logBox: HTMLElement;
 
   private expanded = false;
+  private diagnosticsExpanded = true;
+  private userToggledDiagnostics = false;
   private viewMode: SmartPillViewMode = 'pill';
   private logCount = 0;
   private customPos: HudCoords | null = null;
@@ -200,6 +204,13 @@ export class SmartPill {
     this.resetSandboxBtn.className = 'p2p-btn p2p-btn-secondary p2p-btn-sm';
     this.resetSandboxBtn.style.display = 'none';
 
+    this.diagnosticsToggleBtn = document.createElement('button');
+    this.diagnosticsToggleBtn.type = 'button';
+    this.diagnosticsToggleBtn.className = 'p2p-btn p2p-btn-secondary p2p-btn-sm p2p-pill-diag-toggle';
+    this.diagnosticsToggleBtn.dataset.action = 'diagnostics';
+    this.diagnosticsToggleBtn.setAttribute('aria-controls', 'p2pPillDiag');
+    this.diagnosticsToggleBtn.setAttribute('aria-expanded', 'true');
+
     this.clearLogBtn = document.createElement('button');
     this.clearLogBtn.type = 'button';
     this.clearLogBtn.className = 'p2p-btn p2p-btn-secondary p2p-btn-sm';
@@ -209,14 +220,24 @@ export class SmartPill {
       this.settingsBtn,
       this.reconnectBtn,
       this.resetSandboxBtn,
-      this.clearLogBtn
+      this.diagnosticsToggleBtn
     );
+
+    this.diagnosticsPanel = document.createElement('div');
+    this.diagnosticsPanel.className = 'p2p-pill-diag';
+    this.diagnosticsPanel.id = 'p2pPillDiag';
+
+    const diagBar = document.createElement('div');
+    diagBar.className = 'p2p-pill-diag-bar';
+    diagBar.append(this.statsEl, this.clearLogBtn);
 
     this.logBox = document.createElement('div');
     this.logBox.className = 'p2p-log-box';
     this.logBox.id = 'logBox';
 
-    this.drawerEl.append(this.drawerHeadEl, this.statsEl, btnRow, this.logBox);
+    this.diagnosticsPanel.append(diagBar, this.logBox);
+
+    this.drawerEl.append(this.drawerHeadEl, btnRow, this.diagnosticsPanel);
     this.root.append(this.pillBar, this.dotBtn, this.drawerEl);
     container.appendChild(this.root);
 
@@ -259,6 +280,11 @@ export class SmartPill {
     this.settingsBtn.addEventListener('click', () => handlers.onSettings());
     this.reconnectBtn.addEventListener('click', () => handlers.onReconnect());
     this.resetSandboxBtn.addEventListener('click', () => handlers.onResetSandbox?.());
+    this.diagnosticsToggleBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.userToggledDiagnostics = true;
+      this.setDiagnosticsExpanded(!this.diagnosticsExpanded);
+    });
     this.clearLogBtn.addEventListener('click', () => this.clearLogs());
 
     this.boundOnResize = () => {
@@ -282,6 +308,7 @@ export class SmartPill {
     this.pillBtn.setAttribute('aria-expanded', 'false');
 
     this.refreshLabels();
+    this.setDiagnosticsExpanded(true);
     this.syncViewMode();
   }
 
@@ -307,6 +334,7 @@ export class SmartPill {
     this.settingsBtn.textContent = t('pill.settings');
     this.reconnectBtn.textContent = t('pill.reconnect');
     this.resetSandboxBtn.textContent = t('pill.resetSandbox');
+    this.updateDiagnosticsToggleLabel();
     this.clearLogBtn.textContent = t('pill.clearLogs');
     this.pillBtn.title = t('pill.dragHint');
     this.quickMinBtn.title = t('pill.minimize');
@@ -370,6 +398,23 @@ export class SmartPill {
     this.metaEl.textContent = parts.join(' | ');
   }
 
+  isDiagnosticsExpanded(): boolean {
+    return this.diagnosticsExpanded;
+  }
+
+  setDiagnosticsExpanded(open: boolean): void {
+    this.diagnosticsExpanded = open;
+    this.diagnosticsPanel.style.display = open ? 'flex' : 'none';
+    this.diagnosticsPanel.hidden = !open;
+    this.diagnosticsToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    this.updateDiagnosticsToggleLabel();
+  }
+
+  private updateDiagnosticsToggleLabel(): void {
+    const arrow = this.diagnosticsExpanded ? '▾' : '▸';
+    this.diagnosticsToggleBtn.textContent = `${t('pill.diagnostics')} ${arrow}`;
+  }
+
   setSessionInfo(info: {
     nodeId: string;
     role: string;
@@ -379,10 +424,20 @@ export class SmartPill {
     restrictedSandbox?: boolean;
     canResetSandbox?: boolean;
   }): void {
+    const sessionChanged =
+      !this.lastSessionInfo ||
+      this.lastSessionInfo.nodeId !== info.nodeId ||
+      this.lastSessionInfo.role !== info.role;
+    if (sessionChanged) {
+      this.userToggledDiagnostics = false;
+    }
     this.lastSessionInfo = info;
     this.renderSessionMeta(info);
     this.shareBtn.style.display = info.role === 'owner' ? 'inline-flex' : 'none';
     this.resetSandboxBtn.style.display = info.canResetSandbox ? 'inline-flex' : 'none';
+    if (!this.userToggledDiagnostics) {
+      this.setDiagnosticsExpanded(info.role !== 'capability');
+    }
   }
 
   updateStats(snap: TunnelStatsSnapshot): void {
