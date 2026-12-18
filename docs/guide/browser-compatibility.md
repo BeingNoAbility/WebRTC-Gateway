@@ -22,7 +22,7 @@ WebRTC Gateway 完全基于浏览器原生标准能力（WebRTC、Service Worker
 
 ---
 
-## 2. 日常使用中会感知到的 7 个边界
+## 2. 日常使用中会感知到的 8 个边界
 
 下面的限制来自浏览器安全规范本身（非应用特定问题），提前了解可以少走弯路：
 
@@ -32,7 +32,8 @@ WebRTC Gateway 完全基于浏览器原生标准能力（WebRTC、Service Worker
 4. **点击 `window.open(..., '_blank')` 或刷新整个标签页会重新验证网关密码**：出于安全设计，网关密码只在当前标签页内存中保留；但只要内网 Agent 未重启，**同一标签页刷新后目标应用的登录 Cookie 会自动续用**。普通同页下载或 `<a download>` 会在当前会话内直接流式下载，无需重输密码。
 5. **需要 `SharedArrayBuffer` / 多线程 WASM 的应用**：当应用请求跨源隔离时，口令访问会在 Portal 顶部弹出提示条，点击**「切换至隔离模式」**会刷新页面并重输一次网关密码（应用登录 Cookie 会自动续用）；`-allow-public` 公开节点会自动无感切换。如需免点击生效或用于**临时分享链接**，请在 Agent 启动时开启 `-cross-origin-isolated`。
 6. **微信/App 内置浏览器与部分 Linux 发行版 `chromium` 包**：内置 WebView 或部分发行版定制 `chromium` 默认禁用跨站 Service Worker，连接时会直接提示沙箱被拦截；请改用系统自带的官方 Chrome / Edge / Safari / Firefox 打开。
-7. **极少数使用“主线程同步请求”的陈旧网页在 Chrome / Edge / Safari 上会被拦截**：这类引擎在主线程执行同步请求时会直接绕过安全沙箱隔离；为防止请求路径、提交正文或 Cookie 外泄到公网信令服务器，网关在这类浏览器主线程上会主动阻断该写法（现代异步网页、后台 Worker 与 Firefox 桌面端均不受影响）。
+7. **极少数使用“主线程同步请求”的陈旧网页在所有主流浏览器上都会被拦截**：在 Chrome / Edge / Safari 中主线程同步请求会绕过安全沙箱隔离导致泄密，在 Firefox 中则会阻塞顶层门户主线程引发隧道死锁与超时；因此网关在所有浏览器主线程统一阻断该写法（现代异步网页与后台 Web Worker 内同步请求均不受影响）。
+8. **目标应用自带的独立 Service Worker 会被屏蔽**：同一隔离沙箱源仅能由网关自身的 Service Worker 接管，且嵌套注册请求按 W3C 规范会绕过隧道；因此网关屏蔽应用内的 `navigator.serviceWorker.register(...)` 调用。常见 PWA（如 Nextcloud、Excalidraw、Dozzle）会自动优雅降级为在线模式；极少数强依赖自定义 Service Worker 渲染局部子视图的功能（如 `code-server` 内置 Markdown 预览 Webview）在该子视图中不可用。
 
 ---
 
@@ -51,7 +52,10 @@ WebRTC Gateway 完全基于浏览器原生标准能力（WebRTC、Service Worker
 - **上传进度、大文件下载与流式解压**：针对 SW 拦截差异，网关自动恢复请求 `Content-Length`、未压缩响应经透明隧道 Gzip 后的明文 `Content-Length`（恢复 `XHR.lengthComputable`）、Chromium `xhr.upload.onprogress`、`<a download>` 流式下载、RFC 5987 附件名回退（避免 Safari 误加 `.html`）、SSE `Last-Event-ID` 与断线自动重连，以及原生 Gzip（含 ≤ 64 KiB `Z_SYNC_FLUSH` 无尾响应安全回退）与上游非协商 `br` / `deflate` / `zstd` 有界流式解压。WebSocket 代理层不透传 `permessage-deflate`（握手边界剥离 `Sec-WebSocket-Extensions`）。
 - **请求头规范化、非 ASCII 响应头与 WebDAV**：对浏览器在 SW 之后补齐的 `User-Agent`、`Accept-Language`、`Sec-Fetch-*` 与同源 WebDAV `Destination` 头，网关按可信上下文自动补齐或改写（抑制 `Go-http-client/1.1`）。非 ASCII 响应头按标准 W3C Fetch ByteString 透传（`Content-Disposition` 保持 RFC 6266 / 5987 规范化，`Location` 保留 RFC 3986 ASCII 百分号编码防 3xx 双编码；Chromium 上 SW Mojo IPC 会对 `0x80..0xFF` 响应头字节做 UTF-8 编码，与原生直通 `respondWith(fetch())` SW 一致）。
 - **Blink / WebKit / Gecko 专项引擎边界**：
-  - Chromium 与 Safari 主线程 Window 发起同源 `XMLHttpRequest.open(..., false)` 同步 XHR 会绕过 SW，因此网关在主线程对其执行 Fail-Closed 拦截并抛出 `DOMException('NetworkError')`（异步 XHR/`fetch`、Web Worker 内同步 XHR 与 Firefox 主线程同步 XHR 均正常经 SW 隧道转发）；
+  - 主线程 Window 发起同源 `XMLHttpRequest.open(..., false)` 同步 XHR 在所有主流浏览器引擎统一执行 Fail-Closed 拦截并抛出 `DOMException('NetworkError')`（Chromium 与 Safari 会绕过 SW 导致路径与请求体直达信令服务器，Firefox 虽经 SW 但会冻结共享的顶层 Portal 主线程引发 3 s–15 s 死锁与解冻后补发写副作用；异步 XHR/`fetch` 与 Web Worker 内同步 XHR 在全部三大引擎均正常经 SW 隧道转发）；
+  - `<object data>` 与 `<embed src>` 在 Chromium、WebKit 与 Gecko 三大引擎中按 W3C SW 规范均会绕过 Service Worker。网关在导航与 HTML 响应层下发交集策略 `Content-Security-Policy: object-src blob: data:`（绝不放宽上游 `object-src 'none'`）于网络层零字节阻断外泄，同时由前端兼容层将同源及 `backendOrigin` 的 `<object>`/`<embed>` 经 SW 有界 `fetch()`（单对象上限 32 MiB、总活体上限 128 MiB）转为 `blob:` URL 渲染，并在替换、节点移除或非 BFCache `pagehide` 时自动 `revokeObjectURL`。为防止响应安全语义在同源 `blob:` 文档中降级，兼容层对跨源 3xx 重定向、`Content-Disposition: attachment`、缺失 `Content-Type` 的 `X-Content-Type-Options: nosniff` 响应以及主动文档 MIME 上携带任意限制性 `Content-Security-Policy` 指令（除允许同源的 `frame-ancestors`、上报/升级类与网关注入的 `object-src blob: data:` 外的指令）的响应均执行 Fail-Closed 拒绝；
+  - 跨源沙箱 `<iframe>` 内的 HTML `autofocus` 受 WHATWG HTML §6.6.7 规范限制默认不生效，网关亦不向不可信应用授予 `focus-without-user-activation` 权限策略；Portal 在任意门户弹窗（访问密码、TOFU 告警、分享链接、网络设置）打开时对 `appFrame` 启用 `inert` 阻断焦点劫持，并在无弹窗且焦点未落于门户控件时于首次加载完成执行一次性 `appFrame.focus()` 委托；
+  - 应用内 `navigator.serviceWorker.register(...)` 统一返回 `DOMException('SecurityError')`（W3C 规范不支持链式 Service Worker，且 SW 脚本拉取本身会绕过当前 SW 直达信令服务器）；
   - Firefox（Gecko）下同源 `fetch(..., { keepalive: true })` 会绕过 SW 直连网络，因此网关仅在 Gecko 上将其降级为 `keepalive: false`（页面卸载上报请使用 `navigator.sendBeacon()`）；
   - Firefox / WebKit 的原生 `<form method="POST">` 依赖浏览器同源证明放行；若目标应用显式下发 `Referrer-Policy: no-referrer` 且引擎同时省略 `Origin` / `Sec-Fetch-Site`，抗 CSRF 门禁会 Fail-Closed 返回 `403`；
   - Safari/WebKit 在嵌套框架中对 `Content-Disposition: inline` 的 PDF 默认内联渲染；需强制下载时请由上游返回 `attachment` 或使用 `<a download>`；
