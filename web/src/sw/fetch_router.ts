@@ -11,6 +11,14 @@
 
 import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
 import { buildAcceptLanguageHeader, buildUserAgentHeader } from '../shared/accept_language';
+import {
+  ASCII_WS_SPLIT_RE,
+  extractCharsetParam,
+  resolveEffectiveContentType,
+  splitHeaderOutsideQuotes,
+  toAsciiLower,
+  trimAscii,
+} from '../shared/http_headers';
 import type { ClientCookieMutation } from '../shared/ipc';
 import {
   BODY_LENGTH_HEADER,
@@ -43,18 +51,19 @@ import { createUploadProgressSink } from './upload_progress';
 export const GATEWAY_ASSET_PREFIX = '/__p2p_gw__/';
 export const GATEWAY_ENTER_PATH = '/__p2p_gw__/enter';
 export const GATEWAY_DOWNLOAD_PATH = '/__p2p_gw__/download';
-export { GATEWAY_BOOT_SCRIPT_PATH };
+export { GATEWAY_BOOT_SCRIPT_PATH, resolveEffectiveContentType };
 
 const MAX_WORKER_INJECT_BYTES = 4 * 1024 * 1024;
 const CSP_NONCE_TOKEN_RE = /^'nonce-([A-Za-z0-9+/=_-]{1,128})'$/i;
 
 // RFC 9110 singleton response headers where comma-joining duplicate values is invalid or unsafe.
+// Note: `content-type` and `content-disposition` are resolved explicitly across all upstream fields
+// via `resolveEffectiveContentType` (last-valid RFC 9110 MIME) and `resolveEffectiveContentDisposition`
+// (Fail-Closed on conflicting/non-inline duplicates) instead of blind last-header-wins overwrites.
 // All other standard and custom response headers are combined with Headers.append() per RFC 9110 §5.3.
 const SINGLE_VALUE_RESPONSE_HEADERS = new Set([
   'location',
   'content-location',
-  'content-type',
-  'content-disposition',
   'content-length',
   'content-range',
   'etag',
@@ -183,6 +192,7 @@ const CSP_SOURCE_DIRECTIVES = new Set([
   'font-src',
   'connect-src',
   'media-src',
+  'object-src',
   'frame-src',
   'child-src',
   'worker-src',
@@ -248,21 +258,141 @@ function decodeRFC5987FilenameValue(rawExtValue: string): string {
   }
 }
 
+interface ContentDispositionParam {
+  nameStart: number;
+  name: string;
+  valStart: number;
+  end: number;
+  value: string;
+  rawValue: string;
+}
+
+function isAsciiOws(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f';
+}
+
+/**
+ * Quote-aware RFC 6266 / RFC 9110 `;`-delimited Content-Disposition parameter parser.
+ * Ignores `; filename=` / `; filename*=` substrings embedded inside another parameter's
+ * quoted value (honoring `\"` and `\\` escapes) so parameter rewriting never unbalances quotes.
+ */
+function parseContentDispositionParams(cd: string): ContentDispositionParam[] {
+  const params: ContentDispositionParam[] = [];
+  const n = cd.length;
+  let i = 0;
+
+  while (i < n) {
+    if (cd[i] === ';') {
+      i++;
+    }
+    while (i < n && isAsciiOws(cd[i])) {
+      i++;
+    }
+    const nameStart = i;
+    while (i < n && cd[i] !== ';' && cd[i] !== '=' && cd[i] !== '"' && !isAsciiOws(cd[i])) {
+      i++;
+    }
+    const rawName = cd.slice(nameStart, i);
+    while (i < n && isAsciiOws(cd[i])) {
+      i++;
+    }
+    if (i >= n || cd[i] !== '=') {
+      let inQuote = false;
+      let escaped = false;
+      while (i < n) {
+        const ch = cd[i];
+        if (inQuote) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === '"') inQuote = false;
+        } else if (ch === '"') {
+          inQuote = true;
+        } else if (ch === ';') {
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    i++; // consume '='
+    while (i < n && isAsciiOws(cd[i])) {
+      i++;
+    }
+    const valStart = i;
+    let value = '';
+    if (i < n && cd[i] === '"') {
+      i++; // consume opening '"'
+      while (i < n) {
+        const ch = cd[i++];
+        if (ch === '\\') {
+          if (i < n) value += cd[i++];
+          else value += '\\';
+        } else if (ch === '"') {
+          break;
+        } else {
+          value += ch;
+        }
+      }
+      let inQuote = false;
+      let escaped = false;
+      while (i < n) {
+        const ch = cd[i];
+        if (inQuote) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === '"') inQuote = false;
+        } else if (ch === '"') {
+          inQuote = true;
+        } else if (ch === ';') {
+          break;
+        }
+        i++;
+      }
+    } else {
+      let inQuote = false;
+      let escaped = false;
+      while (i < n) {
+        const ch = cd[i];
+        if (inQuote) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === '"') inQuote = false;
+        } else if (ch === '"') {
+          inQuote = true;
+        } else if (ch === ';') {
+          break;
+        }
+        i++;
+      }
+      value = trimAscii(cd.slice(valStart, i));
+    }
+    const end = i;
+    if (rawName) {
+      params.push({
+        nameStart,
+        name: toAsciiLower(rawName),
+        valStart,
+        end,
+        value,
+        rawValue: cd.slice(valStart, end),
+      });
+    }
+  }
+
+  return params;
+}
+
 function ensureRfc6266AsciiFilenameFallback(cd: string): string {
   // RFC 6266 §4.3: pair RFC 5987 `filename*=` with an ASCII `filename="..."` fallback so
   // WebKit/Safari SW-synthesized `application/octet-stream` downloads never rewrite the extension to `.html`.
-  if (/(?:^|;)\s*filename\s*=/i.test(cd)) return cd;
-  const starMatch = /(?:^|;)\s*(filename\*\s*=\s*([^;]+))/i.exec(cd);
-  if (!starMatch) return cd;
-  const decoded = decodeRFC5987FilenameValue(starMatch[2]);
+  const params = parseContentDispositionParams(cd);
+  if (params.some((p) => p.name === 'filename')) return cd;
+  const star = params.find((p) => p.name === 'filename*');
+  if (!star) return cd;
+  const decoded = decodeRFC5987FilenameValue(star.rawValue);
   if (!decoded) return cd;
   const fallback = makeAsciiFallbackFilename(decoded);
-  // Anchor to `(?:^|;)\s*` and use a function replacer to prevent `$` replacement-pattern
-  // injection (`$1`, `$&`, `$'`) and collisions with unrelated `x-filename*=` parameters.
-  return cd.replace(
-    /((?:^|;)\s*)(filename\*\s*=)/i,
-    (_m, lead: string, key: string) => `${lead}filename="${fallback}"; ${key}`
-  );
+  return `${cd.slice(0, star.nameStart)}filename="${fallback}"; ${cd.slice(star.nameStart)}`;
 }
 
 export function sanitizeContentDisposition(raw: string): string {
@@ -278,38 +408,103 @@ export function sanitizeContentDisposition(raw: string): string {
     return ensureRfc6266AsciiFilenameFallback(cleaned);
   }
 
-  const hasFilenameStar = /(?:^|;)\s*filename\*\s*=/i.test(cleaned);
+  const params = parseContentDispositionParams(cleaned);
+  const hasFilenameStar = params.some((p) => p.name === 'filename*');
   let extractedName = '';
+  let filenameReplaced = false;
+  let filenameStarReplaced = false;
+  let asciiHeader = '';
+  let cursor = 0;
 
-  let asciiHeader = cleaned.replace(
-    /((?:^|;)\s*filename\s*=\s*)(?:"([^"]*)"|([^;\s]*))/i,
-    (_m, prefix: string, quoted: string | undefined, bare: string | undefined) => {
-      const orig = quoted ?? bare ?? '';
-      extractedName = orig;
-      return `${prefix}"${makeAsciiFallbackFilename(orig)}"`;
-    }
-  );
-
-  if (hasFilenameStar) {
-    asciiHeader = asciiHeader.replace(
-      /((?:^|;)\s*filename\*\s*=\s*[^';]*'[^';]*')([^;]+)/i,
-      (_m, prefix: string, val: string) => {
+  for (const p of params) {
+    if (p.name === 'filename' && !filenameReplaced) {
+      filenameReplaced = true;
+      extractedName = p.value;
+      asciiHeader += cleaned.slice(cursor, p.valStart);
+      asciiHeader += `"${makeAsciiFallbackFilename(p.value)}"`;
+      cursor = p.end;
+    } else if (p.name === 'filename*' && !filenameStarReplaced) {
+      const m = /^([^';]*'[^';]*')([\s\S]*)$/.exec(p.rawValue);
+      if (m) {
+        filenameStarReplaced = true;
         let encoded = '';
-        for (const ch of val) {
+        for (const ch of m[2]) {
           const cp = ch.codePointAt(0)!;
           encoded += cp >= 0x20 && cp <= 0x7e ? ch : encodeRFC5987(ch);
         }
-        return `${prefix}${encoded}`;
+        asciiHeader += cleaned.slice(cursor, p.valStart);
+        asciiHeader += `${m[1]}${encoded}`;
+        cursor = p.end;
       }
-    );
+    }
   }
+  asciiHeader += cleaned.slice(cursor);
 
-  asciiHeader = asciiHeader.replace(/[^\x20-\x7e]/g, '_');
+  asciiHeader = asciiHeader.replace(/\t/g, ' ').replace(/[^\x20-\x7e]/g, '_');
 
   if (!hasFilenameStar && extractedName) {
     asciiHeader = `${asciiHeader}; filename*=UTF-8''${encodeRFC5987(extractedName)}`;
   }
   return ensureRfc6266AsciiFilenameFallback(asciiHeader);
+}
+
+const INLINE_DISPOSITION_RE = /^inline(?:[\t\n\f\r ]*;|$)/i;
+const ATTACHMENT_DISPOSITION_RE = /^attachment(?:[\t\n\f\r ]*;|$)/i;
+
+/**
+ * Resolves all upstream `Content-Disposition` header values Fail-Closed under RFC 6266 §4.2:
+ * - Never lets a trailing `inline` or empty header overwrite an earlier `attachment`/non-`inline` value.
+ * - Single non-empty values MUST explicitly be `inline` or `attachment`; unknown, parameter-only
+ *   (`filename="x.html"`), or leading-semicolon (`; filename="x.html"`) dispositions normalize
+ *   Fail-Closed to `attachment` so Chromium can never render them inline while SW skips HTML patching.
+ * - When multiple disposition values exist (separate headers or comma-joined outside quotes),
+ *   permits `inline` ONLY if every value is balanced, identical, and explicitly `inline`; otherwise
+ *   fails closed by preserving the first valid `attachment` value or synthesizing `attachment`.
+ */
+export function resolveEffectiveContentDisposition(values: string[]): string | null {
+  if (values.length === 0) return null;
+  const parts: string[] = [];
+  let hasMalformed = false;
+  let firstValidAttachment: string | null = null;
+  for (const raw of values) {
+    const cleaned = raw.replace(/[\x00-\x08\x0a-\x1f\x7f]/g, '');
+    const split = splitHeaderOutsideQuotes(cleaned);
+    if (!split.balanced) {
+      hasMalformed = true;
+      continue;
+    }
+    for (const part of split.parts) {
+      const trimmed = trimAscii(part);
+      parts.push(trimmed);
+      if (firstValidAttachment === null && ATTACHMENT_DISPOSITION_RE.test(trimmed)) {
+        firstValidAttachment = trimmed;
+      }
+    }
+  }
+  if (hasMalformed) {
+    return firstValidAttachment ? sanitizeContentDisposition(firstValidAttachment) : 'attachment';
+  }
+  if (parts.length === 1) {
+    const only = parts[0];
+    if (!only) {
+      return '';
+    }
+    if (INLINE_DISPOSITION_RE.test(only) || ATTACHMENT_DISPOSITION_RE.test(only)) {
+      return sanitizeContentDisposition(only);
+    }
+    return 'attachment';
+  }
+  const first = parts[0];
+  const allIdenticalInline =
+    INLINE_DISPOSITION_RE.test(first) && parts.every((p) => p === first);
+  if (allIdenticalInline) {
+    return sanitizeContentDisposition(first);
+  }
+  return firstValidAttachment ? sanitizeContentDisposition(firstValidAttachment) : 'attachment';
+}
+
+function stripHeaderControlChars(value: string): string {
+  return value.replace(/[\x00-\x08\x0a-\x1f\x7f]/g, '');
 }
 
 export function sanitizeResponseHeaderValue(name: string, value: string): string {
@@ -355,9 +550,9 @@ export interface SandboxCspAnalysis {
 export function hasSandboxCspDirective(cspValue: string): boolean {
   for (const policy of cspValue.split(',')) {
     for (const rawDir of policy.split(';')) {
-      const trimmed = rawDir.trim();
+      const trimmed = trimAscii(rawDir);
       if (!trimmed) continue;
-      const directiveName = trimmed.split(/\s+/, 1)[0].toLowerCase();
+      const directiveName = toAsciiLower(trimmed.split(ASCII_WS_SPLIT_RE, 1)[0]);
       if (directiveName === 'sandbox') {
         return true;
       }
@@ -383,14 +578,14 @@ export function analyzeSandboxCsp(cspValues: string[]): SandboxCspAnalysis {
       const seenDirNames = new Set<string>();
       const dirs = new Map<string, string[]>();
       for (const rawDir of rawPolicy.split(';')) {
-        const trimmed = rawDir.trim();
+        const trimmed = trimAscii(rawDir);
         if (!trimmed) continue;
-        const parts = trimmed.split(/\s+/);
-        const name = parts[0].toLowerCase();
+        const parts = trimmed.split(ASCII_WS_SPLIT_RE);
+        const name = toAsciiLower(parts[0]);
         // W3C CSP3 §2.2.1: duplicate directive names within a policy are ignored (first wins).
         if (seenDirNames.has(name)) continue;
         seenDirNames.add(name);
-        dirs.set(name, parts.slice(1).map((t) => t.toLowerCase()));
+        dirs.set(name, parts.slice(1).map(toAsciiLower));
       }
 
       const sandboxTokens = dirs.get('sandbox');
@@ -425,9 +620,9 @@ function stripFrameAncestorsFromSandboxCsp(rawValue: string, isHttpSw: boolean):
   let needsStrip = false;
   for (const rawPolicy of policies) {
     for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = rawDir.trim();
+      const trimmed = trimAscii(rawDir);
       if (!trimmed) continue;
-      const name = trimmed.split(/\s+/, 1)[0].toLowerCase();
+      const name = toAsciiLower(trimmed.split(ASCII_WS_SPLIT_RE, 1)[0]);
       if (name === 'frame-ancestors' || (isHttpSw && name === 'upgrade-insecure-requests')) {
         needsStrip = true;
         break;
@@ -444,9 +639,9 @@ function stripFrameAncestorsFromSandboxCsp(rawValue: string, isHttpSw: boolean):
     const keptDirs: string[] = [];
     const seenNames = new Set<string>();
     for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = rawDir.trim();
+      const trimmed = trimAscii(rawDir);
       if (!trimmed) continue;
-      const name = trimmed.split(/\s+/, 1)[0].toLowerCase();
+      const name = toAsciiLower(trimmed.split(ASCII_WS_SPLIT_RE, 1)[0]);
       if (seenNames.has(name)) continue;
       seenNames.add(name);
       if (name === 'frame-ancestors') continue;
@@ -486,10 +681,10 @@ function extractPreferredCspNonce(cspValues: string[], forWorker = false): strin
       const dirs: Array<{ name: string; tokens: string[] }> = [];
       const seenNames = new Set<string>();
       for (const rawDir of rawPolicy.split(';')) {
-        const trimmed = rawDir.trim();
+        const trimmed = trimAscii(rawDir);
         if (!trimmed) continue;
-        const parts = trimmed.split(/\s+/);
-        const name = parts[0].toLowerCase();
+        const parts = trimmed.split(ASCII_WS_SPLIT_RE);
+        const name = toAsciiLower(parts[0]);
         // W3C CSP3 §2.2.1: duplicate directive names within a policy are ignored (first wins).
         if (seenNames.has(name)) continue;
         seenNames.add(name);
@@ -620,28 +815,128 @@ function rewriteScriptDirectiveTokens(
   return { tokens: next, modified: true };
 }
 
+function objectTokensPermitSameOrigin(
+  tokens: string[],
+  swOrigin?: string,
+  backendOrigin?: string
+): boolean {
+  if (tokens.length === 0) return false;
+  const swScheme = swOrigin?.startsWith('https://')
+    ? 'https:'
+    : swOrigin?.startsWith('http://')
+      ? 'http:'
+      : '';
+  const backendScheme = backendOrigin?.startsWith('https://')
+    ? 'https:'
+    : backendOrigin?.startsWith('http://')
+      ? 'http:'
+      : '';
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low === "'self'" || low === '*') return true;
+    if (swScheme && low === swScheme) return true;
+    if (backendScheme && low === backendScheme) return true;
+  }
+  return false;
+}
+
+const NON_FETCH_SOURCE_KEYWORDS = new Set([
+  "'unsafe-inline'",
+  "'unsafe-eval'",
+  "'wasm-unsafe-eval'",
+  "'strict-dynamic'",
+  "'unsafe-hashes'",
+  "'report-sample'",
+]);
+
+function stripNonFetchSourceKeywords(tokens: string[]): string[] {
+  return tokens.filter((tok) => {
+    const low = tok.toLowerCase();
+    if (NON_FETCH_SOURCE_KEYWORDS.has(low)) return false;
+    if (
+      low.startsWith("'nonce-") ||
+      low.startsWith("'sha256-") ||
+      low.startsWith("'sha384-") ||
+      low.startsWith("'sha512-")
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function anyPolicyBlocksSameOriginObjects(
+  cspValues: string[],
+  opts: { swOrigin?: string; backendOrigin?: string }
+): boolean {
+  const backendOrigin = toAsciiLower((opts.backendOrigin || '').replace(/\/+$/, ''));
+  for (const rawValue of cspValues) {
+    for (const rawPolicy of rawValue.split(',')) {
+      const seen = new Set<string>();
+      let objectTokens: string[] | null = null;
+      let defaultTokens: string[] | null = null;
+      for (const rawDir of rawPolicy.split(';')) {
+        const trimmed = trimAscii(rawDir);
+        if (!trimmed) continue;
+        const parts = trimmed.split(ASCII_WS_SPLIT_RE);
+        const name = toAsciiLower(parts[0]);
+        if (seen.has(name)) continue;
+        seen.add(name);
+        if (name === 'object-src' || name === 'default-src') {
+          const mapped = backendOrigin
+            ? parts.slice(1).map((tok) =>
+                toAsciiLower(tok.replace(/\/+$/, '')) === backendOrigin ? "'self'" : tok
+              )
+            : parts.slice(1);
+          if (name === 'object-src') objectTokens = mapped;
+          else defaultTokens = mapped;
+        }
+      }
+      const effective = objectTokens ?? defaultTokens;
+      if (effective && !objectTokensPermitSameOrigin(effective, opts.swOrigin, backendOrigin)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Rewrites an upstream non-sandbox Content-Security-Policy value so upstream XSS protections
  * remain intact while removing conflicting `frame-ancestors`, mapping `backendOrigin` -> `'self'`,
- * and permitting ONLY the two exact gateway script URLs (`/boot.js` + `/assets/patch.*.js`) or a
- * per-response CSP nonce (never widening `'none'` to `'self'`).
+ * permitting `blob:` on `object-src` ONLY when upstream already allows same-origin/backend objects
+ * (never relaxing `object-src 'none'` or `default-src 'none'`), and permitting ONLY the two exact
+ * gateway script URLs (`/boot.js` + `/assets/patch.*.js`) or a per-response CSP nonce.
  */
 export function rewriteUpstreamCsp(
   rawValue: string,
-  opts: { swOrigin?: string; backendOrigin?: string; preferredNonce?: string; forWorker?: boolean } = {}
+  opts: {
+    swOrigin?: string;
+    backendOrigin?: string;
+    preferredNonce?: string;
+    forWorker?: boolean;
+    allowObjectBlobSynthesis?: boolean;
+  } = {}
 ): { policy: string; scriptNonce?: string } {
-  const backendOrigin = (opts.backendOrigin || '').replace(/\/+$/, '').toLowerCase();
+  const backendOrigin = toAsciiLower((opts.backendOrigin || '').replace(/\/+$/, ''));
   let backendWsOrigin = '';
   if (backendOrigin) {
     try {
       const bu = new URL(backendOrigin);
-      backendWsOrigin = `${bu.protocol === 'https:' ? 'wss:' : 'ws:'}//${bu.host.toLowerCase()}`;
+      backendWsOrigin = `${bu.protocol === 'https:' ? 'wss:' : 'ws:'}//${toAsciiLower(bu.host)}`;
     } catch {
       // ignore invalid backendOrigin
     }
   }
   const isHttpSw = Boolean(opts.swOrigin && opts.swOrigin.startsWith('http://'));
   const forWorker = Boolean(opts.forWorker);
+  const canSynthesizeObjectBlob =
+    !forWorker &&
+    opts.allowObjectBlobSynthesis !== false &&
+    !anyPolicyBlocksSameOriginObjects([rawValue], {
+      swOrigin: opts.swOrigin,
+      backendOrigin: opts.backendOrigin,
+    });
   const state = {
     detectedNonce: opts.preferredNonce ?? extractPreferredCspNonce([rawValue], forWorker),
     gwSources: gatewayScriptSources(opts.swOrigin),
@@ -653,10 +948,10 @@ export function rewriteUpstreamCsp(
     const directives: Array<{ name: string; tokens: string[] }> = [];
     const seenDirNames = new Set<string>();
     for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = rawDir.trim();
+      const trimmed = trimAscii(rawDir);
       if (!trimmed) continue;
-      const parts = trimmed.split(/\s+/);
-      const name = parts[0].toLowerCase();
+      const parts = trimmed.split(ASCII_WS_SPLIT_RE);
+      const name = toAsciiLower(parts[0]);
       // W3C CSP3 §2.2.1: ignore duplicate directive names within the same policy (first wins).
       if (seenDirNames.has(name)) continue;
       seenDirNames.add(name);
@@ -670,19 +965,69 @@ export function rewriteUpstreamCsp(
     const hasScriptSrc = directives.some((d) => d.name === 'script-src');
     const hasScriptSrcElem = directives.some((d) => d.name === 'script-src-elem');
 
-    const renderedDirs: string[] = [];
-    let synthesizedScriptDir: { name: string; tokens: string[] } | null = null;
+    // First map backendOrigin -> 'self' on source directives so effective object-src / frame-src
+    // checks see the post-rewrite origins consistently regardless of directive ordering.
     for (const dir of directives) {
-      let tokens = dir.tokens;
       if (CSP_SOURCE_DIRECTIVES.has(dir.name) && backendOrigin) {
-        tokens = tokens.map((tok) => {
-          const low = tok.replace(/\/+$/, '').toLowerCase();
+        dir.tokens = dir.tokens.map((tok) => {
+          const low = toAsciiLower(tok.replace(/\/+$/, ''));
           if (low === backendOrigin || (dir.name === 'connect-src' && backendWsOrigin && low === backendWsOrigin)) {
             return "'self'";
           }
           return tok;
         });
       }
+    }
+
+    const objectDir = directives.find((d) => d.name === 'object-src');
+    const frameDir = directives.find((d) => d.name === 'frame-src');
+    const childDir = directives.find((d) => d.name === 'child-src');
+    const defaultDir = directives.find((d) => d.name === 'default-src');
+    const effectiveObjectDir = objectDir ?? defaultDir;
+    const effectiveFrameDir = frameDir ?? childDir ?? defaultDir;
+
+    const renderedDirs: string[] = [];
+    let synthesizedScriptDir: { name: string; tokens: string[] } | null = null;
+    let synthesizedObjectDir: { name: string; tokens: string[] } | null = null;
+    let synthesizedFrameDir: { name: string; tokens: string[] } | null = null;
+
+    // F-06: Preserve upstream `object-src` / `frame-src` security while allowing `object_embed_patch.ts`
+    // `blob:` rendering ONLY when upstream already permits same-origin/backend object loads across
+    // ALL policies in the response (Chromium checks both `object-src` and `frame-src` for document
+    // `<object>` such as SVG; never relax upstream `object-src 'none'`, `frame-src 'none'`, or `default-src 'none'`).
+    if (
+      canSynthesizeObjectBlob &&
+      effectiveObjectDir &&
+      objectTokensPermitSameOrigin(effectiveObjectDir.tokens, opts.swOrigin, backendOrigin)
+    ) {
+      if (!effectiveObjectDir.tokens.some((tok) => tok.toLowerCase() === 'blob:')) {
+        if (objectDir) {
+          objectDir.tokens = [...objectDir.tokens, 'blob:'];
+        } else {
+          synthesizedObjectDir = {
+            name: 'object-src',
+            tokens: [...stripNonFetchSourceKeywords(effectiveObjectDir.tokens), 'blob:'],
+          };
+        }
+      }
+      if (
+        effectiveFrameDir &&
+        objectTokensPermitSameOrigin(effectiveFrameDir.tokens, opts.swOrigin, backendOrigin) &&
+        !effectiveFrameDir.tokens.some((tok) => tok.toLowerCase() === 'blob:')
+      ) {
+        if (frameDir) {
+          frameDir.tokens = [...frameDir.tokens, 'blob:'];
+        } else {
+          synthesizedFrameDir = {
+            name: 'frame-src',
+            tokens: [...stripNonFetchSourceKeywords(effectiveFrameDir.tokens), 'blob:'],
+          };
+        }
+      }
+    }
+
+    for (const dir of directives) {
+      let tokens = dir.tokens;
 
       if (
         dir.name === 'default-src' &&
@@ -710,12 +1055,13 @@ export function rewriteUpstreamCsp(
       renderedDirs.push(deduped.length > 0 ? `${dir.name} ${deduped.join(' ')}` : dir.name);
     }
 
-    if (synthesizedScriptDir) {
+    for (const synth of [synthesizedScriptDir, synthesizedObjectDir, synthesizedFrameDir]) {
+      if (!synth) continue;
       const deduped: string[] = [];
-      for (const tok of synthesizedScriptDir.tokens) {
+      for (const tok of synth.tokens) {
         if (!deduped.includes(tok)) deduped.push(tok);
       }
-      renderedDirs.push(`${synthesizedScriptDir.name} ${deduped.join(' ')}`);
+      renderedDirs.push(`${synth.name} ${deduped.join(' ')}`);
     }
 
     if (renderedDirs.length > 0) {
@@ -750,10 +1096,17 @@ export function buildSafeResponseHeaders(
 } {
   const headers = new Headers();
   const cspValues: string[] = [];
+  const contentTypeValues: string[] = [];
+  const contentDispositionValues: string[] = [];
 
   for (const f of fields) {
-    if (f.name.toLowerCase() === 'content-security-policy') {
-      cspValues.push(f.value);
+    const k = f.name.toLowerCase();
+    if (k === 'content-security-policy') {
+      cspValues.push(stripHeaderControlChars(f.value));
+    } else if (k === 'content-type') {
+      contentTypeValues.push(sanitizeResponseHeaderValue(k, f.value));
+    } else if (k === 'content-disposition') {
+      contentDispositionValues.push(f.value);
     }
   }
   const sandboxInfo = analyzeSandboxCsp(cspValues);
@@ -764,11 +1117,18 @@ export function buildSafeResponseHeaders(
   const stripEtag = opts.stripEtag ?? opts.stripContentLength;
   const shouldRewriteCsp = opts.rewriteCsp !== false;
   // Pre-scan all upstream CSP headers for an existing reusable script nonce so multi-header
-  // policies are completely order-independent.
+  // policies are completely order-independent, and suppress object-src/frame-src blob:
+  // synthesis across all policies whenever any sibling policy blocks same-origin objects.
   let scriptNonce: string | undefined =
     shouldRewriteCsp && !preserveFileSandboxCSP
       ? extractPreferredCspNonce(cspValues, Boolean(opts.forWorker))
       : undefined;
+  const allowObjectBlobSynthesis =
+    !opts.forWorker &&
+    !anyPolicyBlocksSameOriginObjects(cspValues, {
+      swOrigin: opts.swOrigin,
+      backendOrigin: opts.backendOrigin,
+    });
 
   for (const f of fields) {
     const k = f.name.toLowerCase();
@@ -778,19 +1138,21 @@ export function buildSafeResponseHeaders(
     if (stripEtag && k === 'etag') continue;
 
     if (k === 'content-security-policy') {
+      const cleanCsp = stripHeaderControlChars(f.value);
       if (!shouldRewriteCsp) {
-        headers.append(k, sanitizeResponseHeaderValue(k, f.value));
+        headers.append(k, sanitizeResponseHeaderValue(k, cleanCsp));
       } else if (preserveFileSandboxCSP) {
-        const stripped = stripFrameAncestorsFromSandboxCsp(f.value, isHttpSw);
+        const stripped = stripFrameAncestorsFromSandboxCsp(cleanCsp, isHttpSw);
         if (stripped) {
           headers.append(k, sanitizeResponseHeaderValue(k, stripped));
         }
       } else {
-        const rewritten = rewriteUpstreamCsp(f.value, {
+        const rewritten = rewriteUpstreamCsp(cleanCsp, {
           swOrigin: opts.swOrigin,
           backendOrigin: opts.backendOrigin,
           preferredNonce: scriptNonce,
           forWorker: opts.forWorker,
+          allowObjectBlobSynthesis,
         });
         if (rewritten.scriptNonce && !scriptNonce) {
           scriptNonce = rewritten.scriptNonce;
@@ -802,6 +1164,10 @@ export function buildSafeResponseHeaders(
       continue;
     }
 
+    if (k === 'content-type' || k === 'content-disposition') {
+      continue;
+    }
+
     const safeVal = sanitizeResponseHeaderValue(k, f.value);
     if (SINGLE_VALUE_RESPONSE_HEADERS.has(k)) {
       headers.set(k, safeVal);
@@ -810,9 +1176,24 @@ export function buildSafeResponseHeaders(
     }
   }
 
-  // Enforce `frame-ancestors 'self' <portalOrigin>` on all navigation & HTML responses.
+  const resolvedContentType = resolveEffectiveContentType(contentTypeValues);
+  if (resolvedContentType !== null) {
+    headers.set('content-type', resolvedContentType);
+  }
+  const resolvedContentDisposition = resolveEffectiveContentDisposition(contentDispositionValues);
+  if (resolvedContentDisposition !== null) {
+    headers.set('content-disposition', resolvedContentDisposition);
+  }
+
+  // Enforce `frame-ancestors 'self' <portalOrigin>` and browser-native Zero-Leak
+  // `object-src blob: data:` on all navigation & HTML responses (W3C CSP3 multi-policy
+  // intersection: blocks `<object>`/`<embed>` SW-bypass network leaks across Blink, WebKit,
+  // and Gecko while never relaxing an upstream `object-src 'none'`).
   if (opts.frameAncestorsOrigin) {
-    headers.append('content-security-policy', `frame-ancestors 'self' ${opts.frameAncestorsOrigin}`);
+    headers.append(
+      'content-security-policy',
+      `frame-ancestors 'self' ${opts.frameAncestorsOrigin}; object-src blob: data:`
+    );
   }
 
   // Tier 2 same-site isolation: request dedicated origin-keyed agent cluster on every response.
@@ -835,7 +1216,7 @@ export function buildSafeResponseHeaders(
 export function parseCoepPolicy(headers: Headers): 'require-corp' | 'credentialless' | null {
   const raw = headers.get('cross-origin-embedder-policy');
   if (!raw) return null;
-  const token = raw.split(';', 1)[0].trim().toLowerCase();
+  const token = trimAscii(raw.split(';', 1)[0]).toLowerCase();
   if (token === 'require-corp' || token === 'credentialless') {
     return token;
   }
@@ -845,7 +1226,7 @@ export function parseCoepPolicy(headers: Headers): 'require-corp' | 'credentiall
 export function isCoopSameOrigin(headers: Headers): boolean {
   const raw = headers.get('cross-origin-opener-policy');
   if (!raw) return false;
-  const token = raw.split(';', 1)[0].trim().toLowerCase();
+  const token = trimAscii(raw.split(';', 1)[0]).toLowerCase();
   return token === 'same-origin';
 }
 
@@ -1268,27 +1649,22 @@ export function collectRequestHeaders(
 }
 
 export function isInjectableHtmlContentType(ct: string): boolean {
-  const parts = ct.split(';');
-  const mime = (parts[0] || '').trim().toLowerCase();
+  const semi = ct.indexOf(';');
+  const mime = trimAscii(semi >= 0 ? ct.slice(0, semi) : ct).toLowerCase();
   if (mime !== 'text/html') return false;
-  for (let i = 1; i < parts.length; i++) {
-    const m = /^\s*charset\s*=\s*"?([^";\s]+)"?/i.exec(parts[i]);
-    if (m) {
-      const cs = m[1].trim().toLowerCase();
-      if (!UTF8_COMPATIBLE_CHARSETS.has(cs)) {
-        return false;
-      }
-    }
-  }
-  return true;
+  if (semi < 0) return true;
+  const cs = extractCharsetParam(ct.slice(semi)).toLowerCase();
+  return UTF8_COMPATIBLE_CHARSETS.has(cs);
 }
 
 export function hasExplicitHttpCharset(ct: string): boolean {
-  return /;\s*charset\s*=\s*[^;\s]+/i.test(ct);
+  const semi = ct.indexOf(';');
+  if (semi < 0) return false;
+  return extractCharsetParam(ct.slice(semi)) !== '';
 }
 
 export function isAttachmentContentDisposition(cd: string): boolean {
-  return /^\s*attachment(?:\s*;|$)/i.test(cd);
+  return /^[\t\n\f\r ]*attachment(?:[\t\n\f\r ]*;|$)/i.test(cd);
 }
 
 function deriveDownloadBasename(targetPath: string): string {
@@ -1314,12 +1690,14 @@ export function buildDownloadContentDisposition(
   targetPath: string
 ): string {
   const safeHint = explicitFilename.replace(/[\x00-\x1f\x7f/\\";]/g, '_').trim();
-  const hasFilenameParam = /(?:^|;)\s*filename\*?\s*=/i.test(upstreamCD);
+  const hasFilenameParam = parseContentDispositionParams(upstreamCD).some(
+    (p) => p.name === 'filename' || p.name === 'filename*'
+  );
   if (upstreamCD && isAttachmentContentDisposition(upstreamCD) && hasFilenameParam) {
     return sanitizeContentDisposition(upstreamCD);
   }
   if (!safeHint && upstreamCD && hasFilenameParam) {
-    const asAttachment = upstreamCD.replace(/^\s*inline\b/i, 'attachment');
+    const asAttachment = upstreamCD.replace(/^[\t\n\f\r ]*inline(?=[\t\n\f\r ]*;|$)/i, 'attachment');
     if (isAttachmentContentDisposition(asAttachment)) {
       return sanitizeContentDisposition(asAttachment);
     }
@@ -1345,7 +1723,7 @@ export function hasUndecodedContentEncoding(values: string[], decompressGzip: bo
   const tokens: string[] = [];
   for (const raw of values) {
     for (const part of raw.split(',')) {
-      const tok = part.trim().toLowerCase();
+      const tok = trimAscii(part).toLowerCase();
       if (tok && tok !== 'identity') {
         tokens.push(tok);
       }
@@ -1416,18 +1794,15 @@ function escapeHtmlText(raw: string): string {
 
 function extractFilenameFromContentDisposition(cd: string): string {
   if (!cd) return '';
-  const star = /filename\*\s*=\s*(?:utf-8''|UTF-8'')([^;\s]+)/i.exec(cd);
-  if (star?.[1]) {
-    try {
-      const dec = decodeURIComponent(star[1]).replace(/[\x00-\x1f\x7f/\\]/g, '').trim();
-      if (dec) return dec.slice(0, 180);
-    } catch {
-      // fall through
-    }
+  const params = parseContentDispositionParams(cd);
+  const star = params.find((p) => p.name === 'filename*');
+  if (star) {
+    const dec = decodeRFC5987FilenameValue(star.rawValue).replace(/[\x00-\x1f\x7f/\\]/g, '').trim();
+    if (dec) return dec.slice(0, 180);
   }
-  const plain = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(cd);
-  const raw = plain?.[1] ?? plain?.[2] ?? '';
-  return raw.replace(/[\x00-\x1f\x7f/\\"]/g, '').trim().slice(0, 180);
+  const plain = params.find((p) => p.name === 'filename');
+  if (!plain) return '';
+  return plain.value.replace(/[\x00-\x1f\x7f/\\"]/g, '').trim().slice(0, 180);
 }
 
 /**
@@ -1542,7 +1917,7 @@ function buildSwEvictedResponse(isNavigate: boolean): Response {
       '<h1>正在恢复加密连接… · Reconnecting…</h1>' +
       '<p>浏览器刚刚唤醒了后台沙箱，正在自动重新挂载应用页面。</p>' +
       '<p class="sub">The browser woke the background sandbox and is automatically re-mounting the app.</p>' +
-      '<script>try{window.parent.postMessage({type:"P2P_SW_EVICTED",path:location.pathname+location.search+location.hash},"*")}catch{}</script>' +
+      '<script>try{var t=window.top&&window.top!==window?window.top:window.parent;if(t&&t!==window)t.postMessage({type:"P2P_SW_EVICTED",path:location.pathname+location.search+location.hash},"*")}catch{}</script>' +
       '</main></body></html>';
     return new Response(html, {
       status: 503,
@@ -1926,16 +2301,17 @@ export async function handleDownloadRequest(
 
     const isNullBody = status === 204 || status === 205 || status === 304;
     const decompressGzip = (tunnelResp.respFlags & RespFlag.DECOMPRESS_GZIP) !== 0;
-    let upstreamCD = '';
+    const cdValues: string[] = [];
     let hasUpstreamCE = false;
     for (const f of tunnelResp.headers) {
       const lk = f.name.toLowerCase();
       if (lk === 'content-disposition') {
-        upstreamCD = f.value;
+        cdValues.push(f.value);
       } else if (lk === 'content-encoding') {
         hasUpstreamCE = true;
       }
     }
+    const upstreamCD = resolveEffectiveContentDisposition(cdValues) ?? '';
 
     const { headers } = buildSafeResponseHeaders(tunnelResp.headers, {
       stripContentLength: decompressGzip && hasUpstreamCE,
@@ -2295,23 +2671,28 @@ export async function handleFetchEvent(
 
       const isNullBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
 
-      let contentType = '';
-      let contentDisposition = '';
+      const contentTypeValues: string[] = [];
+      const contentDispositionValues: string[] = [];
       const contentEncodingValues: string[] = [];
       const cspValues: string[] = [];
       const decompressGzip = (tunnelResp.respFlags & RespFlag.DECOMPRESS_GZIP) !== 0;
       for (const f of tunnelResp.headers) {
         const k = f.name.toLowerCase();
-        if (k === 'content-type') contentType = f.value;
-        else if (k === 'content-disposition') contentDisposition = f.value;
+        if (k === 'content-type') contentTypeValues.push(sanitizeResponseHeaderValue(k, f.value));
+        else if (k === 'content-disposition') contentDispositionValues.push(f.value);
         else if (k === 'content-encoding') contentEncodingValues.push(f.value);
-        else if (k === 'content-security-policy') cspValues.push(f.value);
+        else if (k === 'content-security-policy') cspValues.push(stripHeaderControlChars(f.value));
       }
+      const contentType = resolveEffectiveContentType(contentTypeValues) ?? '';
+      const contentDisposition = resolveEffectiveContentDisposition(contentDispositionValues) ?? '';
       const respSandbox = analyzeSandboxCsp(cspValues);
       const preserveSandbox = respSandbox.blocksSameOriginScripts;
 
       const hasUndecodedEncoding = hasUndecodedContentEncoding(contentEncodingValues, decompressGzip);
-      const isAttachment = isAttachmentContentDisposition(contentDisposition);
+      const trimmedCd = trimAscii(contentDisposition);
+      const isAttachment = Boolean(
+        trimmedCd && !/^inline(?:[\t\n\f\r ]*;|$)/i.test(trimmedCd)
+      );
       const isHtmlDoc =
         !isNullBody &&
         !preserveSandbox &&
@@ -2332,7 +2713,7 @@ export async function handleFetchEvent(
         (req.destination === 'worker' || req.destination === 'sharedworker') &&
         isJavaScriptContentType(contentType);
 
-      const isAnyHtmlResponse = contentType.split(';', 1)[0].trim().toLowerCase() === 'text/html';
+      const isAnyHtmlResponse = trimAscii(contentType.split(';', 1)[0]).toLowerCase() === 'text/html';
       const willMutateBody = isNavigateHtml || isWorkerScript;
       const { headers, scriptNonce } = buildSafeResponseHeaders(tunnelResp.headers, {
         // Agent strips Content-Length whenever upstream sent Content-Encoding, and preserves it
@@ -2455,7 +2836,7 @@ export async function handleFetchEvent(
       // Also restore `rootClientId` when a root navigation yields a non-committing response
       // (`204`, `205`, or attachment/`application/octet-stream` download) so the still-mounted
       // root document preserves `isRootNavigation` on subsequent navigations.
-      const primaryMime = contentType.split(';', 1)[0].trim().toLowerCase();
+      const primaryMime = trimAscii(contentType.split(';', 1)[0]).toLowerCase();
       const isRootDownload =
         isRootNavigation &&
         status === 200 &&

@@ -31,6 +31,12 @@ import {
   isSameCanonicalRequestUrl,
 } from './fetch_xhr_patch';
 import { installNavigationPatch } from './nav_patch';
+import {
+  installObjectEmbedPatch,
+  MAX_OBJECT_EMBED_BYTES,
+  MAX_TOTAL_OBJECT_EMBED_BYTES,
+  resolveObjectEmbedUrl,
+} from './object_embed_patch';
 import { installSwKeepalive } from './sw_keepalive';
 import type { PrivateSWHandle, RuntimePatchConfig } from './types';
 import { installVirtualWebSocket } from './ws_client_patch';
@@ -44,13 +50,17 @@ export {
   installChildIframePatch,
   installEventSourcePatch,
   installNavigationPatch,
+  installObjectEmbedPatch,
   installSwKeepalive,
   installXhrPatch,
   isGeckoFetchKeepaliveSwBypass,
   isPatchableSameOriginChildWindow,
   isSameCanonicalRequestUrl,
+  MAX_OBJECT_EMBED_BYTES,
+  MAX_TOTAL_OBJECT_EMBED_BYTES,
   parseDocumentCookieAssignment,
   resolveEffectiveCookiePathname,
+  resolveObjectEmbedUrl,
   XhrUploadProgressTracker,
   type CookieParseContext,
 };
@@ -260,6 +270,7 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
           onSocketCountChange,
         });
         installNavigationPatch(cfg, swHandle, notifyPortalSwEvicted);
+        installObjectEmbedPatch(cfg);
         installSwKeepalive(swHandle, {
           hasActiveActivity: () => totalOpenSockets > 0,
         });
