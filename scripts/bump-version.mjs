@@ -153,8 +153,8 @@ for (const readme of ['README.md', 'README_en.md']) {
   planTextReplace(readme, false, [
     {
       label: 'release status bold version tag',
-      regex: new RegExp(`\\*\\*v${SEMVER_STR}\\*\\*`, 'g'),
-      replace: `**${newTag}**`,
+      regex: new RegExp(`(>\\s*\\*\\*(?:版本状态|Release Status)\\*\\*[^\\n]*?)\\*\\*v${SEMVER_STR}\\*\\*`, 'g'),
+      replace: (_m, prefix) => `${prefix}**${newTag}**`,
     },
   ]);
 }

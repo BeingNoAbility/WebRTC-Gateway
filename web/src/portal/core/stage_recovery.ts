@@ -12,9 +12,13 @@ export interface InertFrameLike {
   blur?: () => void;
 }
 
+export interface InertElementLike extends InertFrameLike {
+  tagName?: string;
+}
+
 export interface DocumentFocusLike {
   activeElement?: unknown;
-  body?: unknown;
+  body?: { children?: ArrayLike<InertElementLike> } | unknown;
   documentElement?: unknown;
 }
 
@@ -48,6 +52,43 @@ export function syncAppFrameInert(
       frame.removeAttribute?.('inert');
     } catch {
       // ignore
+    }
+  }
+}
+
+/**
+ * Synchronizes `inert` across ALL non-modal `<body>` sibling containers (including `#hudHost`,
+ * `#appStage`, `#landingView`, and banners) plus the sandbox `appFrame` so neither keyboard `Tab`
+ * traversal nor pointer interaction can escape a non-dismissible security blocker (A4-02).
+ */
+export function syncPortalModalInert(
+  modalHost: InertElementLike | null,
+  frame: InertFrameLike | null,
+  modalOpen: boolean,
+  doc?: DocumentFocusLike
+): void {
+  syncAppFrameInert(frame, modalOpen, doc);
+  const body = doc?.body as { children?: ArrayLike<InertElementLike> } | null | undefined;
+  const children = body?.children;
+  if (!children) return;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (!child || child === modalHost) continue;
+    const tag = typeof child.tagName === 'string' ? child.tagName.toUpperCase() : '';
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'TEMPLATE') continue;
+    child.inert = modalOpen;
+    if (modalOpen) {
+      try {
+        child.setAttribute?.('inert', '');
+      } catch {
+        // ignore
+      }
+    } else {
+      try {
+        child.removeAttribute?.('inert');
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -135,4 +176,24 @@ export async function runEvictedSwRecovery(
     return 'overlay_restored';
   }
   return 'remounted';
+}
+
+/**
+ * Merges a Service Worker `WindowClient` recovery path (which omits `#fragment`) with Portal's
+ * last synced `currentAppPath`, preserving `#hash` routes (e.g. `/#/torrents` or `/sub?k=42#sec`)
+ * whenever `currentAppPath`'s `pathname + search` matches `recoveryPath` (B2-F03).
+ */
+export function mergeUncontrolledRecoveryPath(
+  recoveryPath: string | undefined,
+  currentAppPath: string
+): string {
+  if (!recoveryPath) return currentAppPath;
+  const hashIdx = currentAppPath.indexOf('#');
+  if (hashIdx >= 0 && !recoveryPath.includes('#')) {
+    const curBase = currentAppPath.slice(0, hashIdx);
+    if (curBase === recoveryPath) {
+      return `${recoveryPath}${currentAppPath.slice(hashIdx)}`;
+    }
+  }
+  return recoveryPath;
 }

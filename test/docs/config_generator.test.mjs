@@ -777,7 +777,7 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
     let agentYaml = out.agent.yaml
       .replace(/\/var\/lib\/webrtc-gateway\/[^"\n]+\.ed25519\.key/g, path.join(subDir, 'node.ed25519.key'))
       .replace('"/srv/share"', JSON.stringify(shareDir))
-      .replace('"/srv/share/file"', JSON.stringify(shareFile))
+      .replace(/"\/srv\/share\/[^"\n]+"/g, JSON.stringify(shareFile))
     const agentYamlPath = path.join(subDir, 'agent.yaml')
     fs.writeFileSync(agentYamlPath, agentYaml, { mode: 0o600 })
 
@@ -929,4 +929,87 @@ test('ConfigGenerator <-> Go binaries (-check): every generated YAML passes stri
       `agent -check must reject unhygienic TURN_PASS ${JSON.stringify(badSecret)}`,
     )
   }
+})
+
+test('ConfigGenerator v5.0.5 (A5-02 & A5-08): SNI port reject, RFC 7065 TURN/proxyUrl parity, non-443 Nginx, systemd sudo -u p2pgw & Docker file basename', () => {
+  // A5-02: SNI MUST reject :port
+  const sniWithPort = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentTargetKind: 'https_selfsigned',
+      targetUrl: 'https://192.0.2.10:8443',
+      sni: 'app.internal.example:8443',
+    }),
+  )
+  assert.ok(sniWithPort.issues.some((i) => i.level === 'error' && i.code === 'invalid_sni'))
+
+  // A5-02: turnUrl MUST reject RFC 7065 violations (//, bad port, bad transport, leading/trailing/double dots)
+  for (const badTurn of [
+    'turn://turn.example.com:3478',
+    'turn:turn.example.com:0',
+    'turn:turn.example.com:03478',
+    'turn:turn.example.com:70000',
+    'turn:turn.example.com:3478?transport=sctp',
+    'turn:.leadingdot.example:3478',
+    'turn:trailingdot.example.:3478',
+    'turn:..doubledot.example:3478',
+    'turn:.:3478',
+  ]) {
+    const res = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        enableTurn: true,
+        turnUrl: badTurn,
+        turnUser: 'relay',
+        turnPass: 'turn-secret-123456',
+      }),
+    )
+    assert.ok(res.issues.some((i) => i.level === 'error' && i.code === 'invalid_turn_url'), `bad TURN ${badTurn} must fail`)
+  }
+  for (const okTurn of ['turn:turn.example.com:3478?transport=udp', 'turns:[2001:db8::1]:5349?transport=tcp']) {
+    const res = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        enableTurn: true,
+        turnUrl: okTurn,
+        turnUser: 'relay',
+        turnPass: 'turn-secret-123456',
+      }),
+    )
+    assert.deepEqual(res.issues.filter((i) => i.level === 'error'), [], `valid TURN ${okTurn} must pass`)
+  }
+
+  // A5-02: proxyUrl MUST reject unsupported schemes & invalid URLs
+  for (const badProxy of ['ftp://127.0.0.1:21', 'not a url', 'socks4://127.0.0.1:1080']) {
+    const res = generateConfigBundle(withTestSecrets('tier1-dual-domain', { proxyUrl: badProxy }))
+    assert.ok(res.issues.some((i) => i.level === 'error' && i.code === 'invalid_proxy_url'), `bad proxyUrl ${badProxy} must fail`)
+    assert.ok(MESSAGES.zh.issues.invalid_proxy_url)
+    assert.ok(MESSAGES.en.issues.invalid_proxy_url)
+  }
+
+  // A5-02: Nginx snippet MUST honor custom non-443 listen ports
+  const nginxNon443 = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      tlsMode: 'nginx',
+      portalDomain: 'portal.example.com:8443',
+      sandboxBaseDomain: 'sandbox.example.net:9443',
+    }),
+  )
+  assert.deepEqual(nginxNon443.issues.filter((i) => i.level === 'error'), [])
+  assert.match(nginxNon443.server.reverseProxyConfig, /listen 8443 ssl http2;/)
+  assert.match(nginxNon443.server.reverseProxyConfig, /listen 9443 ssl http2;/)
+
+  // A5-08: systemd checkCmd uses sudo -u p2pgw, and Docker -file preserves original filename
+  const sysd = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', { serverRuntime: 'systemd', agentRuntime: 'systemd' }),
+  )
+  assert.match(sysd.server.checkCmd, /^sudo -u p2pgw env /)
+  assert.match(sysd.agent.checkCmd, /^sudo -u p2pgw env /)
+
+  const dockerFile = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentRuntime: 'docker',
+      agentTargetKind: 'file',
+      filePath: '/data/docs/manual-v2.pdf',
+    }),
+  )
+  assert.match(dockerFile.agent.yaml, /file_path: "\/srv\/share\/manual-v2\.pdf"/)
+  assert.match(dockerFile.agent.dockerCompose, /\/data\/docs\/manual-v2\.pdf:\/srv\/share\/manual-v2\.pdf:ro/)
 })

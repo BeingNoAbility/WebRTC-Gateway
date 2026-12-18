@@ -51,6 +51,10 @@ type serverFileConfig struct {
 
 var cliLogSanitizer = strings.NewReplacer("\r", " ", "\n", " ")
 
+func hasTrailingPathSeparator(p string) bool {
+	return p != "" && (strings.HasSuffix(p, "/") || strings.HasSuffix(p, string(os.PathSeparator)))
+}
+
 func formatCLIError(err error) string {
 	s := cliLogSanitizer.Replace(err.Error())
 	if len(s) > 0 && s[0] >= 'a' && s[0] <= 'z' {
@@ -151,9 +155,9 @@ func runSignal(args []string) error {
 	if err != nil {
 		return err
 	}
-	tlsCert := config.ResolveString(*tlsCertFlag, explicit["tls-cert"], "TLS_CERT", fileCfg.TLSCert, "")
-	tlsKey := config.ResolveString(*tlsKeyFlag, explicit["tls-key"], "TLS_KEY", fileCfg.TLSKey, "")
-	nodeSecretsFile := config.ResolveString(*nodeSecretsFlag, explicit["node-secrets-file"], "NODE_SECRETS_FILE", fileCfg.NodeSecretsFile, "")
+	tlsCert := strings.TrimSpace(config.ResolveString(*tlsCertFlag, explicit["tls-cert"], "TLS_CERT", fileCfg.TLSCert, ""))
+	tlsKey := strings.TrimSpace(config.ResolveString(*tlsKeyFlag, explicit["tls-key"], "TLS_KEY", fileCfg.TLSKey, ""))
+	nodeSecretsFile := strings.TrimSpace(config.ResolveString(*nodeSecretsFlag, explicit["node-secrets-file"], "NODE_SECRETS_FILE", fileCfg.NodeSecretsFile, ""))
 	allowForceRekey, allowForceRekeySet, err := config.ResolveBool(*allowForceRekeyFlag, explicit["allow-force-rekey"], "ALLOW_FORCE_REKEY", fileCfg.AllowForceRekey, false, false)
 	if err != nil {
 		return err
@@ -162,7 +166,7 @@ func runSignal(args []string) error {
 	if err != nil {
 		return err
 	}
-	boundKeysFile := config.ResolveString(*boundKeysFlag, explicit["bound-keys-file"], "BOUND_KEYS_FILE", fileCfg.BoundKeysFile, "")
+	boundKeysFile := strings.TrimSpace(config.ResolveString(*boundKeysFlag, explicit["bound-keys-file"], "BOUND_KEYS_FILE", fileCfg.BoundKeysFile, ""))
 	portalOrigin := config.ResolveString(*portalOriginFlag, explicit["portal-origin"], "PORTAL_ORIGIN", fileCfg.PortalOrigin, "")
 	sandboxOrigin := config.ResolveString(*sandboxOriginFlag, explicit["sandbox-origin"], "SANDBOX_ORIGIN", fileCfg.SandboxOrigin, "")
 	devMode, _, err := config.ResolveBool(*devFlag, explicit["dev"], "DEV_MODE", nil, fileCfg.DevMode, false)
@@ -198,6 +202,18 @@ func runSignal(args []string) error {
 		return nil
 	}
 
+	if hasTrailingPathSeparator(boundKeysFile) {
+		return fmt.Errorf("invalid -bound-keys-file %q: must be a file path, not a directory", boundKeysFile)
+	}
+	if hasTrailingPathSeparator(nodeSecretsFile) {
+		return fmt.Errorf("invalid -node-secrets-file %q: must be a file path, not a directory", nodeSecretsFile)
+	}
+	if hasTrailingPathSeparator(tlsCert) {
+		return fmt.Errorf("invalid -tls-cert %q: must be a file path, not a directory", tlsCert)
+	}
+	if hasTrailingPathSeparator(tlsKey) {
+		return fmt.Errorf("invalid -tls-key %q: must be a file path, not a directory", tlsKey)
+	}
 	if _, err := parseTCPListenPort(addr); err != nil {
 		return fmt.Errorf("invalid -addr %q: %w", addr, err)
 	}

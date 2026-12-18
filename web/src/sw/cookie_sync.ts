@@ -33,12 +33,31 @@ export interface OutboundCookieBatch {
 }
 
 const COOKIE_SYNC_ACK_TIMEOUT_MS = 50;
+export const MAX_PENDING_COOKIE_MUTATIONS = 256;
 const textDecoder = new TextDecoder();
 
 export class CookieMirror extends CookieMirrorStore {
   private readonly pendingMutations = new Map<string, { mut: ClientCookieMutation; ver: number }>();
   private mutVerSeq = 0;
   private readonly clientLastSeq = new Map<string, number>();
+
+  private enqueuePendingMutation(key: string, mut: ClientCookieMutation): void {
+    if (this.pendingMutations.has(key)) {
+      this.pendingMutations.delete(key);
+    } else if (this.pendingMutations.size >= MAX_PENDING_COOKIE_MUTATIONS) {
+      const oldestKey = this.pendingMutations.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.pendingMutations.delete(oldestKey);
+      }
+    }
+    this.pendingMutations.set(key, { mut, ver: ++this.mutVerSeq });
+  }
+
+  isStaleClientSeq(clientId: string, seq: number): boolean {
+    if (!clientId || !Number.isFinite(seq) || seq <= 0) return false;
+    const prev = this.clientLastSeq.get(clientId) ?? 0;
+    return seq <= prev;
+  }
 
   override setOrDeleteHttpOnlyGuard(
     op: 'set' | 'del',
@@ -90,7 +109,7 @@ export class CookieMirror extends CookieMirrorStore {
         if (opts.queueForUpstream !== false) {
           const mut: ClientCookieMutation = { op: 'del', name: m.name, path: res.path };
           if (res.secure) mut.secure = true;
-          this.pendingMutations.set(res.key, { mut, ver: ++this.mutVerSeq });
+          this.enqueuePendingMutation(res.key, mut);
         }
       } else {
         const setDelta: CookieDelta = {
@@ -111,7 +130,7 @@ export class CookieMirror extends CookieMirrorStore {
             expires: res.exp || undefined,
           };
           if (res.secure) mut.secure = true;
-          this.pendingMutations.set(res.key, { mut, ver: ++this.mutVerSeq });
+          this.enqueuePendingMutation(res.key, mut);
         }
       }
     }

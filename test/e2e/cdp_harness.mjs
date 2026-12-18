@@ -240,7 +240,13 @@ export class CDPClient {
           reject(e);
         },
       });
-      this.ws.send(JSON.stringify(payload));
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -302,6 +308,90 @@ async function terminateChromeProcess(proc, detached) {
   proc.unref?.();
 }
 
+const MAX_CHROME_STDERR_TAIL_CHARS = 8 * 1024;
+const CDP_WS_CONNECT_ATTEMPTS = 4;
+const CDP_WS_CONNECT_TIMEOUT_MS = 5_000;
+
+async function connectDevToolsWebSocketOnce(wsUrl, proc, getStderrTail, timeoutMs) {
+  if (proc.exitCode !== null) {
+    throw new Error(`Chrome exited (${proc.exitCode}) before CDP WebSocket connected. stderr:\n${getStderrTail()}`);
+  }
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener('open', onOpen);
+      ws.removeEventListener('error', onError);
+      ws.removeEventListener('close', onClose);
+      proc.off('exit', onProcExit);
+    };
+    const fail = (err, shouldCloseWs) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      // Reject BEFORE ws.close() so undici's synchronous 'error' event emitted during close
+      // can NEVER mask the true timeout / exit error (A5-01).
+      reject(err);
+      if (shouldCloseWs) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const onOpen = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onError = (ev) => {
+      const detail = ev && typeof ev.message === 'string' && ev.message ? `: ${ev.message}` : '';
+      fail(new Error(`Failed to open CDP WebSocket to ${wsUrl}${detail}. stderr:\n${getStderrTail()}`), false);
+    };
+    const onClose = (ev) => {
+      const code = ev && typeof ev.code === 'number' ? ev.code : 'unknown';
+      fail(new Error(`CDP WebSocket closed before open (code=${code}) to ${wsUrl}. stderr:\n${getStderrTail()}`), false);
+    };
+    const onProcExit = (code, signal) => {
+      fail(
+        new Error(
+          `Chrome exited prematurely while opening CDP WebSocket (code=${code}, signal=${signal}). stderr:\n${getStderrTail()}`
+        ),
+        true
+      );
+    };
+    const timer = setTimeout(() => {
+      fail(new Error(`Timed out after ${timeoutMs}ms opening CDP WebSocket to ${wsUrl}. stderr:\n${getStderrTail()}`), true);
+    }, timeoutMs);
+    timer.unref?.();
+    ws.addEventListener('open', onOpen);
+    ws.addEventListener('error', onError);
+    ws.addEventListener('close', onClose);
+    proc.once('exit', onProcExit);
+  });
+  return ws;
+}
+
+async function connectDevToolsWebSocket(wsUrl, proc, getStderrTail) {
+  const attemptErrors = [];
+  for (let attempt = 1; attempt <= CDP_WS_CONNECT_ATTEMPTS; attempt++) {
+    try {
+      return await connectDevToolsWebSocketOnce(wsUrl, proc, getStderrTail, CDP_WS_CONNECT_TIMEOUT_MS);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      attemptErrors.push(`ws-attempt-${attempt}: ${msg}`);
+      if (proc.exitCode !== null || attempt === CDP_WS_CONNECT_ATTEMPTS) {
+        throw new Error(attemptErrors.join(' | '));
+      }
+      await new Promise((r) => setTimeout(r, 150 * attempt));
+    }
+  }
+  throw new Error(attemptErrors.join(' | '));
+}
+
 async function launchHeadlessChromeOnce(bin, userDataDir, extraArgs, startupTimeoutMs) {
   const detached = process.platform !== 'win32';
   const proc = spawn(
@@ -331,59 +421,50 @@ async function launchHeadlessChromeOnce(bin, userDataDir, extraArgs, startupTime
   );
 
   try {
-    let stderrBuf = '';
+    let stderrTail = '';
+    const appendStderr = (chunk) => {
+      stderrTail += chunk.toString('utf8');
+      if (stderrTail.length > MAX_CHROME_STDERR_TAIL_CHARS) {
+        stderrTail = stderrTail.slice(stderrTail.length - MAX_CHROME_STDERR_TAIL_CHARS);
+      }
+    };
+    const getStderrTail = () => stderrTail.trim();
+    proc.stderr?.on('data', appendStderr);
+
     const wsUrl = await new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        proc.stderr?.off('data', onData);
+        proc.off('exit', onExit);
+      };
       const timer = setTimeout(() => {
-        reject(new Error(`Chrome failed to emit DevTools WS URL within ${startupTimeoutMs}ms. stderr:\n${stderrBuf}`));
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Chrome failed to emit DevTools WS URL within ${startupTimeoutMs}ms. stderr:\n${getStderrTail()}`));
       }, startupTimeoutMs);
       timer.unref?.();
-      const onData = (chunk) => {
-        stderrBuf += chunk.toString('utf8');
-        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
-        if (m) {
-          clearTimeout(timer);
-          proc.stderr?.off('data', onData);
-          // Keep draining stderr so Chrome never blocks on a full stderr pipe.
-          proc.stderr?.resume();
+      const onData = () => {
+        // Require a trailing newline so a chunk-split DevTools URL is never parsed prematurely (A5-01).
+        const m = /DevTools listening on (ws:\/\/[^\r\n\s]+)\r?\n/.exec(stderrTail);
+        if (m && !settled) {
+          settled = true;
+          cleanup();
           resolve(m[1]);
         }
       };
+      const onExit = (code, signal) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Chrome exited prematurely (code=${code}, signal=${signal}). stderr:\n${getStderrTail()}`));
+      };
       proc.stderr?.on('data', onData);
-      proc.once('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Chrome exited prematurely (${code}). stderr:\n${stderrBuf}`));
-      });
+      proc.once('exit', onExit);
     });
 
-    const ws = new WebSocket(wsUrl);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        reject(new Error(`Timed out opening CDP WebSocket to ${wsUrl}`));
-      }, 5_000);
-      timer.unref?.();
-      ws.addEventListener(
-        'open',
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true }
-      );
-      ws.addEventListener(
-        'error',
-        () => {
-          clearTimeout(timer);
-          reject(new Error('Failed to open CDP WebSocket'));
-        },
-        { once: true }
-      );
-    });
-
+    const ws = await connectDevToolsWebSocket(wsUrl, proc, getStderrTail);
     const client = new CDPClient(ws);
     return {
       client,
@@ -404,17 +485,17 @@ async function launchHeadlessChromeOnce(bin, userDataDir, extraArgs, startupTime
 
 export async function launchHeadlessChrome(userDataDir, extraArgs = []) {
   const bin = findBrowserBinary();
-  let lastErr;
+  const attemptErrors = [];
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const dir = attempt === 0 ? userDataDir : `${userDataDir}-retry${attempt}`;
       if (attempt > 0) fs.mkdirSync(dir, { recursive: true });
       return await launchHeadlessChromeOnce(bin, dir, extraArgs, 20_000);
     } catch (err) {
-      lastErr = err;
+      attemptErrors.push(`chrome-launch-${attempt + 1}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  throw lastErr;
+  throw new Error(`Failed to launch headless Chrome after 2 attempts: ${attemptErrors.join(' || ')}`);
 }
 
 export async function openPageTab(cdp, url, opts = {}) {

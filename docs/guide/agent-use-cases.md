@@ -43,7 +43,7 @@ WebRTC Gateway 坚持应用中立（不做任何特定应用硬编码）；部�
 | :--- | :--- | :--- |
 | 标准 HTTP + WebSocket / 媒体流 | Jellyfin、Immich、Gitea、Code-Server、WebDAV 前端 | 直接 `-target http://127.0.0.1:<port>` 开箱即用 |
 | 内网自签 HTTPS 证书 | Proxmox VE、TrueNAS、ESXi、路由器面板 | `-target https://...` + `-insecure-target` |
-| 校验反代头 `X-Forwarded-Proto: https` 或反代白名单 | Home Assistant、部分 OAuth/HTTPS 回调应用 | 在目标前加本机 Nginx/Caddy（[模式 4](./reverse-proxy-recipes.md#模式-4-上游协议头补齐与自定义鉴权头注入)）并在应用中信任 `127.0.0.1` |
+| 校验 `X-Forwarded-For` 反代白名单或要求 `X-Forwarded-Proto: https` | Home Assistant、部分 OAuth/HTTPS 回调应用 | Agent 直连即按标准反代语义发送 `X-Forwarded-For`，先在应用中将 Agent 回环/容器网段加入 `trusted_proxies`；若还需 `X-Forwarded-Proto: https`，前置本机 Nginx/Caddy（[模式 4](./reverse-proxy-recipes.md#模式-4-上游协议头补齐与自定义鉴权头注入)） |
 | 需要 `SharedArrayBuffer` / 多线程 WASM | 浏览器端影音转码、在线 IDE / 模拟器 | Agent 开启 `-cross-origin-isolated` |
 | 仅支持浏览器原生 HTTP Basic Auth 弹窗 | 部分老旧监控或下载器面板 | 改用应用内登录页，或通过本机反代注入 `Authorization` 头（[模式 4](./reverse-proxy-recipes.md#模式-4-上游协议头补齐与自定义鉴权头注入)） |
 

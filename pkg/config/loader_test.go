@@ -250,3 +250,17 @@ func TestValidateSecret(t *testing.T) {
 		t.Fatal("expected <minBytes secret to fail closed")
 	}
 }
+
+func TestLoadYAMLFile_CommentOnlySucceeds(t *testing.T) {
+	dir := t.TempDir()
+	commentFile := filepath.Join(dir, "comments.yaml")
+	if err := os.WriteFile(commentFile, []byte("# All options commented out\n   # Second comment\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		NodeID string `yaml:"node_id"`
+	}
+	if err := LoadYAMLFile(commentFile, &cfg); err != nil {
+		t.Fatalf("A1-07 regression: comment-only YAML file should load cleanly, got %v", err)
+	}
+}

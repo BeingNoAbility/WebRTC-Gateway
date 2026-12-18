@@ -167,17 +167,54 @@ export function isCookieDelta(v: unknown): v is CookieDelta {
   );
 }
 
+const ipcTextEncoder = new TextEncoder();
+const IPC_COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function hasCookieControlOrSemicolon(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || c === 0x3b) return true;
+  }
+  return false;
+}
+
 export function isClientCookieMutation(v: unknown): v is ClientCookieMutation {
-  return (
-    isRecord(v) &&
-    (v.op === 'set' || v.op === 'del') &&
-    typeof v.name === 'string' &&
-    v.name.length > 0 &&
-    (v.value === undefined || typeof v.value === 'string') &&
-    (v.path === undefined || typeof v.path === 'string') &&
-    (v.expires === undefined || typeof v.expires === 'number') &&
-    (v.secure === undefined || typeof v.secure === 'boolean')
-  );
+  if (!isRecord(v)) return false;
+  if (v.op !== 'set' && v.op !== 'del') return false;
+  if (
+    typeof v.name !== 'string' ||
+    v.name.length === 0 ||
+    v.name.length > 255 ||
+    !IPC_COOKIE_NAME_RE.test(v.name)
+  ) {
+    return false;
+  }
+  if (v.value !== undefined) {
+    if (typeof v.value !== 'string' || hasCookieControlOrSemicolon(v.value)) return false;
+    if (ipcTextEncoder.encode(v.value).byteLength > 4096) return false;
+  }
+  if (v.path !== undefined) {
+    if (
+      typeof v.path !== 'string' ||
+      !v.path.startsWith('/') ||
+      hasCookieControlOrSemicolon(v.path) ||
+      ipcTextEncoder.encode(v.path).byteLength > 1024
+    ) {
+      return false;
+    }
+  }
+  if (v.expires !== undefined) {
+    if (
+      typeof v.expires !== 'number' ||
+      !Number.isFinite(v.expires) ||
+      v.expires < 0 ||
+      v.expires > Number.MAX_SAFE_INTEGER
+    ) {
+      return false;
+    }
+  }
+  if (v.secure !== undefined && typeof v.secure !== 'boolean') return false;
+  return true;
 }
 
 export function isBackendMeta(v: unknown): v is BackendMeta {

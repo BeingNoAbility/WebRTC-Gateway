@@ -41,6 +41,7 @@ import {
   resolvePatchAssetUrl,
 } from './html_injector';
 import {
+  hasValidChildNavOriginProof,
   sanitizeGatewaySubTarget,
   type SessionRegistry,
   type TabSession,
@@ -169,7 +170,6 @@ export function standardStatusText(status: number): string {
 
 const STRIPPED_FOR_APP_HEADERS = new Set([
   'content-security-policy-report-only',
-  'x-frame-options',
   'origin-agent-cluster',
   'set-cookie',
   'x-p2p-content-encoding',
@@ -181,6 +181,28 @@ const STRIPPED_FOR_APP_HEADERS = new Set([
   'connection',
   'keep-alive',
 ]);
+
+/**
+ * Strips the WebKit-only concurrent identical-URL Worker dedupe query segment (`__p2p_gw_wk=<n>`)
+ * directly on raw query segments without re-encoding or mangling sibling parameters (`+`, `%2F`, UTF-8).
+ */
+export function stripGatewayWorkerDedupeParam(rawSearch: string): string {
+  if (!rawSearch || rawSearch.charCodeAt(0) !== 0x3f /* '?' */) return rawSearch;
+  const body = rawSearch.slice(1);
+  if (!body || !body.includes('__p2p_gw_wk=')) return rawSearch;
+  const parts = body.split('&');
+  let changed = false;
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (/^__p2p_gw_wk=\d+$/.test(parts[i])) {
+      changed = true;
+      continue;
+    }
+    kept.push(parts[i]);
+  }
+  if (!changed) return rawSearch;
+  return kept.length > 0 ? `?${kept.join('&')}` : '';
+}
 
 const CSP_SOURCE_DIRECTIVES = new Set([
   'default-src',
@@ -1081,6 +1103,7 @@ export function buildSafeResponseHeaders(
     stripContentLength: boolean;
     stripContentEncoding?: boolean;
     stripEtag?: boolean;
+    stripXFrameOptions?: boolean;
     rewriteCsp?: boolean;
     forWorker?: boolean;
     frameAncestorsOrigin?: string;
@@ -1115,6 +1138,7 @@ export function buildSafeResponseHeaders(
 
   const stripCE = opts.stripContentEncoding ?? opts.stripContentLength;
   const stripEtag = opts.stripEtag ?? opts.stripContentLength;
+  const stripXfo = opts.stripXFrameOptions ?? Boolean(opts.frameAncestorsOrigin);
   const shouldRewriteCsp = opts.rewriteCsp !== false;
   // Pre-scan all upstream CSP headers for an existing reusable script nonce so multi-header
   // policies are completely order-independent, and suppress object-src/frame-src blob:
@@ -1133,6 +1157,7 @@ export function buildSafeResponseHeaders(
   for (const f of fields) {
     const k = f.name.toLowerCase();
     if (STRIPPED_FOR_APP_HEADERS.has(k)) continue;
+    if (stripXfo && k === 'x-frame-options') continue;
     if (opts.stripContentLength && k === 'content-length') continue;
     if (stripCE && k === 'content-encoding') continue;
     if (stripEtag && k === 'etag') continue;
@@ -1216,7 +1241,8 @@ export function buildSafeResponseHeaders(
 export function parseCoepPolicy(headers: Headers): 'require-corp' | 'credentialless' | null {
   const raw = headers.get('cross-origin-embedder-policy');
   if (!raw) return null;
-  const token = trimAscii(raw.split(';', 1)[0]).toLowerCase();
+  // RFC 8941 Structured Field token is strictly lowercase (A3-11).
+  const token = trimAscii(raw.split(';', 1)[0]);
   if (token === 'require-corp' || token === 'credentialless') {
     return token;
   }
@@ -1226,7 +1252,8 @@ export function parseCoepPolicy(headers: Headers): 'require-corp' | 'credentiall
 export function isCoopSameOrigin(headers: Headers): boolean {
   const raw = headers.get('cross-origin-opener-policy');
   if (!raw) return false;
-  const token = trimAscii(raw.split(';', 1)[0]).toLowerCase();
+  // RFC 8941 Structured Field token is strictly lowercase (A3-11).
+  const token = trimAscii(raw.split(';', 1)[0]);
   return token === 'same-origin';
 }
 
@@ -1354,6 +1381,7 @@ export function buildGatewayNavErrorResponse(
 }
 
 export function shouldBypassGatewayRequest(url: URL, swOrigin: string): boolean {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
   if (url.origin !== swOrigin) return true;
   if (url.pathname.startsWith(GATEWAY_ASSET_PREFIX)) return true;
   return false;
@@ -1368,6 +1396,8 @@ export interface FetchAuthInput {
   method: string;
   referrer: string;
   secFetchSite?: string;
+  origin?: string;
+  target?: string;
   swOrigin: string;
 }
 
@@ -1400,7 +1430,10 @@ export function authorizeFetchRequest(
     input.clientId,
     input.resultingClientId,
     input.replacesClientId || '',
-    isIframeNav
+    isIframeNav,
+    Date.now(),
+    input.target || '',
+    input.method
   );
   if (bound) {
     return { allowed: true, session: bound, sameOriginClient: true };
@@ -1420,15 +1453,23 @@ export function authorizeFetchRequest(
     return { allowed: false, reason: `Unbound navigation destination "${input.destination}" blocked` };
   }
 
-  // 3a. Cross-browser Reload / Back / Forward fallback for engines lacking W3C `replacesClientId`
-  //     (Firefox & Safari): consumes a single-use 3s `P2P_EXPECT_NAV` token previously posted by
-  //     the bound top-level `appFrame` on `beforeunload`, and rejects any cross-site/same-site
-  //     embedder (`Sec-Fetch-Site: cross-site | same-site`) so attacker iframes can never race-steal it.
-  const fetchSite = (input.secFetchSite || '').toLowerCase();
-  const isReloadOrHistorySite =
-    fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'none';
-  if (!input.clientId && !input.replacesClientId && isReloadOrHistorySite) {
-    const expected = registry.consumeExpectedRootNav();
+  // 3a. Cross-browser Reload / Back / Forward / Redirect fallback for engines lacking W3C
+  //     `replacesClientId` (Firefox & Safari): reuses `hasValidChildNavOriginProof('GET', ...)`
+  //     to reject cross-site/same-site `Sec-Fetch-Site`, cross-origin `Origin`, and non-empty
+  //     cross-origin/malformed/gateway `referrer` while preserving empty `referrer === ''` reloads
+  //     (Portal serves `Referrer-Policy: no-referrer`) (A3-01).
+  if (
+    !input.clientId &&
+    !input.replacesClientId &&
+    hasValidChildNavOriginProof(
+      'GET',
+      input.referrer,
+      input.swOrigin,
+      input.secFetchSite || '',
+      input.origin || ''
+    )
+  ) {
+    const expected = registry.consumeExpectedRootNav(input.target || '');
     if (expected) {
       if (input.resultingClientId) {
         registry.bindClient(input.resultingClientId, expected.tabId, true);
@@ -1900,8 +1941,25 @@ export function buildCrossOriginRedirectInterstitial(
   return new Response(html, { status: 200, statusText: 'OK', headers });
 }
 
-function buildSwEvictedResponse(isNavigate: boolean): Response {
+export function buildSwEvictedResponse(
+  isNavigate: boolean,
+  allowedPortalOrigins: readonly string[] = []
+): Response {
   if (isNavigate) {
+    const origins: string[] = [];
+    for (const rawOrigin of allowedPortalOrigins) {
+      if (typeof rawOrigin !== 'string') continue;
+      try {
+        const u = new URL(rawOrigin);
+        if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin === rawOrigin) {
+          origins.push(u.origin);
+        }
+      } catch {
+        // ignore invalid origin
+      }
+    }
+    const frameAncestors = origins.length > 0 ? `'self' ${origins.join(' ')}` : "'none'";
+    const originsJson = JSON.stringify(origins).replace(/</g, '\\u003c');
     const html =
       '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -1917,14 +1975,14 @@ function buildSwEvictedResponse(isNavigate: boolean): Response {
       '<h1>正在恢复加密连接… · Reconnecting…</h1>' +
       '<p>浏览器刚刚唤醒了后台沙箱，正在自动重新挂载应用页面。</p>' +
       '<p class="sub">The browser woke the background sandbox and is automatically re-mounting the app.</p>' +
-      '<script>try{var t=window.top&&window.top!==window?window.top:window.parent;if(t&&t!==window)t.postMessage({type:"P2P_SW_EVICTED",path:location.pathname+location.search+location.hash},"*")}catch{}</script>' +
+      `<script>try{var t=window.top&&window.top!==window?window.top:window.parent,o=${originsJson};if(t&&t!==window){var p={type:"P2P_SW_EVICTED",path:location.pathname+location.search+location.hash};for(var i=0;i<o.length;i++){try{t.postMessage(p,o[i])}catch{}}}}catch{}</script>` +
       '</main></body></html>';
     return new Response(html, {
       status: 503,
       headers: {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
-        'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+        'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors ${frameAncestors}`,
         'cross-origin-resource-policy': 'cross-origin',
         'cross-origin-embedder-policy': 'require-corp',
         'x-p2p-sw-evicted': '1',
@@ -1983,7 +2041,7 @@ async function recoverFromDeadBridgePort(
       }
     }
   }
-  return buildSwEvictedResponse(isNavigate);
+  return buildSwEvictedResponse(isNavigate, registry.getAllowedPortalOrigins());
 }
 
 /**
@@ -2362,6 +2420,8 @@ export async function handleFetchEvent(
   event.waitUntil(registry.maybePruneClosedClients(swScope).catch(() => {}));
 
   const replacesClientId = (event as FetchEvent & { replacesClientId?: string }).replacesClientId || '';
+  const reqRawSearch = extractRawSearch(reqUrl);
+  const reqRawTarget = `${reqUrl.pathname}${reqRawSearch}`;
   const authInput: FetchAuthInput = {
     clientId: event.clientId,
     resultingClientId: event.resultingClientId,
@@ -2371,6 +2431,8 @@ export async function handleFetchEvent(
     method: req.method,
     referrer: req.referrer,
     secFetchSite: req.headers.get('sec-fetch-site') || '',
+    origin: req.headers.get('origin') || '',
+    target: reqRawTarget,
     swOrigin: swScope.location.origin,
   };
   let auth = authorizeFetchRequest(registry, authInput);
@@ -2495,14 +2557,18 @@ export async function handleFetchEvent(
         liveCaller = null;
       }
       const fetchSite = (req.headers.get('sec-fetch-site') || '').toLowerCase();
-      const isReloadOrHistorySite =
-        fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'none';
       if (
         !liveCaller &&
         req.mode === 'navigate' &&
         req.destination === 'iframe' &&
         registry.getActiveSessionCount() === 0 &&
-        isReloadOrHistorySite
+        hasValidChildNavOriginProof(
+          req.method,
+          req.referrer,
+          swScope.location.origin,
+          fetchSite,
+          req.headers.get('origin') || ''
+        )
       ) {
         liveCaller = await registry.findAnyLiveNestedAppClient(swScope);
       }
@@ -2527,7 +2593,7 @@ export async function handleFetchEvent(
             }
           }
         }
-        return buildSwEvictedResponse(req.mode === 'navigate');
+        return buildSwEvictedResponse(req.mode === 'navigate', registry.getAllowedPortalOrigins());
       }
     }
     if (req.mode === 'navigate') {
@@ -2540,7 +2606,9 @@ export async function handleFetchEvent(
   }
 
   const session = auth.session;
-  const target = `${reqUrl.pathname}${extractRawSearch(reqUrl)}`;
+  const effectiveSearch =
+    req.destination === 'worker' ? stripGatewayWorkerDedupeParam(reqRawSearch) : reqRawSearch;
+  const target = `${reqUrl.pathname}${effectiveSearch}`;
   const isRootNavigation =
     req.mode === 'navigate' &&
     req.destination === 'iframe' &&
@@ -2713,7 +2781,6 @@ export async function handleFetchEvent(
         (req.destination === 'worker' || req.destination === 'sharedworker') &&
         isJavaScriptContentType(contentType);
 
-      const isAnyHtmlResponse = trimAscii(contentType.split(';', 1)[0]).toLowerCase() === 'text/html';
       const willMutateBody = isNavigateHtml || isWorkerScript;
       const { headers, scriptNonce } = buildSafeResponseHeaders(tunnelResp.headers, {
         // Agent strips Content-Length whenever upstream sent Content-Encoding, and preserves it
@@ -2724,10 +2791,10 @@ export async function handleFetchEvent(
         // Preserve ETag on transparent hop-by-hop gzip decompression (matches Go http_proxy.go);
         // strip ETag ONLY when HTML or Worker JS response bodies are actually rewritten!
         stripEtag: willMutateBody,
-        rewriteCsp: req.mode === 'navigate' || isAnyHtmlResponse || isWorkerScript,
+        stripXFrameOptions: req.mode === 'navigate',
+        rewriteCsp: req.mode === 'navigate' || isWorkerScript,
         forWorker: isWorkerScript,
-        frameAncestorsOrigin:
-          req.mode === 'navigate' || isAnyHtmlResponse ? activeSession.portalOrigin : undefined,
+        frameAncestorsOrigin: req.mode === 'navigate' ? activeSession.portalOrigin : undefined,
         originAgentCluster: Boolean(activeSession.meta.sameSiteMode),
         swOrigin: swScope.location.origin,
         backendOrigin: activeSession.meta.backendOrigin,
@@ -2824,9 +2891,19 @@ export async function handleFetchEvent(
             }
             return interstitial;
           }
-          // Same-origin root redirect: arm fallback root expectation for engines lacking
-          // `replacesClientId` in case the redirect hop rotates `resultingClientId`.
-          registry.armPostRedirectRootNav(activeSession.tabId);
+          // Same-origin root redirect: arm exact-path-bound fallback root expectation for engines
+          // lacking `replacesClientId` in case the redirect hop rotates `resultingClientId` (A3-01).
+          try {
+            const resolvedLoc = new URL(loc, req.url);
+            if (resolvedLoc.origin === swScope.location.origin) {
+              registry.armPostRedirectRootNav(
+                activeSession.tabId,
+                `${resolvedLoc.pathname}${extractRawSearch(resolvedLoc)}`
+              );
+            }
+          } catch {
+            // ignore unparseable Location
+          }
         }
       }
 

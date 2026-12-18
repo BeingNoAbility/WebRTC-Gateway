@@ -73,7 +73,13 @@ function defaultCookiePath(pathname: string): string {
   if (pathname === '/') return '/';
   const lastSlash = pathname.lastIndexOf('/');
   if (lastSlash <= 0) return '/';
-  return pathname.slice(0, lastSlash);
+  const derived = pathname.slice(0, lastSlash);
+  if (textEncoder.encode(derived).byteLength > 1024) return '/';
+  for (let i = 0; i < derived.length; i++) {
+    const c = derived.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f || c === 0x3b) return '/';
+  }
+  return derived;
 }
 
 export interface CookieParseContext {
@@ -120,6 +126,7 @@ export function parseDocumentCookieAssignment(
   }
 
   let path = defaultCookiePath(currentPathname);
+  let hasExplicitRootPath = false;
   let hasSecureAttr = false;
   let hasDomainAttr = false;
   let expires = 0;
@@ -144,9 +151,16 @@ export function parseDocumentCookieAssignment(
       if (allowedHosts.length > 0 && !matchesAllowedCookieDomain(dom, allowedHosts)) {
         return null;
       }
-    } else if (aName === 'path' && aVal.startsWith('/')) {
-      if (textEncoder.encode(aVal).byteLength > 1024) return null;
-      path = aVal;
+    } else if (aName === 'path') {
+      for (let j = 0; j < aVal.length; j++) {
+        const c = aVal.charCodeAt(j);
+        if (c < 0x20 || c === 0x7f || c === 0x3b) return null;
+      }
+      if (aVal.startsWith('/')) {
+        if (textEncoder.encode(aVal).byteLength > 1024) return null;
+        path = aVal;
+        hasExplicitRootPath = aVal === '/';
+      }
     } else if (aName === 'max-age') {
       if (/^-?\d+$/.test(aVal)) {
         const sec = Number.parseInt(aVal, 10);
@@ -169,7 +183,7 @@ export function parseDocumentCookieAssignment(
           isDelete = true;
           expires = 1;
         } else {
-          expires = parsedMs;
+          expires = Math.min(parsedMs, now + MAX_COOKIE_LIFETIME_MS);
           isDelete = false;
         }
       }
@@ -179,11 +193,11 @@ export function parseDocumentCookieAssignment(
   if (hasSecureAttr && !isSecure) {
     return null;
   }
-  // RFC 6265bis §4.1.3: allow compliant __Secure- and __Host- cookies in Secure Contexts (P1-9).
+  // RFC 6265bis §4.1.3: allow compliant __Secure- and __Host- cookies in Secure Contexts (P1-9 / A3-09).
   if (lowerName.startsWith('__secure-') && (!isSecure || !hasSecureAttr)) {
     return null;
   }
-  if (lowerName.startsWith('__host-') && (!isSecure || !hasSecureAttr || hasDomainAttr || path !== '/')) {
+  if (lowerName.startsWith('__host-') && (!isSecure || !hasSecureAttr || hasDomainAttr || !hasExplicitRootPath)) {
     return null;
   }
 
@@ -324,6 +338,7 @@ function buildCookieChangeEvent(
 export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
   store: VirtualCookieStore;
   notifyDeltas: (deltas: CookieDelta[]) => void;
+  clearSameSite: (path: string, name: string) => void;
 } {
   const allowedHosts = deps.allowedHosts.map((h) => h.toLowerCase()).filter(Boolean);
   const nowFn = deps.now ?? (() => Date.now());
@@ -475,7 +490,7 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
           isDelete = true;
           expires = 1;
         } else {
-          expires = Math.min(rawMs, now + MAX_COOKIE_LIFETIME_MS);
+          expires = Math.trunc(Math.min(rawMs, now + MAX_COOKIE_LIFETIME_MS));
         }
       }
 
@@ -635,6 +650,7 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
           partitioned: false,
         });
       } else {
+        sameSiteByKey.delete(key);
         changed.push({
           name: d.name,
           value: d.value ?? '',
@@ -642,7 +658,7 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
           path,
           expires: d.expires && d.expires > 0 ? d.expires : null,
           secure: Boolean(d.secure),
-          sameSite: sameSiteByKey.get(key) ?? 'lax',
+          sameSite: 'lax',
           partitioned: false,
         });
       }
@@ -651,7 +667,11 @@ export function createVirtualCookieStore(deps: VirtualCookieStoreDeps): {
     emitChange(changed, deleted);
   };
 
-  return { store, notifyDeltas };
+  const clearSameSite = (rawPath: string, name: string) => {
+    sameSiteByKey.delete(cookieEntryKey(rawPath || '/', name));
+  };
+
+  return { store, notifyDeltas, clearSameSite };
 }
 
 export function resolveEffectiveCookiePathname(
@@ -735,13 +755,18 @@ export function installCookiePatch(
     }
   };
 
+  let swPostQueue: Promise<void> | null = null;
   const postCookieMutationToSW = (seq: number, mut: ClientCookieMutation) => {
     if (!swHandle) return;
-    const ctrl = swHandle.getController();
     const send = (target: ServiceWorker) => {
       const ch = new MessageChannel();
       let settled = false;
+      let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => {
+        if (cleanupTimer !== undefined) {
+          clearTimeout(cleanupTimer);
+          cleanupTimer = undefined;
+        }
         ch.port1.onmessage = null;
         try {
           ch.port1.close();
@@ -749,30 +774,46 @@ export function installCookiePatch(
           // ignore
         }
       };
-      ch.port1.onmessage = () => {
+      ch.port1.onmessage = (ev: MessageEvent) => {
         if (settled) return;
         settled = true;
-        const idx = unsyncedMuts.findIndex((x) => x.seq === seq);
-        if (idx >= 0) unsyncedMuts.splice(idx, 1);
+        const msg = ev.data;
+        if (!isRecord(msg) || msg.applied !== false) {
+          const idx = unsyncedMuts.findIndex((x) => x.seq === seq);
+          if (idx >= 0) unsyncedMuts.splice(idx, 1);
+        }
         cleanup();
       };
-      setTimeout(cleanup, 5_000);
+      cleanupTimer = setTimeout(cleanup, 5_000);
       try {
         target.postMessage({ type: 'SW_COOKIE_MUTATE', seq, mutations: [mut] }, [ch.port2]);
       } catch {
         cleanup();
       }
     };
-    if (ctrl) {
+    const ctrl = swHandle.getController();
+    if (ctrl && !swPostQueue) {
       send(ctrl);
-    } else {
-      swHandle
-        .getReady()
-        .then((reg) => {
-          if (reg.active) send(reg.active);
-        })
-        .catch(() => {});
+      return;
     }
+    const prev = swPostQueue ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        const liveCtrl = swHandle.getController();
+        if (liveCtrl) {
+          send(liveCtrl);
+          return;
+        }
+        const reg = await swHandle.getReady();
+        if (reg.active) send(reg.active);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (swPostQueue === next) {
+          swPostQueue = null;
+        }
+      });
+    swPostQueue = next;
   };
 
   const commitClientMutation = (mut: ClientCookieMutation) => {
@@ -787,6 +828,7 @@ export function installCookiePatch(
     isMain: boolean;
     getWin: () => Window | undefined;
     notify: (deltas: CookieDelta[]) => void;
+    clearSameSite: (path: string, name: string) => void;
   };
   const childNotifiers = new Set<NotifierEntry>();
 
@@ -865,6 +907,15 @@ export function installCookiePatch(
         });
         if (!mut) return;
         if (mirror.isHttpOnlyBlocked(mut.name)) return;
+        const mutPath = mut.path || '/';
+        const existing = mirror.getEntry(mutPath, mut.name);
+        if (existing?.secure) {
+          if (!isTargetSecureContext) return;
+          if (!mut.secure) mut.secure = true;
+        }
+        for (const entry of childNotifiers) {
+          entry.clearSameSite(mutPath, mut.name);
+        }
         commitClientMutation(mut);
       },
     };
@@ -956,7 +1007,12 @@ export function installCookiePatch(
       }
     }
 
-    const entry: NotifierEntry = { isMain, getWin, notify: virtualCookieStore.notifyDeltas };
+    const entry: NotifierEntry = {
+      isMain,
+      getWin,
+      notify: virtualCookieStore.notifyDeltas,
+      clearSameSite: virtualCookieStore.clearSameSite,
+    };
     childNotifiers.add(entry);
     const detach = () => {
       childNotifiers.delete(entry);

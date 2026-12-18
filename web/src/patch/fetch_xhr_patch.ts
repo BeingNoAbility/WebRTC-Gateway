@@ -4,6 +4,19 @@ import type { CookieBridgeState } from './cookie_patch';
 import { makeRewriteCtx, type RuntimePatchConfig } from './types';
 import { XhrUploadProgressTracker, computeXhrBodyByteLength } from './xhr_upload_progress';
 
+export function isRequestLike(val: unknown): val is Request {
+  if (!val || typeof val !== 'object') return false;
+  if (typeof Request !== 'undefined' && val instanceof Request) return true;
+  if (Object.prototype.toString.call(val) === '[object Request]') return true;
+  const rec = val as Record<string, unknown>;
+  return (
+    typeof rec.url === 'string' &&
+    typeof rec.method === 'string' &&
+    rec.headers !== undefined &&
+    typeof rec.arrayBuffer === 'function'
+  );
+}
+
 /**
  * Compares a potentially relative rewritten URL against an existing Request's canonical absolute URL
  * so `fetch(new Request('/api', { method: 'POST', body }))` passes straight through without
@@ -112,6 +125,46 @@ export function buildPatchedRequestInit(
     reqInit.keepalive = false;
   }
   return reqInit;
+}
+
+/**
+ * Rebuilds a `Request` with a rewritten URL while preserving POST/PUT/PATCH bodies on Gecko/Firefox
+ * (A4-03): Gecko does not expose a `ReadableStream` on `Request.prototype.body` (`input.body` is
+ * `undefined` even when a POST body is present) and does not support `ReadableStream` request bodies
+ * in `new Request(url, { body })`, silently truncating bodies to 0 bytes. On Gecko, asynchronously
+ * materialize any non-GET/HEAD `Request` body via `input.arrayBuffer()` before constructing the new
+ * `Request` whenever `init?.body` is not explicitly provided.
+ */
+export function rebuildPatchedRequest(
+  url: string,
+  input: Request,
+  init: RequestInit | undefined,
+  extraHeaders?: Record<string, string>,
+  stripKeepalive = false,
+  RequestCtor: typeof Request = Request,
+  forceGeckoBodyMaterialize?: boolean
+): Request | Promise<Request> {
+  const method = (init?.method ?? input.method).toUpperCase();
+  const isBodylessMethod = method === 'GET' || method === 'HEAD';
+  const useGeckoMaterialize = forceGeckoBodyMaterialize ?? isGeckoEngine();
+  if (
+    !isBodylessMethod &&
+    init?.body === undefined &&
+    useGeckoMaterialize &&
+    typeof input.arrayBuffer === 'function'
+  ) {
+    return Promise.resolve(input.arrayBuffer()).then((buf) => {
+      const nextInit: RequestInit = {
+        ...init,
+        body: buf.byteLength > 0 ? buf : null,
+      };
+      return new RequestCtor(
+        url,
+        buildPatchedRequestInit(input, nextInit, extraHeaders, stripKeepalive)
+      );
+    });
+  }
+  return new RequestCtor(url, buildPatchedRequestInit(input, init, extraHeaders, stripKeepalive));
 }
 
 export interface XhrPatchOptions {
@@ -263,36 +316,52 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
         }
       }
 
+      let trackedUpload = false;
       if (meta.async) {
         const uploadId = uploadTracker.track(this, body);
         if (uploadId) {
+          trackedUpload = true;
           try {
             this.setRequestHeader(UPLOAD_PROGRESS_HEADER, uploadId);
           } catch {
+            trackedUpload = false;
             uploadTracker.reset(this);
           }
         }
       }
 
+      let loadListener: (() => void) | null = null;
       if (opts.notifyPortalSwEvicted || (opts.cookieState && hasMuts)) {
         // Attach eviction recovery listener unconditionally for ALL same-origin Window XHRs!
-        this.addEventListener(
-          'load',
-          () => {
-            if (this.getResponseHeader('x-p2p-sw-evicted') === '1') {
-              opts.notifyPortalSwEvicted?.();
-            } else if (
-              hasMuts &&
-              this.status !== 502 &&
-              this.status !== 503 &&
-              this.status !== 504 &&
-              this.getResponseHeader('x-p2p-tunnel-unavailable') !== '1'
-            ) {
-              opts.cookieState?.pruneUnsyncedUpTo(pendingMaxSeq);
-            }
-          },
-          { once: true }
-        );
+        loadListener = () => {
+          if (this.getResponseHeader('x-p2p-sw-evicted') === '1') {
+            opts.notifyPortalSwEvicted?.();
+          } else if (
+            hasMuts &&
+            this.status !== 502 &&
+            this.status !== 503 &&
+            this.status !== 504 &&
+            this.getResponseHeader('x-p2p-tunnel-unavailable') !== '1'
+          ) {
+            opts.cookieState?.pruneUnsyncedUpTo(pendingMaxSeq);
+          }
+        };
+        this.addEventListener('load', loadListener, { once: true });
+      }
+      try {
+        return origSend.call(this, body);
+      } catch (err) {
+        if (trackedUpload) {
+          uploadTracker.reset(this);
+        }
+        if (loadListener) {
+          try {
+            this.removeEventListener('load', loadListener);
+          } catch {
+            // ignore
+          }
+        }
+        throw err;
       }
     }
     return origSend.call(this, body);
@@ -312,7 +381,15 @@ function computeExactFetchBodyLength(
 
 function headersInitHasBodyLength(headersInit: HeadersInit | undefined): boolean {
   if (!headersInit) return false;
-  if (headersInit instanceof Headers) return headersInit.has(BODY_LENGTH_HEADER);
+  if (
+    headersInit instanceof Headers ||
+    (typeof headersInit === 'object' &&
+      !Array.isArray(headersInit) &&
+      typeof (headersInit as unknown as Headers).has === 'function' &&
+      typeof (headersInit as unknown as Headers).get === 'function')
+  ) {
+    return (headersInit as unknown as Headers).has(BODY_LENGTH_HEADER);
+  }
   if (Array.isArray(headersInit)) {
     return headersInit.some(
       (pair) => Array.isArray(pair) && String(pair[0]).toLowerCase() === BODY_LENGTH_HEADER
@@ -326,72 +403,83 @@ function headersInitHasBodyLength(headersInit: HeadersInit | undefined): boolean
 
 export function installWorkerFetchPatch(
   cfg: RuntimePatchConfig,
-  opts: { stripSameOriginKeepalive?: boolean } = {}
+  opts: { stripSameOriginKeepalive?: boolean; forceGeckoBodyMaterialize?: boolean } = {}
 ): void {
   const stripKeepaliveOnSameOrigin = opts.stripSameOriginKeepalive ?? isGeckoFetchKeepaliveSwBypass();
   const origFetch = globalThis.fetch.bind(globalThis);
   globalThis.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    const ctx = makeRewriteCtx(cfg);
-    const isReq = input instanceof Request;
-    const rawUrl = isReq ? input.url : String(input);
-    const nextUrl = rewriteBackendUrl(rawUrl, ctx);
-    let isSameOrigin = false;
     try {
-      const parsed = new URL(nextUrl, ctx.baseHref || location.href);
-      isSameOrigin =
-        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-        parsed.origin === location.origin;
-    } catch {
-      isSameOrigin = false;
-    }
-    const method = init?.method ?? (isReq ? input.method : 'GET');
-    const exactBodyLen = isSameOrigin ? computeExactFetchBodyLength(method, init) : null;
-    const extraHeaders =
-      exactBodyLen !== null ? { [BODY_LENGTH_HEADER]: String(exactBodyLen) } : undefined;
-    const stripCallerBodyLen =
-      exactBodyLen === null &&
-      (headersInitHasBodyLength(init?.headers) ||
-        (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
-    const wantsKeepalive = Boolean(init?.keepalive ?? (isReq ? input.keepalive : false));
-    const dropKeepalive = isSameOrigin && stripKeepaliveOnSameOrigin && wantsKeepalive;
+      const ctx = makeRewriteCtx(cfg);
+      const isReq = isRequestLike(input);
+      const rawUrl = isReq ? input.url : String(input);
+      const nextUrl = rewriteBackendUrl(rawUrl, ctx);
+      let isSameOrigin = false;
+      try {
+        const parsed = new URL(nextUrl, ctx.baseHref || location.href);
+        isSameOrigin =
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          parsed.origin === location.origin;
+      } catch {
+        isSameOrigin = false;
+      }
+      const method = init?.method ?? (isReq ? input.method : 'GET');
+      const exactBodyLen = isSameOrigin ? computeExactFetchBodyLength(method, init) : null;
+      const extraHeaders =
+        exactBodyLen !== null ? { [BODY_LENGTH_HEADER]: String(exactBodyLen) } : undefined;
+      const stripCallerBodyLen =
+        exactBodyLen === null &&
+        (headersInitHasBodyLength(init?.headers) ||
+          (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
+      const wantsKeepalive = Boolean(init?.keepalive ?? (isReq ? input.keepalive : false));
+      const dropKeepalive = isSameOrigin && stripKeepaliveOnSameOrigin && wantsKeepalive;
 
-    if (!isReq) {
-      if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
-        return origFetch(nextUrl, init);
-      }
-      const nextInit: RequestInit = { ...init };
-      if (dropKeepalive) nextInit.keepalive = false;
-      if (extraHeaders || stripCallerBodyLen) {
-        const headers = new Headers(init?.headers);
-        if (extraHeaders) {
-          headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
-        } else {
-          headers.delete(BODY_LENGTH_HEADER);
+      if (!isReq) {
+        if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
+          return origFetch(nextUrl, init);
         }
-        nextInit.headers = headers;
-      }
-      return origFetch(nextUrl, nextInit);
-    }
-    if (isSameCanonicalRequestUrl(nextUrl, input.url, ctx.baseHref || location.href)) {
-      if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
-        return origFetch(input, init);
-      }
-      const nextInit: RequestInit = { ...init };
-      if (dropKeepalive) nextInit.keepalive = false;
-      if (extraHeaders || stripCallerBodyLen) {
-        const headers = new Headers(init?.headers ?? input.headers);
-        if (extraHeaders) {
-          headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
-        } else {
-          headers.delete(BODY_LENGTH_HEADER);
+        const nextInit: RequestInit = { ...init };
+        if (dropKeepalive) nextInit.keepalive = false;
+        if (extraHeaders || stripCallerBodyLen) {
+          const headers = new Headers(init?.headers);
+          if (extraHeaders) {
+            headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
+          } else {
+            headers.delete(BODY_LENGTH_HEADER);
+          }
+          nextInit.headers = headers;
         }
-        nextInit.headers = headers;
+        return origFetch(nextUrl, nextInit);
       }
-      return origFetch(input, nextInit);
+      if (isSameCanonicalRequestUrl(nextUrl, input.url, ctx.baseHref || location.href)) {
+        if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
+          return origFetch(input, init);
+        }
+        const nextInit: RequestInit = { ...init };
+        if (dropKeepalive) nextInit.keepalive = false;
+        if (extraHeaders || stripCallerBodyLen) {
+          const headers = new Headers(init?.headers ?? input.headers);
+          if (extraHeaders) {
+            headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
+          } else {
+            headers.delete(BODY_LENGTH_HEADER);
+          }
+          nextInit.headers = headers;
+        }
+        return origFetch(input, nextInit);
+      }
+      const rebuilt = rebuildPatchedRequest(
+        nextUrl,
+        input,
+        init,
+        extraHeaders,
+        dropKeepalive,
+        Request,
+        opts.forceGeckoBodyMaterialize
+      );
+      return rebuilt instanceof Promise ? rebuilt.then((req) => origFetch(req)) : origFetch(rebuilt);
+    } catch (err) {
+      return Promise.reject(err);
     }
-    return origFetch(
-      new Request(nextUrl, buildPatchedRequestInit(input, init, extraHeaders, dropKeepalive))
-    );
   };
 }
 
@@ -404,115 +492,127 @@ export function installFetchAndXhrPatch(
   cfg: RuntimePatchConfig,
   cookieState: CookieBridgeState,
   notifyPortalSwEvicted: () => void,
-  opts: { stripSameOriginKeepalive?: boolean; blockSameOriginSyncXhr?: boolean } = {}
+  opts: {
+    stripSameOriginKeepalive?: boolean;
+    blockSameOriginSyncXhr?: boolean;
+    forceGeckoBodyMaterialize?: boolean;
+  } = {}
 ): void {
   const stripKeepaliveOnSameOrigin = opts.stripSameOriginKeepalive ?? isGeckoFetchKeepaliveSwBypass();
   const origFetch = window.fetch.bind(window);
   window.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    const ctx = makeRewriteCtx(cfg);
-    const isReq = input instanceof Request;
-    const rawUrl = isReq ? input.url : String(input);
-    const rewrittenUrl = rewriteBackendUrl(rawUrl, ctx);
-    const isSameOrigin = (() => {
-      try {
-        const parsed = new URL(rewrittenUrl, document.baseURI);
-        return (
-          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-          parsed.origin === location.origin
-        );
-      } catch {
-        return false;
-      }
-    })();
-
-    const credentials = init?.credentials ?? (isReq ? input.credentials : 'same-origin');
-    const pending =
-      isSameOrigin && credentials !== 'omit'
-        ? cookieState.getUnsyncedMutationsPayload()
-        : { b64: '', maxSeq: 0, list: [] };
-    const attachMuts = Boolean(pending.b64);
-
-    const method = init?.method ?? (isReq ? input.method : 'GET');
-    const exactBodyLen = isSameOrigin ? computeExactFetchBodyLength(method, init) : null;
-    const extra: Record<string, string> = {};
-    if (attachMuts) {
-      extra['x-p2p-cookie-mutations'] = pending.b64;
-      extra['x-p2p-cookie-seq'] = String(pending.maxSeq);
-    }
-    if (exactBodyLen !== null) {
-      extra[BODY_LENGTH_HEADER] = String(exactBodyLen);
-    }
-    const hasExtra = attachMuts || exactBodyLen !== null;
-    const stripCallerBodyLen =
-      exactBodyLen === null &&
-      (headersInitHasBodyLength(init?.headers) ||
-        (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
-    const wantsKeepalive = Boolean(init?.keepalive ?? (isReq ? input.keepalive : false));
-    const dropKeepalive = isSameOrigin && stripKeepaliveOnSameOrigin && wantsKeepalive;
-
-    let promise: Promise<Response>;
-    if (!isReq) {
-      if (!hasExtra && !stripCallerBodyLen && !dropKeepalive) {
-        promise = origFetch(rewrittenUrl, init);
-      } else {
-        const nextInit: RequestInit = { ...init };
-        if (dropKeepalive) nextInit.keepalive = false;
-        if (hasExtra || stripCallerBodyLen) {
-          const headers = new Headers(init?.headers);
-          if (exactBodyLen === null) {
-            headers.delete(BODY_LENGTH_HEADER);
-          }
-          for (const [k, v] of Object.entries(extra)) {
-            headers.set(k, v);
-          }
-          nextInit.headers = headers;
+    try {
+      const ctx = makeRewriteCtx(cfg);
+      const isReq = isRequestLike(input);
+      const rawUrl = isReq ? input.url : String(input);
+      const rewrittenUrl = rewriteBackendUrl(rawUrl, ctx);
+      const isSameOrigin = (() => {
+        try {
+          const parsed = new URL(rewrittenUrl, document.baseURI);
+          return (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            parsed.origin === location.origin
+          );
+        } catch {
+          return false;
         }
-        promise = origFetch(rewrittenUrl, nextInit);
+      })();
+
+      const credentials = init?.credentials ?? (isReq ? input.credentials : 'same-origin');
+      const pending =
+        isSameOrigin && credentials !== 'omit'
+          ? cookieState.getUnsyncedMutationsPayload()
+          : { b64: '', maxSeq: 0, list: [] };
+      const attachMuts = Boolean(pending.b64);
+
+      const method = init?.method ?? (isReq ? input.method : 'GET');
+      const exactBodyLen = isSameOrigin ? computeExactFetchBodyLength(method, init) : null;
+      const extra: Record<string, string> = {};
+      if (attachMuts) {
+        extra['x-p2p-cookie-mutations'] = pending.b64;
+        extra['x-p2p-cookie-seq'] = String(pending.maxSeq);
       }
-    } else if (isSameCanonicalRequestUrl(rewrittenUrl, input.url, document.baseURI)) {
-      if (!hasExtra && !stripCallerBodyLen && !dropKeepalive) {
-        promise = origFetch(input, init);
-      } else {
-        // Pass existing Request directly with merged headers (no body/ReadableStream rebuild)
-        // so Firefox (no ReadableStream request bodies) and Chrome `keepalive: true` work seamlessly.
-        const nextInit: RequestInit = { ...init };
-        if (dropKeepalive) nextInit.keepalive = false;
-        if (hasExtra || stripCallerBodyLen) {
-          const headers = new Headers(init?.headers ?? input.headers);
-          if (exactBodyLen === null) {
-            headers.delete(BODY_LENGTH_HEADER);
+      if (exactBodyLen !== null) {
+        extra[BODY_LENGTH_HEADER] = String(exactBodyLen);
+      }
+      const hasExtra = attachMuts || exactBodyLen !== null;
+      const stripCallerBodyLen =
+        exactBodyLen === null &&
+        (headersInitHasBodyLength(init?.headers) ||
+          (isReq && init?.headers === undefined && input.headers.has(BODY_LENGTH_HEADER)));
+      const wantsKeepalive = Boolean(init?.keepalive ?? (isReq ? input.keepalive : false));
+      const dropKeepalive = isSameOrigin && stripKeepaliveOnSameOrigin && wantsKeepalive;
+
+      let promise: Promise<Response>;
+      if (!isReq) {
+        if (!hasExtra && !stripCallerBodyLen && !dropKeepalive) {
+          promise = origFetch(rewrittenUrl, init);
+        } else {
+          const nextInit: RequestInit = { ...init };
+          if (dropKeepalive) nextInit.keepalive = false;
+          if (hasExtra || stripCallerBodyLen) {
+            const headers = new Headers(init?.headers);
+            if (exactBodyLen === null) {
+              headers.delete(BODY_LENGTH_HEADER);
+            }
+            for (const [k, v] of Object.entries(extra)) {
+              headers.set(k, v);
+            }
+            nextInit.headers = headers;
           }
-          for (const [k, v] of Object.entries(extra)) {
-            headers.set(k, v);
-          }
-          nextInit.headers = headers;
+          promise = origFetch(rewrittenUrl, nextInit);
         }
-        promise = origFetch(input, nextInit);
-      }
-    } else {
-      promise = origFetch(
-        new Request(
+      } else if (isSameCanonicalRequestUrl(rewrittenUrl, input.url, document.baseURI)) {
+        if (!hasExtra && !stripCallerBodyLen && !dropKeepalive) {
+          promise = origFetch(input, init);
+        } else {
+          // Pass existing Request directly with merged headers (no body/ReadableStream rebuild)
+          // so Firefox (no ReadableStream request bodies) and Chrome `keepalive: true` work seamlessly.
+          const nextInit: RequestInit = { ...init };
+          if (dropKeepalive) nextInit.keepalive = false;
+          if (hasExtra || stripCallerBodyLen) {
+            const headers = new Headers(init?.headers ?? input.headers);
+            if (exactBodyLen === null) {
+              headers.delete(BODY_LENGTH_HEADER);
+            }
+            for (const [k, v] of Object.entries(extra)) {
+              headers.set(k, v);
+            }
+            nextInit.headers = headers;
+          }
+          promise = origFetch(input, nextInit);
+        }
+      } else {
+        const rebuilt = rebuildPatchedRequest(
           rewrittenUrl,
-          buildPatchedRequestInit(input, init, hasExtra ? extra : undefined, dropKeepalive)
-        )
-      );
-    }
-
-    if (!isSameOrigin) return promise;
-    return promise.then((resp) => {
-      if (resp.headers.get('x-p2p-sw-evicted') === '1') {
-        notifyPortalSwEvicted();
-      } else if (
-        attachMuts &&
-        resp.status !== 502 &&
-        resp.status !== 503 &&
-        resp.status !== 504 &&
-        resp.headers.get('x-p2p-tunnel-unavailable') !== '1'
-      ) {
-        cookieState.pruneUnsyncedUpTo(pending.maxSeq);
+          input,
+          init,
+          hasExtra ? extra : undefined,
+          dropKeepalive,
+          Request,
+          opts.forceGeckoBodyMaterialize
+        );
+        promise = rebuilt instanceof Promise ? rebuilt.then((req) => origFetch(req)) : origFetch(rebuilt);
       }
-      return resp;
-    });
+
+      if (!isSameOrigin) return promise;
+      return promise.then((resp) => {
+        if (resp.headers.get('x-p2p-sw-evicted') === '1') {
+          notifyPortalSwEvicted();
+        } else if (
+          attachMuts &&
+          resp.status !== 502 &&
+          resp.status !== 503 &&
+          resp.status !== 504 &&
+          resp.headers.get('x-p2p-tunnel-unavailable') !== '1'
+        ) {
+          cookieState.pruneUnsyncedUpTo(pending.maxSeq);
+        }
+        return resp;
+      });
+    } catch (err) {
+      return Promise.reject(err);
+    }
   };
 
   // Patch XMLHttpRequest (URL rewrite + sync XHR fail-closed + inline cookie mutations + upload progress + SW eviction detection).

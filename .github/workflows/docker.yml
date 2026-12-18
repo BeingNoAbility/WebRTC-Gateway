@@ -13,6 +13,7 @@ jobs:
   verify:
     name: Verify Hygiene & Tests Before Docker Build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -41,18 +42,16 @@ jobs:
           go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
           bash scripts/gate.sh --full
 
   build-and-push:
     name: Build & Push (${{ matrix.service }})
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:

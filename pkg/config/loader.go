@@ -30,6 +30,9 @@ func LoadYAMLFile(path string, dst any) error {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return fmt.Errorf("parse config %q: %w", path, err)
 	}
 	// Reject trailing YAML documents instead of silently ignoring them.

@@ -492,8 +492,13 @@ func TestRound8_AgentRevokeNoKeygenAndTurnAndPortalURL(t *testing.T) {
 		"turn:turn.example.com:3478?transport=sctp",
 		"turn:turn.example.com:99999",
 		"turn:turn.example.com:0",
+		"turn:turn.example.com:03478",
 		"turn:[::1:3478",
 		"turn:bad host:3478",
+		"turn:.leadingdot.example:3478",
+		"turn:trailingdot.example.:3478",
+		"turn:..doubledot.example:3478",
+		"turn:.:3478",
 		"http://turn.example.com:3478",
 	} {
 		if _, err := validateTURNConfig(badURL, "u", "p"); err == nil {
@@ -774,5 +779,69 @@ func TestF08a_RunRevokeCapOperatorWarningsAndStatePath(t *testing.T) {
 	}
 	if err3.Len() != 0 {
 		t.Fatalf("expected zero stderr warnings when revoking tracked JTI in existing state file, got: %q", err3.String())
+	}
+}
+
+func TestV505_STUNValidationAndStaticFlagGating(t *testing.T) {
+	// A1-04: RFC 7064 STUN URI validation & lowercase normalization.
+	got, err := parseSTUNServers("STUN:STUN.EXAMPLE.COM:3478, stuns:[2001:db8::1]:5349, stun:stun2.example.com")
+	if err != nil {
+		t.Fatalf("A1-04: valid RFC 7064 STUN list rejected: %v", err)
+	}
+	want := []string{"stun:stun.example.com:3478", "stuns:[2001:db8::1]:5349", "stun:stun2.example.com"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("A1-04: unexpected normalized STUN list: got=%v want=%v", got, want)
+	}
+	for _, bad := range []string{
+		"stun://stun.example.com:3478",
+		"stuns://stun.example.com:5349",
+		"stun:stun.example.com:0",
+		"stun:stun.example.com:70000",
+		"stun:stun.example.com:03478",
+		"stun:stun.example.com/path",
+		"stun:stun.example.com?transport=udp",
+		"stun:user@stun.example.com:3478",
+		"stun:[invalid-v6]:3478",
+		"stun:..badhost:3478",
+		"stun:.leadingdot:3478",
+		"stun:trailingdot.example.:3478",
+		", ,",
+	} {
+		if _, err := parseSTUNServers(bad); err == nil {
+			t.Fatalf("A1-04 regression: invalid STUN URI %q must fail closed", bad)
+		}
+	}
+
+	// A1-06: Trim + reject trailing slash on file paths + reject explicitly-set static flags under -target.
+	dir := t.TempDir()
+	t.Setenv("SIGNAL_SECRET", "0123456789abcdef")
+	t.Setenv("ACCESS_SECRET", "visitor-pass-1234")
+	t.Setenv("HIDE_DOTFILES", "")
+	t.Setenv("FILE_INLINE_ACTIVE", "")
+	t.Setenv("FOLLOW_SYMLINKS", "")
+
+	// Default -hide-dotfiles (true, unset) with -target MUST pass!
+	if err := runAgent([]string{
+		"-id", "t-trim",
+		"-target", "  http://127.0.0.1:8080  ",
+		"-ephemeral-identity",
+		"-check",
+	}); err != nil {
+		t.Fatalf("A1-06: trimmed -target with default static flags must pass -check: %v", err)
+	}
+
+	// Explicit static flags under -target MUST fail closed.
+	for _, badArgs := range [][]string{
+		{"-id", "t-s1", "-target", "http://127.0.0.1:8080", "-hide-dotfiles=false", "-ephemeral-identity", "-check"},
+		{"-id", "t-s2", "-target", "http://127.0.0.1:8080", "-hide-dotfiles=true", "-ephemeral-identity", "-check"},
+		{"-id", "t-s3", "-target", "http://127.0.0.1:8080", "-file-inline-active", "-ephemeral-identity", "-check"},
+		{"-id", "t-s4", "-target", "http://127.0.0.1:8080", "-follow-symlinks", "-ephemeral-identity", "-check"},
+		{"-id", "t-s5", "-target", "http://127.0.0.1:8080", "-identity-key", filepath.Join(dir, "k") + "/", "-check"},
+		{"-id", "t-s6", "-target", "http://127.0.0.1:8080", "-state-file", filepath.Join(dir, "s") + "/", "-ephemeral-identity", "-check"},
+		{"-id", "t-s7", "-file", filepath.Join(dir, "f") + "/", "-ephemeral-identity", "-check"},
+	} {
+		if err := runAgent(badArgs); err == nil {
+			t.Fatalf("A1-06 regression: expected %v to fail closed", badArgs)
+		}
 	}
 }

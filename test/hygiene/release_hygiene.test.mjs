@@ -298,3 +298,79 @@ test('bump-version: updates all version-tracked files in parity with verify-rele
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Release hygiene gate (A5-05 & A5-08): rejects unknown/incomplete CLI args, detects compose build-arg drift, skips symlinks & anchors README bump', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    // Unknown arg / missing --check-tag value must exit with code 2
+    assert.throws(
+      () => runGate(['--unknown-flag'], { HYGIENE_ROOT_DIR: tmpRoot }),
+      (err) => err.status === 2
+    );
+    assert.throws(
+      () => runGate(['--check-tag'], { HYGIENE_ROOT_DIR: tmpRoot }),
+      (err) => err.status === 2
+    );
+
+    // Symlink in workspace must be skipped without crashing or traversing outside root
+    fs.symlinkSync('/nonexistent-target-for-hygiene-test', path.join(tmpRoot, 'dangling-link.txt'));
+    assert.ok(runGate([], { HYGIENE_ROOT_DIR: tmpRoot }).includes('PASSED'));
+    fs.unlinkSync(path.join(tmpRoot, 'dangling-link.txt'));
+
+    // docker-compose.yml VERSION build-arg drift must fail closed
+    const composePath = path.join(tmpRoot, 'docker-compose.yml');
+    const origCompose = fs.readFileSync(composePath, 'utf8');
+    fs.writeFileSync(composePath, origCompose.replace('VERSION: ${VERSION:-v', 'VERSION: ${VERSION:-v0.0.0-drift-'));
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpRoot }),
+      (err) => ((err.stdout || '') + (err.stderr || '')).includes('VERSION build-arg defaults match')
+    );
+    fs.writeFileSync(composePath, origCompose);
+
+    // A5-08: bump-version anchors README bold version replacement strictly to the status callout line
+    const readmePath = path.join(tmpRoot, 'README.md');
+    const readmeEnPath = path.join(tmpRoot, 'README_en.md');
+    fs.appendFileSync(readmePath, '\nNote: historical milestone **v5.0.0** must not be overwritten.\n');
+    runBump(['5.9.0'], { BUMP_ROOT_DIR: tmpRoot });
+    const bumpedReadme = fs.readFileSync(readmePath, 'utf8');
+    const bumpedReadmeEn = fs.readFileSync(readmeEnPath, 'utf8');
+    assert.ok(bumpedReadme.includes('> **版本状态**：'), 'README.md must preserve status callout prefix');
+    assert.ok(!bumpedReadme.includes('$1'), 'README.md must not contain literal $1 placeholder');
+    assert.ok(bumpedReadme.includes('**v5.9.0**'), 'status callout must update to v5.9.0');
+    assert.ok(bumpedReadme.includes('historical milestone **v5.0.0**'), 'non-status bold version must NOT be mutated');
+    assert.ok(bumpedReadmeEn.includes('> **Release Status**:'), 'README_en.md must preserve status callout prefix');
+    assert.ok(!bumpedReadmeEn.includes('$1'), 'README_en.md must not contain literal $1 placeholder');
+    // Consecutive second bump must also succeed idempotently against the preserved callout line
+    runBump(['5.9.1'], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(fs.readFileSync(readmePath, 'utf8').includes('**v5.9.1**'));
+    assert.ok(fs.readFileSync(readmeEnPath, 'utf8').includes('**v5.9.1**'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('CI workflow hygiene (A5-04): docker-build-check keeps cache-from and gates cache-to off pull_request', () => {
+  const ciYaml = fs.readFileSync(path.join(rootDir, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.match(
+    ciYaml,
+    /^\s+cache-from:\s+type=gha,scope=ci-\$\{\{\s*matrix\.service\s*\}\}\s*$/m,
+    'docker-build-check must retain cache-from on all runs'
+  );
+  const cacheToMatches = ciYaml.match(/^\s+cache-to:.*$/gm) || [];
+  assert.ok(cacheToMatches.length > 0, 'docker-build-check must declare cache-to');
+  for (const line of cacheToMatches) {
+    assert.ok(
+      line.includes("github.event_name != 'pull_request'"),
+      `A5-04 regression: cache-to must be gated off pull_request for fork PR safety, got: ${line.trim()}`
+    );
+    assert.ok(
+      line.includes("format('type=gha,mode=max,scope=ci-{0}', matrix.service)"),
+      `A5-04 regression: cache-to must write scoped gha cache on non-PR runs, got: ${line.trim()}`
+    );
+    assert.match(
+      line,
+      /^\s+cache-to:\s+\$\{\{\s*github\.event_name\s*!=\s*'pull_request'\s*&&\s*format\('type=gha,mode=max,scope=ci-\{0\}',\s*matrix\.service\)\s*\|\|\s*''\s*\}\}\s*$/,
+      `A5-04 regression: cache-to must gate format(...) with "&&" off pull_request and "|| ''" fallback so pull_request evaluates to empty string (never literal 'false'), got: ${line.trim()}`
+    );
+  }
+});

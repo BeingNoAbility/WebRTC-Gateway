@@ -257,8 +257,19 @@ export function startTransferredUploadPump(
       }
     } catch (err) {
       if (!cancelled && !isClosed() && !stream.isClosed) {
-        const reason = err instanceof Error ? err.message : 'Upload stream write failed';
-        onError(502, reason, ErrorCode.INTERNAL_ERROR);
+        const isAbort =
+          typeof err === 'object' &&
+          err !== null &&
+          (err as { name?: unknown }).name === 'AbortError';
+        const reason =
+          err instanceof Error
+            ? err.message
+            : typeof err === 'object' &&
+                err !== null &&
+                typeof (err as { message?: unknown }).message === 'string'
+              ? String((err as { message: string }).message)
+              : 'Upload stream write failed';
+        onError(502, reason, isAbort ? ErrorCode.CANCEL : ErrorCode.INTERNAL_ERROR);
       }
     } finally {
       const r = reader;

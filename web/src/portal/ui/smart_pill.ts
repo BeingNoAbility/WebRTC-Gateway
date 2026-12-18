@@ -270,6 +270,11 @@ export class SmartPill {
     this.boundOnKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape' && this.expanded) {
         this.setExpanded(false);
+        if (this.viewMode === 'pill') {
+          this.pillBtn.focus?.();
+        } else if (this.viewMode === 'minimized') {
+          this.dotBtn.focus?.();
+        }
       }
     };
     window.addEventListener('resize', this.boundOnResize);

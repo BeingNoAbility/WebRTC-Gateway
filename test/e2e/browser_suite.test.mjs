@@ -1,7 +1,7 @@
 /**
  * Unified Real Chrome CDP End-to-End Test Matrix (P2PMux V8)
  * Tests REAL compiled `signal` (-tags embedweb, NO -static!) + `agent` + real local HTTP/WS backend
- * + real headless Chrome with OOPIF cross-origin iframe inspection across 5 full suites:
+ * + real headless Chrome with OOPIF cross-origin iframe inspection across 15 full suites:
  *
  *  Suite 1: Embedded DistFS + Deployment Tiers (LocalDev / Tier 2 Fixed / Tier 1 Cross-Site Wildcard)
  *  Suite 2: SPAKE2+, 40x Early 204 POST No-Deadlock, WS send+close, Close Codes 1008/1011 & 2.5 MiB Streaming
@@ -606,7 +606,7 @@ async function clickChildFrameElement(cdp, tab, framePredicate, elementId) {
 // ============================================================================
 // Suite 1: Embedded DistFS + 3-Tier Deployment (Local / Tier 1 Fixed / Tier 3 Wildcard)
 // ============================================================================
-test('V7 Suite 1: Embedded DistFS & 3-Tier Sandbox Deployment (Local / Tier 1 Fixed / Tier 3 Wildcard)', async () => {
+test('V7 Suite 1: Embedded DistFS & Deployment Tiers (Local / Tier 2 Fixed / Tier 1 Cross-Site Wildcard)', async () => {
   const backend = await startMockAppBackend();
   const connectProxy = await startLoopbackConnectProxy();
   const localPort = await getFreePort();
@@ -5184,11 +5184,15 @@ test('V8 Suite 13: Round 8 Black-Box Regressions (A1–A7): CSP, Sync XHR, Conte
       isRootApp,
       `(() => {
         window.__SSE_EVENTS__ = [];
+        window.__SSE_ERRORS__ = 0;
         window.__SSE_CLOSED__ = false;
         const es = new EventSource('/sse-reconnect');
         window.__SSE_OBJ__ = es;
         es.onmessage = (ev) => window.__SSE_EVENTS__.push({ data: ev.data, id: ev.lastEventId });
-        es.onerror = () => { if (es.readyState === 2) window.__SSE_CLOSED__ = true; };
+        es.onerror = () => {
+          window.__SSE_ERRORS__++;
+          if (es.readyState === 2) window.__SSE_CLOSED__ = true;
+        };
       })()`
     );
     await waitFor(
@@ -5196,13 +5200,17 @@ test('V8 Suite 13: Round 8 Black-Box Regressions (A1–A7): CSP, Sync XHR, Conte
       10_000,
       'suite13 initial SSE event'
     );
-    // Kill Agent and close backend SSE sockets so the tunnel genuinely drops, wait briefly so EventSource hits 503 x-p2p-tunnel-unavailable, then restart Agent!
+    // Kill Agent and close backend SSE sockets so the tunnel genuinely drops, wait deterministically until EventSource observes the outage (onerror + readyState !== CLOSED), then restart Agent!
     await agentProc.stop();
     for (const r of sseStreams) {
       try { r.end(); } catch { /* ignore */ }
     }
     sseStreams.clear();
-    await new Promise((r) => setTimeout(r, 800));
+    await waitFor(
+      () => tab.evalInChildFrame(isRootApp, `window.__SSE_ERRORS__ >= 1 && window.__SSE_OBJ__?.readyState === 0`).catch(() => false),
+      10_000,
+      'suite13 SSE outage error observed'
+    );
     agentProc = startR8Agent();
     await waitFor(() => agentProc.getLogs().includes('Registered node=r8-node'), 10_000, 'suite13 restarted agent reg');
 
@@ -6697,13 +6705,13 @@ test('V8 Suite 15: v5.0.4 Sweep Regressions (F-06 <object>/<embed> Zero-Leak, F-
 
         const deadline = Date.now() + 10000;
         while (Date.now() < deadline) {
-          const plainText = objPlainHtml.contentDocument?.getElementById?.('plain-html-ok')?.textContent || '';
           const ctBogusData = objCtBogus.getAttribute('data') || '';
           const ctStarData = objCtStar.getAttribute('data') || '';
           const ctUnclosedData = objCtUnclosed.getAttribute('data') || '';
           const nsLiveEl = document.getElementById('r3-obj-detached-ns');
           const nsSvgId = nsLiveEl?.contentDocument?.documentElement?.getAttribute?.('data-svg-id') || '';
           const allBlockedCleared =
+            objPlainHtml.getAttribute('data') === null &&
             objCdInline.getAttribute('data') === null &&
             objCdEmpty.getAttribute('data') === null &&
             objFaNone.getAttribute('data') === null &&
@@ -6714,7 +6722,6 @@ test('V8 Suite 15: v5.0.4 Sweep Regressions (F-06 <object>/<embed> Zero-Leak, F-
             objScriptAttr.getAttribute('data') === null &&
             objTrustedTypes.getAttribute('data') === null;
           if (
-            plainText === 'PLAIN_HTML_OBJ_OK' &&
             ctBogusData.startsWith('blob:') &&
             ctStarData.startsWith('blob:') &&
             ctUnclosedData.startsWith('blob:') &&
@@ -6818,8 +6825,8 @@ test('V8 Suite 15: v5.0.4 Sweep Regressions (F-06 <object>/<embed> Zero-Leak, F-
     assert.equal(r3State.objUnsafeInlineData, null, "R3 P1: script-src 'self' 'unsafe-inline' active <object> MUST fail closed");
     assert.equal(r3State.objScriptAttrData, null, "R3 P1: script-src-attr 'self' active <object> MUST fail closed");
     assert.equal(r3State.objTrustedTypesData, null, "R3 P1: require-trusted-types-for 'script' active <object> MUST fail closed");
-    assert.equal(r3State.plainHtmlText, 'PLAIN_HTML_OBJ_OK', 'R3 positive: CSP-less text/html <object> MUST still render');
-    assert.ok(r3State.plainHtmlData.startsWith('blob:'));
+    assert.equal(r3State.plainHtmlData, '', 'A3-03: active text/html <object> MUST fail closed (strict Fail-Closed allowlist)');
+    assert.equal(r3State.plainHtmlText, '', 'A3-03: active text/html <object> MUST NOT render unpatched DOM');
     assert.deepEqual(
       r3State.xss,
       {
@@ -6969,9 +6976,9 @@ test('V8 Suite 15: v5.0.4 Sweep Regressions (F-06 <object>/<embed> Zero-Leak, F-
         let cdNoteObjData = '';
         let cdNoteObjText = '';
         while (Date.now() < cdNoteDeadline) {
-          cdNoteObjData = cdNoteObj.getAttribute('data') || '';
+          cdNoteObjData = cdNoteObj.getAttribute('data');
           cdNoteObjText = cdNoteObj.contentDocument?.getElementById?.('cd-note-ok')?.textContent || '';
-          if (cdNoteObjData.startsWith('blob:') && cdNoteObjText === 'INLINE_NOTE_OK') {
+          if (cdNoteObjData === null) {
             break;
           }
           await new Promise((r) => setTimeout(r, 30));
@@ -7310,8 +7317,8 @@ test('V8 Suite 15: v5.0.4 Sweep Regressions (F-06 <object>/<embed> Zero-Leak, F-
     );
     assert.deepEqual(r4State.cdNoteProbe, { hasCtrl: false, patched: true });
     assert.equal(r4State.cdNoteIfrText, 'INLINE_NOTE_OK');
-    assert.ok(r4State.cdNoteObjData.startsWith(`blob:${sbxOrigin}/`), `quoted-note inline <object> must render blob, got: ${r4State.cdNoteObjData}`);
-    assert.equal(r4State.cdNoteObjText, 'INLINE_NOTE_OK');
+    assert.equal(r4State.cdNoteObjData, null, `A3-03: text/html <object> MUST fail closed even with valid inline CD, got: ${r4State.cdNoteObjData}`);
+    assert.equal(r4State.cdNoteObjText, '');
     assert.equal(r4State.sawHit, true, 'R4 P3: /slow-rmns.svg must have reached backend before removeAttributeNS');
     assert.equal(r4State.sawEmbHit, true, 'R4 P3: /slow-rmns-emb.svg must have reached backend before removeAttributeNS');
     assert.equal(r4State.rmNsData, null, 'R4 P3: removeAttributeNS during in-flight initial fetch MUST keep data=null');
@@ -7452,11 +7459,19 @@ test('V8 Suite 15: v5.0.4 Sweep Regressions (F-06 <object>/<embed> Zero-Leak, F-
     // 15A-4 (F-06 negative): Upstream `CSP: default-src 'self'; object-src 'none'` MUST keep <object> blocked!
     await tab.evalInChildFrame(isRootApp, `location.assign('/strict-obj-none'); true;`);
     await waitFor(
-      () => tab.evalInChildFrame(isRootApp, `document.getElementById('strict-none-h1')?.textContent === 'STRICT NONE READY'`).catch(() => false),
+      () =>
+        tab
+          .evalInChildFrame(
+            isRootApp,
+            `document.getElementById('strict-none-h1')?.textContent === 'STRICT NONE READY' && document.readyState === 'complete'`
+          )
+          .catch(() => false),
       15_000,
       'suite15 strict-obj-none ready'
     );
-    await new Promise((r) => setTimeout(r, 400));
+    // Drain one full SW + P2PMux round-trip deterministically (no blind sleep) so any erroneous
+    // unblocked <object> fetch/blob replacement would have settled before asserting negative state.
+    await tab.evalInChildFrame(isRootApp, `fetch('/csp-self.svg').then((r) => r.text()).then(() => true)`);
     const strictBlockedState = await tab.evalInChildFrame(
       isRootApp,
       `(() => {

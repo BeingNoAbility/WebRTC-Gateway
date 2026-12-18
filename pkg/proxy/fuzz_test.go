@@ -119,7 +119,7 @@ func FuzzAllowsDestinationHeader(f *testing.F) {
 	f.Fuzz(func(t *testing.T, rawDest string) {
 		hdrs := []protocol.HeaderField{{Name: "Destination", Value: rawDest}}
 		// Root policy (no subpath, nil capScope) MUST still reject cross-origin / unsafe Destinations!
-		if polRoot.AllowsDestinationHeader(hdrs, protocol.FetchCtxSameOriginClient, nil) {
+		if polRoot.AllowsDestinationHeader(hdrs, protocol.FetchCtxSameOriginClient, nil, true) {
 			trimmed := strings.Trim(rawDest, " \t")
 			if !strings.HasPrefix(trimmed, "/") {
 				u, uerr := url.Parse(trimmed)
@@ -128,7 +128,14 @@ func FuzzAllowsDestinationHeader(f *testing.F) {
 				}
 			}
 		}
-		allowed := pol.AllowsDestinationHeader(hdrs, protocol.FetchCtxSameOriginClient, scope)
+		// Non-owner (allowRealTargetOrigin=false, even with capScope=nil like public role) MUST reject real target origin!
+		if polRoot.AllowsDestinationHeader(hdrs, protocol.FetchCtxSameOriginClient, nil, false) {
+			trimmed := strings.Trim(rawDest, " \t")
+			if !strings.HasPrefix(trimmed, "/") {
+				t.Fatalf("A2-01 fuzz invariant: non-owner without virtualOrigin allowed absolute Destination %q", rawDest)
+			}
+		}
+		allowed := pol.AllowsDestinationHeader(hdrs, protocol.FetchCtxSameOriginClient, scope, true)
 		if !allowed {
 			return
 		}

@@ -422,14 +422,11 @@ func (j *ProxyCookieJar) SaveResponseCookies(reqURL *url.URL, rawSetCookies []st
 
 	emitVisibleDeltaAfterDelete := func(name, cPath string) {
 		// If a surviving sibling exists on the same (name, path) for reqHost, deterministically
-		// pick the most specific domain (hostOnly > longer domain > newest createSeq) and emit "set".
+		// pick the most specific domain (hostOnly > longer domain > newest createSeq > domain) and emit "set".
 		var chosen *storedCookie
 		for _, surv := range j.visible {
 			if surv.name == name && surv.path == cPath && cookieDomainMatches(reqHost, surv.domain, surv.hostOnly) {
-				if chosen == nil ||
-					(surv.hostOnly && !chosen.hostOnly) ||
-					(surv.hostOnly == chosen.hostOnly && len(surv.domain) > len(chosen.domain)) ||
-					(surv.hostOnly == chosen.hostOnly && len(surv.domain) == len(chosen.domain) && surv.createSeq > chosen.createSeq) {
+				if chosen == nil || isMoreSpecificVisibleCookie(surv, chosen) {
 					chosen = surv
 				}
 			}
@@ -825,11 +822,12 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 			}
 
 			// RFC 6265bis §5.7: non-secure origin cannot overwrite an existing Secure cookie.
-			// On a secure origin, inherit existing Secure / SameSite attributes when JS updates an
-			// existing visible cookie on (name, path) so e.g. Secure; SameSite=None XSRF tokens are
-			// never silently downgraded to Secure=false; SameSite=Lax.
+			// On a secure origin, inherit existing Secure / SameSite attributes deterministically
+			// (most specific domain wins SameSite) when JS updates an existing visible cookie on
+			// (name, path) so e.g. Secure; SameSite=None XSRF tokens are never silently downgraded.
 			inheritedSecure := false
 			inheritedSameSite := http.SameSiteLaxMode
+			var bestSameSite *storedCookie
 			for _, existing := range j.visible {
 				if existing.name == name && existing.path == cPath &&
 					cookieDomainMatches(reqHost, existing.domain, existing.hostOnly) {
@@ -841,12 +839,17 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 						inheritedSecure = true
 					}
 					if existing.sameSite != http.SameSiteDefaultMode {
-						inheritedSameSite = existing.sameSite
+						if bestSameSite == nil || isMoreSpecificVisibleCookie(existing, bestSameSite) {
+							bestSameSite = existing
+						}
 					}
 				}
 			}
 			if !isSecureOrigin && inheritedSecure {
 				continue
+			}
+			if bestSameSite != nil {
+				inheritedSameSite = bestSameSite.sameSite
 			}
 
 			val := m.Value
@@ -923,10 +926,7 @@ func (j *ProxyCookieJar) ApplyClientMutations(targetURL *url.URL, muts []ClientC
 				if surv.secure && !isSecureOrigin {
 					continue
 				}
-				if serverSurvivor == nil ||
-					(surv.hostOnly && !serverSurvivor.hostOnly) ||
-					(surv.hostOnly == serverSurvivor.hostOnly && len(surv.domain) > len(serverSurvivor.domain)) ||
-					(surv.hostOnly == serverSurvivor.hostOnly && len(surv.domain) == len(serverSurvivor.domain) && surv.createSeq > serverSurvivor.createSeq) {
+				if serverSurvivor == nil || isMoreSpecificVisibleCookie(surv, serverSurvivor) {
 					serverSurvivor = surv
 				}
 			}
@@ -998,7 +998,7 @@ func (j *ProxyCookieJar) ExportNonHttpOnlySnapshot(targetURL *url.URL) []CookieD
 		}
 	}
 
-	matched := make([]snapshotItem, 0, len(j.visible))
+	visibleWinners := make(map[guardKey]*storedCookie, len(j.visible))
 	for _, c := range j.visible {
 		if c.hasExpiry && !c.expires.After(now) {
 			continue
@@ -1009,6 +1009,13 @@ func (j *ProxyCookieJar) ExportNonHttpOnlySnapshot(targetURL *url.URL) []CookieD
 		if !cookieDomainMatches(reqHost, c.domain, c.hostOnly) {
 			continue
 		}
+		vk := guardKey{name: c.name, path: c.path}
+		if prev, exists := visibleWinners[vk]; !exists || isMoreSpecificVisibleCookie(c, prev) {
+			visibleWinners[vk] = c
+		}
+	}
+	matched := make([]snapshotItem, 0, len(visibleWinners))
+	for _, c := range visibleWinners {
 		var expMs int64
 		if c.hasExpiry {
 			expMs = c.expires.UnixMilli()
@@ -1252,6 +1259,21 @@ func cookieDomainMatches(reqHost, dom string, hostOnly bool) bool {
 		return reqHost == dom
 	}
 	return reqHost == dom || strings.HasSuffix(reqHost, "."+dom)
+}
+
+// isMoreSpecificVisibleCookie defines a total deterministic tie-break order among visible cookies
+// matching the same (reqHost, name, path): hostOnly > longer domain > newer createSeq > domain.
+func isMoreSpecificVisibleCookie(a, b *storedCookie) bool {
+	if a.hostOnly != b.hostOnly {
+		return a.hostOnly
+	}
+	if len(a.domain) != len(b.domain) {
+		return len(a.domain) > len(b.domain)
+	}
+	if a.createSeq != b.createSeq {
+		return a.createSeq > b.createSeq
+	}
+	return a.domain > b.domain
 }
 
 func cookiePathMatches(reqPath, cPath string) bool {

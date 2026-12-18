@@ -201,9 +201,21 @@ http://127.0.0.1:18082 {
 
 **结论**：当本地 HTTP 服务要求 `X-Forwarded-Proto: https`（例如需要生成 HTTPS 回调链接、通过严格 CSRF / OAuth 校验的框架）或需要静态内部认证头（如 `Authorization` / `X-API-Key`）时，在本机反代层统一补齐请求头。
 
-### 4.1 强制 HTTPS 代理语义（`X-Forwarded-Proto`）
+### 4.1 强制 HTTPS 代理语义（`X-Forwarded-Proto`）与上游 `trusted_proxies`
 
-当 `Agent -target` 指向明文 `http://127.0.0.1:...` 时，Agent 按目标协议发出 `X-Forwarded-Proto: http`。若上游应用要求感知访客端为 HTTPS（常见于部分自托管云盘、智能家居与 Web 框架），由本机回环反代显式覆盖转发头，并在目标应用配置中将 `127.0.0.1` 加入受信任代理列表。Agent 的 `ProxyCookieJar` 遵循 W3C 潜在可信回环源语义（`127.0.0.0/8`、`::1`、`localhost`、`*.localhost`），因此上游在此模式下下发的 `Secure`、`__Host-` 与 `__Secure-` 登录 Cookie 可正常保存与回传：
+Agent 在直连 `-target` 时始终作为标准反向代理向目标发送 `X-Forwarded-For`（携带信令侧核验的访客真实来源 IP，绝不伪装成 `127.0.0.1` 本地直连，以免绕过上游的本地免密、速率限制与审计边界）。对于严格校验反代白名单的应用（如 Home Assistant 默认对携带 `X-Forwarded-For` 的未授权代理返回 `400 Bad Request`），即使未前置本机 Nginx/Caddy，也必须在目标应用的受信任代理配置中显式信任 Agent 所在回环地址（或容器网桥 CIDR），例如 Home Assistant `configuration.yaml`：
+
+```yaml
+http:
+  use_x_forwarded_for: true
+  trusted_proxies:
+    - 127.0.0.1
+    - ::1
+    # 若 Agent 运行在独立容器网段，按需补充对应容器网桥 CIDR（文档示例段）
+    - 198.51.100.0/24
+```
+
+当 `Agent -target` 指向明文 `http://127.0.0.1:...` 时，Agent 按目标协议发出 `X-Forwarded-Proto: http`。若上游应用还要求感知访客端为 HTTPS（常见于部分自托管云盘、智能家居与 Web 框架），再前置本机回环反代显式覆盖转发头；Agent 的 `ProxyCookieJar` 遵循 W3C 潜在可信回环源语义（`127.0.0.0/8`、`::1`、`localhost`、`*.localhost`），因此上游在此模式下下发的 `Secure`、`__Host-` 与 `__Secure-` 登录 Cookie 可正常保存与回传：
 
 ```nginx
 # /etc/nginx/conf.d/p2p-https-proto.conf

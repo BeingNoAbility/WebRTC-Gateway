@@ -46,6 +46,7 @@ import {
 
 export const DEFAULT_STREAM_WINDOW = 512 * 1024;
 export const MAX_STREAM_INBOUND_BYTES = 2 * 1024 * 1024;
+export const MAX_STREAM_INBOUND_CHUNKS = 16384;
 export const CREDIT_THRESHOLD_BYTES = 128 * 1024;
 export const CREDIT_THRESHOLD_CHUNKS = 256;
 export const DEFAULT_SESSION_MEMORY_BUDGET = 32 * 1024 * 1024;
@@ -354,6 +355,7 @@ export class PoolStream extends BaseStream {
   private pendingChunks: Array<{ data: Uint8Array; memCost: number }> = [];
   private pendingEnd = false;
   private recvInFlightPayload = 0;
+  private recvInFlightMem = 0;
   private deliveredUnackedBytes = 0;
   private deliveredUnackedChunks = 0;
   private deliveredUnackedMem = 0;
@@ -466,11 +468,14 @@ export class PoolStream extends BaseStream {
     const fin = (flags & FrameFlag.FIN) !== 0;
     const plen = payload.byteLength;
     if (plen > 0) {
-      if (this.recvInFlightPayload + this.deliveredUnackedBytes + plen > MAX_STREAM_INBOUND_BYTES) {
+      const memCost = plen + INBOUND_CHUNK_OVERHEAD;
+      if (
+        this.recvInFlightMem + this.deliveredUnackedMem + memCost > MAX_STREAM_INBOUND_BYTES ||
+        this.pendingChunks.length + this.deliveredUnackedChunks >= MAX_STREAM_INBOUND_CHUNKS
+      ) {
         this.reset(ErrorCode.FLOW_CONTROL_ERROR);
         return;
       }
-      const memCost = plen + INBOUND_CHUNK_OVERHEAD;
       if (!this.mux.reserveSessionBytes(memCost)) {
         this.reset(ErrorCode.FLOW_CONTROL_ERROR);
         return;
@@ -484,6 +489,7 @@ export class PoolStream extends BaseStream {
         this.dataCb(copy);
       } else {
         this.recvInFlightPayload += plen;
+        this.recvInFlightMem += memCost;
         this.pendingChunks.push({ data: copy, memCost });
       }
     }
@@ -536,6 +542,7 @@ export class PoolStream extends BaseStream {
     while (this.pendingChunks.length > 0 && !this.terminated) {
       const item = this.pendingChunks.shift()!;
       this.recvInFlightPayload = Math.max(0, this.recvInFlightPayload - item.data.byteLength);
+      this.recvInFlightMem = Math.max(0, this.recvInFlightMem - item.memCost);
       this.deliveredUnackedBytes += item.data.byteLength;
       this.deliveredUnackedChunks++;
       this.deliveredUnackedMem += item.memCost;
@@ -553,6 +560,7 @@ export class PoolStream extends BaseStream {
     }
     this.pendingChunks = [];
     this.recvInFlightPayload = 0;
+    this.recvInFlightMem = 0;
     this.deliveredUnackedBytes = 0;
     this.deliveredUnackedChunks = 0;
     this.deliveredUnackedMem = 0;
@@ -877,6 +885,10 @@ export class WSStream extends BaseStream {
 
   onInboundWSClose(payload: Uint8Array): void {
     if (this.terminated || this.remoteCloseReceived) return;
+    if (!this.hdrComplete) {
+      this.reset(ErrorCode.PROTOCOL_ERROR);
+      return;
+    }
     let code = 1000;
     let reason = '';
     try {

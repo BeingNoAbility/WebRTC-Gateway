@@ -56,6 +56,7 @@ func (a *Agent) dispatchStream(sess *VisitorSession, stream *mux.Stream) {
 	capScope := sess.capScope
 	capJTI := sess.capJTI
 	capExp := sess.capExp
+	allowRealTargetOrigin := sess.role == "owner"
 	sess.mu.Unlock()
 
 	// Continuously enforce BOTH capability token expiry AND live revocation on every stream!
@@ -99,7 +100,7 @@ func (a *Agent) dispatchStream(sess *VisitorSession, stream *mux.Stream) {
 		defer sess.activeWS.Add(-1)
 		a.cfg.WSProxy.HandleStream(stream, reqHdr, clientIP, jar, capScope)
 	case protocol.StreamKindHTTP:
-		a.cfg.HTTPProxy.HandleStream(stream, reqHdr, clientIP, jar, capScope)
+		a.cfg.HTTPProxy.HandleStream(stream, reqHdr, clientIP, jar, capScope, allowRealTargetOrigin)
 	default:
 		stream.Reset(protocol.ErrCodeProtocolError)
 	}

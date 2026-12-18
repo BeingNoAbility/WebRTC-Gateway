@@ -17,6 +17,7 @@ jobs:
   verify-release-readiness:
     name: Verify Release Tag, Hygiene & Full Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       tag: ${{ steps.validate_tag.outputs.tag }}
       is_prerelease: ${{ steps.validate_tag.outputs.is_prerelease }}
@@ -61,22 +62,18 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Verify Tag Alignment & Hygiene Gate
+      - name: Verify Tag Alignment
         env:
           RELEASE_TAG: ${{ steps.validate_tag.outputs.tag }}
         run: |
           git rev-parse --verify "refs/tags/${RELEASE_TAG}" >/dev/null
           node scripts/verify-release-hygiene.mjs --check-tag "$RELEASE_TAG"
-          node --test test/hygiene/release_hygiene.test.mjs
 
-      - name: Build & Test Web, Signaling Conformance, Go (-race) & Chrome E2E
+      - name: Run Full Machine Gate (Hygiene, Web, Conformance, Go -race & Chrome E2E)
         run: |
-          npm --prefix web ci
-          npm --prefix web audit --audit-level=high
           go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
           bash scripts/gate.sh --full
 
       - name: Upload Verified Web Frontend Bundle
@@ -275,6 +272,7 @@ jobs:
     name: Publish GitHub Release
     needs: [ verify-release-readiness, build-matrix ]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

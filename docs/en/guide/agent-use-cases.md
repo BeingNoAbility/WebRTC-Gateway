@@ -43,7 +43,7 @@ WebRTC Gateway is strictly application-agnostic (zero app-specific hardcoding). 
 | :--- | :--- | :--- |
 | Standard HTTP + WebSocket / media streaming | Jellyfin, Immich, Gitea, Code-Server, WebDAV web UIs | Direct `-target http://127.0.0.1:<port>` works out of the box |
 | Self-signed LAN HTTPS certificate | Proxmox VE, TrueNAS, ESXi, router panels | `-target https://...` + `-insecure-target` |
-| Requires `X-Forwarded-Proto: https` or trusted proxy allowlist | Home Assistant, strict HTTPS-callback apps | Front with local Nginx/Caddy ([Pattern 4](./reverse-proxy-recipes.md#pattern-4-adjusting-forwarding-headers-and-injecting-upstream-auth-headers)) and trust `127.0.0.1` in app config |
+| Enforces `X-Forwarded-For` trusted proxy allowlist or requires `X-Forwarded-Proto: https` | Home Assistant, strict HTTPS-callback apps | Agent always sends standard `X-Forwarded-For` even on direct `-target` connections; add the Agent's loopback/container CIDR to the app's `trusted_proxies`, and add local Nginx/Caddy if `X-Forwarded-Proto: https` is also needed ([Pattern 4](./reverse-proxy-recipes.md#pattern-4-adjusting-forwarding-headers-and-injecting-upstream-auth-headers)) |
 | Requires `SharedArrayBuffer` / multi-threaded WASM | Browser transcoders, threaded WASM IDEs/emulators | Enable `-cross-origin-isolated` on the Agent |
 | Relies solely on native browser HTTP Basic Auth popups | Legacy monitoring or downloader panels | Switch to app login forms, or inject `Authorization` via local reverse proxy ([Pattern 4](./reverse-proxy-recipes.md#pattern-4-adjusting-forwarding-headers-and-injecting-upstream-auth-headers)) |
 

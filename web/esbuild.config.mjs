@@ -69,15 +69,22 @@ function finalizeHtmlAndManifest(isWatch) {
   };
   fs.writeFileSync(path.join(gwDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
+  const replaceRequired = (html, placeholder, replacement, fileLabel) => {
+    if (!html.includes(placeholder)) {
+      throw new Error(`esbuild: required asset placeholder ${JSON.stringify(placeholder)} not found in ${fileLabel}`);
+    }
+    return html.replace(placeholder, replacement);
+  };
+
   if (fs.existsSync('src/index.html')) {
     let html = fs.readFileSync('src/index.html', 'utf8');
-    html = html.replace('/__p2p_gw__/portal.css', portalCSS);
-    html = html.replace('/__p2p_gw__/portal.js', portalJS);
+    html = replaceRequired(html, '/__p2p_gw__/portal.css', portalCSS, 'src/index.html');
+    html = replaceRequired(html, '/__p2p_gw__/portal.js', portalJS, 'src/index.html');
     fs.writeFileSync(path.join(outdir, 'index.html'), html);
   }
   if (fs.existsSync('src/bridge/bridge.html')) {
     let html = fs.readFileSync('src/bridge/bridge.html', 'utf8');
-    html = html.replace('/__p2p_gw__/assets/bridge.js', bridgeJS);
+    html = replaceRequired(html, '/__p2p_gw__/assets/bridge.js', bridgeJS, 'src/bridge/bridge.html');
     fs.writeFileSync(path.join(gwDir, 'bridge.html'), html);
   }
 }

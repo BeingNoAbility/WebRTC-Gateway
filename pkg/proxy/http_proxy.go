@@ -90,12 +90,15 @@ func NewHTTPProxy(opts HTTPProxyOptions) (*HTTPProxy, error) {
 func (p *HTTPProxy) Policy() *DestinationPolicy { return p.policy }
 
 // HandleStream processes a single HTTP stream whose RequestHeaders have already been decoded.
+// allowRealTargetOrigin MUST be true ONLY for authenticated owner sessions (`sess.role == "owner"`),
+// never derived from `capScope == nil` (public sessions also have nil capScope).
 func (p *HTTPProxy) HandleStream(
 	stream *mux.Stream,
 	reqHdr *protocol.RequestHeaders,
 	clientIP string,
 	jar *ProxyCookieJar,
 	capScope *CapabilityScope,
+	allowRealTargetOrigin bool,
 ) {
 	// Always Close() on return to flush FIN and unconditionally purge unread inbound bytes.
 	defer func() {
@@ -122,7 +125,7 @@ func (p *HTTPProxy) HandleStream(
 		p.writeSimpleError(stream, isHead, http.StatusForbidden, "forbidden by share capability scope")
 		return
 	}
-	if !p.policy.AllowsDestinationHeader(reqHdr.Headers, reqHdr.FetchCtx, capScope) {
+	if !p.policy.AllowsDestinationHeader(reqHdr.Headers, reqHdr.FetchCtx, capScope, allowRealTargetOrigin) {
 		msg := "destination not allowed"
 		if capScope != nil {
 			msg = "forbidden by share capability scope"

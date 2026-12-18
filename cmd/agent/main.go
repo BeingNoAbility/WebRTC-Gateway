@@ -204,13 +204,17 @@ func runAgent(args []string) error {
 	resolveStr := func(flagName, envName, fileVal, defaultVal string, ptr *string) {
 		*ptr = config.ResolveString(*ptr, explicit[flagName], envName, fileVal, defaultVal)
 	}
-	resolveBool := func(flagName, envName string, cfgPtr *bool, cfgBool, defaultVal bool, ptr *bool) error {
-		v, _, err := config.ResolveBool(*ptr, explicit[flagName], envName, cfgPtr, cfgBool, defaultVal)
+	resolveBoolWithSet := func(flagName, envName string, cfgPtr *bool, cfgBool, defaultVal bool, ptr *bool) (bool, error) {
+		v, set, err := config.ResolveBool(*ptr, explicit[flagName], envName, cfgPtr, cfgBool, defaultVal)
 		if err != nil {
-			return err
+			return false, err
 		}
 		*ptr = v
-		return nil
+		return set, nil
+	}
+	resolveBool := func(flagName, envName string, cfgPtr *bool, cfgBool, defaultVal bool, ptr *bool) error {
+		_, err := resolveBoolWithSet(flagName, envName, cfgPtr, cfgBool, defaultVal, ptr)
+		return err
 	}
 	resolveInt := func(flagName, envName string, fileVal *int, defaultVal, minVal, maxVal int, ptr *int) error {
 		v, err := config.ResolveIntPtr(*ptr, explicit[flagName], envName, fileVal, defaultVal, minVal, maxVal)
@@ -240,15 +244,23 @@ func runAgent(args []string) error {
 	resolveStr("target", "TARGET_URL", fileCfg.TargetURL, "", targetURL)
 	resolveStr("dir", "DIR_PATH", fileCfg.DirPath, "", dirPath)
 	resolveStr("file", "FILE_PATH", fileCfg.FilePath, "", filePath)
-	if err := resolveBool("hide-dotfiles", "HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, hideDotfiles); err != nil {
+	hideDotfilesSet, err := resolveBoolWithSet("hide-dotfiles", "HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, hideDotfiles)
+	if err != nil {
 		return err
 	}
-	if err := resolveBool("file-inline-active", "FILE_INLINE_ACTIVE", nil, fileCfg.FileInlineActive, false, fileInlineActive); err != nil {
+	fileInlineActiveSet, err := resolveBoolWithSet("file-inline-active", "FILE_INLINE_ACTIVE", nil, fileCfg.FileInlineActive, false, fileInlineActive)
+	if err != nil {
 		return err
 	}
-	if err := resolveBool("follow-symlinks", "FOLLOW_SYMLINKS", nil, fileCfg.FollowSymlinks, false, followSymlinks); err != nil {
+	followSymlinksSet, err := resolveBoolWithSet("follow-symlinks", "FOLLOW_SYMLINKS", nil, fileCfg.FollowSymlinks, false, followSymlinks)
+	if err != nil {
 		return err
 	}
+	*identityKey = strings.TrimSpace(*identityKey)
+	*stateFile = strings.TrimSpace(*stateFile)
+	*targetURL = strings.TrimSpace(*targetURL)
+	*dirPath = strings.TrimSpace(*dirPath)
+	*filePath = strings.TrimSpace(*filePath)
 	resolveStr("upstream-host", "UPSTREAM_HOST", fileCfg.UpstreamHost, "", upstreamHost)
 	resolveStr("proxy", "PROXY_URL", fileCfg.ProxyURL, "", proxyURLRaw)
 	resolveStr("sni", "SNI", fileCfg.SNI, "", sni)
@@ -296,7 +308,16 @@ func runAgent(args []string) error {
 	}
 	*nodeID = normNodeID
 
-	if *ephemeralID && strings.TrimSpace(*identityKey) != "" {
+	if hasTrailingPathSeparator(*identityKey) {
+		return fmt.Errorf("invalid -identity-key %q: must be a file path, not a directory", *identityKey)
+	}
+	if hasTrailingPathSeparator(*stateFile) {
+		return fmt.Errorf("invalid -state-file %q: must be a file path, not a directory", *stateFile)
+	}
+	if hasTrailingPathSeparator(*filePath) {
+		return fmt.Errorf("invalid -file %q: must be a file path, not a directory", *filePath)
+	}
+	if *ephemeralID && *identityKey != "" {
 		return errors.New("-ephemeral-identity and -identity-key are mutually exclusive (Fail-Closed)")
 	}
 	if *ephemeralID && *mintLink != "" {
@@ -493,6 +514,9 @@ func runAgent(args []string) error {
 	var staticHandler *proxy.StaticFSHandler
 
 	if *targetURL != "" {
+		if hideDotfilesSet || fileInlineActiveSet || followSymlinksSet {
+			return errors.New("-hide-dotfiles, -file-inline-active, and -follow-symlinks are only valid with -dir or -file")
+		}
 		pol, err := proxy.NewDestinationPolicy(*targetURL, *upstreamHost)
 		if err != nil {
 			if errors.Is(err, proxy.ErrInvalidUpstreamHost) {
@@ -729,19 +753,48 @@ func parseFlexDuration(s string) (time.Duration, error) {
 	return d, nil
 }
 
+var rfc7064STUNURIRe = regexp.MustCompile(`(?i)^stuns?:(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?$`)
+
+func hasTrailingPathSeparator(p string) bool {
+	return p != "" && (strings.HasSuffix(p, "/") || strings.HasSuffix(p, string(os.PathSeparator)))
+}
+
 func parseSTUNServers(raw string) ([]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "off") {
 		return nil, nil
 	}
 	parts := config.SplitNonEmptyCSV(trimmed)
-	for _, s := range parts {
-		ls := strings.ToLower(s)
-		if !strings.HasPrefix(ls, "stun:") && !strings.HasPrefix(ls, "stuns:") {
-			return nil, fmt.Errorf("entry %q must use stun: or stuns: scheme", s)
-		}
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("no valid STUN server entries in %q", raw)
 	}
-	return parts, nil
+	out := make([]string, 0, len(parts))
+	for _, s := range parts {
+		if strings.Contains(s, "//") {
+			return nil, fmt.Errorf("entry %q must follow RFC 7064 without \"//\" (e.g. stun:stun.cloudflare.com:3478)", s)
+		}
+		m := rfc7064STUNURIRe.FindStringSubmatch(s)
+		if m == nil {
+			return nil, fmt.Errorf("entry %q must match RFC 7064 stun[s]:host[:port]", s)
+		}
+		host := m[1]
+		if strings.Trim(host, ".") == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+			return nil, fmt.Errorf("entry %q: malformed host", s)
+		}
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			if net.ParseIP(host[1:len(host)-1]) == nil {
+				return nil, fmt.Errorf("entry %q: invalid IPv6 host", s)
+			}
+		}
+		if m[2] != "" {
+			pNum, err := strconv.Atoi(m[2])
+			if err != nil || pNum < 1 || pNum > 65535 || strconv.Itoa(pNum) != m[2] {
+				return nil, fmt.Errorf("entry %q: port must be between 1 and 65535", s)
+			}
+		}
+		out = append(out, strings.ToLower(s))
+	}
+	return out, nil
 }
 
 var errAgentHealthNoEndpoint = errors.New("requires -metrics-addr / METRICS_ADDR or -health-url / HEALTH_URL")
@@ -873,7 +926,7 @@ func validateTURNConfig(turnURL, turnUser, turnPass string) (string, error) {
 		return "", fmt.Errorf("invalid -turn-url %q (must match RFC 7065 turn[s]:host[:port][?transport=udp|tcp])", trimmed)
 	}
 	host := m[1]
-	if strings.Trim(host, ".") == "" || strings.Contains(host, "..") {
+	if strings.Trim(host, ".") == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
 		return "", fmt.Errorf("invalid -turn-url %q: malformed host", trimmed)
 	}
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
@@ -883,7 +936,7 @@ func validateTURNConfig(turnURL, turnUser, turnPass string) (string, error) {
 	}
 	if m[2] != "" {
 		pNum, err := strconv.Atoi(m[2])
-		if err != nil || pNum < 1 || pNum > 65535 {
+		if err != nil || pNum < 1 || pNum > 65535 || strconv.Itoa(pNum) != m[2] {
 			return "", fmt.Errorf("invalid -turn-url %q: port must be between 1 and 65535", trimmed)
 		}
 	}

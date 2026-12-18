@@ -1623,3 +1623,149 @@ func TestOfflineRevokeCap_PurgesSessionCookieJars(t *testing.T) {
 		t.Fatalf("CA-04 regression: idle revoked capability cookie jar was not purged: %q", got)
 	}
 }
+
+func TestA201_NonOwnerRolesCannotProbeRealTargetOrUpstreamHostViaDestination(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer upstream.Close()
+
+	pol, err := proxy.NewDestinationPolicy(upstream.URL, "secret-vhost.internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Config{
+		NodeID:      "davprobe",
+		SignalURL:   "ws://127.0.0.1:8888/ws",
+		AllowPublic: true,
+		Identity:    id,
+		HTTPProxy:   hp,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	sendMove := func(role string, scope *proxy.CapabilityScope, destHdr string) uint16 {
+		t.Helper()
+		cm := mux.New(mux.Config{PoolSize: 1})
+		sm := mux.New(mux.Config{PoolSize: 1})
+		defer cm.Close()
+		defer sm.Close()
+		cToS := &chanDC{ch: make(chan []byte, 64)}
+		sToC := &chanDC{ch: make(chan []byte, 64)}
+		cm.AttachLaneDC(0, cToS)
+		sm.AttachLaneDC(0, sToC)
+		stopPipe := make(chan struct{})
+		defer close(stopPipe)
+		go func() {
+			for {
+				select {
+				case b := <-cToS.ch:
+					sm.HandleLaneMessage(0, b)
+				case <-stopPipe:
+					return
+				}
+			}
+		}()
+		go func() {
+			for {
+				select {
+				case b := <-sToC.ch:
+					cm.HandleLaneMessage(0, b)
+				case <-stopPipe:
+					return
+				}
+			}
+		}()
+		cm.SetAuthenticated(true)
+		sm.SetAuthenticated(true)
+
+		sess := &VisitorSession{
+			signalSessionID: "sess-" + role,
+			state:           StateAuthenticated,
+			role:            role,
+			capScope:        scope,
+			clientIP:        "198.51.100.7",
+			mux:             sm,
+		}
+		sess.authDone.Store(true)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			ag.dispatchStream(sess, st)
+		}()
+
+		reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: protocol.FetchCtxSameOriginClient,
+			Method:   "MOVE",
+			Target:   "/a.txt",
+			Headers:  []protocol.HeaderField{{Name: "Destination", Value: destHdr}},
+		})
+		cs, err := cm.OpenStream(reqTLV, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cs.Close()
+		rawResp, err := cs.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := protocol.DecodeResponseHeaders(rawResp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(cs)
+		<-done
+		return resp.Status
+	}
+
+	// 1. Public role (capScope == nil!) MUST be rejected when probing real target or -upstream-host.
+	for _, hidden := range []string{upstream.URL + "/b.txt", "http://secret-vhost.internal/b.txt"} {
+		if st := sendMove("public", nil, hidden); st != http.StatusForbidden {
+			t.Fatalf("A2-01 regression: public role with Destination=%q got HTTP %d, want 403", hidden, st)
+		}
+	}
+	// 2. Capability role MUST also be rejected for real target / -upstream-host.
+	capScope := &proxy.CapabilityScope{PathPrefix: "/"}
+	for _, hidden := range []string{upstream.URL + "/b.txt", "http://secret-vhost.internal/b.txt"} {
+		if st := sendMove("capability", capScope, hidden); st != http.StatusForbidden {
+			t.Fatalf("A2-01 regression: capability role with Destination=%q got HTTP %d, want 403", hidden, st)
+		}
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("A2-01 regression: rejected non-owner probe reached upstream %d times", hits)
+	}
+
+	// 3. Non-owner roles STILL succeed with virtualOrigin and relative Destinations.
+	if st := sendMove("public", nil, "http://davprobe.internal/b.txt"); st != http.StatusCreated {
+		t.Fatalf("A2-01: public role virtualOrigin Destination expected 201, got %d", st)
+	}
+	if st := sendMove("capability", capScope, "http://davprobe.internal/b.txt"); st != http.StatusCreated {
+		t.Fatalf("A2-01: capability role virtualOrigin Destination expected 201, got %d", st)
+	}
+
+	// 4. Owner role continues to allow real target & -upstream-host Destinations.
+	if st := sendMove("owner", nil, upstream.URL+"/b.txt"); st != http.StatusCreated {
+		t.Fatalf("A2-01: owner role real target Destination expected 201, got %d", st)
+	}
+	if st := sendMove("owner", nil, "http://secret-vhost.internal/b.txt"); st != http.StatusCreated {
+		t.Fatalf("A2-01: owner role -upstream-host Destination expected 201, got %d", st)
+	}
+}

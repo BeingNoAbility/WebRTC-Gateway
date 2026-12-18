@@ -26,6 +26,8 @@ export interface TabSession {
   prevRootClientNoScriptNoFrame: boolean;
   interstitialClientId: string;
   expectRootNavUntil: number;
+  expectRedirectTarget: string;
+  expectRedirectUntil: number;
   clientIds: Set<string>;
   wsByClient: Map<string, Set<string>>;
   attachedAt: number;
@@ -75,6 +77,12 @@ export interface EnterNavCheck {
   mode?: string;
   destination?: string;
   now?: number;
+  useHtmlMetaRefresh?: boolean;
+}
+
+export interface UncontrolledNavCheckResult {
+  uncontrolled: boolean;
+  recoveryPath?: string;
 }
 
 const ENTER_NONCE_TTL_MS = 30_000;
@@ -131,6 +139,15 @@ export function sanitizeGatewaySubTarget(rawTarget: string): string | null {
 function sanitizeDownloadFilenameHint(raw: string): string {
   if (!raw || typeof raw !== 'string') return '';
   return raw.replace(/[\x00-\x1f\x7f/\\";]/g, '').trim().slice(0, 255);
+}
+
+function escapeHtmlAttr(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 export function readServerInjectedPortalOrigins(): Set<string> {
@@ -265,13 +282,18 @@ export class SessionRegistry {
   private engineSupportsReplacesClientId = false;
   private readonly allowedPortalOrigins: Set<string>;
   private readonly onBridgeCookieDeltas?: (session: TabSession, deltas: CookieDelta[]) => void;
+  private readonly onCheckUncontrolledNav?: (tabId: string) => Promise<UncontrolledNavCheckResult>;
 
   constructor(
     allowedPortalOrigins?: Set<string>,
-    opts?: { onBridgeCookieDeltas?: (session: TabSession, deltas: CookieDelta[]) => void }
+    opts?: {
+      onBridgeCookieDeltas?: (session: TabSession, deltas: CookieDelta[]) => void;
+      onCheckUncontrolledNav?: (tabId: string) => Promise<UncontrolledNavCheckResult>;
+    }
   ) {
     this.allowedPortalOrigins = allowedPortalOrigins ?? readServerInjectedPortalOrigins();
     this.onBridgeCookieDeltas = opts?.onBridgeCookieDeltas;
+    this.onCheckUncontrolledNav = opts?.onCheckUncontrolledNav;
   }
 
   /**
@@ -339,6 +361,8 @@ export class SessionRegistry {
       prevRootClientNoScriptNoFrame: existing?.prevRootClientNoScriptNoFrame ?? false,
       interstitialClientId: existing?.interstitialClientId ?? '',
       expectRootNavUntil: existing?.expectRootNavUntil ?? 0,
+      expectRedirectTarget: existing?.expectRedirectTarget ?? '',
+      expectRedirectUntil: existing?.expectRedirectUntil ?? 0,
       clientIds,
       wsByClient,
       attachedAt: Date.now(),
@@ -390,6 +414,31 @@ export class SessionRegistry {
           } catch {
             // ignore
           }
+        }
+      } else if (data.type === 'BRIDGE_CHECK_UNCONTROLLED_NAV' && typeof data.probeId === 'string') {
+        const probeId = data.probeId;
+        const checkFn = this.onCheckUncontrolledNav;
+        if (!checkFn) {
+          try {
+            port.postMessage({ type: 'BRIDGE_UNCONTROLLED_NAV_RESULT', probeId, uncontrolled: false });
+          } catch {
+            // ignore
+          }
+        } else {
+          void checkFn(tabId)
+            .catch((): UncontrolledNavCheckResult => ({ uncontrolled: false }))
+            .then((res) => {
+              try {
+                port.postMessage({
+                  type: 'BRIDGE_UNCONTROLLED_NAV_RESULT',
+                  probeId,
+                  uncontrolled: res.uncontrolled === true,
+                  ...(res.recoveryPath ? { recoveryPath: res.recoveryPath } : {}),
+                });
+              } catch {
+                // ignore
+              }
+            });
         }
       }
     };
@@ -476,6 +525,33 @@ export class SessionRegistry {
 
     if (resultingClientId) this.bindClient(resultingClientId, tabId, true);
     if (clientId && clientId !== resultingClientId) this.bindClient(clientId, tabId, false);
+
+    if (check.useHtmlMetaRefresh) {
+      // Gecko/Firefox emits a spurious `Failed to load ‘’` ServiceWorker error console line
+      // whenever FetchEvent.respondWith() returns a 3xx redirect to an iframe navigation.
+      // Serve a scriptless 200 HTML <meta http-equiv="refresh"> document armed with an exact
+      // path-bound post-redirect root expectation so the follow-up navigation inherits
+      // rootClientId cleanly without adding a history entry or breaking COI (B2-F04).
+      this.armPostRedirectRootNav(tabId, safeNext, now);
+      const htmlHeaders: Record<string, string> = {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': `default-src 'none'; frame-ancestors 'self' ${sess.portalOrigin}`,
+      };
+      if (sess.meta.portalCrossOriginIsolated) {
+        htmlHeaders['cross-origin-resource-policy'] = 'cross-origin';
+        htmlHeaders['cross-origin-embedder-policy'] = 'require-corp';
+      }
+      const body =
+        `<!doctype html><meta charset="utf-8">` +
+        `<meta http-equiv="refresh" content="0;url=${escapeHtmlAttr(safeNext)}">`;
+      return new Response(body, {
+        status: 200,
+        headers: htmlHeaders,
+      });
+    }
 
     const respHeaders: Record<string, string> = {
       location: safeNext,
@@ -674,6 +750,10 @@ export class SessionRegistry {
     }
   }
 
+  getAllowedPortalOrigins(): string[] {
+    return Array.from(this.allowedPortalOrigins);
+  }
+
   /**
    * Immediately disarms any pending root-nav expectation when `appFrame` settles (`pageshow`,
    * including BFCache restore) and restores `rootClientId` ONLY if `rootClientId` is empty or
@@ -687,6 +767,8 @@ export class SessionRegistry {
     if (!s) return;
     if (s.rootClientId && s.rootClientId !== clientId) return;
     s.expectRootNavUntil = 0;
+    s.expectRedirectTarget = '';
+    s.expectRedirectUntil = 0;
     s.rootClientId = clientId;
     // A client firing `pageshow` -> P2P_CLEAR_EXPECT_NAV is executing patch.js and is never
     // a scriptless sandbox document; always clear any stale flag before restoring root ownership.
@@ -697,9 +779,26 @@ export class SessionRegistry {
   /**
    * Consumes a pending single-use root navigation expectation ONLY on engines lacking W3C
    * `replacesClientId` and ONLY when unambiguously matched by exactly one active session.
+   * Checks path-bound post-redirect expectation (`expectRedirectTarget`) first, then `P2P_EXPECT_NAV`.
    */
-  consumeExpectedRootNav(now = Date.now()): TabSession | null {
+  consumeExpectedRootNav(target = '', now = Date.now()): TabSession | null {
     if (this.engineSupportsReplacesClientId) return null;
+    const normTarget = target ? sanitizeGatewaySubTarget(target) : null;
+    if (normTarget) {
+      let redirMatch: TabSession | null = null;
+      for (const s of this.sessions.values()) {
+        if (s.expectRedirectUntil > now && s.expectRedirectTarget === normTarget) {
+          if (redirMatch) return null; // Ambiguous across multiple tabs -> Fail-Closed.
+          redirMatch = s;
+        }
+      }
+      if (redirMatch) {
+        redirMatch.expectRedirectTarget = '';
+        redirMatch.expectRedirectUntil = 0;
+        redirMatch.expectRootNavUntil = 0;
+        return redirMatch;
+      }
+    }
     let matched: TabSession | null = null;
     for (const s of this.sessions.values()) {
       if (s.expectRootNavUntil > now) {
@@ -709,6 +808,8 @@ export class SessionRegistry {
     }
     if (!matched) return null;
     matched.expectRootNavUntil = 0;
+    matched.expectRedirectTarget = '';
+    matched.expectRedirectUntil = 0;
     return matched;
   }
 
@@ -719,15 +820,41 @@ export class SessionRegistry {
   }
 
   /**
-   * Arms a single-use root GET/HEAD navigation expectation for same-origin 3xx redirects
-   * following a root navigation on engines lacking W3C `replacesClientId` (Firefox & Safari)
-   * in case the engine rotates `resultingClientId` across redirect hops.
+   * Arms a single-use, exact-path-bound root GET/HEAD navigation expectation for same-origin 3xx
+   * redirects following a root navigation on engines lacking W3C `replacesClientId` (Firefox & Safari)
+   * in case the engine rotates `resultingClientId` across redirect hops. Isolated from `expectRootNavUntil`
+   * so child iframe navigations cannot consume or be promoted by a pending redirect hop (A3-01 / A3-06).
    */
-  armPostRedirectRootNav(tabId: string, now = Date.now()): void {
+  armPostRedirectRootNav(tabId: string, rawTarget: string, now = Date.now()): void {
     if (this.engineSupportsReplacesClientId || !tabId) return;
     const s = this.sessions.get(tabId);
     if (!s) return;
-    s.expectRootNavUntil = now + EXPECT_ROOT_NAV_TTL_MS;
+    const hashIdx = rawTarget.indexOf('#');
+    const targetNoHash = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+    const target = sanitizeGatewaySubTarget(targetNoHash);
+    if (!target) return;
+    s.expectRedirectTarget = target;
+    s.expectRedirectUntil = now + EXPECT_ROOT_NAV_TTL_MS;
+  }
+
+  private hasNonRootChildNavExpectation(
+    tabId: string,
+    rawTarget: string,
+    rawMethod: string,
+    now = Date.now()
+  ): boolean {
+    if (!tabId || !rawTarget || this.childNavExpectations.length === 0) return false;
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) return false;
+    const method = (rawMethod || 'GET').toUpperCase();
+    return this.childNavExpectations.some(
+      (e) =>
+        e.tabId === tabId &&
+        e.expiresAt > now &&
+        !e.isRoot &&
+        e.target === target &&
+        e.method === method
+    );
   }
 
   /**
@@ -776,7 +903,9 @@ export class SessionRegistry {
     resultingClientId: string,
     replacesClientId = '',
     isIframeNavigate = false,
-    now = Date.now()
+    now = Date.now(),
+    navTarget = '',
+    navMethod = 'GET'
   ): TabSession | null {
     if (replacesClientId !== '') {
       this.engineSupportsReplacesClientId = true;
@@ -786,11 +915,27 @@ export class SessionRegistry {
       if (mapped) {
         const s = this.sessions.get(mapped);
         if (s) {
-          const hadPendingRootNav = s.expectRootNavUntil > now;
+          const normNavTarget = navTarget ? sanitizeGatewaySubTarget(navTarget) : null;
+          const isExplicitChildNav =
+            isIframeNavigate &&
+            Boolean(normNavTarget) &&
+            this.hasNonRootChildNavExpectation(mapped, normNavTarget!, navMethod, now);
+          const hadPendingRootNav = !isExplicitChildNav && s.expectRootNavUntil > now;
+          const hadPendingRedirectNav =
+            !isExplicitChildNav &&
+            isIframeNavigate &&
+            s.expectRedirectUntil > now &&
+            Boolean(normNavTarget) &&
+            s.expectRedirectTarget === normNavTarget;
           const returningFromInterstitial =
             isIframeNavigate && s.interstitialClientId !== '' && s.interstitialClientId === clientId;
-          if (isIframeNavigate || replacesClientId !== '') {
+          // Disarm root/redirect expectations ONLY on non-child iframe navigations or
+          // `replacesClientId` transitions — NEVER let concurrent Worker/subresource fetches or
+          // explicit child iframe navigations wipe a pending root redirect hop (A3-01 / B2-F04).
+          if ((isIframeNavigate && !isExplicitChildNav) || replacesClientId !== '') {
             s.expectRootNavUntil = 0;
+            s.expectRedirectTarget = '';
+            s.expectRedirectUntil = 0;
             if (returningFromInterstitial) {
               s.interstitialClientId = '';
             }
@@ -801,13 +946,14 @@ export class SessionRegistry {
               inheritsRoot = replacesClientId === s.rootClientId;
             } else if (
               isIframeNavigate &&
+              !isExplicitChildNav &&
               !this.engineSupportsReplacesClientId &&
               (returningFromInterstitial ||
                 (clientId === s.rootClientId && s.rootClientNoScriptNoFrame) ||
                 (s.prevRootClientId !== '' &&
                   clientId === s.prevRootClientId &&
                   s.prevRootClientNoScriptNoFrame) ||
-                (hadPendingRootNav &&
+                ((hadPendingRootNav || hadPendingRedirectNav) &&
                   (clientId === s.rootClientId ||
                     (s.prevRootClientId !== '' && clientId === s.prevRootClientId) ||
                     !s.rootClientId)))
@@ -825,7 +971,11 @@ export class SessionRegistry {
       if (mapped) {
         const s = this.sessions.get(mapped);
         if (s) {
-          if (isIframeNavigate) s.expectRootNavUntil = 0;
+          if (isIframeNavigate) {
+            s.expectRootNavUntil = 0;
+            s.expectRedirectTarget = '';
+            s.expectRedirectUntil = 0;
+          }
           return s;
         }
       }
@@ -836,6 +986,8 @@ export class SessionRegistry {
         const s = this.sessions.get(mapped);
         if (s) {
           s.expectRootNavUntil = 0;
+          s.expectRedirectTarget = '';
+          s.expectRedirectUntil = 0;
           if (resultingClientId) {
             this.bindClient(resultingClientId, mapped, replacesClientId === s.rootClientId);
           }
@@ -884,6 +1036,9 @@ export class SessionRegistry {
     sess.prevRootClientId = '';
     sess.rootClientNoScriptNoFrame = false;
     sess.prevRootClientNoScriptNoFrame = false;
+    sess.expectRootNavUntil = 0;
+    sess.expectRedirectTarget = '';
+    sess.expectRedirectUntil = 0;
     sess.wsByClient.clear();
     for (const [nonce, entry] of this.enterNonces) {
       if (entry.tabId === tabId) {
@@ -1399,6 +1554,18 @@ export class SessionRegistry {
     const isBlobWorker =
       (caller.type === 'worker' || caller.type === 'sharedworker') &&
       caller.url.startsWith(`blob:${swOrigin}/`);
+    let isSameOriginHttpWorker = false;
+    if ((caller.type === 'worker' || caller.type === 'sharedworker') && !isBlobWorker) {
+      try {
+        const wu = new URL(caller.url);
+        isSameOriginHttpWorker =
+          (wu.protocol === 'http:' || wu.protocol === 'https:') &&
+          wu.origin === swOrigin &&
+          !wu.pathname.startsWith('/__p2p_gw__/');
+      } catch {
+        isSameOriginHttpWorker = false;
+      }
+    }
     const isInheritedNestedWindow =
       caller.type === 'window' &&
       (caller as WindowClient).frameType === 'nested' &&
@@ -1406,7 +1573,7 @@ export class SessionRegistry {
         caller.url === 'about:blank' ||
         caller.url.startsWith(`blob:${swOrigin}/`));
 
-    if (!isBlobWorker && !isInheritedNestedWindow) {
+    if (!isBlobWorker && !isSameOriginHttpWorker && !isInheritedNestedWindow) {
       return null;
     }
 
@@ -1679,7 +1846,20 @@ export class SessionRegistry {
   isInheritedSubcontextClient(caller: Client | null, swOrigin: string): boolean {
     if (!caller || typeof caller.url !== 'string') return false;
     if (caller.url === 'about:srcdoc' || caller.url === 'about:blank') return true;
-    return caller.url.startsWith(`blob:${swOrigin}/`);
+    if (caller.url.startsWith(`blob:${swOrigin}/`)) return true;
+    if (caller.type === 'worker' || caller.type === 'sharedworker') {
+      try {
+        const wu = new URL(caller.url);
+        return (
+          (wu.protocol === 'http:' || wu.protocol === 'https:') &&
+          wu.origin === swOrigin &&
+          !wu.pathname.startsWith('/__p2p_gw__/')
+        );
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   async findAnyLiveNestedAppClient(swScope: ServiceWorkerGlobalScope): Promise<Client | null> {
@@ -1706,5 +1886,68 @@ export class SessionRegistry {
       }
     }
     return null;
+  }
+
+  /**
+   * Detects when a root `appFrame` navigation bypassed the Service Worker controller
+   * (specifically Firefox `location.reload(true)` / Shift+Reload on engines lacking W3C
+   * `replacesClientId`), leaving an uncontrolled nested same-origin client while a pending
+   * `P2P_EXPECT_NAV` (`beforeunload`) window was never consumed by `FetchEvent` (B2-F03).
+   * Single-use: clears the pending root-nav expectation once an uncontrolled client is found.
+   */
+  async checkUncontrolledRootNav(
+    swScope: ServiceWorkerGlobalScope,
+    tabId: string,
+    now = Date.now()
+  ): Promise<UncontrolledNavCheckResult> {
+    if (!tabId || this.engineSupportsReplacesClientId) {
+      return { uncontrolled: false };
+    }
+    const sess = this.sessions.get(tabId);
+    if (!sess || sess.expectRootNavUntil <= now) {
+      return { uncontrolled: false };
+    }
+    if (!swScope?.clients || typeof swScope.clients.matchAll !== 'function') {
+      return { uncontrolled: false };
+    }
+    let allClients: readonly Client[];
+    let controlledClients: readonly Client[];
+    try {
+      [allClients, controlledClients] = await Promise.all([
+        swScope.clients.matchAll({ type: 'window', includeUncontrolled: true }),
+        swScope.clients.matchAll({ type: 'window', includeUncontrolled: false }),
+      ]);
+    } catch {
+      return { uncontrolled: false };
+    }
+    const controlledIds = new Set<string>();
+    for (const c of controlledClients) {
+      if (c && c.id) controlledIds.add(c.id);
+    }
+    const uncontrolledPaths: string[] = [];
+    for (const c of allClients) {
+      if (!c || (c.id && controlledIds.has(c.id))) continue;
+      if ((c as WindowClient).frameType !== 'nested') continue;
+      if (typeof c.url !== 'string') continue;
+      try {
+        const cu = new URL(c.url);
+        if (cu.protocol !== 'http:' && cu.protocol !== 'https:') continue;
+        if (cu.origin !== swScope.location.origin) continue;
+        if (cu.pathname.startsWith('/__p2p_gw__/')) continue;
+        const safePath = sanitizeGatewaySubTarget(`${cu.pathname}${extractRawSearch(cu)}`);
+        uncontrolledPaths.push(safePath ?? '');
+      } catch {
+        // ignore malformed client URL
+      }
+    }
+    if (uncontrolledPaths.length === 0) {
+      return { uncontrolled: false };
+    }
+    sess.expectRootNavUntil = 0;
+    sess.expectRedirectTarget = '';
+    sess.expectRedirectUntil = 0;
+    const recoveryPath =
+      uncontrolledPaths.length === 1 && uncontrolledPaths[0] ? uncontrolledPaths[0] : undefined;
+    return recoveryPath ? { uncontrolled: true, recoveryPath } : { uncontrolled: true };
   }
 }

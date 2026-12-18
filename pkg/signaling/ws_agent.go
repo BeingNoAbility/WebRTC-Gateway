@@ -110,6 +110,13 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		return
 	}
 
+	if !s.tryEnterWS() {
+		s.Limiter.ReleaseAgentConn(clientIP)
+		http.Error(w, "Service Unavailable: server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.wsWG.Done()
+
 	clearStaticDeadlines(w)
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin & Host already strictly verified in handleWSRoute.
@@ -120,9 +127,6 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		return
 	}
 	conn.SetReadLimit(MaxWSMessageBytes)
-
-	s.wsWG.Add(1)
-	defer s.wsWG.Done()
 
 	sess := NewSession(s.rootCtx, conn, RoleAgent, nodeID, newSessionID(), clientIP)
 	var registered bool

@@ -133,8 +133,15 @@ export class CookieMirrorStore {
       return { key, path, deleted: true, exp: 0, val: '', secure: isSecure };
     }
     if (!this.entries.has(key) && this.entries.size >= MAX_MIRROR_COOKIES) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey) this.entries.delete(oldestKey);
+      for (const [ek, ev] of this.entries) {
+        if (ev.expires > 0 && ev.expires <= now) {
+          this.entries.delete(ek);
+        }
+      }
+      if (this.entries.size >= MAX_MIRROR_COOKIES) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey) this.entries.delete(oldestKey);
+      }
     }
     const val = value ?? '';
     const entry: MirrorCookieEntry = { name, value: val, path, expires: exp };

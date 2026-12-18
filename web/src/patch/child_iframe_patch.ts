@@ -19,7 +19,10 @@
 import { isNonHttpScheme, rewriteBackendUrl } from '../shared/url_rewrite';
 import type { AttachedCookieWindowHandle, CookieBridgeState } from './cookie_patch';
 import { installEventSourcePatch } from './eventsource_patch';
-import { buildPatchedRequestInit } from './fetch_xhr_patch';
+import {
+  isSameCanonicalRequestUrl,
+  rebuildPatchedRequest,
+} from './fetch_xhr_patch';
 import {
   makeRewriteCtxForWindow,
   resolveEffectiveBaseHref,
@@ -33,6 +36,7 @@ export const CHILD_BRIDGE_KEY = '__P2P_GW_CHILD_BRIDGE__';
 export interface ChildBridgeControl {
   teardown: () => void;
   reattachListeners: () => void;
+  isCleanedUp?: () => boolean;
 }
 
 export interface ChildIframePatchDeps {
@@ -80,10 +84,19 @@ function isBlankOrSrcdocHref(href: string): boolean {
   );
 }
 
+function isPatchableChildHref(href: string, parentOrigin: string): boolean {
+  if (isBlankOrSrcdocHref(href)) return true;
+  // Defense-in-depth (A4-04): same-origin `blob:${parentOrigin}/...` iframes bypass the SW HTML
+  // injector, so bridging them on capture-phase `load` / `contentWindow` access enables post-load
+  // fetches/WS/cookies (note: synchronous inline scripts inside the blob HTML run before `load`
+  // fires and cannot be intercepted from the parent window).
+  return Boolean(parentOrigin) && parentOrigin !== 'null' && href.startsWith(`blob:${parentOrigin}/`);
+}
+
 /**
- * Checks whether `childWin` is a live, non-opaque, strictly same-origin `about:blank` or
- * `about:srcdoc` child realm that has neither run `/__p2p_gw__/assets/patch.<hash>.js` nor
- * already installed a child bridge on this concrete Window realm.
+ * Checks whether `childWin` is a live, non-opaque, strictly same-origin `about:blank`,
+ * `about:srcdoc`, or `blob:${parentOrigin}/` child realm that has neither run
+ * `/__p2p_gw__/assets/patch.<hash>.js` nor already installed a child bridge on this concrete Window realm.
  * Never touches cross-origin, sandboxed-opaque (`origin === 'null'`), or real HTTP(S) child iframes.
  */
 export function isPatchableSameOriginChildWindow(
@@ -107,7 +120,7 @@ export function isPatchableSameOriginChildWindow(
     // Confirm real same-origin script access (throws SecurityError on cross-origin / opaque frames).
     void childWin.document;
     const href = String(childWin.location?.href || '');
-    if (!isBlankOrSrcdocHref(href)) {
+    if (!isPatchableChildHref(href, parentOrigin)) {
       return false;
     }
     const rec = childWin as unknown as Record<string, unknown>;
@@ -175,7 +188,20 @@ function installChildFetchBridge(
       if (!isReq) {
         return parentFetch(absUrl.href, init);
       }
-      return parentFetch(new ParentRequest(absUrl.href, buildPatchedRequestInit(input, init)));
+      if (isSameCanonicalRequestUrl(absUrl.href, input.url, baseHref)) {
+        // Zero-buffering pass-through when URL did not change (A4-03): preserves streaming and
+        // avoids Gecko's 0-byte ReadableStream body truncation in `new Request(url, { body })`.
+        return parentFetch(input, init);
+      }
+      const rebuilt = rebuildPatchedRequest(
+        absUrl.href,
+        input,
+        init,
+        undefined,
+        false,
+        ParentRequest
+      );
+      return rebuilt instanceof Promise ? rebuilt.then((req) => parentFetch(req)) : parentFetch(rebuilt);
     } catch (err) {
       // Honor WHATWG Fetch contract: never throw synchronously.
       return Promise.reject(err);
@@ -417,17 +443,30 @@ export function installChildIframePatch(
     if (!childWin || childWin === rootWin) return;
 
     // If this concrete Window realm already has our bridge installed, ensure its listeners are
-    // intact (surviving `document.open()`) without double-patching.
+    // intact (surviving `document.open()`) without double-patching; if a prior `pagehide`
+    // cleaned it up while the same Window was reused, tear it down cleanly and re-install (A4-04).
+    const rootOrigin =
+      typeof rootWin.origin === 'string' && rootWin.origin
+        ? rootWin.origin
+        : rootWin.location?.origin || '';
     try {
       const existing = (childWin as unknown as Record<string, unknown>)[CHILD_BRIDGE_KEY] as
         | ChildBridgeControl
         | undefined;
       if (existing && typeof existing.reattachListeners === 'function') {
         const href = String(childWin.location?.href || '');
-        if (isBlankOrSrcdocHref(href)) {
-          existing.reattachListeners();
+        if (existing.isCleanedUp?.()) {
+          try {
+            existing.teardown();
+          } catch {
+            // ignore
+          }
+        } else {
+          if (isPatchableChildHref(href, rootOrigin)) {
+            existing.reattachListeners();
+          }
+          return;
         }
-        return;
       }
     } catch {
       return;
@@ -569,7 +608,7 @@ export function installChildIframePatch(
         });
         return;
       }
-      cleanup();
+      teardown();
     };
 
     const reattachListeners = (): void => {
@@ -655,7 +694,7 @@ export function installChildIframePatch(
       }
     };
 
-    bridgeControl = { teardown, reattachListeners };
+    bridgeControl = { teardown, reattachListeners, isCleanedUp: () => cleanedUp };
     try {
       Object.defineProperty(childWin, CHILD_BRIDGE_KEY, {
         configurable: true,

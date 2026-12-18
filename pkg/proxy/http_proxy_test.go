@@ -73,7 +73,7 @@ func TestProxyV7_HTTPProxy_FastPostGzipAndStaticOSRootSecurity(t *testing.T) {
 			return
 		}
 		rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-		hp.HandleStream(st, rh, "198.51.100.2", nil, nil)
+		hp.HandleStream(st, rh, "198.51.100.2", nil, nil, true)
 	}()
 
 	rb, err := cs.ReadResponseHeaders(context.Background())
@@ -120,7 +120,7 @@ func TestProxyV7_HTTPProxy_FastPostGzipAndStaticOSRootSecurity(t *testing.T) {
 			return
 		}
 		rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-		hpEOF.HandleStream(st, rh, "198.51.100.2", nil, nil)
+		hpEOF.HandleStream(st, rh, "198.51.100.2", nil, nil, true)
 	}()
 	csEOF, _ := cm.OpenStream(mustReqTLV("GET", "/crash"), false)
 	rbEOF, _ := csEOF.ReadResponseHeaders(context.Background())
@@ -158,7 +158,7 @@ func TestProxyV7_HTTPProxy_FastPostGzipAndStaticOSRootSecurity(t *testing.T) {
 				return
 			}
 			rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-			hpFS.HandleStream(st, rh, "198.51.100.2", nil, capScope)
+			hpFS.HandleStream(st, rh, "198.51.100.2", nil, capScope, capScope == nil)
 		}()
 		s, _ := cm2.OpenStream(mustReqTLV("GET", target), false)
 		rb, err := s.ReadResponseHeaders(context.Background())
@@ -259,7 +259,7 @@ func TestHTTPProxyMultiEncodingStrongETagAndContentLength(t *testing.T) {
 				return
 			}
 			rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-			hp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+			hp.HandleStream(st, rh, "198.51.100.1", nil, nil, true)
 		}()
 		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 			Kind:     protocol.StreamKindHTTP,
@@ -367,7 +367,7 @@ func TestHTTPProxyCredentialsOmitIgnoresMutationsAndSetCookie(t *testing.T) {
 			return
 		}
 		rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-		hp.HandleStream(st, rh, "198.51.100.1", jar, nil)
+		hp.HandleStream(st, rh, "198.51.100.1", jar, nil, true)
 	}()
 
 	tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
@@ -509,7 +509,7 @@ func TestHTTPProxyNonNegotiatedContentEncodingAndBombGuard(t *testing.T) {
 				return
 			}
 			rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-			hp.HandleStream(st, rh, "198.51.100.2", nil, nil)
+			hp.HandleStream(st, rh, "198.51.100.2", nil, nil, true)
 		}()
 		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 			Kind:     protocol.StreamKindHTTP,
@@ -687,7 +687,7 @@ func TestHTTPProxyPreservesExactRequestURIOnWire(t *testing.T) {
 				return
 			}
 			rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
-			hp.HandleStream(st, rh, "198.51.100.12", NewProxyCookieJar(), capScope)
+			hp.HandleStream(st, rh, "198.51.100.12", NewProxyCookieJar(), capScope, capScope == nil)
 		}()
 		reqTLV, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 			Kind:     protocol.StreamKindHTTP,
@@ -829,7 +829,7 @@ func TestHTTPProxy_StackedEncoding_Partial206Gzip_AndHeaderLimit502(t *testing.T
 				if derr != nil {
 					return
 				}
-				hp.HandleStream(st, reqHdr, "198.51.100.1", nil, nil)
+				hp.HandleStream(st, reqHdr, "198.51.100.1", nil, nil, true)
 			}()
 		}
 	}()
@@ -1037,7 +1037,7 @@ func TestRound6_CookieDelta256DedupHttpOnlyRollbackAndHeaderLimit502(t *testing.
 				if derr != nil {
 					return
 				}
-				hp.HandleStream(st, reqHdr, "198.51.100.1", jar, nil)
+				hp.HandleStream(st, reqHdr, "198.51.100.1", jar, nil, true)
 			}()
 		}
 	}()
@@ -1171,7 +1171,7 @@ func TestRound7_SuppressGoDefaultUserAgentHTTPAndWS(t *testing.T) {
 				if rh.Kind == protocol.StreamKindWS {
 					wp.HandleStream(st, rh, "198.51.100.1", nil, nil)
 				} else {
-					hp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+					hp.HandleStream(st, rh, "198.51.100.1", nil, nil, true)
 				}
 			}()
 		}
@@ -1271,7 +1271,7 @@ func TestHTTPProxy_TargetSubpathBlocksDestinationEscapeForOwnerAndRootCap(t *tes
 			if derr != nil {
 				return
 			}
-			hp.HandleStream(st, rh, "198.51.100.1", nil, scope)
+			hp.HandleStream(st, rh, "198.51.100.1", nil, scope, scope == nil)
 		}()
 		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 			Kind:     protocol.StreamKindHTTP,
@@ -1410,7 +1410,7 @@ func TestRound8_ZstdDecompressionBombAndContentLengthPreservation(t *testing.T) 
 				return
 			}
 			rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-			hp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+			hp.HandleStream(st, rh, "198.51.100.1", nil, nil, true)
 		}()
 		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 			Kind:     protocol.StreamKindHTTP,
@@ -1597,7 +1597,7 @@ func TestRound9_ProxyCopyBufChunkAlignment(t *testing.T) {
 		if derr != nil {
 			return
 		}
-		hp.HandleStream(st, reqHdr, "198.51.100.2", nil, nil)
+		hp.HandleStream(st, reqHdr, "198.51.100.2", nil, nil, true)
 	}()
 
 	tlv, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
@@ -1672,7 +1672,7 @@ func TestRangeRequestForcesIdentityAcceptEncoding(t *testing.T) {
 		if derr != nil {
 			return
 		}
-		hp.HandleStream(st, reqHdr, "198.51.100.9", nil, nil)
+		hp.HandleStream(st, reqHdr, "198.51.100.9", nil, nil, true)
 	}()
 
 	reqTLV, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
@@ -1774,7 +1774,7 @@ func TestSimpleErrorPreservesCookieRollbackDeltas(t *testing.T) {
 				if derr != nil {
 					return
 				}
-				hp.HandleStream(st, reqHdr, "198.51.100.10", jar, nil)
+				hp.HandleStream(st, reqHdr, "198.51.100.10", jar, nil, true)
 			}()
 		}
 	}()
@@ -1896,7 +1896,7 @@ func TestHTTPProxy_F05_RootTargetBlocksCrossOriginDestinationWithZeroUpstreamDia
 			if derr != nil {
 				return
 			}
-			hp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+			hp.HandleStream(st, rh, "198.51.100.1", nil, nil, true)
 		}()
 		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 			Kind:     protocol.StreamKindHTTP,

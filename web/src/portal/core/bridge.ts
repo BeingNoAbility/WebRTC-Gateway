@@ -114,12 +114,16 @@ function toCookieTLVEntries(raw: unknown): CookieTLVEntry[] {
   const out: CookieTLVEntry[] = [];
   for (const item of raw) {
     if (!isClientCookieMutation(item)) continue;
+    const rawExp =
+      typeof item.expires === 'number' && Number.isFinite(item.expires) && item.expires >= 0
+        ? Math.min(Math.trunc(item.expires), Number.MAX_SAFE_INTEGER)
+        : 0;
     const entry: CookieTLVEntry = {
       op: item.op === 'del' ? CookieOp.DEL : CookieOp.SET,
       name: item.name,
       value: item.value ?? '',
       path: item.path ?? '/',
-      expiresMs: typeof item.expires === 'number' && Number.isFinite(item.expires) ? Math.trunc(item.expires) : 0,
+      expiresMs: rawExp,
     };
     if (item.secure) entry.secure = true;
     out.push(entry);
@@ -173,6 +177,11 @@ export class TunnelBridge {
   private enterNonceWaiters = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private swPingSeq = 0;
   private swPingWaiters = new Map<string, { resolve: (alive: boolean) => void; timer: ReturnType<typeof setTimeout> }>();
+  private uncontrolledNavSeq = 0;
+  private uncontrolledNavWaiters = new Map<
+    string,
+    { resolve: (res: { uncontrolled: boolean; recoveryPath?: string }) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   private readonly boundWindowMsg: (ev: MessageEvent) => void;
 
   constructor(private readonly callbacks: TunnelBridgeCallbacks = {}) {
@@ -230,6 +239,27 @@ export class TunnelBridge {
     });
   }
 
+  checkUncontrolledRootNav(
+    timeoutMs = 1_500
+  ): Promise<{ uncontrolled: boolean; recoveryPath?: string }> {
+    if (!this.bridgePort) return Promise.resolve({ uncontrolled: false });
+    const probeId = `un_${++this.uncontrolledNavSeq}`;
+    return new Promise<{ uncontrolled: boolean; recoveryPath?: string }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.uncontrolledNavWaiters.delete(probeId);
+        resolve({ uncontrolled: false });
+      }, timeoutMs);
+      this.uncontrolledNavWaiters.set(probeId, { resolve, timer });
+      try {
+        this.bridgePort!.postMessage({ type: 'BRIDGE_CHECK_UNCONTROLLED_NAV', probeId });
+      } catch {
+        clearTimeout(timer);
+        this.uncontrolledNavWaiters.delete(probeId);
+        resolve({ uncontrolled: false });
+      }
+    });
+  }
+
   registerEnterNonce(nonce: string, nextPath: string, timeoutMs = 4_000): Promise<void> {
     if (!this.bridgePort) {
       return Promise.reject(new Error('bridgePort not attached'));
@@ -262,6 +292,11 @@ export class TunnelBridge {
       } catch {
         // ignore
       }
+      for (const w of this.uncontrolledNavWaiters.values()) {
+        clearTimeout(w.timer);
+        w.resolve({ uncontrolled: false });
+      }
+      this.uncontrolledNavWaiters.clear();
     }
     this.bridgePort = port;
     port.onmessage = (ev: MessageEvent) => {
@@ -297,6 +332,33 @@ export class TunnelBridge {
               this.enterNonceWaiters.delete(data.nonce);
               clearTimeout(w.timer);
               w.resolve();
+            }
+          }
+          break;
+
+        case 'BRIDGE_UNCONTROLLED_NAV_RESULT':
+          if (typeof data.probeId === 'string') {
+            const w = this.uncontrolledNavWaiters.get(data.probeId);
+            if (w) {
+              this.uncontrolledNavWaiters.delete(data.probeId);
+              clearTimeout(w.timer);
+              let recoveryPath: string | undefined;
+              if (
+                typeof data.recoveryPath === 'string' &&
+                data.recoveryPath.startsWith('/') &&
+                !data.recoveryPath.startsWith('//') &&
+                data.recoveryPath.length <= MAX_ROUTE_SYNC_LEN &&
+                !/[\x00-\x1f\x7f\\]/.test(data.recoveryPath)
+              ) {
+                recoveryPath = data.recoveryPath;
+              }
+              w.resolve(
+                data.uncontrolled === true
+                  ? recoveryPath
+                    ? { uncontrolled: true, recoveryPath }
+                    : { uncontrolled: true }
+                  : { uncontrolled: false }
+              );
             }
           }
           break;
@@ -880,6 +942,17 @@ export class TunnelBridge {
       finishWs(1006, 'malformed ws headers', false, true);
       return;
     }
+    const cookieDeltas = fromCookieTLVEntries(resp.cookieDeltas);
+    if (cookieDeltas.length > 0) {
+      this.callbacks.onCookieDeltas?.(cookieDeltas);
+      // H-18c / A2-03: Push authoritative WS cookie deltas (including rollbackDeltas on failed
+      // upgrades) directly to SW over trusted bridgePort BEFORE any early failure return.
+      try {
+        this.bridgePort?.postMessage({ type: 'BRIDGE_COOKIE_DELTAS', deltas: cookieDeltas });
+      } catch {
+        // ignore
+      }
+    }
     if (resp.status !== 101) {
       this.rejectWsPort(wsPort, `WebSocket handshake failed (HTTP ${resp.status})`);
       finishWs(1006, `HTTP ${resp.status}`, false, true);
@@ -908,16 +981,6 @@ export class TunnelBridge {
       this.rejectWsPort(wsPort, reason);
       finishWs(1006, reason, false, true);
       return;
-    }
-    const cookieDeltas = fromCookieTLVEntries(resp.cookieDeltas);
-    if (cookieDeltas.length > 0) {
-      this.callbacks.onCookieDeltas?.(cookieDeltas);
-      // H-18c: Push authoritative WS cookie deltas directly to SW over trusted bridgePort.
-      try {
-        this.bridgePort?.postMessage({ type: 'BRIDGE_COOKIE_DELTAS', deltas: cookieDeltas });
-      } catch {
-        // ignore
-      }
     }
 
     opened = true;
@@ -976,6 +1039,11 @@ export class TunnelBridge {
       w.resolve(false);
     }
     this.swPingWaiters.clear();
+    for (const w of this.uncontrolledNavWaiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve({ uncontrolled: false });
+    }
+    this.uncontrolledNavWaiters.clear();
     for (const abortFn of Array.from(this.activeWSStreams.values())) {
       abortFn();
     }

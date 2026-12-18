@@ -369,6 +369,10 @@ func (s *Stream) onInboundWSClose(payload []byte) {
 		s.Reset(protocol.ErrCodeProtocolError)
 		return
 	}
+	if _, _, err := protocol.DecodeWSClosePayload(payload); err != nil {
+		s.Reset(protocol.ErrCodeProtocolError)
+		return
+	}
 	s.enqueueInbound(protocol.TypeWSClose, true, payload, true)
 }
 
@@ -539,6 +543,16 @@ func (s *Stream) ReadWSChunk(ctx context.Context) (WSChunk, error) {
 		select {
 		case <-s.inNotify:
 		case <-s.ctx.Done():
+			s.inMu.Lock()
+			err := s.inErr
+			remFin := s.remoteFin
+			s.inMu.Unlock()
+			if err != nil {
+				return WSChunk{}, err
+			}
+			if remFin {
+				return WSChunk{}, io.EOF
+			}
 			return WSChunk{}, ErrStreamClosed
 		case <-ctx.Done():
 			return WSChunk{}, ctx.Err()
@@ -549,6 +563,12 @@ func (s *Stream) ReadWSChunk(ctx context.Context) (WSChunk, error) {
 // waitSCTPBackpressure waits for lane SCTP buffer to drain below watermark with a strict bounded
 // timeout (DefaultSCTPWriteTimeout = 30s) and immediate wake on s.ctx.Done() (fixes H-4 & M-8).
 func (s *Stream) waitSCTPBackpressure(ctx context.Context) error {
+	if s.ctx.Err() != nil {
+		return ErrStreamClosed
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s.lane.sendMu.Lock()
 	dc := s.lane.dc
 	s.lane.sendMu.Unlock()
@@ -565,6 +585,12 @@ func (s *Stream) waitSCTPBackpressure(ctx context.Context) error {
 	defer poll.Stop()
 
 	for {
+		if s.ctx.Err() != nil {
+			return ErrStreamClosed
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		s.lane.sendMu.Lock()
 		curDC := s.lane.dc
 		s.lane.sendMu.Unlock()
@@ -592,6 +618,12 @@ func (s *Stream) acquireSendWindow(ctx context.Context, want int) (int, error) {
 		return 0, nil
 	}
 	for {
+		if s.ctx.Err() != nil {
+			return 0, ErrStreamClosed
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		s.winMu.Lock()
 		avail := s.sendWindow
 		if avail > 0 {
@@ -774,12 +806,17 @@ func (s *Stream) WriteWSClose(code uint16, reason string) error {
 
 // CloseWrite sends a clean HTTP FIN half-close without tearing down inbound reading.
 func (s *Stream) CloseWrite() error {
+	if s.isWSMode() {
+		return protocol.ErrInvalidFrameType
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.writeClosed || s.localFin.Load() {
 		return nil
 	}
-	s.localFin.Store(true)
+	if s.ctx.Err() != nil {
+		return ErrStreamClosed
+	}
 	if err := s.waitSCTPBackpressure(s.ctx); err != nil {
 		s.writeFailed.Store(true)
 		return err
@@ -787,9 +824,11 @@ func (s *Stream) CloseWrite() error {
 	err := s.lane.sendFrame(s.streamID, protocol.TypeData, protocol.FlagFin, nil)
 	if err != nil {
 		s.writeFailed.Store(true)
+		return err
 	}
+	s.localFin.Store(true)
 	s.maybeDetachIfBothClosed()
-	return err
+	return nil
 }
 
 // Close finishes the stream cleanly: for healthy sequential HTTP streams sends FIN if not yet sent,
@@ -799,8 +838,8 @@ func (s *Stream) CloseWrite() error {
 // aborts immediately via Reset(ErrCodeCancel) instead of stalling for up to 2x SCTPWriteTimeout.
 func (s *Stream) Close() error {
 	if s.isWSMode() || s.localFin.Load() || s.ctx.Err() != nil {
-		s.cancel()
 		s.purgeInbound(ErrStreamClosed)
+		s.cancel()
 		s.detach()
 		s.writeMu.Lock()
 		s.localFin.Store(true)
@@ -829,17 +868,18 @@ func (s *Stream) Close() error {
 	}
 	s.writeMu.Unlock()
 
-	s.cancel()
 	s.purgeInbound(ErrStreamClosed)
+	s.cancel()
 	s.detach()
 	return nil
 }
 
 // Reset abruptly aborts the stream and notifies the peer via RESET(code).
-// Cancels s.ctx BEFORE acquiring s.writeMu so any blocked Write()/waitSCTPBackpressure wakes immediately (H-4)!
+// Purges inbound state (leaf locks only) and cancels s.ctx BEFORE acquiring s.writeMu so any
+// blocked Write()/waitSCTPBackpressure wakes immediately and Read()/ReadWSChunk() observe s.inErr (H-4)!
 func (s *Stream) Reset(code protocol.ErrorCode) {
-	s.cancel()
 	s.purgeInbound(ErrStreamReset)
+	s.cancel()
 	s.detach()
 
 	s.writeMu.Lock()
@@ -855,8 +895,8 @@ func (s *Stream) Reset(code protocol.ErrorCode) {
 }
 
 func (s *Stream) abortLocal(err error) {
-	s.cancel()
 	s.purgeInbound(err)
+	s.cancel()
 	s.detach()
 
 	s.writeMu.Lock()
