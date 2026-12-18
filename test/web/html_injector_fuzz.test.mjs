@@ -59,9 +59,19 @@ test('HTML5 Tokenizer V7: all 9 edge-case classes across 1B/3B/full chunk splits
       after: '</head></template><head>',
     },
     {
-      name: '5b. Nested <svg> with self-closing <svg/> & <math/>',
-      html: '<!doctype html><html><svg/><math/><svg><svg></svg><head>fake</head></svg><math><head>fake2</head></math><head><title>real</title></head></html>',
-      after: '</math><head>',
+      name: '5b. Nested <svg>/<math> inside <template> with self-closing <svg/> & <math/>',
+      html: '<!doctype html><html><template><svg/><math/><svg><svg></svg><head>fake</head></svg><math><head>fake2</head></math></template><head><title>real</title></head></html>',
+      after: '</template><head>',
+    },
+    {
+      name: '5c. Top-level <svg> outside <template> injects strictly BEFORE <svg> (A3-07)',
+      html: '<!doctype html><html><svg><script>svgRun()</script></svg><head><title>late</title></head></html>',
+      before: '<svg><script>svgRun()',
+    },
+    {
+      name: '5d. Top-level <math> outside <template> injects strictly BEFORE <math> (A3-07)',
+      html: '<!doctype html><html><math><mtext>x</mtext></math><head><title>late</title></head></html>',
+      before: '<math><mtext>x</mtext>',
     },
     {
       name: '6. <script> before <head> injects strictly BEFORE first executable <script>',
@@ -74,9 +84,14 @@ test('HTML5 Tokenizer V7: all 9 edge-case classes across 1B/3B/full chunk splits
       before: '<script>window.app=1;</script>',
     },
     {
-      name: '8. Foreign self-closing <svg><title/></svg> & CDATA do not swallow real <head>',
-      html: '<!doctype html><html><svg><title/><![CDATA[</svg><head>fake</head>]]></svg><head><title>real</title></head></html>',
-      after: ']]></svg><head>',
+      name: '8. Foreign self-closing <svg><title/></svg> & case-sensitive CDATA inside <template> do not swallow real <head>',
+      html: '<!doctype html><html><template><svg><title/><![CDATA[</svg></template><head>fake</head>]]></svg></template><head><title>real</title></head></html>',
+      after: ']]></svg></template><head>',
+    },
+    {
+      name: '8b. Lowercase <![cdata[ inside <template><svg> is bogus comment (not CDATA) so real </svg></template> closes cleanly (A3-07)',
+      html: '<!doctype html><html><template><svg><![cdata[ignored>]]></svg></template><head><title>real</title></head></html>',
+      after: '</svg></template><head>',
     },
     {
       name: '9. Headless <script> before <body> injects BEFORE <script>',

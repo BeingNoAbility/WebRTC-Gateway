@@ -49,10 +49,49 @@ export interface PortalModalsOptions {
   onOpenChange?: (isOpen: boolean) => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], area[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function isElementVisibleForFocus(el: HTMLElement, stopAt: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hidden) return false;
+    if ((cur as { inert?: boolean }).inert) return false;
+    if (cur.hasAttribute?.('hidden') || cur.hasAttribute?.('inert')) return false;
+    const inlineDisplay = cur.style?.display;
+    if (inlineDisplay === 'none') return false;
+    const inlineVis = cur.style?.visibility;
+    if (inlineVis === 'hidden' || inlineVis === 'collapse') return false;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      try {
+        const cs = window.getComputedStyle(cur);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+          return false;
+        }
+      } catch {
+        // ignore mock DOM elements incompatible with getComputedStyle
+      }
+    }
+    if (cur === stopAt) break;
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+export function getVisibleFocusableElements(card: HTMLElement): HTMLElement[] {
+  const nodes = Array.from(card.querySelectorAll(FOCUSABLE_SELECTOR)) as HTMLElement[];
+  return nodes.filter((el) => {
+    if (el.hasAttribute?.('disabled')) return false;
+    if (typeof el.tabIndex === 'number' && el.tabIndex < 0) return false;
+    return isElementVisibleForFocus(el, card);
+  });
+}
+
 export class PortalModals {
   private readonly host: HTMLElement;
   private readonly onOpenChange?: (isOpen: boolean) => void;
   private activeOverlay: HTMLElement | null = null;
+  private activeCard: HTMLElement | null = null;
   private activeKind: 'auth' | 'key-mismatch' | 'share' | 'settings' | null = null;
   private activeDismissible = false;
   private previousFocus: HTMLElement | null = null;
@@ -65,9 +104,40 @@ export class PortalModals {
     this.host = host;
     this.onOpenChange = opts.onOpenChange;
     this.boundOnKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape' && this.activeOverlay && this.activeDismissible) {
+      if (!this.activeOverlay) return;
+      if (ev.key === 'Escape') {
         ev.preventDefault();
-        this.close();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        if (this.activeDismissible) {
+          this.close();
+        }
+        return;
+      }
+      if (ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        const card = this.activeCard;
+        if (!card) return;
+        const focusables = getVisibleFocusableElements(card);
+        if (focusables.length === 0) {
+          ev.preventDefault();
+          card.focus?.();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        const inside = Boolean(active && card.contains?.(active));
+        if (ev.shiftKey) {
+          if (!inside || active === first || active === card) {
+            ev.preventDefault();
+            last.focus?.();
+          }
+        } else {
+          if (!inside || active === last) {
+            ev.preventDefault();
+            first.focus?.();
+          }
+        }
       }
     };
   }
@@ -78,7 +148,7 @@ export class PortalModals {
 
   private detachActiveOverlay(finalizeClose: boolean): void {
     if (!this.activeOverlay) return;
-    window.removeEventListener('keydown', this.boundOnKeyDown);
+    window.removeEventListener('keydown', this.boundOnKeyDown, true);
     // Clear any password inputs before detaching from DOM.
     const pwInputs = this.activeOverlay.querySelectorAll('input[type="password"]');
     pwInputs.forEach((inp) => {
@@ -86,14 +156,15 @@ export class PortalModals {
     });
     this.activeOverlay.remove();
     this.activeOverlay = null;
+    this.activeCard = null;
     this.activeKind = null;
     this.activeDismissible = false;
     this.authErrBox = null;
     this.authSubmitBtn = null;
     this.authInput = null;
     if (finalizeClose) {
-      // Notify callers (e.g. clear `appFrame.inert`) BEFORE restoring previous focus so
-      // focusing a previously-focused element inside the stage is never suppressed by `inert`.
+      // Notify callers (e.g. clear `inert` on siblings + `appFrame`) BEFORE restoring previous focus so
+      // focusing a previously-focused element outside `#modalHost` is never suppressed by `inert`.
       this.onOpenChange?.(false);
       if (this.previousFocus && typeof this.previousFocus.focus === 'function' && this.previousFocus.isConnected) {
         try {
@@ -148,19 +219,18 @@ export class PortalModals {
     overlay.appendChild(card);
     this.host.appendChild(overlay);
     this.activeOverlay = overlay;
+    this.activeCard = card;
     this.activeKind = kind;
     this.activeDismissible = dismissible;
-    if (dismissible) {
-      window.addEventListener('keydown', this.boundOnKeyDown);
-    }
+    // Bind capture-phase keydown handler for ALL modals (dismissible and non-dismissible)
+    // so Tab focus stays trapped inside the active dialog and Escape never leaks to SmartPill (A4-02).
+    window.addEventListener('keydown', this.boundOnKeyDown, true);
     if (!wasOpen) {
       this.onOpenChange?.(true);
     }
-    // Move keyboard focus into the newly opened dialog (after onOpenChange blurs/inerts appFrame)
+    // Move keyboard focus into the newly opened dialog (after onOpenChange blurs/inerts siblings)
     // so Tab traversal and Escape dismissal work immediately across all modal kinds.
-    const firstFocusable = card.querySelector(
-      'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])'
-    ) as HTMLElement | null;
+    const firstFocusable = getVisibleFocusableElements(card)[0] ?? null;
     const focusTarget = firstFocusable ?? card;
     if (typeof focusTarget.focus === 'function') {
       try {
@@ -314,6 +384,7 @@ export class PortalModals {
     card.appendChild(createEl('p', 'p2p-modal-desc', t('share.desc')));
 
     const errBox = createEl('div', 'p2p-modal-error');
+    errBox.setAttribute('role', 'alert');
     errBox.style.display = 'none';
     card.appendChild(errBox);
 
@@ -495,6 +566,7 @@ export class PortalModals {
     card.appendChild(createEl('h3', 'p2p-modal-title', t('settings.title')));
 
     const errBox = createEl('div', 'p2p-modal-error');
+    errBox.setAttribute('role', 'alert');
     errBox.style.display = 'none';
     card.appendChild(errBox);
 

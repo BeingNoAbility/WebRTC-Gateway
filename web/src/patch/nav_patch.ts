@@ -6,6 +6,82 @@ const MAX_CONCURRENT_DOWNLOAD_IFRAMES = 16;
 const DOWNLOAD_IFRAME_CLEANUP_MS = 60_000;
 const SW_IPC_TIMEOUT_MS = 5_000;
 const CHILD_NAV_ACK_TIMEOUT_MS = 200;
+const WEBKIT_WORKER_COALESCE_WINDOW_MS = 1_500;
+const MAX_WEBKIT_WORKER_TRACKED = 64;
+
+export interface WebKitWorkerDedupeState {
+  entries: Map<string, { count: number; expiresAt: number }>;
+}
+
+export function createWebKitWorkerDedupeState(): WebKitWorkerDedupeState {
+  return { entries: new Map() };
+}
+
+/**
+ * Detects non-Blink AppleWebKit engines (Safari / WebKitGTK / iOS) without matching Blink or Gecko.
+ */
+export function isWebKitEngine(userAgent?: string): boolean {
+  const ua =
+    userAgent !== undefined
+      ? userAgent
+      : typeof navigator !== 'undefined' && navigator !== null && typeof navigator.userAgent === 'string'
+        ? navigator.userAgent
+        : '';
+  if (!ua) return false;
+  if (/\b(?:HeadlessChrome|Chrome|Chromium|Edg|OPR)\//i.test(ua)) return false;
+  if (/\bGecko\/\d/i.test(ua)) return false;
+  return /\bAppleWebKit\//i.test(ua);
+}
+
+/**
+ * WebKit-only concurrent identical-URL HTTP(S) `Worker` dedupe (B2-F02):
+ * leaves single and sequential spawns (#1) untouched; appends `__p2p_gw_wk=<n>` strictly before
+ * `#hash` ONLY for colliding concurrent spawns (#2..N) of the same canonical same-origin URL
+ * so WebKit's in-flight request coalescing never drops the SW controller.
+ */
+export function dedupeWebKitWorkerUrl(
+  rawUrl: string,
+  baseHref: string,
+  pageOrigin: string,
+  state: WebKitWorkerDedupeState,
+  now = Date.now(),
+  windowMs = WEBKIT_WORKER_COALESCE_WINDOW_MS
+): string {
+  if (!rawUrl || !baseHref || !pageOrigin) return rawUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl, baseHref);
+  } catch {
+    return rawUrl;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return rawUrl;
+  if (parsed.origin !== pageOrigin) return rawUrl;
+  if (parsed.pathname.startsWith('/__p2p_gw__/')) return rawUrl;
+
+  const canonical = `${parsed.origin}${parsed.pathname}${extractRawSearch(parsed)}`;
+  for (const [k, v] of state.entries) {
+    if (v.expiresAt <= now) {
+      state.entries.delete(k);
+    }
+  }
+  const existing = state.entries.get(canonical);
+  if (!existing) {
+    if (state.entries.size >= MAX_WEBKIT_WORKER_TRACKED) {
+      const oldestKey = state.entries.keys().next().value;
+      if (oldestKey !== undefined) state.entries.delete(oldestKey);
+    }
+    state.entries.set(canonical, { count: 1, expiresAt: now + windowMs });
+    return rawUrl;
+  }
+  const n = ++existing.count;
+  existing.expiresAt = now + windowMs;
+  const hashIdx = rawUrl.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const hashPart = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+  const qIdx = beforeHash.indexOf('?');
+  const sep = qIdx === -1 ? '?' : beforeHash.endsWith('?') || beforeHash.endsWith('&') ? '' : '&';
+  return `${beforeHash}${sep}__p2p_gw_wk=${n}${hashPart}`;
+}
 
 function toSameOriginGatewaySubTarget(
   rawUrl: string,
@@ -278,12 +354,25 @@ export function installNavigationPatch(
   window.open = function (url?: string | URL, target?: string, features?: string): Window | null {
     if (url) {
       const ctx = makeRewriteCtx(cfg);
-      const normTarget = target === '_top' || target === '_parent' ? '_self' : target;
+      const trimmedTarget = typeof target === 'string' ? target.trim() : '';
+      const lowerTarget = trimmedTarget.toLowerCase();
+      const normTarget =
+        lowerTarget === '_top' || lowerTarget === '_parent'
+          ? '_self'
+          : lowerTarget === '_blank' || lowerTarget === '_self'
+            ? lowerTarget
+            : trimmedTarget;
       if (!normTarget || normTarget === '_blank') {
         const popup = resolvePortalPopupUrl(String(url), ctx);
         if (popup) return origWindowOpen(popup, normTarget || '_blank', features);
       } else {
         const rewritten = rewriteBackendUrl(String(url), ctx);
+        if (isDirectAppFrame && normTarget === '_self') {
+          const extHref = toExternalHttpUrl(rewritten);
+          if (extHref) {
+            return origWindowOpen(extHref, '_blank', 'noopener,noreferrer');
+          }
+        }
         if (isNamedFrameTarget(normTarget)) {
           const subTarget = toSameOriginGatewaySubTarget(rewritten, cfg);
           if (subTarget) {
@@ -420,10 +509,14 @@ export function installNavigationPatch(
     };
   }
 
-  // Register same-origin `blob:` Worker URLs with SW for exact per-tab binding (also supports Tier 2 multi-tab)
-  // and rewrite explicit backend-origin Worker script URLs without mutating Blob payloads.
+  // Register same-origin `blob:` Worker URLs with SW for exact per-tab binding (also supports Tier 2 multi-tab),
+  // rewrite explicit backend-origin Worker script URLs without mutating Blob payloads, and on WebKit ONLY
+  // dedupe concurrent colliding spawns (#2..N) of identical same-origin HTTP(S) Worker URLs so WebKit's
+  // in-flight request coalescing never drops the SW controller and leaks to Signaling (B2-F02).
   if (typeof window.Worker === 'function' && swHandle) {
     const OrigWorker = window.Worker;
+    const isWebKit = isWebKitEngine();
+    const webkitDedupeState = createWebKitWorkerDedupeState();
     const PatchedWorker = function (
       this: unknown,
       scriptURL: string | URL,
@@ -438,8 +531,12 @@ export function installNavigationPatch(
         }
         return new OrigWorker(scriptURL, options);
       }
-      const rewritten = rewriteBackendUrl(raw, makeRewriteCtx(cfg));
-      return new OrigWorker(rewritten !== raw ? rewritten : scriptURL, options);
+      const ctx = makeRewriteCtx(cfg);
+      const rewritten = rewriteBackendUrl(raw, ctx);
+      const finalUrl = isWebKit
+        ? dedupeWebKitWorkerUrl(rewritten, ctx.baseHref || location.href, location.origin, webkitDedupeState)
+        : rewritten;
+      return new OrigWorker(finalUrl !== raw ? finalUrl : scriptURL, options);
     } as unknown as typeof Worker;
     PatchedWorker.prototype = OrigWorker.prototype;
     try {

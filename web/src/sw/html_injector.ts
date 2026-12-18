@@ -149,7 +149,8 @@ const RAWTEXT_TAGS = new Set([
   'noframes',
 ]);
 
-const NESTED_SKIP_TAGS = new Set(['template', 'svg', 'math']);
+const NESTED_SKIP_TAGS = new Set(['template']);
+const FOREIGN_CONTAINER_TAGS = new Set(['svg', 'math']);
 
 export class StreamingHtmlInjector {
   private readonly snippetBytes: Uint8Array;
@@ -417,10 +418,10 @@ export class StreamingHtmlInjector {
             this.state = State.DATA;
           } else {
             if (this.bangBuf.length < 8) {
-              this.bangBuf += String.fromCharCode(asciiLower(b));
-              if (this.bangBuf === 'doctype') {
+              this.bangBuf += String.fromCharCode(b);
+              if (this.bangBuf.toLowerCase() === 'doctype') {
                 this.state = State.DOCTYPE;
-              } else if (this.bangBuf === '[cdata[' && this.inForeignContent()) {
+              } else if (this.bangBuf === '[CDATA[' && this.inForeignContent()) {
                 this.state = State.CDATA;
               }
             } else {
@@ -667,8 +668,8 @@ export class StreamingHtmlInjector {
         }
         return -1;
       }
-      if (NESTED_SKIP_TAGS.has(tag)) {
-        if (!(this.selfClosing && (tag === 'svg' || tag === 'math'))) {
+      if (NESTED_SKIP_TAGS.has(tag) || FOREIGN_CONTAINER_TAGS.has(tag)) {
+        if (!(this.selfClosing && FOREIGN_CONTAINER_TAGS.has(tag))) {
           this.skipStack.push(tag);
         }
         return -1;
@@ -684,7 +685,7 @@ export class StreamingHtmlInjector {
         return closeBracketGlobalOffset + 1;
       }
       if (
-        (!this.isEndTag && (tag === 'script' || tag === 'body')) ||
+        (!this.isEndTag && (tag === 'script' || tag === 'body' || FOREIGN_CONTAINER_TAGS.has(tag))) ||
         (this.isEndTag && tag === 'head')
       ) {
         return this.tagOpenGlobalOffset >= this.headCloseEndGlobalOffset
@@ -692,9 +693,7 @@ export class StreamingHtmlInjector {
           : this.headCloseEndGlobalOffset;
       }
       if (!this.isEndTag && NESTED_SKIP_TAGS.has(tag)) {
-        if (!(this.selfClosing && (tag === 'svg' || tag === 'math'))) {
-          this.skipStack.push(tag);
-        }
+        this.skipStack.push(tag);
         return -1;
       }
       if (!this.isEndTag && RAWTEXT_TAGS.has(tag)) {
@@ -721,13 +720,11 @@ export class StreamingHtmlInjector {
     }
 
     if (NESTED_SKIP_TAGS.has(tag)) {
-      if (!(this.selfClosing && (tag === 'svg' || tag === 'math'))) {
-        this.skipStack.push(tag);
-      }
+      this.skipStack.push(tag);
       return -1;
     }
 
-    if (tag === 'script') {
+    if (tag === 'script' || FOREIGN_CONTAINER_TAGS.has(tag)) {
       return this.tagOpenGlobalOffset;
     }
 
@@ -792,7 +789,7 @@ export function injectWorkerBootstrap(
     `globalThis.fetch=function(u,i){try{const isR=u instanceof Request,r=isR?u.url:String(u),p=new URL(r,location.href);` +
     `let n=r,rw=false;if(__tO&&p.origin===__tO){const s=p.search||(p.href.split('#',1)[0].endsWith('?')?'?':''),raw=p.pathname+s+p.hash;n=raw.startsWith('//')?location.origin+raw:raw;rw=true;}` +
     `const so=rw||p.origin===location.origin,dk=__gk&&so&&Boolean((i&&i.keepalive!==undefined)?i.keepalive:(isR&&u.keepalive));` +
-    `if(rw){if(isR){const hb=Boolean(i&&i.body!==undefined),nm=(i&&i.method?String(i.method):u.method).toUpperCase(),fb=u.body!=null&&!hb&&nm!=='GET'&&nm!=='HEAD',bi={method:u.method,headers:u.headers,mode:u.mode==='navigate'?'same-origin':u.mode,credentials:u.credentials,cache:u.cache,redirect:u.redirect,referrer:u.referrer,referrerPolicy:u.referrerPolicy,integrity:u.integrity,keepalive:(dk||fb)?false:u.keepalive,signal:u.signal};if(fb){bi.body=u.body;bi.duplex='half';}const ni=(dk||(fb&&i&&i.keepalive))?Object.assign({},i,{keepalive:false}):i;return __oF(new Request(n,bi),ni);}const ni=dk?Object.assign({},i,{keepalive:false}):i;return __oF(n,ni);}` +
+    `if(rw){if(isR){const hb=Boolean(i&&i.body!==undefined),nm=(i&&i.method?String(i.method):u.method).toUpperCase(),bm=nm!=='GET'&&nm!=='HEAD',fb=u.body!=null&&!hb&&bm,bi={method:u.method,headers:u.headers,mode:u.mode==='navigate'?'same-origin':u.mode,credentials:u.credentials,cache:u.cache,redirect:u.redirect,referrer:u.referrer,referrerPolicy:u.referrerPolicy,integrity:u.integrity,keepalive:(dk||fb)?false:u.keepalive,signal:u.signal};const ni=(dk||(fb&&i&&i.keepalive))?Object.assign({},i,{keepalive:false}):i;if(__gk&&!hb&&bm&&typeof u.arrayBuffer==='function'){return u.arrayBuffer().then(function(ab){if(ab.byteLength>0){bi.body=ab;}return __oF(new Request(n,bi),ni);});}if(fb){bi.body=u.body;bi.duplex='half';}return __oF(new Request(n,bi),ni);}const ni=dk?Object.assign({},i,{keepalive:false}):i;return __oF(n,ni);}` +
     `if(dk){return __oF(u,Object.assign({},i,{keepalive:false}));}}catch(_){}return __oF(u,i);};}\n`;
 
   // Preserve leading UTF-8 BOM, ES2023 `#!` hashbang line, and `'use strict'` directive prologue.

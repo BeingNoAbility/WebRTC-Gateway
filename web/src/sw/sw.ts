@@ -29,8 +29,14 @@ const registry = new SessionRegistry(undefined, {
   onBridgeCookieDeltas: (session, deltas) => {
     void syncCookieDeltasToClients(sw, '', session.clientIds, deltas).catch(() => {});
   },
+  onCheckUncontrolledNav: (tabId) => registry.checkUncontrolledRootNav(sw, tabId),
 });
 let wsSeq = 0;
+
+function isGeckoSw(): boolean {
+  const ua = typeof sw.navigator?.userAgent === 'string' ? sw.navigator.userAgent : '';
+  return /\bGecko\/\d/i.test(ua) && !/\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\b/i.test(ua);
+}
 
 function isBridgeWindowSource(source: ExtendableMessageEvent['source']): boolean {
   if (!source || !('url' in source) || typeof source.url !== 'string') return false;
@@ -302,19 +308,24 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
           }
           return;
         }
+        let applied = true;
         if (rawMuts.length > 0) {
-          const deltas = session.cookieMirror.applyClientMutations(rawMuts, {
-            clientId,
-            seq,
-            queueForUpstream: true,
-          });
-          if (deltas.length > 0) {
-            await broadcastClientCookieDeltas(sw, session, clientId, deltas);
+          if (clientId && typeof seq === 'number' && seq > 0 && session.cookieMirror.isStaleClientSeq(clientId, seq)) {
+            applied = false;
+          } else {
+            const deltas = session.cookieMirror.applyClientMutations(rawMuts, {
+              clientId,
+              seq,
+              queueForUpstream: true,
+            });
+            if (deltas.length > 0) {
+              await broadcastClientCookieDeltas(sw, session, clientId, deltas);
+            }
           }
         }
         if (ackPort) {
           try {
-            ackPort.postMessage({ type: 'COOKIE_MUTATE_ACK', seq });
+            ackPort.postMessage({ type: 'COOKIE_MUTATE_ACK', seq, applied });
             ackPort.close();
           } catch {
             // ignore
@@ -339,6 +350,7 @@ sw.addEventListener('fetch', (event: FetchEvent) => {
           method: event.request.method,
           mode: event.request.mode,
           destination: event.request.destination,
+          useHtmlMetaRefresh: isGeckoSw(),
         })
       )
     );

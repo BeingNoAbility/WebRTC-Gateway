@@ -66,6 +66,7 @@ export class SignalingClient {
   private connectPromise: Promise<SignalJoinedMsg> | null = null;
   private cancelPendingConnect: ((err: Error) => void) | null = null;
   private closedManually = false;
+  private joinedOnce = false;
   private sessionId = '';
   private online = false;
   private requireVisitorAuth = true;
@@ -128,6 +129,7 @@ export class SignalingClient {
       }
       const ws = new WebSocket(this.buildWsUrl());
       this.ws = ws;
+      this.joinedOnce = false;
 
       const failConnect = (err: Error) => {
         if (!settled) {
@@ -175,6 +177,7 @@ export class SignalingClient {
               agentPk: typeof parsed.agent_pk === 'string' ? parsed.agent_pk : '',
             };
             this.sessionId = msg.sessionId;
+            this.joinedOnce = true;
             this.online = msg.online;
             this.requireVisitorAuth = msg.requireVisitorAuth;
             this.crossOriginIsolated = msg.crossOriginIsolated;
@@ -251,12 +254,14 @@ export class SignalingClient {
 
       ws.onclose = () => {
         if (this.ws !== ws) return;
+        const wasJoined = this.joinedOnce;
+        this.joinedOnce = false;
         this.clearJoinTimer();
         this.ws = null;
         this.sessionId = '';
         failConnect(new Error('Signaling WebSocket closed before join'));
 
-        if (!this.closedManually) {
+        if (!this.closedManually && wasJoined) {
           this.callbacks.onDisconnected?.();
         }
       };
@@ -294,6 +299,7 @@ export class SignalingClient {
 
   close(): void {
     this.closedManually = true;
+    this.joinedOnce = false;
     this.clearJoinTimer();
     const cancel = this.cancelPendingConnect;
     this.cancelPendingConnect = null;

@@ -33,8 +33,10 @@ import {
 import { PeerSession, type AuthSuccessInfo } from './core/peer_session';
 import {
   maybeDelegateInitialAppFrameFocus,
+  mergeUncontrolledRecoveryPath,
   runEvictedSwRecovery,
   syncAppFrameInert,
+  syncPortalModalInert,
 } from './core/stage_recovery';
 import { StatsCollector } from './core/stats_collector';
 import {
@@ -101,11 +103,12 @@ const tabId = `tab_${randomHex(16)}`;
 
 const modals = new PortalModals(modalHostEl, {
   onOpenChange: (isOpen) => {
-    syncAppFrameInert(appFrame, isOpen, document);
+    syncPortalModalInert(modalHostEl, appFrame, isOpen, document);
   },
 });
 const statsCollector = new StatsCollector();
 let sessionAbort: AbortController | null = null;
+let mountAbort: AbortController | null = null;
 let transport: PeerSession | null = null;
 let activeBridge: TunnelBridge | null = null;
 let bridgeFrame: HTMLIFrameElement | null = null;
@@ -121,11 +124,23 @@ let pendingRawRouteHash = '';
 let currentAppPath = '/';
 let mountGeneration = 0;
 let recoveringSw = false;
+let recoveringUncontrolledNav = false;
+let uncontrolledNavRecoveryTimestamps: number[] = [];
+let skipInitialEnterMetaLoad = false;
+let appFrameLoadSeen = false;
 let appFrameCommitted = false;
 let rootDownloadSeen = false;
 let downloadBannerFilename = '';
 let coiNoticeActive = false;
 let lastStageRender: (() => void) | null = null;
+
+const UNCONTROLLED_NAV_RECOVERY_WINDOW_MS = 10_000;
+const MAX_UNCONTROLLED_NAV_RECOVERIES = 2;
+
+function isGeckoPortal(): boolean {
+  const ua = typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
+  return /\bGecko\/\d/i.test(ua) && !/\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\b/i.test(ua);
+}
 
 function openSettingsDialog(): void {
   modals.showSettingsModal(icePrefs, (next) => {
@@ -289,12 +304,17 @@ const pill = new SmartPill(hudHostEl, {
   },
   onResetSandbox: () => {
     if (!activeNodeId || !activeAuthInfo || activeIsCap || metaCfg.sandboxMode === 'fixed') return;
+    abortPendingMount();
     resetNodeSandboxSalt(activeNodeId);
     activeSandboxOrigin = '';
     liveCookieSnapshot.clear();
     if (appFrame) {
       appFrame.remove();
       appFrame = null;
+    }
+    if (bridgeFrame) {
+      bridgeFrame.remove();
+      bridgeFrame = null;
     }
     if (activeBridge) {
       activeBridge.detachWindowListener();
@@ -312,6 +332,18 @@ const pill = new SmartPill(hudHostEl, {
 
 let tier2BannerDismissed = false;
 
+function syncTier2BannerOffset(): void {
+  const visible = restrictedSandbox && !tier2BannerDismissed;
+  if (!visible) {
+    document.documentElement.style.removeProperty('--tier2-banner-height');
+    return;
+  }
+  const h = Math.ceil(sameSiteBannerEl.getBoundingClientRect?.().height || 0);
+  if (h > 0) {
+    document.documentElement.style.setProperty('--tier2-banner-height', `${h}px`);
+  }
+}
+
 function syncTier2BannerVisibility(): void {
   const visible = restrictedSandbox && !tier2BannerDismissed;
   sameSiteBannerEl.style.display = visible ? 'flex' : 'none';
@@ -319,6 +351,7 @@ function syncTier2BannerVisibility(): void {
     sameSiteBannerEl.setAttribute('data-sandbox-tier', 'tier2');
   }
   document.body.classList.toggle('p2p-has-tier2-banner', visible);
+  syncTier2BannerOffset();
 }
 
 function refreshStaticText(): void {
@@ -344,6 +377,7 @@ function refreshStaticText(): void {
     lastStageRender();
   }
   pill.refreshLabels();
+  syncTier2BannerOffset();
 }
 
 langToggleBtnEl?.addEventListener('click', () => {
@@ -371,6 +405,15 @@ sameSiteBannerCloseEl.addEventListener('click', () => {
 subscribeLang(() => refreshStaticText());
 refreshStaticText();
 syncTier2BannerVisibility();
+window.addEventListener('resize', () => syncTier2BannerOffset());
+if (typeof ResizeObserver === 'function') {
+  try {
+    const bannerRo = new ResizeObserver(() => syncTier2BannerOffset());
+    bannerRo.observe(sameSiteBannerEl);
+  } catch {
+    // ignore
+  }
+}
 
 function renderCoiBanner(): void {
   downloadBannerFilename = '';
@@ -428,14 +471,23 @@ function showLanding(): void {
   pill.setStatus('idle', '');
 }
 
-function teardownSession(): void {
+function abortPendingMount(): void {
   mountGeneration++;
+  if (mountAbort) {
+    mountAbort.abort();
+    mountAbort = null;
+  }
+}
+
+function teardownSession(): void {
+  abortPendingMount();
   if (sessionAbort) {
     sessionAbort.abort();
     sessionAbort = null;
   }
   statsCollector.stop();
   modals.close();
+  document.title = t('app.title');
   if (transport) {
     transport.destroy();
     transport = null;
@@ -463,6 +515,10 @@ function teardownSession(): void {
   pendingRawRouteHash = '';
   liveCookieSnapshot.clear();
   recoveringSw = false;
+  recoveringUncontrolledNav = false;
+  uncontrolledNavRecoveryTimestamps = [];
+  skipInitialEnterMetaLoad = false;
+  appFrameLoadSeen = false;
   appFrameCommitted = false;
   rootDownloadSeen = false;
   downloadBannerFilename = '';
@@ -618,191 +674,287 @@ async function recoverEvictedSw(recoveryPath?: string): Promise<void> {
   }
 }
 
+async function maybeRecoverUncontrolledRootNav(targetFrame: HTMLIFrameElement): Promise<void> {
+  if (
+    recoveringUncontrolledNav ||
+    recoveringSw ||
+    !activeBridge ||
+    !activeSandboxOrigin ||
+    appFrame !== targetFrame
+  ) {
+    return;
+  }
+  const bridge = activeBridge;
+  const sandboxOrigin = activeSandboxOrigin;
+  const res = await bridge.checkUncontrolledRootNav(1_500);
+  if (!res.uncontrolled) return;
+  if (
+    recoveringUncontrolledNav ||
+    recoveringSw ||
+    appFrame !== targetFrame ||
+    activeBridge !== bridge ||
+    activeSandboxOrigin !== sandboxOrigin ||
+    !sessionAbort ||
+    sessionAbort.signal.aborted
+  ) {
+    return;
+  }
+  const now = Date.now();
+  uncontrolledNavRecoveryTimestamps = uncontrolledNavRecoveryTimestamps.filter(
+    (ts) => now - ts < UNCONTROLLED_NAV_RECOVERY_WINDOW_MS
+  );
+  if (uncontrolledNavRecoveryTimestamps.length >= MAX_UNCONTROLLED_NAV_RECOVERIES) {
+    pill.appendLog('[Bridge] Uncontrolled reload recovery loop guard tripped — skipping re-entry');
+    return;
+  }
+  uncontrolledNavRecoveryTimestamps.push(now);
+  recoveringUncontrolledNav = true;
+  try {
+    const mergedPath = mergeUncontrolledRecoveryPath(res.recoveryPath, currentAppPath);
+    const safePath = resolveInitialAppPath(mergedPath, activeMeta?.targetSubpath);
+    currentAppPath = safePath;
+    const enterNonce = randomHex(16);
+    await bridge.registerEnterNonce(enterNonce, safePath);
+    if (
+      appFrame !== targetFrame ||
+      activeBridge !== bridge ||
+      activeSandboxOrigin !== sandboxOrigin ||
+      !sessionAbort ||
+      sessionAbort.signal.aborted
+    ) {
+      return;
+    }
+    pill.appendLog(`[Bridge] Detected SW-bypassing hard reload — re-entering controller at ${safePath}`);
+    skipInitialEnterMetaLoad = isGeckoPortal();
+    appFrameLoadSeen = false;
+    appFrameCommitted = false;
+    rootDownloadSeen = false;
+    downloadBannerFilename = '';
+    targetFrame.src =
+      `${sandboxOrigin}/__p2p_gw__/enter` +
+      `?tab=${encodeURIComponent(tabId)}` +
+      `&nonce=${encodeURIComponent(enterNonce)}` +
+      `&next=${encodeURIComponent(safePath)}`;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    pill.appendLog(`[Bridge] Uncontrolled reload recovery failed: ${msg}`);
+  } finally {
+    recoveringUncontrolledNav = false;
+  }
+}
+
 async function mountSandboxAndApp(
   info: AuthSuccessInfo,
   isCap: boolean
 ): Promise<void> {
-  const myMountGen = ++mountGeneration;
+  abortPendingMount();
+  const myMountGen = mountGeneration;
   const activeTransport = transport;
-  const signal = sessionAbort?.signal;
-  if (!activeTransport || !signal || signal.aborted) return;
+  const sessSignal = sessionAbort?.signal;
+  if (!activeTransport || !sessSignal || sessSignal.aborted) return;
   const mux = activeTransport.getMux();
   if (!mux) {
     revealStageOverlayForDetachedFrame();
     return;
   }
 
-  activeAuthInfo = info;
-  activeIsCap = isCap;
+  const myMountAbort = new AbortController();
+  mountAbort = myMountAbort;
+  const onSessAbort = () => myMountAbort.abort();
+  sessSignal.addEventListener('abort', onSessAbort, { once: true });
+  const signal = myMountAbort.signal;
 
-  const targetOrigin = info.meta.backendOrigin || `http://${info.meta.nodeId}.internal`;
-  let nextSandboxOrigin: string;
-  if (isCap && tabCapSandboxOrigin) {
-    nextSandboxOrigin = tabCapSandboxOrigin;
-  } else {
-    nextSandboxOrigin = await computeSandboxOrigin(
-      metaCfg,
-      location.protocol,
-      info.meta.nodeId,
-      targetOrigin,
-      isCap
-    );
-    if (isCap) {
-      tabCapSandboxOrigin = nextSandboxOrigin;
+  try {
+    activeAuthInfo = info;
+    activeIsCap = isCap;
+
+    const targetOrigin = info.meta.backendOrigin || `http://${info.meta.nodeId}.internal`;
+    let nextSandboxOrigin: string;
+    if (isCap && tabCapSandboxOrigin) {
+      nextSandboxOrigin = tabCapSandboxOrigin;
+    } else {
+      nextSandboxOrigin = await computeSandboxOrigin(
+        metaCfg,
+        location.protocol,
+        info.meta.nodeId,
+        targetOrigin,
+        isCap
+      );
+      if (isCap) {
+        tabCapSandboxOrigin = nextSandboxOrigin;
+      }
     }
-  }
-  if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
+    if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
 
-  activeMeta = {
-    ...info.meta,
-    portalCrossOriginIsolated: isPortalCrossOriginIsolated(),
-    initialCookies: exportLiveCookieSnapshot(),
-  };
+    activeMeta = {
+      ...info.meta,
+      portalCrossOriginIsolated: isPortalCrossOriginIsolated(),
+      initialCookies: exportLiveCookieSnapshot(),
+    };
 
-  if (!activeBridge) {
-    activeBridge = new TunnelBridge({
-      onRouteSync: (path) => {
-        currentAppPath = path;
+    if (!activeBridge) {
+      activeBridge = new TunnelBridge({
+        onRouteSync: (path) => {
+          currentAppPath = path;
+          appFrameCommitted = true;
+          if (downloadBannerFilename) {
+            setBanner(false);
+          }
+        },
+        onTitleSync: (title) => {
+          appFrameCommitted = true;
+          document.title = `${title} · ${t('app.title')}`;
+        },
+        onCookieDeltas: (deltas) => {
+          mergeCookieDeltas(deltas);
+        },
+        onSwEvicted: (recoveryPath) => {
+          void recoverEvictedSw(recoveryPath);
+        },
+        onRootDownloadStarted: (filename) => {
+          const display = filename || activeNodeId || 'download';
+          pill.appendLog(`[Bridge] Root download started: ${display}`);
+          if (!appFrameCommitted) {
+            rootDownloadSeen = true;
+            downloadBannerFilename = display;
+            setBanner(true, t('banner.downloadStarted', { name: display }), false, true);
+          }
+        },
+        onCoiRequired: () => {
+          if (isPortalCrossOriginIsolated() || hasCoiQueryParam()) return;
+          pill.appendLog('[Portal] Upstream requested Cross-Origin Isolation (COOP + COEP)');
+          if (activeAuthInfo?.role === 'public') {
+            switchPortalToCoi(buildCurrentRouteHash());
+            return;
+          }
+          coiNoticeActive = true;
+          renderCoiBanner();
+        },
+        onLog: (line) => pill.appendLog(line),
+      });
+      activeBridge.attachWindowListener();
+    }
+
+    // Silent WebRTC reconnect fast path: preserve appFrame when SW still holds our live bridgePort.
+    if (activeSandboxOrigin === nextSandboxOrigin && appFrame) {
+      const swAlive = await activeBridge.pingSw(3_000);
+      if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
+      if (swAlive && appFrame) {
+        activeBridge.setContext(mux, nextSandboxOrigin, activeMeta, appFrame, true);
+        setBanner(false);
+        return;
+      }
+      pill.appendLog('[Bridge] SW inactive during silent reconnect — detaching appFrame for clean re-bootstrap');
+    }
+
+    activeSandboxOrigin = nextSandboxOrigin;
+    if (appFrame) {
+      appFrame.remove();
+      appFrame = null;
+      revealStageOverlayForDetachedFrame();
+    }
+    if (bridgeFrame) {
+      bridgeFrame.remove();
+      bridgeFrame = null;
+    }
+
+    activeBridge.setContext(mux, nextSandboxOrigin, activeMeta, null);
+
+    try {
+      await attachEphemeralBridge(nextSandboxOrigin, activeMeta, myMountGen, signal);
+    } catch (err) {
+      if (signal.aborted || myMountGen !== mountGeneration) return;
+      const msg = err instanceof Error ? err.message : 'Bridge initialization failed';
+      const code = err instanceof BridgeInitError ? err.code : 'SW_ATTACH_FAILED';
+      const notice = localizeBridgeError(code, msg);
+      setBanner(true, notice.title, true);
+      renderStageNotice(() => localizeBridgeError(code, msg));
+      pill.setStatus('error', activeNodeId);
+      pill.appendLog(`[Bridge] Error (${code}): ${msg}`);
+      return;
+    }
+    if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
+    if (activeTransport.getMux() !== mux) {
+      revealStageOverlayForDetachedFrame();
+      return;
+    }
+
+    const safePath = resolveInitialAppPath(currentAppPath, activeMeta.targetSubpath);
+    currentAppPath = safePath;
+    const enterNonce = randomHex(16);
+    try {
+      await activeBridge.registerEnterNonce(enterNonce, safePath);
+    } catch (err) {
+      if (signal.aborted || myMountGen !== mountGeneration) return;
+      const msg = err instanceof Error ? err.message : 'Failed to register enter nonce';
+      const notice = localizeBridgeError('SW_ATTACH_FAILED', msg);
+      setBanner(true, notice.title, true);
+      renderStageNotice(() => localizeBridgeError('SW_ATTACH_FAILED', msg));
+      pill.setStatus('error', activeNodeId);
+      pill.appendLog(`[Bridge] Error: ${msg}`);
+      return;
+    }
+    if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
+    if (activeTransport.getMux() !== mux) {
+      revealStageOverlayForDetachedFrame();
+      return;
+    }
+
+    skipInitialEnterMetaLoad = isGeckoPortal();
+    appFrameLoadSeen = false;
+    appFrameCommitted = false;
+    rootDownloadSeen = false;
+    downloadBannerFilename = '';
+    const aFrame = document.createElement('iframe');
+    aFrame.className = 'p2p-app-frame';
+    aFrame.setAttribute('sandbox', APP_IFRAME_SANDBOX);
+    aFrame.setAttribute('allow', APP_IFRAME_ALLOW);
+    syncAppFrameInert(aFrame, modals.isOpen(), document);
+    let initialFocusDelegated = false;
+    aFrame.addEventListener('load', () => {
+      if (appFrame !== aFrame) return;
+      if (skipInitialEnterMetaLoad && !appFrameLoadSeen && !appFrameCommitted) {
+        skipInitialEnterMetaLoad = false;
+        return;
+      }
+      skipInitialEnterMetaLoad = false;
+      const hadLoadedOrCommitted = appFrameLoadSeen || appFrameCommitted;
+      appFrameLoadSeen = true;
+      if (!rootDownloadSeen) {
         appFrameCommitted = true;
         if (downloadBannerFilename) {
           setBanner(false);
         }
-      },
-      onTitleSync: (title) => {
-        appFrameCommitted = true;
-        document.title = `${title} · ${t('app.title')}`;
-      },
-      onCookieDeltas: (deltas) => {
-        mergeCookieDeltas(deltas);
-      },
-      onSwEvicted: (recoveryPath) => {
-        void recoverEvictedSw(recoveryPath);
-      },
-      onRootDownloadStarted: (filename) => {
-        const display = filename || activeNodeId || 'download';
-        pill.appendLog(`[Bridge] Root download started: ${display}`);
-        if (!appFrameCommitted) {
-          rootDownloadSeen = true;
-          downloadBannerFilename = display;
-          setBanner(true, t('banner.downloadStarted', { name: display }), false, true);
+        if (!initialFocusDelegated) {
+          initialFocusDelegated = true;
+          maybeDelegateInitialAppFrameFocus(aFrame, {
+            modalOpen: modals.isOpen(),
+            doc: document,
+          });
         }
-      },
-      onCoiRequired: () => {
-        if (isPortalCrossOriginIsolated() || hasCoiQueryParam()) return;
-        pill.appendLog('[Portal] Upstream requested Cross-Origin Isolation (COOP + COEP)');
-        if (activeAuthInfo?.role === 'public') {
-          switchPortalToCoi(buildCurrentRouteHash());
-          return;
-        }
-        coiNoticeActive = true;
-        renderCoiBanner();
-      },
-      onLog: (line) => pill.appendLog(line),
+      }
+      if (hadLoadedOrCommitted) {
+        void maybeRecoverUncontrolledRootNav(aFrame);
+      }
     });
-    activeBridge.attachWindowListener();
-  }
-
-  // Silent WebRTC reconnect fast path: preserve appFrame when SW still holds our live bridgePort.
-  if (activeSandboxOrigin === nextSandboxOrigin && appFrame) {
-    const swAlive = await activeBridge.pingSw(3_000);
-    if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
-    if (swAlive && appFrame) {
-      activeBridge.setContext(mux, nextSandboxOrigin, activeMeta, appFrame, true);
-      setBanner(false);
-      return;
+    aFrame.src =
+      `${nextSandboxOrigin}/__p2p_gw__/enter` +
+      `?tab=${encodeURIComponent(tabId)}` +
+      `&nonce=${encodeURIComponent(enterNonce)}` +
+      `&next=${encodeURIComponent(safePath)}`;
+    appFrame = aFrame;
+    activeBridge.setAppFrame(aFrame);
+    hideStageOverlay();
+    stageEl.appendChild(aFrame);
+    stageEl.style.display = 'block';
+    landingEl.style.display = 'none';
+    setBanner(false);
+  } finally {
+    sessSignal.removeEventListener('abort', onSessAbort);
+    if (mountAbort === myMountAbort) {
+      mountAbort = null;
     }
-    pill.appendLog('[Bridge] SW inactive during silent reconnect — detaching appFrame for clean re-bootstrap');
   }
-
-  activeSandboxOrigin = nextSandboxOrigin;
-  if (appFrame) {
-    appFrame.remove();
-    appFrame = null;
-    revealStageOverlayForDetachedFrame();
-  }
-  if (bridgeFrame) {
-    bridgeFrame.remove();
-    bridgeFrame = null;
-  }
-
-  activeBridge.setContext(mux, nextSandboxOrigin, activeMeta, null);
-
-  try {
-    await attachEphemeralBridge(nextSandboxOrigin, activeMeta, myMountGen, signal);
-  } catch (err) {
-    if (signal.aborted || myMountGen !== mountGeneration) return;
-    const msg = err instanceof Error ? err.message : 'Bridge initialization failed';
-    const code = err instanceof BridgeInitError ? err.code : 'SW_ATTACH_FAILED';
-    const notice = localizeBridgeError(code, msg);
-    setBanner(true, notice.title, true);
-    renderStageNotice(() => localizeBridgeError(code, msg));
-    pill.setStatus('error', activeNodeId);
-    pill.appendLog(`[Bridge] Error (${code}): ${msg}`);
-    return;
-  }
-  if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
-  if (activeTransport.getMux() !== mux) {
-    revealStageOverlayForDetachedFrame();
-    return;
-  }
-
-  const safePath = resolveInitialAppPath(currentAppPath, activeMeta.targetSubpath);
-  currentAppPath = safePath;
-  const enterNonce = randomHex(16);
-  try {
-    await activeBridge.registerEnterNonce(enterNonce, safePath);
-  } catch (err) {
-    if (signal.aborted || myMountGen !== mountGeneration) return;
-    const msg = err instanceof Error ? err.message : 'Failed to register enter nonce';
-    const notice = localizeBridgeError('SW_ATTACH_FAILED', msg);
-    setBanner(true, notice.title, true);
-    renderStageNotice(() => localizeBridgeError('SW_ATTACH_FAILED', msg));
-    pill.setStatus('error', activeNodeId);
-    pill.appendLog(`[Bridge] Error: ${msg}`);
-    return;
-  }
-  if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
-  if (activeTransport.getMux() !== mux) {
-    revealStageOverlayForDetachedFrame();
-    return;
-  }
-
-  appFrameCommitted = false;
-  rootDownloadSeen = false;
-  downloadBannerFilename = '';
-  const aFrame = document.createElement('iframe');
-  aFrame.className = 'p2p-app-frame';
-  aFrame.setAttribute('sandbox', APP_IFRAME_SANDBOX);
-  aFrame.setAttribute('allow', APP_IFRAME_ALLOW);
-  syncAppFrameInert(aFrame, modals.isOpen(), document);
-  let initialFocusDelegated = false;
-  aFrame.addEventListener('load', () => {
-    if (appFrame === aFrame && !rootDownloadSeen) {
-      appFrameCommitted = true;
-      if (downloadBannerFilename) {
-        setBanner(false);
-      }
-      if (!initialFocusDelegated) {
-        initialFocusDelegated = true;
-        maybeDelegateInitialAppFrameFocus(aFrame, {
-          modalOpen: modals.isOpen(),
-          doc: document,
-        });
-      }
-    }
-  });
-  aFrame.src =
-    `${nextSandboxOrigin}/__p2p_gw__/enter` +
-    `?tab=${encodeURIComponent(tabId)}` +
-    `&nonce=${encodeURIComponent(enterNonce)}` +
-    `&next=${encodeURIComponent(safePath)}`;
-  appFrame = aFrame;
-  activeBridge.setAppFrame(aFrame);
-  hideStageOverlay();
-  stageEl.appendChild(aFrame);
-  stageEl.style.display = 'block';
-  landingEl.style.display = 'none';
-  setBanner(false);
 }
 
 function startRouteConnection(): void {
@@ -877,6 +1029,9 @@ function startRouteConnection(): void {
           setBanner(true, notice.desc || notice.title, true);
           renderStageNotice(() => localizeStatusNotice('error', activeNodeId, detail));
         } else if (status !== 'connected') {
+          if (status === 'disconnected' || status === 'waiting') {
+            modals.closeAuthModal();
+          }
           setBanner(true, t(`status.${status}`));
           renderStageNotice(() => localizeStatusNotice(status, activeNodeId, detail));
         }
@@ -947,7 +1102,7 @@ function startRouteConnection(): void {
       },
       onAuthenticated: (info, _mux) => {
         pendingRawRouteHash = '';
-        modals.close();
+        modals.closeAuthModal();
         pill.setStatus('connected', activeNodeId);
         pill.setSessionInfo({
           nodeId: activeNodeId,
@@ -969,6 +1124,7 @@ function startRouteConnection(): void {
       onDisconnected: (reason, willReconnect) => {
         pill.setStatus(willReconnect ? 'connecting' : 'disconnected', activeNodeId);
         if (!willReconnect) {
+          modals.closeAuthModal();
           const notice = localizeDisconnectReason(reason);
           setBanner(true, `${notice.title}: ${notice.desc}`, true);
           renderStageNotice(() => localizeDisconnectReason(reason));

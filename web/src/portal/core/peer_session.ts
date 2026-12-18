@@ -107,6 +107,7 @@ export class PeerSession {
   private verifiedKeyStatus: KeyVerifyResult['status'] = 'tofu_new';
 
   private offerSent = false;
+  private answerReceived = false;
   private pendingLocalCandidates: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }> = [];
   private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
   private remoteDescApplied = false;
@@ -219,6 +220,8 @@ export class PeerSession {
             void this.handleAgentReady(gen, msg.agentPk, msg.requireVisitorAuth, msg.crossOriginIsolated);
           }
         } else {
+          this.waitingForPasswordBeforePC = false;
+          this.joinedAgentPk = '';
           if (this.pc) {
             this.teardownPeerConnection('Agent went offline during handshake');
           }
@@ -241,6 +244,8 @@ export class PeerSession {
         if (this.generation !== gen || this.destroyed || this.authClient.isAuthenticated()) return;
         this.callbacks.onLog(`[Signal] Error [${msg.code}]: ${msg.error}`);
         if (msg.code === 'PEER_OFFLINE' || msg.code === 'AGENT_OFFLINE') {
+          this.waitingForPasswordBeforePC = false;
+          this.joinedAgentPk = '';
           this.teardownPeerConnection('Agent is offline');
           if (this.everAuthenticated) {
             this.callbacks.onDisconnected('Agent is currently offline', true);
@@ -252,6 +257,8 @@ export class PeerSession {
           this.scheduleSilentReconnect(`Signaling error: ${msg.error}`);
         } else {
           const detail = msg.code ? `[${msg.code}] ${msg.error}` : msg.error;
+          this.waitingForPasswordBeforePC = false;
+          this.joinedAgentPk = '';
           this.teardownPeerConnection(`Signaling error: ${detail}`);
           this.closeSignaling();
           this.callbacks.onStatus('error', detail);
@@ -476,6 +483,7 @@ export class PeerSession {
       }
     }
     this.offerSent = false;
+    this.answerReceived = false;
     this.pendingLocalCandidates = [];
     this.pendingRemoteCandidates = [];
     this.remoteDescApplied = false;
@@ -770,6 +778,11 @@ export class PeerSession {
 
   private async handleSignalingAnswer(gen: number, msg: SignalAnswerMsg): Promise<void> {
     if (this.generation !== gen || !this.pc || !this.currentOfferDesc) return;
+    if (this.answerReceived) {
+      this.callbacks.onLog('[WebRTC] Ignoring duplicate signaling answer');
+      return;
+    }
+    this.answerReceived = true;
     const pc = this.pc;
 
     if (!validateSessionDescriptor(msg.desc, false)) {

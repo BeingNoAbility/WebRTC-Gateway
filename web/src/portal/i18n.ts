@@ -44,6 +44,8 @@ const DICT: Record<Lang, Record<string, string>> = {
     'stage.authDesc': '正在端到端加密通道内校验你的访问权限，请稍候。',
     'stage.authRequiredDesc': '请在弹窗中输入节点「{node}」的访问密码。',
     'stage.errorTitle': '暂时无法连接',
+    'stage.securityErrorTitle': '安全校验失败，已拦截连接',
+    'stage.securityErrorDesc': '端到端安全校验未通过（DTLS 证书指纹、Ed25519 签名、SPAKE2+ 双向确认或身份密钥校验异常）。出于安全原因已拦截连接，请先核对下方技术详情再重试。',
     'stage.rateLimitedTitle': '验证失败次数过多',
     'stage.offerRateLimitedTitle': '连接尝试过于频繁',
     'stage.rateLimitedDesc': '当前网络短时间内尝试次数过多，已被暂时限流，请稍后再试。',
@@ -176,6 +178,8 @@ const DICT: Record<Lang, Record<string, string>> = {
     'stage.authDesc': 'Checking your credentials inside the end-to-end encrypted tunnel.',
     'stage.authRequiredDesc': 'Enter the access password for node "{node}" in the prompt.',
     'stage.errorTitle': 'Unable to Connect',
+    'stage.securityErrorTitle': 'Security Verification Failed — Connection Blocked',
+    'stage.securityErrorDesc': 'End-to-end cryptographic verification failed (DTLS certificate fingerprint, Ed25519 signature, SPAKE2+ mutual confirmation, or identity key verification). The connection was blocked for safety — review technical details before retrying.',
     'stage.rateLimitedTitle': 'Too Many Failed Attempts',
     'stage.offerRateLimitedTitle': 'Too Many Connection Attempts',
     'stage.rateLimitedDesc': 'Too many recent connection attempts from this network. Access is temporarily rate-limited — please wait a moment and try again.',
@@ -330,6 +334,13 @@ export function t(key: string, params?: Record<string, string | number>): string
   return str;
 }
 
+const SECURITY_VERIFICATION_ERROR_RE =
+  /DTLS certificate|signed Agent fingerprint|Answer public key does not match|Ed25519|SPAKE2\+|Auth role downgrade|TOFU|identity key mismatch|AUTH_CHALLENGE|AUTH_RESULT/i;
+
+function isSecurityVerificationError(detail: string): boolean {
+  return SECURITY_VERIFICATION_ERROR_RE.test(detail);
+}
+
 /**
  * Maps internal English PeerSession status details into plain-language localized UI notices,
  * keeping exact diagnostic strings available for collapsible technical details and logs.
@@ -398,6 +409,15 @@ export function localizeStatusNotice(status: string, nodeId: string, rawDetail?:
         desc: t('stage.turnReloginDesc'),
         techDetail: detail,
         showSettings: true,
+        showRetry: true,
+        isError: true,
+      };
+    }
+    if (isSecurityVerificationError(detail)) {
+      return {
+        title: t('stage.securityErrorTitle'),
+        desc: t('stage.securityErrorDesc'),
+        techDetail: detail,
         showRetry: true,
         isError: true,
       };
@@ -497,6 +517,15 @@ export function localizeBridgeError(code: string, rawDetail?: string): Localized
 
 export function localizeDisconnectReason(reason: string): LocalizedNotice {
   const detail = (reason || '').trim();
+  if (isSecurityVerificationError(detail)) {
+    return {
+      title: t('stage.securityErrorTitle'),
+      desc: t('stage.securityErrorDesc'),
+      techDetail: detail,
+      showRetry: true,
+      isError: true,
+    };
+  }
   if (/ICE/i.test(detail)) {
     return {
       title: t('stage.disconnectedTitle'),

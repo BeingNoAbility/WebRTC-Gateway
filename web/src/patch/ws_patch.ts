@@ -238,10 +238,12 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
         const swHandle = captureAndStubServiceWorker();
         const notifyPortalSwEvicted = () => {
           // Always reach Portal (window.top) even when triggered inside a nested child iframe.
+          // Never fall back to wildcard `'*'` targetOrigin (A3-04).
+          if (!cfg.portalOrigin) return;
           const targetWin = window.top && window.top !== window ? window.top : window.parent;
           if (targetWin && targetWin !== window) {
             try {
-              targetWin.postMessage({ type: 'P2P_SW_EVICTED' }, cfg.portalOrigin || '*');
+              targetWin.postMessage({ type: 'P2P_SW_EVICTED' }, cfg.portalOrigin);
             } catch {
               // ignore
             }

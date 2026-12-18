@@ -85,7 +85,7 @@ export async function createTransferableRequestBody(
   hasBody: boolean;
   bodyStream?: ReadableStream<Uint8Array>;
   knownContentLength?: number;
-  releasePrebuffer?: () => void;
+  releasePrebuffer?: (reason?: unknown) => Promise<void>;
 }> {
   const method = request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD') {
@@ -119,8 +119,12 @@ export async function createTransferableRequestBody(
     let preReservedBytes = 0;
     let preReachedEof = false;
     let preReleased = false;
+    let releaseReason: unknown;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
     let knownContentLength: number | undefined;
     let inflightRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+    let pendingBuf: Uint8Array | null = null;
+    let pendingOff = 0;
 
     const releaseReserved = (bytes: number) => {
       if (bytes <= 0 || preReservedBytes <= 0) return;
@@ -134,13 +138,46 @@ export async function createTransferableRequestBody(
         preReservedBytes = 0;
       }
     };
-    const releasePrebuffer = () => {
-      if (preReleased) return;
+    const errorControllerQuietly = (
+      ctrl: ReadableStreamDefaultController<Uint8Array> | null,
+      reason: unknown
+    ): void => {
+      if (!ctrl) return;
+      try {
+        ctrl.error(reason);
+      } catch {
+        // ignore if stream was already closed, errored, or cancelled
+      }
+    };
+    let releasePromise: Promise<void> | null = null;
+    const releasePrebuffer = (reason?: unknown): Promise<void> => {
+      if (preReleased) return releasePromise ?? Promise.resolve();
       preReleased = true;
+      releaseReason =
+        reason !== undefined ? reason : new DOMException('Request body cancelled', 'AbortError');
       preChunks.length = 0;
       preChunkIdx = 0;
       preOff = 0;
+      queuedSizes.length = 0;
+      pendingBuf = null;
+      pendingOff = 0;
+      inflightRead = null;
       releaseAllReserved();
+      const ctrl = streamController;
+      streamController = null;
+      errorControllerQuietly(ctrl, releaseReason);
+      const r = reader;
+      reader = null;
+      if (r) {
+        releasePromise = r.cancel(reason).catch(() => {});
+        return releasePromise;
+      }
+      if (!preReachedEof && !rawBody.locked) {
+        releasePromise = rawBody.cancel(reason).catch(() => {});
+        return releasePromise;
+      }
+      releasePromise = Promise.resolve();
+      return releasePromise;
     };
 
     const perReqCap = Math.max(0, opts?.maxPrebufferBytes ?? MAX_PREBUFFER_CL_BYTES);
@@ -237,30 +274,52 @@ export async function createTransferableRequestBody(
           }
         }
       } catch (err) {
-        releasePrebuffer();
-        if (reader) {
-          void reader.cancel(err).catch(() => {});
-          reader = null;
-        }
+        void releasePrebuffer(err);
         throw err;
       }
 
       if (preReachedEof && knownContentLength === 0) {
-        releasePrebuffer();
+        void releasePrebuffer();
         return { hasBody: false, knownContentLength: 0 };
       }
     }
 
-    let pendingBuf: Uint8Array | null = null;
-    let pendingOff = 0;
+    const closeControllerQuietly = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (streamController === controller) {
+        streamController = null;
+      }
+      try {
+        controller.close();
+      } catch {
+        // ignore if stream was already closed, errored, or cancelled
+      }
+    };
+    const abortControllerQuietly = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (streamController === controller) {
+        streamController = null;
+      }
+      errorControllerQuietly(
+        controller,
+        releaseReason !== undefined
+          ? releaseReason
+          : new DOMException('Request body cancelled', 'AbortError')
+      );
+    };
     const transferable = new ReadableStream<Uint8Array>(
       {
+        start(controller) {
+          streamController = controller;
+        },
         async pull(controller) {
           if (preReleased) {
-            controller.close();
+            abortControllerQuietly(controller);
             return;
           }
           flushConsumed(controller, false);
+          if (preReleased) {
+            abortControllerQuietly(controller);
+            return;
+          }
           if (pendingBuf) {
             const end = Math.min(pendingOff + MAX_UPLOAD_STREAM_CHUNK_BYTES, pendingBuf.byteLength);
             // Copy a tight slice so cross-realm structured clone never duplicates the full oversized backing buffer.
@@ -271,6 +330,10 @@ export async function createTransferableRequestBody(
               pendingOff = 0;
             }
             hooks?.onActivity?.();
+            if (preReleased) {
+              abortControllerQuietly(controller);
+              return;
+            }
             queuedSizes.push(slice.byteLength);
             controller.enqueue(slice);
             return;
@@ -297,6 +360,10 @@ export async function createTransferableRequestBody(
               preOff = 0;
             }
             hooks?.onActivity?.();
+            if (preReleased) {
+              abortControllerQuietly(controller);
+              return;
+            }
             queuedSizes.push(slice.byteLength);
             controller.enqueue(slice);
             return;
@@ -304,34 +371,74 @@ export async function createTransferableRequestBody(
           if (preReachedEof) {
             releaseAllReserved();
             flushConsumed(controller, true);
+            if (preReleased) {
+              abortControllerQuietly(controller);
+              return;
+            }
             hooks?.onComplete?.();
-            controller.close();
+            closeControllerQuietly(controller);
             return;
           }
           if (!reader) {
+            if (preReleased || rawBody.locked) {
+              abortControllerQuietly(controller);
+              return;
+            }
             reader = rawBody.getReader();
           }
+          const activeReader = reader;
+          if (!activeReader || preReleased) {
+            abortControllerQuietly(controller);
+            return;
+          }
           while (true) {
+            if (preReleased) {
+              abortControllerQuietly(controller);
+              return;
+            }
             let next: ReadableStreamReadResult<Uint8Array>;
-            if (inflightRead) {
-              const p = inflightRead;
-              inflightRead = null;
-              next = await p;
-            } else {
-              next = await reader.read();
+            try {
+              if (inflightRead) {
+                const p = inflightRead;
+                inflightRead = null;
+                next = await p;
+              } else {
+                next = await activeReader.read();
+              }
+            } catch (err) {
+              if (preReleased) {
+                abortControllerQuietly(controller);
+                return;
+              }
+              throw err;
+            }
+            if (preReleased) {
+              abortControllerQuietly(controller);
+              return;
             }
             const { done, value } = next;
             hooks?.onActivity?.();
+            if (preReleased) {
+              abortControllerQuietly(controller);
+              return;
+            }
             if (done) {
+              preReachedEof = true;
               try {
-                reader.releaseLock();
+                activeReader.releaseLock();
               } catch {
                 // ignore
               }
-              reader = null;
+              if (reader === activeReader) {
+                reader = null;
+              }
               flushConsumed(controller, true);
+              if (preReleased) {
+                abortControllerQuietly(controller);
+                return;
+              }
               hooks?.onComplete?.();
-              controller.close();
+              closeControllerQuietly(controller);
               return;
             }
             if (value && value.byteLength > 0) {
@@ -350,20 +457,7 @@ export async function createTransferableRequestBody(
           }
         },
         cancel(reason) {
-          queuedSizes.length = 0;
-          releasePrebuffer();
-          pendingBuf = null;
-          pendingOff = 0;
-          inflightRead = null;
-          const r = reader;
-          reader = null;
-          if (r) {
-            return r.cancel(reason).catch(() => {});
-          }
-          if (!preReachedEof) {
-            return rawBody.cancel(reason).catch(() => {});
-          }
-          return Promise.resolve();
+          return releasePrebuffer(reason);
         },
       },
       new CountQueuingStrategy({ highWaterMark: UPLOAD_STREAM_HWM_CHUNKS })
@@ -505,7 +599,7 @@ async function sendSingleAttempt(
   let hasBody = false;
   let bodyStream: ReadableStream<Uint8Array> | undefined;
   let knownContentLength: number | undefined;
-  let releasePrebuffer: (() => void) | undefined;
+  let releasePrebuffer: ((reason?: unknown) => Promise<void>) | undefined;
   if (declaredContentLength === 0) {
     if (request.body) {
       void request.body.cancel().catch(() => {});
@@ -562,18 +656,18 @@ async function sendSingleAttempt(
       onAck?.();
     };
 
-    const cancelLocalUpload = () => {
-      releasePrebuffer?.();
+    const cancelLocalUpload = (reason?: unknown) => {
+      void releasePrebuffer?.(reason);
       if (chunkedUploader) {
         const up = chunkedUploader;
         chunkedUploader = null;
         up.cancel();
       } else if (!bodyTransferred && bodyStream) {
-        void bodyStream.cancel().catch(() => {});
+        void bodyStream.cancel(reason).catch(() => {});
       }
     };
 
-    const cleanupPort = () => {
+    const cleanupPort = (reason?: unknown) => {
       if (closed) return;
       closed = true;
       if (ackTimer !== undefined) {
@@ -587,7 +681,7 @@ async function sendSingleAttempt(
       if (request.signal) {
         request.signal.removeEventListener('abort', onRequestAbort);
       }
-      cancelLocalUpload();
+      cancelLocalUpload(reason);
       localPort.onmessage = null;
       try {
         localPort.close();
@@ -597,7 +691,7 @@ async function sendSingleAttempt(
       resolveDone();
     };
 
-    const sendCancelAndCleanup = () => {
+    const sendCancelAndCleanup = (reason?: unknown) => {
       if (!closed) {
         try {
           localPort.postMessage({ type: 'RESP_CANCEL' });
@@ -605,11 +699,16 @@ async function sendSingleAttempt(
           // ignore
         }
       }
-      cleanupPort();
+      cleanupPort(reason);
     };
 
     const failRequest = (err: Error) => {
-      sendCancelAndCleanup();
+      if (chunkedDownloader) {
+        const dl = chunkedDownloader;
+        chunkedDownloader = null;
+        dl.error(err);
+      }
+      sendCancelAndCleanup(err);
       if (!headResolved) {
         headResolved = true;
         rejectHead(err);
@@ -625,14 +724,15 @@ async function sendSingleAttempt(
     };
 
     if (request.signal?.aborted) {
-      cancelLocalUpload();
+      const abortErr = new DOMException('Request aborted', 'AbortError');
+      cancelLocalUpload(abortErr);
       try {
         remotePort.close();
       } catch {
         // ignore
       }
-      cleanupPort();
-      rejectHead(new DOMException('Request aborted', 'AbortError'));
+      cleanupPort(abortErr);
+      rejectHead(abortErr);
       return;
     }
     if (request.signal) {
@@ -642,15 +742,9 @@ async function sendSingleAttempt(
     const ackTimeoutMs = allowAckRetry ? IDEMPOTENT_ACK_TIMEOUT_MS : MUTATING_ACK_TIMEOUT_MS;
     ackTimer = setTimeout(() => {
       if (!acked && !closed) {
-        if (allowAckRetry) {
-          sendCancelAndCleanup();
-          if (!headResolved) {
-            headResolved = true;
-            rejectHead(new DeadBridgePortError());
-          }
-        } else {
-          failRequest(new Error('Portal failed to acknowledge tunnel request'));
-        }
+        // Trigger dead-port probe & eviction for BOTH idempotent and mutating requests (A3-08);
+        // executeTunnelRequest never replays any request on DeadBridgePortError.
+        failRequest(new DeadBridgePortError());
       }
     }, ackTimeoutMs);
 
@@ -674,6 +768,12 @@ async function sendSingleAttempt(
           if (headResolved) return;
           fireAck();
           headResolved = true;
+          // Once response headers are delivered, downstream Response.body.cancel() owns stream
+          // cancellation; unbind pre-head request.signal abort listener so Firefox/Gecko navigation
+          // signal transitions never fire a spurious ctrl.error() (B2-F04 / A3-08).
+          if (request.signal) {
+            request.signal.removeEventListener('abort', onRequestAbort);
+          }
           if (headTimer !== undefined) {
             clearTimeout(headTimer);
             headTimer = undefined;
@@ -795,17 +895,17 @@ async function sendSingleAttempt(
       } else {
         postChunked();
       }
-    } catch {
-      cancelLocalUpload();
+    } catch (err) {
+      cancelLocalUpload(err);
       try {
         remotePort.close();
       } catch {
         // ignore
       }
-      cleanupPort();
+      cleanupPort(err);
       if (!headResolved) {
         headResolved = true;
-        rejectHead(allowAckRetry ? new DeadBridgePortError() : new Error('Failed to post to bridge port'));
+        rejectHead(new DeadBridgePortError());
       }
     }
   });

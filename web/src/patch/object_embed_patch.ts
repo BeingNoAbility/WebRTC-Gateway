@@ -231,6 +231,39 @@ function frameAncestorsPermitsSameOrigin(
 }
 
 /**
+ * Evaluates ONLY `frame-ancestors` directives across all comma-separated CSP policies
+ * (W3C CSP3 §2.2.1 first-directive-wins) so non-active `<object>`/`<embed>` payloads
+ * (e.g. `application/pdf`) carrying `frame-ancestors 'none'` fail closed just like
+ * `X-Frame-Options: DENY`, while still permitting `default-src 'none'` / `sandbox` (A3-03).
+ */
+export function cspRestrictsFrameAncestors(
+  rawCsp: string | null | undefined,
+  pageScheme?: string,
+  pageOrigin?: string
+): boolean {
+  const value = trimAscii(rawCsp || '');
+  if (!value) return false;
+  for (const rawPolicy of value.split(',')) {
+    const seen = new Set<string>();
+    for (const rawDir of rawPolicy.split(';')) {
+      const trimmed = trimAscii(rawDir);
+      if (!trimmed) continue;
+      const parts = trimmed.split(ASCII_WS_SPLIT_RE);
+      const name = toAsciiLower(parts[0]);
+      if (seen.has(name)) continue;
+      seen.add(name);
+      if (name === 'frame-ancestors') {
+        const tokens = parts.slice(1).map(toAsciiLower);
+        if (!frameAncestorsPermitsSameOrigin(tokens, pageScheme, pageOrigin)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Pure Fail-Closed CSP gate for active-document `<object>`/`<embed>` responses materialized as
  * same-origin `blob:` URLs (which drop HTTP response-header CSPs). Evaluates all comma-separated
  * policies under W3C CSP3 §2.2.1 first-directive-wins semantics (ASCII whitespace tokenization)
@@ -282,9 +315,29 @@ export type ObjectEmbedResponseValidation =
   | { ok: true; effectiveMime: string }
   | { ok: false };
 
+function isDisallowedXFrameOptions(rawValue: string | null | undefined): boolean {
+  if (!rawValue) return false;
+  const trimmed = trimAscii(rawValue);
+  if (!trimmed) return false;
+  const parts = trimmed.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    const tok = toAsciiLower(trimAscii(parts[i]));
+    if (!tok || tok !== 'sameorigin') {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Fail-Closed validation before materializing a fetched response into a same-origin `blob:` URL
- * for `<object>`/`<embed>`, preventing SOP, `attachment`, `nosniff`, and response-CSP laundering.
+ * for `<object>`/`<embed>`, preventing SOP, `attachment`, `X-Frame-Options`, `nosniff`, empty
+ * MIME sniffing, active-document (`text/html`, XML, etc.) execution, and response-CSP laundering.
+ *
+ * Strict allowlist (A3-03): allows ONLY explicitly non-active MIME types (`!isActiveDocumentMime`)
+ * OR exact response `image/svg+xml` (subject to CSP & X-Frame-Options checks; note that an
+ * upstream-supplied SVG with embedded scripts renders under the same-origin `blob:` document as
+ * an explicit, known boundary since SVG `<object>` is used for interactive vector diagrams).
  */
 export function validateObjectEmbedResponse(
   resp: Response,
@@ -321,8 +374,14 @@ export function validateObjectEmbedResponse(
   if (isDisallowedContentDisposition(headers?.get('content-disposition'))) {
     return { ok: false };
   }
+  if (isDisallowedXFrameOptions(headers?.get('x-frame-options'))) {
+    return { ok: false };
+  }
 
   const respMime = parseEffectiveMime(headers?.get('content-type'));
+  if (!respMime.balanced) {
+    return { ok: false };
+  }
   const hasNosniff = hasNosniffHeader(headers?.get('x-content-type-options'));
   if (!respMime.valid && hasNosniff) {
     return { ok: false };
@@ -335,12 +394,28 @@ export function validateObjectEmbedResponse(
       ? fallbackMime.normalized
       : '';
 
-  if (!respMime.balanced || isActiveDocumentMime(effectiveMime)) {
-    const pageScheme = curOrigin.startsWith('https://')
-      ? 'https:'
-      : curOrigin.startsWith('http://')
-        ? 'http:'
-        : '';
+  // Reject empty/missing MIME sniffing Fail-Closed.
+  if (!effectiveMime) {
+    return { ok: false };
+  }
+
+  const pageScheme = curOrigin.startsWith('https://')
+    ? 'https:'
+    : curOrigin.startsWith('http://')
+      ? 'http:'
+      : '';
+  // Enforce upstream `CSP: frame-ancestors` on ALL responses (including PDF/image/media)
+  // so `frame-ancestors 'none'` is never laundered via `blob:` (A3-03).
+  if (cspRestrictsFrameAncestors(headers?.get('content-security-policy'), pageScheme, curOrigin)) {
+    return { ok: false };
+  }
+
+  const isActive = isActiveDocumentMime(effectiveMime);
+  if (isActive) {
+    // Strict allowlist: among active document MIMEs, permit ONLY exact response `image/svg+xml`.
+    if (!respMime.valid || respMime.essence !== 'image/svg+xml') {
+      return { ok: false };
+    }
     if (cspRestrictsActiveObjectBlob(headers?.get('content-security-policy'), pageScheme, curOrigin)) {
       return { ok: false };
     }
@@ -470,6 +545,8 @@ interface ElementEntry {
   lastObservedRawAttr: string | null;
   abort: AbortController | null;
   blobUrl: string | null;
+  /** Source URL that produced the currently live `blobUrl` (tracks real owner across aborted fetches). */
+  blobSourceUrl: string | null;
   appliedAttrVal: string | null;
   blobBytes: number;
   /** True ONLY after encountering a connected parser/`innerHTML` `<object>` with raw HTTP(S) `data`; cleared ONLY after clone/replace succeeds. */
@@ -478,7 +555,13 @@ interface ElementEntry {
   hasPlaceholderAttr: boolean;
 }
 
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+
 function getObjectEmbedAttrName(el: Element): 'data' | 'src' | null {
+  const ns = (el as { namespaceURI?: string | null }).namespaceURI;
+  if (ns !== undefined && ns !== null && ns !== HTML_NAMESPACE) {
+    return null;
+  }
   const tag = typeof el.tagName === 'string' ? el.tagName.toLowerCase() : '';
   if (tag === 'object') return 'data';
   if (tag === 'embed') return 'src';
@@ -652,6 +735,7 @@ export function installObjectEmbedPatch(
         lastObservedRawAttr: null,
         abort: null,
         blobUrl: null,
+        blobSourceUrl: null,
         appliedAttrVal: null,
         blobBytes: 0,
         blinkFallbackLatched: false,
@@ -732,15 +816,34 @@ export function installObjectEmbedPatch(
     ) {
       const clone = el.cloneNode(true) as Element;
       applyNativeAttr(clone, attrName, nextBlobAttrVal);
-      el.parentNode.replaceChild(clone, el);
-      entry.blinkFallbackLatched = false;
-      entry.hasPlaceholderAttr = false;
-      entry.lastObservedRawAttr = null;
-      entry.appliedAttrVal = nextBlobAttrVal;
+      // Migrate tracking maps & entry state BEFORE replaceChild so any synchronous DOM listener
+      // or re-entrant scan during node swap sees `clone` as the active owner with `appliedAttrVal`
+      // already set (A3-05), rolling back completely if replaceChild throws.
+      const prevLatched = entry.blinkFallbackLatched;
+      const prevPlaceholder = entry.hasPlaceholderAttr;
+      const prevLastObserved = entry.lastObservedRawAttr;
+      const prevApplied = entry.appliedAttrVal;
       states.delete(el);
       activeElements.delete(el);
       states.set(clone, entry);
       activeElements.add(clone);
+      entry.blinkFallbackLatched = false;
+      entry.hasPlaceholderAttr = false;
+      entry.lastObservedRawAttr = null;
+      entry.appliedAttrVal = nextBlobAttrVal;
+      try {
+        el.parentNode.replaceChild(clone, el);
+      } catch (err) {
+        states.delete(clone);
+        activeElements.delete(clone);
+        states.set(el, entry);
+        activeElements.add(el);
+        entry.blinkFallbackLatched = prevLatched;
+        entry.hasPlaceholderAttr = prevPlaceholder;
+        entry.lastObservedRawAttr = prevLastObserved;
+        entry.appliedAttrVal = prevApplied;
+        throw err;
+      }
       return clone;
     }
     applyNativeAttr(el, attrName, nextBlobAttrVal);
@@ -767,6 +870,7 @@ export function installObjectEmbedPatch(
   };
 
   const revokeEntryBlob = (el: Element, entry: ElementEntry): void => {
+    entry.blobSourceUrl = null;
     if (entry.blobUrl) {
       const urlToRevoke = entry.blobUrl;
       const bytesToFree = entry.blobBytes;
@@ -957,21 +1061,27 @@ export function installObjectEmbedPatch(
         const nextBlobAttrVal = effectiveHash ? `${nextBlobUrl}${effectiveHash}` : nextBlobUrl;
         const oldBlobUrl = entry.blobUrl;
         const oldBlobBytes = entry.blobBytes;
+        const oldBlobSourceUrl = entry.blobSourceUrl;
         entry.blobUrl = nextBlobUrl;
         entry.blobBytes = blob.size;
+        entry.blobSourceUrl = targetUrl;
         totalLiveBlobBytes += blob.size;
         activeElements.add(liveEl);
 
         try {
           liveEl = applyResolvedBlob(liveEl, entry, attrName, nextBlobAttrVal);
         } catch {
-          entry.blobUrl = oldBlobUrl;
-          entry.blobBytes = oldBlobBytes;
-          totalLiveBlobBytes = Math.max(0, totalLiveBlobBytes - blob.size);
-          try {
-            revokeObjectURL(nextBlobUrl);
-          } catch {
-            // ignore
+          if (entry.blobUrl === nextBlobUrl) {
+            entry.blobUrl = oldBlobUrl;
+            entry.blobBytes = oldBlobBytes;
+            entry.blobSourceUrl = oldBlobSourceUrl;
+            entry.sourceUrl = oldBlobUrl ? oldBlobSourceUrl : null;
+            totalLiveBlobBytes = Math.max(0, totalLiveBlobBytes - blob.size);
+            try {
+              revokeObjectURL(nextBlobUrl);
+            } catch {
+              // ignore
+            }
           }
           return;
         }
@@ -1088,23 +1198,48 @@ export function installObjectEmbedPatch(
     });
   };
 
-  const visitSubtree = (node: Node, fn: (el: Element) => void): void => {
-    if (!node || typeof node !== 'object') return;
+  const observedShadowRoots = typeof WeakSet === 'function' ? new WeakSet<ShadowRoot>() : null;
+
+  const ensureObserveShadowRoot = (sr: ShadowRoot): void => {
+    if (!observer || cleanedUp || observedShadowRoots?.has(sr)) return;
+    observedShadowRoots?.add(sr);
+    try {
+      observer.observe(sr, MO_OPTIONS);
+    } catch {
+      // ignore
+    }
+  };
+
+  const visitSubtree = (
+    node: Node,
+    fn: (el: Element) => void,
+    visited = new Set<Node>(),
+    depth = 0
+  ): void => {
+    if (!node || typeof node !== 'object' || depth > 32 || visited.has(node)) return;
+    visited.add(node);
     const maybeEl = node as Element;
     if (getObjectEmbedAttrName(maybeEl)) {
       fn(maybeEl);
     }
     const sr = (maybeEl as { shadowRoot?: ShadowRoot | null }).shadowRoot;
-    if (sr && typeof sr.querySelectorAll === 'function') {
-      const srList = sr.querySelectorAll('object, embed');
-      for (let i = 0; i < srList.length; i++) {
-        fn(srList[i]);
-      }
+    if (sr && typeof sr === 'object') {
+      ensureObserveShadowRoot(sr);
+      visitSubtree(sr, fn, visited, depth + 1);
     }
     if (typeof (node as ParentNode).querySelectorAll === 'function') {
       const list = (node as ParentNode).querySelectorAll('object, embed');
       for (let i = 0; i < list.length; i++) {
         fn(list[i]);
+      }
+      // Recursively discover nested open ShadowRoots (A3-10).
+      const all = (node as ParentNode).querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const childSr = (all[i] as { shadowRoot?: ShadowRoot | null }).shadowRoot;
+        if (childSr && typeof childSr === 'object') {
+          ensureObserveShadowRoot(childSr);
+          visitSubtree(childSr, fn, visited, depth + 1);
+        }
       }
     }
   };
@@ -1485,10 +1620,7 @@ export function installObjectEmbedPatch(
 
   const scan = (root: ParentNode | null = document): void => {
     if (!root || typeof root.querySelectorAll !== 'function' || objectBlobBlockedByCsp || cleanedUp) return;
-    const nodes = root.querySelectorAll('object, embed');
-    for (let i = 0; i < nodes.length; i++) {
-      handleElement(nodes[i]);
-    }
+    visitSubtree(root as unknown as Node, handleElement);
   };
 
   const scanConnectedShadowRoots = (): void => {
@@ -1541,11 +1673,7 @@ export function installObjectEmbedPatch(
         value: function (this: Element, init: ShadowRootInit): ShadowRoot {
           const sr = origAttachShadow.call(this, init);
           if (sr && observer && !cleanedUp) {
-            try {
-              observer.observe(sr, MO_OPTIONS);
-            } catch {
-              // ignore
-            }
+            ensureObserveShadowRoot(sr);
             if (!this.isConnected) {
               trackDisconnectedShadowRoot(sr);
             }

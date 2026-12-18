@@ -434,8 +434,7 @@ export function installVirtualWebSocket(
     }
 
     private dispatchErrorAndClose(msg: string): void {
-      this.dispatchEvent(new EventCtor('error'));
-      this.finalizeClose(1006, msg, false);
+      this.finalizeClose(1006, msg, false, true);
     }
 
     private handlePortMessage(raw: unknown): void {
@@ -488,7 +487,12 @@ export function installVirtualWebSocket(
       }
     }
 
-    private finalizeClose(code: number, reason: string, wasClean: boolean): void {
+    private finalizeClose(
+      code: number,
+      reason: string,
+      wasClean: boolean,
+      emitError = false
+    ): void {
       if (this.readyState === VirtualWebSocket.CLOSED) return;
       this.readyState = VirtualWebSocket.CLOSED;
       if (this.closeFallbackTimer) {
@@ -506,6 +510,11 @@ export function installVirtualWebSocket(
           // ignore
         }
         this.port = null;
+      }
+      // WHATWG WebSockets: readyState MUST already be CLOSED before dispatching `error`,
+      // and abnormal closure (1006, !wasClean) dispatches `error` followed by `close` (A4-09).
+      if (emitError || (code === 1006 && !wasClean)) {
+        this.dispatchEvent(new EventCtor('error'));
       }
       this.dispatchEvent(new CloseEventCtor('close', { code, reason, wasClean }));
     }

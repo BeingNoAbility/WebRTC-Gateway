@@ -71,8 +71,7 @@ test('html_injector V8: external boot.js + patch.js (zero inline data-p2p-boot),
     '<!doctype html>' +
     '<!--><!---><!-- fake <head> --!>' +
     '<html data-raw=a"b>c>' +
-    '<template><head>fake</head><script>ignored()</script></template>' +
-    '<svg><head>fake</head><title/><script>svgScript()</script></svg>' +
+    '<template><head>fake</head><svg><head>fake</head><title/><script>svgScript()</script></svg><script>ignored()</script></template>' +
     '<noscript><head>fake</head></noscript>' +
     '<style>/* <head> */</style>' +
     '<head data-expr="a>b" data-sq=\'c>d\'><base href="/sub/"><meta charset="utf-8" /></head>' +
@@ -118,6 +117,22 @@ test('html_injector V8: external boot.js + patch.js (zero inline data-p2p-boot),
   assert.ok(bootJs.startsWith('globalThis.__P2P_GW_BOOT__='));
   assert.ok(!bootJs.includes('</script>'), 'boot.js must escape < as \\u003c');
   assert.ok(bootJs.includes('fresh') && !bootJs.includes('expired'));
+
+  // A3-07: Executable <svg>/<math> outside <template> MUST inject strictly BEFORE <svg>/<math>!
+  const svgBeforeHead = '<!doctype html><html><svg><script>svgScript()</script></svg><head><title>t</title></head></html>';
+  const svgBeforeHeadOut = new TextDecoder().decode(runHtmlInjector([svgBeforeHead]));
+  assert.equal(
+    svgBeforeHeadOut.indexOf('<script src="https://sbx-1.sandbox.example/__p2p_gw__/boot.js"'),
+    svgBeforeHead.indexOf('<svg><script>svgScript()'),
+    'A3-07: snippet must inject strictly before top-level <svg> outside <template>'
+  );
+  const mathBeforeHead = '<!doctype html><html><math><mtext>x</mtext></math><head><title>t</title></head></html>';
+  const mathBeforeHeadOut = new TextDecoder().decode(runHtmlInjector([mathBeforeHead]));
+  assert.equal(
+    mathBeforeHeadOut.indexOf('<script src="https://sbx-1.sandbox.example/__p2p_gw__/boot.js"'),
+    mathBeforeHead.indexOf('<math>'),
+    'A3-07: snippet must inject strictly before top-level <math> outside <template>'
+  );
 
   // Executable <script> before <head> MUST inject strictly BEFORE that <script> so patch runs first!
   const scriptFirst = '<!doctype html><html><script>window.x=1;</script><head><title>t</title></head></html>';
@@ -5403,6 +5418,9 @@ test('Round 3 black-box regressions (Bugs #1, #6, #7): Fail-Closed TURN creds, r
       XMLHttpRequest: FakeParentXHR,
       Request,
       fetch: async (input, init) => {
+        if (init?.method && !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(init.method)) {
+          throw new TypeError(`Invalid HTTP method: ${init.method}`);
+        }
         parentFetchCalls.push({ url: input instanceof Request ? input.url : String(input), method: input instanceof Request ? input.method : init?.method || 'GET' });
         return new Response('from-parent', { status: 200 });
       },
@@ -7641,18 +7659,26 @@ test('Round 7 regressions: WebDAV Destination, User-Agent synthesis, Firefox/Web
       assert.equal(miss, null, 'BUG-03 negative: unregistered POST must fail closed after timeout');
 
       // (g) Post-redirect root nav arming on engines without replacesClientId (Firefox/WebKit):
-      //     P2-1: Hop 1 binds 'hop1-302' as root (moving 'root-2' into prevRootClientId) and arms post-redirect nav;
-      //     Hop 2 arriving with departing clientId='root-2' and rotated resultingClientId='root-3' MUST still promote rootClientId!
+      //     A3-01: armPostRedirectRootNav is strictly path-bound (`expectRedirectTarget`)!
+      //     Hop 1 binds 'hop1-302' as root (moving 'root-2' into prevRootClientId) and arms post-redirect nav;
+      //     Hop 2 arriving with departing clientId='root-2', rotated resultingClientId='root-3', and matching target MUST promote rootClientId!
       reg.bindClient('root-2', 'tab-r7', true);
       reg.bindClient('hop1-302', 'tab-r7', true);
-      reg.armPostRedirectRootNav('tab-r7');
-      const postRedirSess = reg.getBoundSession('root-2', 'root-3', '', true);
+      reg.armPostRedirectRootNav('tab-r7', '/after-302');
+      // Negative: mismatched target path must fail closed and NOT promote rootClientId!
+      const wrongTargetSess = reg.getBoundSession('root-2', 'root-wrong', '', true, Date.now(), '/wrong-target');
+      assert.ok(wrongTargetSess);
+      assert.equal(wrongTargetSess.rootClientId, 'hop1-302', 'A3-01: mismatched redirect target must NOT promote rootClientId');
+      // Re-arm for exact target match:
+      reg.armPostRedirectRootNav('tab-r7', '/after-302');
+      const postRedirSess = reg.getBoundSession('root-2', 'root-3', '', true, Date.now(), '/after-302');
       assert.ok(postRedirSess, 'P2-1: departing prevRootClientId must promote rotated resultingClientId after 3xx');
       assert.equal(postRedirSess.rootClientId, 'root-3');
-      // Path 2: engine passes empty clientId on redirect hop -> consumeExpectedRootNav resolves tab!
-      reg.armPostRedirectRootNav('tab-r7');
-      const consumedRedir = reg.consumeExpectedRootNav();
-      assert.ok(consumedRedir && consumedRedir.tabId === 'tab-r7', 'BUG-03: consumeExpectedRootNav must resolve empty-clientId redirect hop');
+      // Path 2: engine passes empty clientId on redirect hop -> consumeExpectedRootNav resolves tab ONLY for matching target!
+      reg.armPostRedirectRootNav('tab-r7', '/redir-hop-2?ok=1');
+      assert.equal(reg.consumeExpectedRootNav('/other-path'), null, 'A3-01: consumeExpectedRootNav must reject mismatched redirect target');
+      const consumedRedir = reg.consumeExpectedRootNav('/redir-hop-2?ok=1');
+      assert.ok(consumedRedir && consumedRedir.tabId === 'tab-r7', 'BUG-03: consumeExpectedRootNav must resolve empty-clientId redirect hop for exact target');
 
       // P2-1: clearChildNavExpectation returns `{ isRoot }` so bound-clientId same-frame POST promotes resultingClientId
       //       on engines without replacesClientId (while child iframe returns `{ isRoot: false }`).
@@ -7665,8 +7691,8 @@ test('Round 7 regressions: WebDAV Destination, User-Agent synthesis, Firefox/Web
 
       // On Chromium (engineSupportsReplacesClientId === true), armPostRedirectRootNav is a no-op.
       reg.getBoundSession('root-3', 'root-4', 'root-3', true); // flips engineSupportsReplacesClientId = true
-      reg.armPostRedirectRootNav('tab-r7');
-      assert.equal(reg.consumeExpectedRootNav(), null);
+      reg.armPostRedirectRootNav('tab-r7', '/noop-chromium');
+      assert.equal(reg.consumeExpectedRootNav('/noop-chromium'), null);
     } finally {
       ch.port1.close();
       ch.port2.close();
@@ -11909,12 +11935,14 @@ test('v5.0.4 Round 2 Hardening: object_embed_patch Fail-Closed response validati
       headers: new Headers({ 'content-type': 'image/svg+xml', 'content-disposition': 'inline; filename="report, 2026.svg"' }),
     };
     assert.deepEqual(objMod.validateObjectEmbedResponse(validInlineCommaCdResp, swOrigin, ''), { ok: true, effectiveMime: 'image/svg+xml' });
-    // Active fallbackType MUST NOT be adopted when Content-Type is empty, whereas non-active PDF fallbackType IS adopted
+    // A3-03: Strict Fail-Closed allowlist rejects empty Content-Type sniffing (never falls back to
+    // empty MIME or active document fallbackType), while non-active PDF fallbackType IS adopted:
     const emptyCtResp = { ok: true, type: 'basic', url: `${swOrigin}/raw`, headers: new Headers() };
-    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'text/html'), { ok: true, effectiveMime: '' });
-    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'image/svg+xml'), { ok: true, effectiveMime: '' });
-    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'text/xsl'), { ok: true, effectiveMime: '' });
-    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'application/pdf, text/html'), { ok: true, effectiveMime: '' });
+    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, ''), { ok: false });
+    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'text/html'), { ok: false });
+    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'image/svg+xml'), { ok: false });
+    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'text/xsl'), { ok: false });
+    assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'application/pdf, text/html'), { ok: false });
     assert.deepEqual(objMod.validateObjectEmbedResponse(emptyCtResp, swOrigin, 'application/pdf'), { ok: true, effectiveMime: 'application/pdf' });
     // Round 3: text/xsl + CSP sandbox MUST reject both directly and via empty-CT fallbackType:
     const xslSandboxResp = {
@@ -12057,9 +12085,9 @@ test('v5.0.4 Round 2 Hardening: object_embed_patch Fail-Closed response validati
           {
             ok: true,
             type: 'basic',
-            url: `${swOrigin}/inline-note.html`,
+            url: `${swOrigin}/inline-note.svg`,
             headers: new Headers({
-              'content-type': 'text/html',
+              'content-type': 'image/svg+xml',
               'content-disposition': fetchMod.resolveEffectiveContentDisposition([
                 'inline; note="x; filename=\\"é\\""',
               ]),
@@ -12069,7 +12097,7 @@ test('v5.0.4 Round 2 Hardening: object_embed_patch Fail-Closed response validati
           ''
         ).ok,
         true,
-        'inline with quoted note containing ; filename="é" MUST stay balanced and pass object validation'
+        'inline with quoted note containing ; filename="é" MUST stay balanced and pass object validation for image/svg+xml'
       );
       assert.equal(
         fetchMod.sanitizeContentDisposition('attachment; note="x; filename=\\"a.html\\""; filename="é.html"'),
@@ -12180,10 +12208,11 @@ test('v5.0.4 Round 2 Hardening: object_embed_patch Fail-Closed response validati
         false
       );
 
-      // Gateway-only HTML CSP (`frame-ancestors ...; object-src blob: data:`) on CSP-less text/html remains allowed:
+      // A3-03: Strict Fail-Closed allowlist rejects ALL active non-SVG documents (including plain text/html,
+      // application/xhtml+xml, text/xml) so unpatched scripts can NEVER execute in a same-origin blob: <object>!
       const builtPlainHtml = fetchMod.buildSafeResponseHeaders(
         [{ name: 'content-type', value: 'text/html; charset=utf-8' }],
-        { stripContentLength: false, rewriteCsp: true, frameAncestorsOrigin: portalOrigin, swOrigin, backendOrigin }
+        { stripContentLength: false, rewriteCsp: false, swOrigin, backendOrigin }
       );
       assert.deepEqual(
         objMod.validateObjectEmbedResponse(
@@ -12191,7 +12220,7 @@ test('v5.0.4 Round 2 Hardening: object_embed_patch Fail-Closed response validati
           swOrigin,
           ''
         ),
-        { ok: true, effectiveMime: 'text/html; charset=utf-8' }
+        { ok: false }
       );
 
       // WHATWG Fetch §4.6 header folding & quote-aware parameter parsing:
@@ -13294,37 +13323,30 @@ test('v5.0.4 Round 2 Hardening: object_embed_patch Fail-Closed response validati
       await flush();
       assert.ok(revokedUrls.includes(bRedir));
 
+      // A3-03: Strict Fail-Closed allowlist rejects BOTH active text/html (even with gateway-only CSP)
+      // AND missing Content-Type (blocking MIME sniffing into active HTML/script), cancelling bodies!
       const gwHtmlCspEl = new FakeObjectElement();
       rootBody.appendChild(gwHtmlCspEl);
       gwHtmlCspEl.data = '/html-gw-csp.html';
       await flush();
-      assert.ok(
-        gwHtmlCspEl.getAttribute('data')?.startsWith(`blob:${swOrigin}/`),
-        'HTML response carrying ONLY gateway-injected frame-ancestors + object-src blob: data: MUST remain allowed'
+      assert.equal(
+        gwHtmlCspEl.getAttribute('data'),
+        null,
+        'A3-03: active text/html MUST be rejected Fail-Closed in <object> (never rendered via blob:)'
       );
-      const bGwHtml = gwHtmlCspEl.getAttribute('data');
-      gwHtmlCspEl.isConnected = false;
-      moCallback([{ type: 'childList', addedNodes: [], removedNodes: [gwHtmlCspEl] }]);
-      await flush();
-      assert.ok(revokedUrls.includes(bGwHtml));
+      assert.ok(cancelledBodies.some((u) => u.endsWith('/html-gw-csp.html')));
 
       const emptyCtEl = new FakeObjectElement();
       emptyCtEl._attrs.set('type', 'text/html');
       rootBody.appendChild(emptyCtEl);
       emptyCtEl.data = '/empty-ct-no-nosniff';
       await flush();
-      const emptyCtBlob = emptyCtEl.getAttribute('data');
-      assert.ok(emptyCtBlob?.startsWith(`blob:${swOrigin}/`));
-      const meta = createdBlobs.find((b) => b.url === emptyCtBlob);
       assert.equal(
-        meta?.type,
-        '',
-        'Missing Content-Type without nosniff MUST NOT adopt active-document fallbackType (text/html)'
+        emptyCtEl.getAttribute('data'),
+        null,
+        'A3-03: missing Content-Type MUST be rejected Fail-Closed in <object> (no MIME sniffing)'
       );
-      emptyCtEl.isConnected = false;
-      moCallback([{ type: 'childList', addedNodes: [], removedNodes: [emptyCtEl] }]);
-      await flush();
-      assert.ok(revokedUrls.includes(emptyCtBlob));
+      assert.ok(cancelledBodies.some((u) => u.endsWith('/empty-ct-no-nosniff')));
     }
 
     // 2F. Shadow DOM resource lifecycle:
