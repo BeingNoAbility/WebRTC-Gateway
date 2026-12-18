@@ -66,9 +66,14 @@ function isValidTurnUrl(raw) {
 }
 
 function isValidProxyUrl(raw) {
-  const trimmed = String(raw ?? '').trim()
+  const rawStr = String(raw ?? '')
+  if (ASCII_CTL_RE.test(rawStr)) return false
+  const trimmed = rawStr.trim()
   if (!trimmed) return true
-  if (ASCII_CTL_RE.test(trimmed) || /\s/.test(trimmed)) return false
+  if (/\s/.test(trimmed)) return false
+  // Reject malformed empty trailing port like `http://proxy.example.com:` before WHATWG normalization drops `:`.
+  const authMatch = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(trimmed)
+  if (!authMatch || authMatch[1].endsWith(':')) return false
   let parsed
   try {
     parsed = new URL(trimmed)
@@ -899,7 +904,7 @@ export function generateConfigBundle(rawInput = {}) {
   const accessSecret = String(input.accessSecret ?? '')
   const turnPass = String(input.turnPass ?? '')
 
-  if (!NODE_ID_RE.test(nodeId) || nodeId.startsWith('sbx-')) {
+  if (!NODE_ID_RE.test(nodeId) || nodeId.startsWith('sbx-') || nodeId.includes('..')) {
     issues.push({ level: 'error', code: 'invalid_node_id' })
   }
 
@@ -993,6 +998,11 @@ export function generateConfigBundle(rawInput = {}) {
       // tier2_samesite
       if (!isValidHostPort(sameSiteBase) || !sameSiteBase.includes('.')) {
         issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
+      } else if (
+        isValidHostPort(portalHostPort) &&
+        approximateRegistrableDomain(portalHostPort) !== approximateRegistrableDomain(sameSiteBase)
+      ) {
+        issues.push({ level: 'error', code: 'tier2_samesite_diff_root_domain' })
       }
       sandboxOrigin = `https://*.${sameSiteBase}`
       const sbxParts = splitHostAndPort(sameSiteBase)
@@ -1173,8 +1183,11 @@ export function generateConfigBundle(rawInput = {}) {
   }
 
   const targetIsHttps = /^https:\/\//i.test(resolvedTargetUrl)
+  if (input.agentTargetKind === 'https_selfsigned' && !targetIsHttps) {
+    issues.push({ level: 'error', code: 'selfsigned_requires_https_target' })
+  }
   const insecureTarget =
-    input.agentTargetKind === 'https_selfsigned' ||
+    (input.agentTargetKind === 'https_selfsigned' && targetIsHttps) ||
     (isReverseProxyTarget && targetIsHttps && Boolean(input.agentProxyInsecureTarget))
 
   let dockerTargetUrl = resolvedTargetUrl
@@ -1216,7 +1229,8 @@ export function generateConfigBundle(rawInput = {}) {
 
   const upstreamHost = isTargetMode ? String(input.upstreamHost || '').trim() : ''
   const sni = isTargetMode && targetIsHttps ? String(input.sni || '').trim() : ''
-  const proxyUrl = isTargetMode ? String(input.proxyUrl || '').trim() : ''
+  const rawProxyUrl = isTargetMode ? String(input.proxyUrl ?? '') : ''
+  const proxyUrl = rawProxyUrl.trim()
 
   if (upstreamHost && !isValidHostPort(upstreamHost.toLowerCase())) {
     issues.push({ level: 'error', code: 'invalid_upstream_host' })
@@ -1224,7 +1238,7 @@ export function generateConfigBundle(rawInput = {}) {
   if (sni && !isValidHostnameOnly(sni.toLowerCase())) {
     issues.push({ level: 'error', code: 'invalid_sni' })
   }
-  if (proxyUrl && !isValidProxyUrl(proxyUrl)) {
+  if (rawProxyUrl && !isValidProxyUrl(rawProxyUrl)) {
     issues.push({ level: 'error', code: 'invalid_proxy_url' })
   }
 

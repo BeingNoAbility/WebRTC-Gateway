@@ -1013,3 +1013,149 @@ test('ConfigGenerator v5.0.5 (A5-02 & A5-08): SNI port reject, RFC 7065 TURN/pro
   assert.match(dockerFile.agent.yaml, /file_path: "\/srv\/share\/manual-v2\.pdf"/)
   assert.match(dockerFile.agent.dockerCompose, /\/data\/docs\/manual-v2\.pdf:\/srv\/share\/manual-v2\.pdf:ro/)
 })
+
+test('ConfigGenerator v5.1 Wave 1 (TD-GO-05): single-source config_validation_vectors.json parity with Go', () => {
+  const vectorsPath = path.join(repoRoot, 'test', 'fixtures', 'config_validation_vectors.json')
+  const vec = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'))
+
+  // 1. node_id parity (empty/whitespace falls back to default 'my-app' in UI, so test non-empty invalid vectors via generateConfigBundle)
+  for (const okId of vec.node_id.valid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { nodeId: okId }))
+    assert.equal(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_node_id'),
+      false,
+      `node_id.valid ${JSON.stringify(okId)} must not emit invalid_node_id`,
+    )
+  }
+  for (const badId of vec.node_id.invalid) {
+    if (badId.trim() === '') continue
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { nodeId: badId }))
+    assert.ok(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_node_id'),
+      `node_id.invalid ${JSON.stringify(badId)} must emit invalid_node_id`,
+    )
+  }
+
+  // 2. secret (bearer >=16B & access) parity
+  for (const okSig of vec.secret.bearer_valid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { signalSecret: okSig }))
+    assert.equal(
+      out.issues.some((i) => i.level === 'error' && i.code.includes('signal_secret')),
+      false,
+      `secret.bearer_valid ${JSON.stringify(okSig)} must pass`,
+    )
+  }
+  for (const badSig of vec.secret.bearer_invalid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { signalSecret: badSig }))
+    assert.ok(
+      out.issues.some((i) => i.level === 'error' && i.code.includes('signal_secret')),
+      `secret.bearer_invalid ${JSON.stringify(badSig)} must fail`,
+    )
+  }
+  for (const okAcc of vec.secret.access_valid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { accessSecret: okAcc }))
+    assert.equal(
+      out.issues.some((i) => i.level === 'error' && i.code.includes('access_secret')),
+      false,
+      `secret.access_valid ${JSON.stringify(okAcc)} must pass`,
+    )
+  }
+  for (const badAcc of vec.secret.access_invalid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { accessSecret: badAcc }))
+    assert.ok(
+      out.issues.some((i) => i.level === 'error' && i.code.includes('access_secret')),
+      `secret.access_invalid ${JSON.stringify(badAcc)} must fail`,
+    )
+  }
+
+  // 3. turn_url parity
+  for (const okTurn of vec.turn_url.valid) {
+    const out = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        enableTurn: true,
+        turnUrl: okTurn,
+        turnUser: 'relay-user',
+        turnPass: 'turn-secret-123456',
+      }),
+    )
+    assert.equal(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_turn_url'),
+      false,
+      `turn_url.valid ${JSON.stringify(okTurn)} must pass`,
+    )
+  }
+  for (const badTurn of vec.turn_url.invalid) {
+    const out = generateConfigBundle(
+      withTestSecrets('tier1-dual-domain', {
+        enableTurn: true,
+        turnUrl: badTurn,
+        turnUser: 'relay-user',
+        turnPass: 'turn-secret-123456',
+      }),
+    )
+    assert.ok(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_turn_url'),
+      `turn_url.invalid ${JSON.stringify(badTurn)} must fail`,
+    )
+  }
+
+  // 4. proxy_url parity
+  for (const okProxy of vec.proxy_url.valid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { proxyUrl: okProxy }))
+    assert.equal(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_proxy_url'),
+      false,
+      `proxy_url.valid ${JSON.stringify(okProxy)} must pass`,
+    )
+  }
+  for (const badProxy of vec.proxy_url.invalid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { proxyUrl: badProxy }))
+    assert.ok(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_proxy_url'),
+      `proxy_url.invalid ${JSON.stringify(badProxy)} must fail`,
+    )
+  }
+
+  // 5. upstream_host parity
+  for (const okHost of vec.upstream_host.valid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { upstreamHost: okHost }))
+    assert.equal(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_upstream_host'),
+      false,
+      `upstream_host.valid ${JSON.stringify(okHost)} must pass`,
+    )
+  }
+  for (const badHost of vec.upstream_host.invalid) {
+    const out = generateConfigBundle(withTestSecrets('tier1-dual-domain', { upstreamHost: badHost }))
+    assert.ok(
+      out.issues.some((i) => i.level === 'error' && i.code === 'invalid_upstream_host'),
+      `upstream_host.invalid ${JSON.stringify(badHost)} must fail`,
+    )
+  }
+
+  // 6. Fail-Closed CLI contradiction parity with Wave 1 Go `-check`:
+  //    (a) https_selfsigned mode with plaintext http:// target MUST emit error & never write insecure_target: true on http://
+  const badSelfSigned = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      agentTargetKind: 'https_selfsigned',
+      targetUrl: 'http://192.0.2.10:8080',
+    }),
+  )
+  assert.ok(
+    badSelfSigned.issues.some((i) => i.level === 'error' && i.code === 'selfsigned_requires_https_target'),
+    'https_selfsigned with http:// targetUrl must emit selfsigned_requires_https_target error',
+  )
+  assert.doesNotMatch(badSelfSigned.agent.yaml, /insecure_target:\s*true/)
+
+  //    (b) tier2_samesite mode with distinct registrable root domain MUST emit error (Go rejects -allow-same-site-sandbox cross-site)
+  const badSameSite = generateConfigBundle(
+    withTestSecrets('tier2-single-domain', {
+      portalDomain: 'portal.example.com',
+      sameSiteSandboxBase: 'sandbox.example.net',
+    }),
+  )
+  assert.ok(
+    badSameSite.issues.some((i) => i.level === 'error' && i.code === 'tier2_samesite_diff_root_domain'),
+    'tier2_samesite with cross-site sandbox base must emit tier2_samesite_diff_root_domain error',
+  )
+})

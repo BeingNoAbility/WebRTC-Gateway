@@ -192,6 +192,30 @@ http://127.0.0.1:18082 {
 }
 ```
 
+### 3.3 Nginx `proxy_cookie_domain` 归一化前端回显的沙箱 Cookie 域
+
+部分自托管应用（例如 `code-server` 登录表单通过隐藏字段回传浏览器 `location.href` 而非读取 `Host` 头）会在登录响应中下发 `Set-Cookie: ...; Domain=<sandboxHost>`。由于网关坚持纯管道边界且 `ProxyCookieJar` 严格拒收与目标主机不匹配的外部 `Domain` 属性，可在本机回环 Nginx 中使用 `proxy_cookie_domain` 将沙箱域归一化为本机目标主机名：
+
+```nginx
+# /etc/nginx/conf.d/p2p-cookie-domain.conf
+server {
+    listen 127.0.0.1:18085;
+    server_name _;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        # 将上游回显的跨站沙箱主机名改写为 Agent 目标主机，使 ProxyCookieJar 正常接管该会话 Cookie
+        proxy_cookie_domain ~\.sandbox\.example\.net$ 127.0.0.1;
+        proxy_cookie_domain ~\.localhost$ 127.0.0.1;
+    }
+}
+```
+
 > [!WARNING]
 > 使用 Nginx `sub_filter` 时必须设置 `proxy_set_header Accept-Encoding "";`，否则后端返回 `gzip` / `br` 压缩体会导致字符串替换静默失效。关闭上游与本机反代之间的压缩不会造成公网带宽浪费——Agent 在经过 P2P 隧道发送给浏览器前会自动协商端到端原生流式 `gzip` 压缩。
 
