@@ -154,7 +154,7 @@ for (const readme of ['README.md', 'README_en.md']) {
     {
       label: 'release status bold version tag',
       regex: new RegExp(`(>\\s*\\*\\*(?:版本状态|Release Status)\\*\\*[^\\n]*?)\\*\\*v${SEMVER_STR}\\*\\*`, 'g'),
-      replace: `$1**${newTag}**`,
+      replace: (_m, prefix) => `${prefix}**${newTag}**`,
     },
   ]);
 }

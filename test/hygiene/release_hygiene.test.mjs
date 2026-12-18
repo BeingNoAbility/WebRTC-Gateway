@@ -329,11 +329,21 @@ test('Release hygiene gate (A5-05 & A5-08): rejects unknown/incomplete CLI args,
 
     // A5-08: bump-version anchors README bold version replacement strictly to the status callout line
     const readmePath = path.join(tmpRoot, 'README.md');
+    const readmeEnPath = path.join(tmpRoot, 'README_en.md');
     fs.appendFileSync(readmePath, '\nNote: historical milestone **v5.0.0** must not be overwritten.\n');
     runBump(['5.9.0'], { BUMP_ROOT_DIR: tmpRoot });
     const bumpedReadme = fs.readFileSync(readmePath, 'utf8');
+    const bumpedReadmeEn = fs.readFileSync(readmeEnPath, 'utf8');
+    assert.ok(bumpedReadme.includes('> **版本状态**：'), 'README.md must preserve status callout prefix');
+    assert.ok(!bumpedReadme.includes('$1'), 'README.md must not contain literal $1 placeholder');
     assert.ok(bumpedReadme.includes('**v5.9.0**'), 'status callout must update to v5.9.0');
     assert.ok(bumpedReadme.includes('historical milestone **v5.0.0**'), 'non-status bold version must NOT be mutated');
+    assert.ok(bumpedReadmeEn.includes('> **Release Status**:'), 'README_en.md must preserve status callout prefix');
+    assert.ok(!bumpedReadmeEn.includes('$1'), 'README_en.md must not contain literal $1 placeholder');
+    // Consecutive second bump must also succeed idempotently against the preserved callout line
+    runBump(['5.9.1'], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(fs.readFileSync(readmePath, 'utf8').includes('**v5.9.1**'));
+    assert.ok(fs.readFileSync(readmeEnPath, 'utf8').includes('**v5.9.1**'));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
