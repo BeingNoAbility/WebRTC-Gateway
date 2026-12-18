@@ -6,10 +6,11 @@
  *   in Portal TunnelBridge & Go DestinationPolicy) so it never leaks to upstream servers.
  */
 
+import { GATEWAY_INTERNAL_HEADERS } from './http_headers';
 import { isRecord } from './ipc';
 
-export const UPLOAD_PROGRESS_HEADER = 'x-p2p-upload-id';
-export const BODY_LENGTH_HEADER = 'x-p2p-body-length';
+export const UPLOAD_PROGRESS_HEADER = GATEWAY_INTERNAL_HEADERS.UPLOAD_ID;
+export const BODY_LENGTH_HEADER = GATEWAY_INTERNAL_HEADERS.BODY_LENGTH;
 export const UPLOAD_PROGRESS_CHANNEL = '__p2p_gw_xhr_up__';
 
 const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;

@@ -21,6 +21,21 @@ export function isNonHttpScheme(rawUrl: string): boolean {
   return NON_HTTP_SCHEMES_RE.test(rawUrl);
 }
 
+/**
+ * Detects whether a URL (resolved against optional `baseHref`) carries authority credentials
+ * (`username` or `password`), so Worker/SharedWorker wrappers can preserve browser credential
+ * rejection verbatim before `rewriteBackendUrl()` would strip userinfo.
+ */
+export function hasUrlCredentials(rawUrl: string, baseHref = ''): boolean {
+  try {
+    const trimmed = rawUrl.trim();
+    const parsed = baseHref ? new URL(trimmed, baseHref) : new URL(trimmed);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return false;
+  }
+}
+
 function parseCurrentOriginUrl(currentOrigin: string): URL | null {
   if (!currentOrigin || currentOrigin === 'null') return null;
   try {
@@ -50,7 +65,9 @@ function resolveEffectiveBase(ctx: UrlRewriteContext): { curUrl: URL; baseHref: 
     return {
       curUrl,
       baseHref: resolvedBase.href,
-      crossOriginBase: resolvedBase.origin !== curUrl.origin,
+      crossOriginBase:
+        resolvedBase.origin !== curUrl.origin ||
+        (resolvedBase.protocol !== 'http:' && resolvedBase.protocol !== 'https:'),
     };
   } catch {
     return { curUrl, baseHref: curBase, crossOriginBase: false };

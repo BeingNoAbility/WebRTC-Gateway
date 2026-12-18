@@ -292,6 +292,12 @@ sw.addEventListener('message', (event: ExtendableMessageEvent) => {
     return;
   }
 
+  if (data.type === 'SW_REGISTER_MODULE_WORKER') {
+    const target = typeof data.target === 'string' ? data.target : '';
+    registry.registerModuleWorkerHint(clientId, target);
+    return;
+  }
+
   if (data.type === 'SW_COOKIE_MUTATE') {
     const rawMuts = Array.isArray(data.mutations) ? data.mutations.filter(isClientCookieMutation) : [];
     const seq = typeof data.seq === 'number' ? data.seq : undefined;

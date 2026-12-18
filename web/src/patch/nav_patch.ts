@@ -1,6 +1,16 @@
 import { isRecord } from '../shared/ipc';
-import { extractRawSearch, resolvePortalPopupUrl, rewriteBackendUrl } from '../shared/url_rewrite';
-import { makeRewriteCtx, type PrivateSWHandle, type RuntimePatchConfig } from './types';
+import {
+  extractRawSearch,
+  hasUrlCredentials,
+  resolvePortalPopupUrl,
+  rewriteBackendUrl,
+} from '../shared/url_rewrite';
+import {
+  PATCHED_WORKER_SYM,
+  makeRewriteCtx,
+  type PrivateSWHandle,
+  type RuntimePatchConfig,
+} from './types';
 
 const MAX_CONCURRENT_DOWNLOAD_IFRAMES = 16;
 const DOWNLOAD_IFRAME_CLEANUP_MS = 60_000;
@@ -47,15 +57,16 @@ export function dedupeWebKitWorkerUrl(
   now = Date.now(),
   windowMs = WEBKIT_WORKER_COALESCE_WINDOW_MS
 ): string {
-  if (!rawUrl || !baseHref || !pageOrigin) return rawUrl;
+  if (!baseHref || !pageOrigin) return rawUrl;
+  const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl, baseHref);
+    parsed = new URL(trimmed, baseHref);
   } catch {
     return rawUrl;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return rawUrl;
-  if (parsed.origin !== pageOrigin) return rawUrl;
+  if (parsed.origin !== pageOrigin || parsed.username || parsed.password) return rawUrl;
   if (parsed.pathname.startsWith('/__p2p_gw__/')) return rawUrl;
 
   const canonical = `${parsed.origin}${parsed.pathname}${extractRawSearch(parsed)}`;
@@ -75,9 +86,16 @@ export function dedupeWebKitWorkerUrl(
   }
   const n = ++existing.count;
   existing.expiresAt = now + windowMs;
-  const hashIdx = rawUrl.indexOf('#');
-  const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
-  const hashPart = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+  // Empty (`""`) and hash-only (`"#sub"`) references inherit `baseHref`'s path & query string;
+  // materialize from `parsed` so splicing `__p2p_gw_wk=<n>` never drops base query params.
+  let baseTarget = trimmed;
+  if (!baseTarget || baseTarget.startsWith('#')) {
+    const rel = `${parsed.pathname}${extractRawSearch(parsed)}${parsed.hash}`;
+    baseTarget = rel.startsWith('//') ? `${parsed.origin}${rel}` : rel;
+  }
+  const hashIdx = baseTarget.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? baseTarget.slice(0, hashIdx) : baseTarget;
+  const hashPart = hashIdx >= 0 ? baseTarget.slice(hashIdx) : '';
   const qIdx = beforeHash.indexOf('?');
   const sep = qIdx === -1 ? '?' : beforeHash.endsWith('?') || beforeHash.endsWith('&') ? '' : '&';
   return `${beforeHash}${sep}__p2p_gw_wk=${n}${hashPart}`;
@@ -96,6 +114,21 @@ function toSameOriginGatewaySubTarget(
     const parsed = new URL(rewritten, document.baseURI);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.origin !== location.origin) return null;
+    if (parsed.pathname.startsWith('/__p2p_gw__/')) return null;
+    return `${parsed.pathname}${extractRawSearch(parsed)}`;
+  } catch {
+    return null;
+  }
+}
+
+function toModuleWorkerHintTarget(rewrittenUrl: string, baseHref: string): string | null {
+  if (!location.origin || location.origin === 'null') return null;
+  const trimmed = rewrittenUrl.trim();
+  try {
+    const parsed = baseHref ? new URL(trimmed, baseHref) : new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.origin !== location.origin) return null;
+    if (parsed.username || parsed.password) return null;
     if (parsed.pathname.startsWith('/__p2p_gw__/')) return null;
     return `${parsed.pathname}${extractRawSearch(parsed)}`;
   } catch {
@@ -510,9 +543,10 @@ export function installNavigationPatch(
   }
 
   // Register same-origin `blob:` Worker URLs with SW for exact per-tab binding (also supports Tier 2 multi-tab),
-  // rewrite explicit backend-origin Worker script URLs without mutating Blob payloads, and on WebKit ONLY
-  // dedupe concurrent colliding spawns (#2..N) of identical same-origin HTTP(S) Worker URLs so WebKit's
-  // in-flight request coalescing never drops the SW controller and leaks to Signaling (B2-F02).
+  // notify SW when spawning `{ type: 'module' }` HTTP(S) Workers (since top-level module workers use
+  // `mode: 'same-origin'` per HTML §10.2.5), rewrite explicit backend-origin Worker script URLs without
+  // mutating Blob payloads, and on WebKit ONLY dedupe concurrent colliding spawns (#2..N) of identical
+  // same-origin HTTP(S) Worker URLs so WebKit's in-flight request coalescing never drops the SW controller (B2-F02).
   if (typeof window.Worker === 'function' && swHandle) {
     const OrigWorker = window.Worker;
     const isWebKit = isWebKitEngine();
@@ -522,23 +556,69 @@ export function installNavigationPatch(
       scriptURL: string | URL,
       options?: WorkerOptions
     ): Worker {
+      if (!new.target) {
+        throw new TypeError(
+          "Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+        );
+      }
+      if (arguments.length === 0) {
+        return Reflect.construct(OrigWorker, [], new.target) as Worker;
+      }
       const raw = String(scriptURL);
-      if (raw.startsWith(`blob:${location.origin}/`)) {
+      const trimmedRaw = raw.trim();
+      if (
+        location.origin &&
+        location.origin !== 'null' &&
+        trimmedRaw.startsWith(`blob:${location.origin}/`)
+      ) {
+        const worker = Reflect.construct(
+          OrigWorker,
+          arguments.length < 2 ? [scriptURL] : [scriptURL, options],
+          new.target
+        ) as Worker;
         try {
-          swHandle.getController()?.postMessage({ type: 'SW_REGISTER_BLOB_WORKER', blobUrl: raw });
+          swHandle.getController()?.postMessage({
+            type: 'SW_REGISTER_BLOB_WORKER',
+            blobUrl: trimmedRaw,
+          });
         } catch {
           // ignore
         }
-        return new OrigWorker(scriptURL, options);
+        return worker;
       }
       const ctx = makeRewriteCtx(cfg);
-      const rewritten = rewriteBackendUrl(raw, ctx);
-      const finalUrl = isWebKit
-        ? dedupeWebKitWorkerUrl(rewritten, ctx.baseHref || location.href, location.origin, webkitDedupeState)
-        : rewritten;
-      return new OrigWorker(finalUrl !== raw ? finalUrl : scriptURL, options);
+      const baseHref = ctx.baseHref || location.href;
+      const hasCredentials = hasUrlCredentials(raw, baseHref);
+      const rewritten = hasCredentials ? raw : rewriteBackendUrl(raw, ctx);
+      const finalUrl =
+        !hasCredentials && isWebKit
+          ? dedupeWebKitWorkerUrl(rewritten, baseHref, location.origin, webkitDedupeState)
+          : rewritten;
+      const nextArg = finalUrl !== raw ? finalUrl : scriptURL;
+      const worker = Reflect.construct(
+        OrigWorker,
+        arguments.length < 2 ? [nextArg] : [nextArg, options],
+        new.target
+      ) as Worker;
+      if (!hasCredentials) {
+        try {
+          if (options && typeof options === 'object' && options.type === 'module') {
+            const subTarget = toModuleWorkerHintTarget(rewritten, baseHref);
+            if (subTarget) {
+              swHandle.getController()?.postMessage({
+                type: 'SW_REGISTER_MODULE_WORKER',
+                target: subTarget,
+              });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return worker;
     } as unknown as typeof Worker;
     PatchedWorker.prototype = OrigWorker.prototype;
+    Object.defineProperty(PatchedWorker, PATCHED_WORKER_SYM, { value: true });
     try {
       Object.setPrototypeOf(PatchedWorker, OrigWorker);
     } catch {
@@ -549,6 +629,90 @@ export function installNavigationPatch(
         configurable: true,
         writable: true,
         value: PatchedWorker,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // Wrap `window.SharedWorker` symmetrically (URL rewrite, `blob:` tab binding, and `{ type: 'module' }` hint).
+  const sharedWorkerGlobal = window as unknown as { SharedWorker?: typeof SharedWorker };
+  if (typeof sharedWorkerGlobal.SharedWorker === 'function' && swHandle) {
+    const OrigSharedWorker = sharedWorkerGlobal.SharedWorker;
+    const PatchedSharedWorker = function (
+      this: unknown,
+      scriptURL: string | URL,
+      options?: string | WorkerOptions
+    ): SharedWorker {
+      if (!new.target) {
+        throw new TypeError(
+          "Failed to construct 'SharedWorker': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+        );
+      }
+      if (arguments.length === 0) {
+        return Reflect.construct(OrigSharedWorker, [], new.target) as SharedWorker;
+      }
+      const raw = String(scriptURL);
+      const trimmedRaw = raw.trim();
+      if (
+        location.origin &&
+        location.origin !== 'null' &&
+        trimmedRaw.startsWith(`blob:${location.origin}/`)
+      ) {
+        const worker = Reflect.construct(
+          OrigSharedWorker,
+          arguments.length < 2 ? [scriptURL] : [scriptURL, options],
+          new.target
+        ) as SharedWorker;
+        try {
+          swHandle.getController()?.postMessage({
+            type: 'SW_REGISTER_BLOB_WORKER',
+            blobUrl: trimmedRaw,
+          });
+        } catch {
+          // ignore
+        }
+        return worker;
+      }
+      const ctx = makeRewriteCtx(cfg);
+      const baseHref = ctx.baseHref || location.href;
+      const hasCredentials = hasUrlCredentials(raw, baseHref);
+      const rewritten = hasCredentials ? raw : rewriteBackendUrl(raw, ctx);
+      const nextArg = rewritten !== raw ? rewritten : scriptURL;
+      const worker = Reflect.construct(
+        OrigSharedWorker,
+        arguments.length < 2 ? [nextArg] : [nextArg, options],
+        new.target
+      ) as SharedWorker;
+      if (!hasCredentials) {
+        try {
+          if (options && typeof options === 'object' && options.type === 'module') {
+            const subTarget = toModuleWorkerHintTarget(rewritten, baseHref);
+            if (subTarget) {
+              swHandle.getController()?.postMessage({
+                type: 'SW_REGISTER_MODULE_WORKER',
+                target: subTarget,
+              });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return worker;
+    } as unknown as typeof SharedWorker;
+    PatchedSharedWorker.prototype = OrigSharedWorker.prototype;
+    Object.defineProperty(PatchedSharedWorker, PATCHED_WORKER_SYM, { value: true });
+    try {
+      Object.setPrototypeOf(PatchedSharedWorker, OrigSharedWorker);
+    } catch {
+      // ignore
+    }
+    try {
+      Object.defineProperty(window, 'SharedWorker', {
+        configurable: true,
+        writable: true,
+        value: PatchedSharedWorker,
       });
     } catch {
       // ignore

@@ -758,17 +758,91 @@ test('A4-03 & A4-11: Cross-realm isRequestLike, Gecko arrayBuffer rebuild, ESM w
   assert.ok(rebuilt instanceof Request);
   assert.equal(await rebuilt.text(), 'hello-gecko');
 
-  // html_injector.ts ESM Worker inline fetch patch materializes body via arrayBuffer() on Gecko
-  // without requiring `u.body != null`:
+  // html_injector.ts ESM Worker bootstrap imports bundled worker_esm_patch (which delegates to
+  // rebuildPatchedRequest and materializes Gecko Request body via arrayBuffer() even when body is undefined):
   const workerOut = htmlMod.injectWorkerBootstrap(
     'export default 1;\n',
     'https://sbx.sandbox.example',
-    { backendOrigin: 'http://192.0.2.10:8080' }
+    { backendOrigin: 'http://192.0.2.10:8080' },
+    { isModule: true }
   );
   assert.ok(
-    workerOut.includes("if(__gk&&!hb&&bm&&typeof u.arrayBuffer==='function')"),
-    'A4-03: ESM Worker fetch patch must materialize body via arrayBuffer() on Gecko even when u.body is undefined'
+    workerOut.includes(
+      'import "https://sbx.sandbox.example/__p2p_gw__/assets/worker_esm_patch.js#p2p_b=http%3A%2F%2F192.0.2.10%3A8080";'
+    ) && !workerOut.includes('worker_boot.js'),
+    'TD-FE-07: ESM Worker bootstrap must statically import bundled worker_esm_patch with #p2p_b= fragment'
   );
+  {
+    const origFetch = globalThis.fetch;
+    const origReq = globalThis.Request;
+    const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origCfg = globalThis.__P2P_GW_WORKER_CFG__;
+    const origFlag = globalThis.__P2P_GW_ESM_PATCH__;
+    const origInstalled = globalThis.__P2P_GW_PATCH_INSTALLED__;
+    const captured = [];
+    class BrowserLikeRequest extends origReq {
+      constructor(u, init) {
+        super(typeof u === 'string' ? new URL(u, 'https://sbx.sandbox.example/w.mjs').href : u, init);
+      }
+    }
+    try {
+      delete globalThis.__P2P_GW_ESM_PATCH__;
+      delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { origin: 'https://sbx.sandbox.example', href: 'https://sbx.sandbox.example/w.mjs' },
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0' },
+      });
+      globalThis.Request = BrowserLikeRequest;
+      globalThis.fetch = async (req) => {
+        captured.push(req);
+        return new Response('ok');
+      };
+      globalThis.__P2P_GW_WORKER_CFG__ = {
+        currentOrigin: 'https://sbx.sandbox.example',
+        backendOrigin: 'http://192.0.2.10:8080',
+      };
+      await loadTsModule('web/src/patch/worker_esm_patch.ts', { fresh: true });
+      const fakeGeckoReq = {
+        url: 'http://192.0.2.10:8080/api/gecko-esm',
+        method: 'POST',
+        headers: new Headers({ 'content-type': 'text/plain' }),
+        mode: 'cors',
+        credentials: 'same-origin',
+        cache: 'default',
+        redirect: 'follow',
+        referrer: 'about:client',
+        referrerPolicy: '',
+        integrity: '',
+        keepalive: false,
+        signal: new AbortController().signal,
+        body: undefined,
+        arrayBuffer: async () => new TextEncoder().encode('hello-gecko-esm').buffer,
+      };
+      await globalThis.fetch(fakeGeckoReq);
+      assert.equal(captured.length, 1);
+      assert.ok(captured[0] instanceof origReq);
+      assert.equal(captured[0].url, 'https://sbx.sandbox.example/api/gecko-esm');
+      assert.equal(await captured[0].text(), 'hello-gecko-esm');
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.Request = origReq;
+      if (origLoc) Object.defineProperty(globalThis, 'location', origLoc);
+      else delete globalThis.location;
+      if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+      else delete globalThis.navigator;
+      if (origCfg === undefined) delete globalThis.__P2P_GW_WORKER_CFG__;
+      else globalThis.__P2P_GW_WORKER_CFG__ = origCfg;
+      if (origFlag === undefined) delete globalThis.__P2P_GW_ESM_PATCH__;
+      else globalThis.__P2P_GW_ESM_PATCH__ = origFlag;
+      if (origInstalled === undefined) delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+      else globalThis.__P2P_GW_PATCH_INSTALLED__ = origInstalled;
+    }
+  }
 
   // A4-11: installXhrPatch cleans up XhrUploadProgressTracker & 'load' listener when origSend throws,
   // and blocks main-thread sync XHR Fail-Closed with NetworkError before reaching origSend:

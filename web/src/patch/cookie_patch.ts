@@ -1,8 +1,11 @@
 import { CookieMirrorStore, cookieEntryKey, type MirrorCookieEntry } from '../shared/cookie_mirror';
 import { base64UrlEncode } from '../shared/crypto';
 import {
+  MAX_CLIENT_COOKIE_PATH_BYTES,
+  hasCookieControlOrSemicolon,
   isCookieDelta,
   isRecord,
+  isValidClientCookiePath,
   type ClientCookieMutation,
   type CookieDelta,
 } from '../shared/ipc';
@@ -74,11 +77,7 @@ function defaultCookiePath(pathname: string): string {
   const lastSlash = pathname.lastIndexOf('/');
   if (lastSlash <= 0) return '/';
   const derived = pathname.slice(0, lastSlash);
-  if (textEncoder.encode(derived).byteLength > 1024) return '/';
-  for (let i = 0; i < derived.length; i++) {
-    const c = derived.charCodeAt(i);
-    if (c <= 0x1f || c === 0x7f || c === 0x3b) return '/';
-  }
+  if (!isValidClientCookiePath(derived)) return '/';
   return derived;
 }
 
@@ -120,10 +119,7 @@ export function parseDocumentCookieAssignment(
   if (!name || name.length > 255 || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) return null;
   const lowerName = name.toLowerCase();
   if (textEncoder.encode(name).byteLength + textEncoder.encode(value).byteLength > 4096) return null;
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f || c === 0x3b) return null;
-  }
+  if (hasCookieControlOrSemicolon(value)) return null;
 
   let path = defaultCookiePath(currentPathname);
   let hasExplicitRootPath = false;
@@ -152,12 +148,9 @@ export function parseDocumentCookieAssignment(
         return null;
       }
     } else if (aName === 'path') {
-      for (let j = 0; j < aVal.length; j++) {
-        const c = aVal.charCodeAt(j);
-        if (c < 0x20 || c === 0x7f || c === 0x3b) return null;
-      }
+      if (hasCookieControlOrSemicolon(aVal)) return null;
       if (aVal.startsWith('/')) {
-        if (textEncoder.encode(aVal).byteLength > 1024) return null;
+        if (!isValidClientCookiePath(aVal)) return null;
         path = aVal;
         hasExplicitRootPath = aVal === '/';
       }
@@ -245,25 +238,23 @@ function validateCookieValueOrThrow(value: unknown): string {
   if (textEncoder.encode(value).byteLength > 4096) {
     throw new TypeError("Failed to execute on 'CookieStore': Cookie value exceeds 4096 bytes");
   }
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f || c === 0x3b) {
-      throw new TypeError("Failed to execute on 'CookieStore': Cookie value contains illegal characters");
-    }
+  if (hasCookieControlOrSemicolon(value)) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie value contains illegal characters");
   }
   return value;
 }
 
 function validateCookiePathOrThrow(rawPath: unknown): string {
   if (rawPath === undefined || rawPath === null || rawPath === '') return '/';
-  if (typeof rawPath !== 'string' || !rawPath.startsWith('/') || textEncoder.encode(rawPath).byteLength > 1024) {
+  if (
+    typeof rawPath !== 'string' ||
+    !rawPath.startsWith('/') ||
+    textEncoder.encode(rawPath).byteLength > MAX_CLIENT_COOKIE_PATH_BYTES
+  ) {
     throw new TypeError("Failed to execute on 'CookieStore': Cookie path must start with '/'");
   }
-  for (let i = 0; i < rawPath.length; i++) {
-    const c = rawPath.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f || c === 0x3b) {
-      throw new TypeError("Failed to execute on 'CookieStore': Cookie path contains illegal characters");
-    }
+  if (!isValidClientCookiePath(rawPath)) {
+    throw new TypeError("Failed to execute on 'CookieStore': Cookie path contains illegal characters");
   }
   return rawPath;
 }

@@ -3,15 +3,17 @@
 # Single source of truth for the pre-PR command list referenced by AGENTS.md.
 #
 # Usage:
-#   scripts/gate.sh                   # fast gate (everything except online npm audit & Chrome CDP E2E)
-#   scripts/gate.sh --full            # full CI parity: adds npm audit (web/docs) & Chrome CDP E2E
-#   scripts/gate.sh --full --offline  # full local tests without network vulnerability audits
+#   scripts/gate.sh                       # fast gate (everything except online npm audit & Chrome CDP E2E)
+#   scripts/gate.sh --full                # full CI parity: adds npm audit (web/docs) & Chrome CDP E2E
+#   scripts/gate.sh --full --offline      # full local tests without network vulnerability audits
+#   scripts/gate.sh --full --cross-engine # also runs Playwright Chromium + Firefox + WebKit smoke suite
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 FULL=0
 OFFLINE=0
+CROSS_ENGINE=0
 for arg in "$@"; do
   case "$arg" in
     --full)
@@ -20,8 +22,11 @@ for arg in "$@"; do
     --offline)
       OFFLINE=1
       ;;
+    --cross-engine)
+      CROSS_ENGINE=1
+      ;;
     *)
-      echo "ERROR: unknown argument '$arg' (usage: scripts/gate.sh [--full] [--offline])" >&2
+      echo "ERROR: unknown argument '$arg' (usage: scripts/gate.sh [--full] [--offline] [--cross-engine])" >&2
       exit 2
       ;;
   esac
@@ -161,6 +166,11 @@ SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/docs/co
 if [ "$FULL" -eq 1 ]; then
   step "Unified Chrome CDP browser E2E suite (embedded web.DistFS)"
   SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=120000 test/e2e/browser_suite.test.mjs
+fi
+
+if [ "$CROSS_ENGINE" -eq 1 ]; then
+  step "Cross-engine Playwright smoke suite (Chromium + Firefox + WebKit)"
+  REQUIRE_CROSS_ENGINE=1 SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs
 fi
 
 if [ "${#SKIPPED_TOOLS[@]}" -gt 0 ]; then

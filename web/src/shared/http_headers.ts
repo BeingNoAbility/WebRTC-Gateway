@@ -9,6 +9,27 @@ const ASCII_WS_CHAR_RE = /^[\t\n\f\r ]$/;
 const MIME_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const BLOB_SAFE_ASCII_RE = /^[\x20-\x7e]*$/;
 
+/**
+ * Single source of truth for internal gateway HTTP headers exchanged between runtime patches,
+ * the Service Worker, and the Portal TunnelBridge (stripped before forwarding to upstream/app).
+ */
+export const GATEWAY_INTERNAL_HEADERS = {
+  BODY_LENGTH: 'x-p2p-body-length',
+  UPLOAD_ID: 'x-p2p-upload-id',
+  DEST_HOST: 'x-p2p-dest-host',
+  DEST_SCHEME: 'x-p2p-dest-scheme',
+  COOKIE_MUTATIONS: 'x-p2p-cookie-mutations',
+  COOKIE_SEQ: 'x-p2p-cookie-seq',
+  COOKIE_DELTA: 'x-p2p-cookie-delta',
+  CONTENT_ENCODING: 'x-p2p-content-encoding',
+  SW_EVICTED: 'x-p2p-sw-evicted',
+  TUNNEL_UNAVAILABLE: 'x-p2p-tunnel-unavailable',
+  TAB_ID: 'x-p2p-tab-id',
+} as const;
+
+export type GatewayInternalHeader =
+  (typeof GATEWAY_INTERNAL_HEADERS)[keyof typeof GATEWAY_INTERNAL_HEADERS];
+
 export function trimAscii(s: string): string {
   return s.replace(ASCII_WS_EDGE_RE, '');
 }

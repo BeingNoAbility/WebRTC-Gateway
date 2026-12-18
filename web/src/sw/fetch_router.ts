@@ -11,8 +11,9 @@
 
 import { FetchCtxFlag, RespFlag, type HeaderField } from '../protocol/tlv';
 import { buildAcceptLanguageHeader, buildUserAgentHeader } from '../shared/accept_language';
+import { forEachCspPolicy } from '../shared/csp';
 import {
-  ASCII_WS_SPLIT_RE,
+  GATEWAY_INTERNAL_HEADERS,
   extractCharsetParam,
   resolveEffectiveContentType,
   splitHeaderOutsideQuotes,
@@ -39,6 +40,7 @@ import {
   createHtmlInjectorTransform,
   injectWorkerBootstrap,
   resolvePatchAssetUrl,
+  resolveWorkerEsmPatchAssetUrl,
 } from './html_injector';
 import {
   hasValidChildNavOriginProof,
@@ -172,10 +174,10 @@ const STRIPPED_FOR_APP_HEADERS = new Set([
   'content-security-policy-report-only',
   'origin-agent-cluster',
   'set-cookie',
-  'x-p2p-content-encoding',
-  'x-p2p-cookie-delta',
-  'x-p2p-sw-evicted',
-  'x-p2p-tunnel-unavailable',
+  GATEWAY_INTERNAL_HEADERS.CONTENT_ENCODING,
+  GATEWAY_INTERNAL_HEADERS.COOKIE_DELTA,
+  GATEWAY_INTERNAL_HEADERS.SW_EVICTED,
+  GATEWAY_INTERNAL_HEADERS.TUNNEL_UNAVAILABLE,
   'service-worker-allowed',
   'transfer-encoding',
   'connection',
@@ -202,6 +204,41 @@ export function stripGatewayWorkerDedupeParam(rawSearch: string): string {
   }
   if (!changed) return rawSearch;
   return kept.length > 0 ? `?${kept.join('&')}` : '';
+}
+
+/**
+ * Strips the nested-Worker ES module marker query segment (`__p2p_gw_esm=1`) directly on raw
+ * query segments without re-encoding or mangling sibling parameters (`+`, `%2F`, UTF-8).
+ * Called strictly when `req.destination === 'worker'`.
+ */
+export function stripGatewayNestedEsmParam(rawSearch: string): {
+  search: string;
+  hasNestedEsmMarker: boolean;
+} {
+  if (!rawSearch || rawSearch.charCodeAt(0) !== 0x3f /* '?' */) {
+    return { search: rawSearch, hasNestedEsmMarker: false };
+  }
+  const body = rawSearch.slice(1);
+  if (!body || !body.includes('__p2p_gw_esm=')) {
+    return { search: rawSearch, hasNestedEsmMarker: false };
+  }
+  const parts = body.split('&');
+  let found = false;
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === '__p2p_gw_esm=1') {
+      found = true;
+      continue;
+    }
+    kept.push(parts[i]);
+  }
+  if (!found) {
+    return { search: rawSearch, hasNestedEsmMarker: false };
+  }
+  return {
+    search: kept.length > 0 ? `?${kept.join('&')}` : '',
+    hasNestedEsmMarker: true,
+  };
 }
 
 const CSP_SOURCE_DIRECTIVES = new Set([
@@ -570,17 +607,14 @@ export interface SandboxCspAnalysis {
 }
 
 export function hasSandboxCspDirective(cspValue: string): boolean {
-  for (const policy of cspValue.split(',')) {
-    for (const rawDir of policy.split(';')) {
-      const trimmed = trimAscii(rawDir);
-      if (!trimmed) continue;
-      const directiveName = toAsciiLower(trimmed.split(ASCII_WS_SPLIT_RE, 1)[0]);
-      if (directiveName === 'sandbox') {
-        return true;
-      }
+  let found = false;
+  forEachCspPolicy([cspValue], (dirs) => {
+    if (dirs.some((d) => d.name === 'sandbox')) {
+      found = true;
+      return false;
     }
-  }
-  return false;
+  });
+  return found;
 }
 
 /**
@@ -595,39 +629,29 @@ export function analyzeSandboxCsp(cspValues: string[]): SandboxCspAnalysis {
   let blocksSameOriginScripts = false;
   let blocksSubframes = false;
 
-  for (const rawValue of cspValues) {
-    for (const rawPolicy of rawValue.split(',')) {
-      const seenDirNames = new Set<string>();
-      const dirs = new Map<string, string[]>();
-      for (const rawDir of rawPolicy.split(';')) {
-        const trimmed = trimAscii(rawDir);
-        if (!trimmed) continue;
-        const parts = trimmed.split(ASCII_WS_SPLIT_RE);
-        const name = toAsciiLower(parts[0]);
-        // W3C CSP3 §2.2.1: duplicate directive names within a policy are ignored (first wins).
-        if (seenDirNames.has(name)) continue;
-        seenDirNames.add(name);
-        dirs.set(name, parts.slice(1).map(toAsciiLower));
-      }
+  forEachCspPolicy(cspValues, (parsedDirs) => {
+    const dirs = new Map<string, string[]>();
+    for (const dir of parsedDirs) {
+      dirs.set(dir.name, dir.tokens.map(toAsciiLower));
+    }
 
-      const sandboxTokens = dirs.get('sandbox');
-      if (sandboxTokens !== undefined) {
-        hasSandbox = true;
-        if (!sandboxTokens.includes('allow-scripts') || !sandboxTokens.includes('allow-same-origin')) {
-          blocksSameOriginScripts = true;
-        }
-      }
-
-      const frameTokens = dirs.get('frame-src') ?? dirs.get('child-src') ?? dirs.get('default-src');
-      if (frameTokens !== undefined) {
-        const blocksInPolicy =
-          frameTokens.length === 0 || frameTokens.every((t) => t === "'none'");
-        if (blocksInPolicy) {
-          blocksSubframes = true;
-        }
+    const sandboxTokens = dirs.get('sandbox');
+    if (sandboxTokens !== undefined) {
+      hasSandbox = true;
+      if (!sandboxTokens.includes('allow-scripts') || !sandboxTokens.includes('allow-same-origin')) {
+        blocksSameOriginScripts = true;
       }
     }
-  }
+
+    const frameTokens = dirs.get('frame-src') ?? dirs.get('child-src') ?? dirs.get('default-src');
+    if (frameTokens !== undefined) {
+      const blocksInPolicy =
+        frameTokens.length === 0 || frameTokens.every((t) => t === "'none'");
+      if (blocksInPolicy) {
+        blocksSubframes = true;
+      }
+    }
+  });
 
   return { hasSandbox, blocksSameOriginScripts, blocksSubframes };
 }
@@ -638,42 +662,33 @@ export function analyzeSandboxCsp(cspValues: string[]): SandboxCspAnalysis {
  * verbatim when neither conflicting directive is present).
  */
 function stripFrameAncestorsFromSandboxCsp(rawValue: string, isHttpSw: boolean): string {
-  const policies = rawValue.split(',');
   let needsStrip = false;
-  for (const rawPolicy of policies) {
-    for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = trimAscii(rawDir);
-      if (!trimmed) continue;
-      const name = toAsciiLower(trimmed.split(ASCII_WS_SPLIT_RE, 1)[0]);
-      if (name === 'frame-ancestors' || (isHttpSw && name === 'upgrade-insecure-requests')) {
-        needsStrip = true;
-        break;
-      }
+  forEachCspPolicy([rawValue], (dirs) => {
+    if (
+      dirs.some(
+        (d) => d.name === 'frame-ancestors' || (isHttpSw && d.name === 'upgrade-insecure-requests')
+      )
+    ) {
+      needsStrip = true;
+      return false;
     }
-    if (needsStrip) break;
-  }
+  });
   if (!needsStrip) {
     return rawValue;
   }
 
   const outPolicies: string[] = [];
-  for (const rawPolicy of policies) {
+  forEachCspPolicy([rawValue], (dirs) => {
     const keptDirs: string[] = [];
-    const seenNames = new Set<string>();
-    for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = trimAscii(rawDir);
-      if (!trimmed) continue;
-      const name = toAsciiLower(trimmed.split(ASCII_WS_SPLIT_RE, 1)[0]);
-      if (seenNames.has(name)) continue;
-      seenNames.add(name);
-      if (name === 'frame-ancestors') continue;
-      if (isHttpSw && name === 'upgrade-insecure-requests') continue;
-      keptDirs.push(trimmed);
+    for (const dir of dirs) {
+      if (dir.name === 'frame-ancestors') continue;
+      if (isHttpSw && dir.name === 'upgrade-insecure-requests') continue;
+      keptDirs.push(dir.raw);
     }
     if (keptDirs.length > 0) {
       outPolicies.push(keptDirs.join('; '));
     }
-  }
+  });
   return outPolicies.join(', ');
 }
 
@@ -690,28 +705,23 @@ function generateGatewayCspNonce(): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function gatewayScriptSources(swOrigin?: string): string[] {
+function gatewayScriptSources(swOrigin?: string, forWorker = false): string[] {
   const safeOrigin = (swOrigin || '').replace(/\/+$/, '');
   if (!safeOrigin) return [];
+  if (forWorker) {
+    return [
+      `${safeOrigin}${resolveWorkerEsmPatchAssetUrl()}`,
+      `${safeOrigin}${resolvePatchAssetUrl()}`,
+    ];
+  }
   return [`${safeOrigin}${GATEWAY_BOOT_SCRIPT_PATH}`, `${safeOrigin}${resolvePatchAssetUrl()}`];
 }
 
 function extractPreferredCspNonce(cspValues: string[], forWorker = false): string | undefined {
+  let found: string | undefined;
   for (const rawValue of cspValues) {
     if (analyzeSandboxCsp([rawValue]).blocksSameOriginScripts) continue;
-    for (const rawPolicy of rawValue.split(',')) {
-      const dirs: Array<{ name: string; tokens: string[] }> = [];
-      const seenNames = new Set<string>();
-      for (const rawDir of rawPolicy.split(';')) {
-        const trimmed = trimAscii(rawDir);
-        if (!trimmed) continue;
-        const parts = trimmed.split(ASCII_WS_SPLIT_RE);
-        const name = toAsciiLower(parts[0]);
-        // W3C CSP3 §2.2.1: duplicate directive names within a policy are ignored (first wins).
-        if (seenNames.has(name)) continue;
-        seenNames.add(name);
-        dirs.push({ name, tokens: parts.slice(1) });
-      }
+    forEachCspPolicy([rawValue], (dirs) => {
       const hasScriptSrc = dirs.some((d) => d.name === 'script-src');
       const hasScriptSrcElem = dirs.some((d) => d.name === 'script-src-elem');
       const effectiveDirName = forWorker
@@ -727,11 +737,15 @@ function extractPreferredCspNonce(cspValues: string[], forWorker = false): strin
         if (dir.name === effectiveDirName) {
           for (const tok of dir.tokens) {
             const m = CSP_NONCE_TOKEN_RE.exec(tok);
-            if (m) return m[1];
+            if (m) {
+              found = m[1];
+              return false;
+            }
           }
         }
       }
-    }
+    });
+    if (found !== undefined) return found;
   }
   return undefined;
 }
@@ -892,35 +906,28 @@ function anyPolicyBlocksSameOriginObjects(
   opts: { swOrigin?: string; backendOrigin?: string }
 ): boolean {
   const backendOrigin = toAsciiLower((opts.backendOrigin || '').replace(/\/+$/, ''));
-  for (const rawValue of cspValues) {
-    for (const rawPolicy of rawValue.split(',')) {
-      const seen = new Set<string>();
-      let objectTokens: string[] | null = null;
-      let defaultTokens: string[] | null = null;
-      for (const rawDir of rawPolicy.split(';')) {
-        const trimmed = trimAscii(rawDir);
-        if (!trimmed) continue;
-        const parts = trimmed.split(ASCII_WS_SPLIT_RE);
-        const name = toAsciiLower(parts[0]);
-        if (seen.has(name)) continue;
-        seen.add(name);
-        if (name === 'object-src' || name === 'default-src') {
-          const mapped = backendOrigin
-            ? parts.slice(1).map((tok) =>
-                toAsciiLower(tok.replace(/\/+$/, '')) === backendOrigin ? "'self'" : tok
-              )
-            : parts.slice(1);
-          if (name === 'object-src') objectTokens = mapped;
-          else defaultTokens = mapped;
-        }
-      }
-      const effective = objectTokens ?? defaultTokens;
-      if (effective && !objectTokensPermitSameOrigin(effective, opts.swOrigin, backendOrigin)) {
-        return true;
+  let blocked = false;
+  forEachCspPolicy(cspValues, (dirs) => {
+    let objectTokens: string[] | null = null;
+    let defaultTokens: string[] | null = null;
+    for (const dir of dirs) {
+      if (dir.name === 'object-src' || dir.name === 'default-src') {
+        const mapped = backendOrigin
+          ? dir.tokens.map((tok) =>
+              toAsciiLower(tok.replace(/\/+$/, '')) === backendOrigin ? "'self'" : tok
+            )
+          : dir.tokens;
+        if (dir.name === 'object-src') objectTokens = mapped;
+        else defaultTokens = mapped;
       }
     }
-  }
-  return false;
+    const effective = objectTokens ?? defaultTokens;
+    if (effective && !objectTokensPermitSameOrigin(effective, opts.swOrigin, backendOrigin)) {
+      blocked = true;
+      return false;
+    }
+  });
+  return blocked;
 }
 
 /**
@@ -961,28 +968,19 @@ export function rewriteUpstreamCsp(
     });
   const state = {
     detectedNonce: opts.preferredNonce ?? extractPreferredCspNonce([rawValue], forWorker),
-    gwSources: gatewayScriptSources(opts.swOrigin),
+    gwSources: gatewayScriptSources(opts.swOrigin, forWorker),
     forWorker,
   };
 
   const rewrittenPolicies: string[] = [];
-  for (const rawPolicy of rawValue.split(',')) {
+  forEachCspPolicy([rawValue], (parsedDirs) => {
     const directives: Array<{ name: string; tokens: string[] }> = [];
-    const seenDirNames = new Set<string>();
-    for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = trimAscii(rawDir);
-      if (!trimmed) continue;
-      const parts = trimmed.split(ASCII_WS_SPLIT_RE);
-      const name = toAsciiLower(parts[0]);
-      // W3C CSP3 §2.2.1: ignore duplicate directive names within the same policy (first wins).
-      if (seenDirNames.has(name)) continue;
-      seenDirNames.add(name);
-      const tokens = parts.slice(1);
-      if (name === 'frame-ancestors') continue;
-      if (isHttpSw && name === 'upgrade-insecure-requests') continue;
-      directives.push({ name, tokens });
+    for (const dir of parsedDirs) {
+      if (dir.name === 'frame-ancestors') continue;
+      if (isHttpSw && dir.name === 'upgrade-insecure-requests') continue;
+      directives.push({ name: dir.name, tokens: dir.tokens.slice() });
     }
-    if (directives.length === 0) continue;
+    if (directives.length === 0) return;
 
     const hasScriptSrc = directives.some((d) => d.name === 'script-src');
     const hasScriptSrcElem = directives.some((d) => d.name === 'script-src-elem');
@@ -1089,7 +1087,7 @@ export function rewriteUpstreamCsp(
     if (renderedDirs.length > 0) {
       rewrittenPolicies.push(renderedDirs.join('; '));
     }
-  }
+  });
 
   return {
     policy: rewrittenPolicies.join(', '),
@@ -1278,7 +1276,7 @@ function buildGatewayErrorResponse(
     'cache-control': 'no-store',
   });
   if (transientUnavailable) {
-    headers.set('x-p2p-tunnel-unavailable', '1');
+    headers.set(GATEWAY_INTERNAL_HEADERS.TUNNEL_UNAVAILABLE, '1');
   }
   if (coiIframe) {
     applyCoiIframeHeaders(headers);
@@ -1557,7 +1555,7 @@ export function collectRequestHeaders(
 
   request.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (lower === 'x-p2p-tab-id') return;
+    if (lower === GATEWAY_INTERNAL_HEADERS.TAB_ID) return;
     if (lower === UPLOAD_PROGRESS_HEADER) {
       if (sameOriginClient && isValidUploadId(value.trim())) {
         uploadProgressId = value.trim();
@@ -1570,12 +1568,12 @@ export function collectRequestHeaders(
       }
       return;
     }
-    if (lower === 'x-p2p-cookie-seq') {
+    if (lower === GATEWAY_INTERNAL_HEADERS.COOKIE_SEQ) {
       const n = Number.parseInt(value, 10);
       if (Number.isFinite(n) && n > 0) inlineMutationSeq = n;
       return;
     }
-    if (lower === 'x-p2p-cookie-mutations') {
+    if (lower === GATEWAY_INTERNAL_HEADERS.COOKIE_MUTATIONS) {
       if (sameOriginClient && !credentialsOmit) {
         inlineMutations = inlineMutations.concat(decodeClientMutationsHeader(value));
       }
@@ -1985,7 +1983,7 @@ export function buildSwEvictedResponse(
         'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors ${frameAncestors}`,
         'cross-origin-resource-policy': 'cross-origin',
         'cross-origin-embedder-policy': 'require-corp',
-        'x-p2p-sw-evicted': '1',
+        [GATEWAY_INTERNAL_HEADERS.SW_EVICTED]: '1',
       },
     });
   }
@@ -1994,7 +1992,7 @@ export function buildSwEvictedResponse(
     headers: {
       'content-type': 'text/plain; charset=utf-8',
       'cache-control': 'no-store',
-      'x-p2p-sw-evicted': '1',
+      [GATEWAY_INTERNAL_HEADERS.SW_EVICTED]: '1',
     },
   });
 }
@@ -2606,8 +2604,14 @@ export async function handleFetchEvent(
   }
 
   const session = auth.session;
-  const effectiveSearch =
-    req.destination === 'worker' ? stripGatewayWorkerDedupeParam(reqRawSearch) : reqRawSearch;
+  let effectiveSearch = reqRawSearch;
+  let hasNestedEsmMarker = false;
+  if (req.destination === 'worker') {
+    effectiveSearch = stripGatewayWorkerDedupeParam(effectiveSearch);
+    const strippedEsm = stripGatewayNestedEsmParam(effectiveSearch);
+    effectiveSearch = strippedEsm.search;
+    hasNestedEsmMarker = strippedEsm.hasNestedEsmMarker;
+  }
   const target = `${reqUrl.pathname}${effectiveSearch}`;
   const isRootNavigation =
     req.mode === 'navigate' &&
@@ -2658,6 +2662,8 @@ export async function handleFetchEvent(
     ? createUploadProgressSink(uploadProgressId, declaredUploadTotal)
     : undefined;
 
+  const isWorkerDestination = req.destination === 'worker' || req.destination === 'sharedworker';
+  let moduleWorkerHintConsumed = false;
   let activeSession = session;
   let tunnelResp;
   // Snapshot this tab's bound clients BEFORE executeTunnelRequest may evict a dead bridgePort,
@@ -2687,6 +2693,9 @@ export async function handleFetchEvent(
       activeSession = res.session;
       tunnelResp = res.response;
     } catch (err) {
+      if (isWorkerDestination && !hasNestedEsmMarker) {
+        registry.consumeModuleWorkerHint(activeSession.tabId, target);
+      }
       if (err instanceof DeadBridgePortError) {
         return recoverFromDeadBridgePort(
           swScope,
@@ -2711,6 +2720,15 @@ export async function handleFetchEvent(
       const errStatus = isAbort ? 502 : /timeout|timed out/i.test(msg) ? 504 : 503;
       return buildGatewayErrorResponse(msg, errStatus, coiNav, !isAbort);
     }
+
+    // Consume any pending SW_REGISTER_MODULE_WORKER hint unconditionally AFTER the tunnel RTT
+    // settles (never before executeTunnelRequest, which would race with nav_patch's fire-and-forget
+    // postMessage) so non-200, non-JS, null-body, oversized, sandboxed, or `mode === 'cors'` worker
+    // fetches NEVER leave stale hints that poison subsequent Classic Workers at the same URL.
+    if (isWorkerDestination && !hasNestedEsmMarker) {
+      moduleWorkerHintConsumed = registry.consumeModuleWorkerHint(activeSession.tabId, target);
+    }
+    const isModuleWorker = req.mode === 'cors' || moduleWorkerHintConsumed || hasNestedEsmMarker;
 
     // P1-9 (G22): Do NOT unconditionally commit mutations here — stream_bridge invokes
     // commitMutationsOnAck() strictly on REQ_ACK or RESP_START, never on synthetic 503 RESP_ERROR.
@@ -2803,7 +2821,7 @@ export async function handleFetchEvent(
       // Attach gateway-only transient outage marker AFTER buildSafeResponseHeaders (which strips
       // any upstream-supplied copy) so VirtualEventSource auto-reconnects on data-plane drops.
       if (tunnelResp.transientGatewayError) {
-        headers.set('x-p2p-tunnel-unavailable', '1');
+        headers.set(GATEWAY_INTERNAL_HEADERS.TUNNEL_UNAVAILABLE, '1');
       }
 
       const coiMode = Boolean(activeSession.meta.portalCrossOriginIsolated);
@@ -2907,6 +2925,43 @@ export async function handleFetchEvent(
         }
       }
 
+      // Propagate `{ type: 'module' }` worker tagging across same-origin 3xx redirects so
+      // redirected single-file ESM Workers stay tagged deterministically without syntax guessing.
+      if (
+        isWorkerDestination &&
+        isModuleWorker &&
+        req.mode !== 'cors' &&
+        (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+      ) {
+        const loc = headers.get('location') || '';
+        if (loc) {
+          try {
+            const resolvedLoc = new URL(loc, req.url);
+            if (
+              (resolvedLoc.protocol === 'http:' || resolvedLoc.protocol === 'https:') &&
+              resolvedLoc.origin === swScope.location.origin &&
+              !resolvedLoc.username &&
+              !resolvedLoc.password
+            ) {
+              let redirectSearch = extractRawSearch(resolvedLoc);
+              let redirectHasNestedEsm = false;
+              if (req.destination === 'worker') {
+                redirectSearch = stripGatewayWorkerDedupeParam(redirectSearch);
+                const stripped = stripGatewayNestedEsmParam(redirectSearch);
+                redirectSearch = stripped.search;
+                redirectHasNestedEsm = stripped.hasNestedEsmMarker;
+              }
+              if (!redirectHasNestedEsm) {
+                const redirectTarget = `${resolvedLoc.pathname}${redirectSearch}`;
+                registry.registerModuleWorkerHintForTab(activeSession.tabId, redirectTarget);
+              }
+            }
+          } catch {
+            // ignore unparseable Location
+          }
+        }
+      }
+
       // GW-14: Notify Portal when a root `appFrame` navigation triggers a browser download
       // (e.g. `-file` sharing an unrenderable `application/octet-stream` binary), so Portal can
       // display a non-blocking download-started status banner instead of a silent blank stage.
@@ -2976,9 +3031,18 @@ export async function handleFetchEvent(
       } else if (isWorkerScript) {
         const bounded = await readBoundedWorkerBody(body);
         if (bounded.kind === 'text') {
-          body = injectWorkerBootstrap(bounded.text, swScope.location.origin, {
-            backendOrigin: activeSession.meta.backendOrigin,
-          });
+          // HTML Living Standard §10.2.5: top-level module workers fetch with `mode: 'same-origin'`
+          // (indistinguishable from classic workers), while descendant module imports use `mode: 'cors'`.
+          // Determine module mode strictly from deterministic signals (zero JS syntax guessing):
+          //   1. `req.mode === 'cors'` (descendant ES module imports),
+          //   2. `SW_REGISTER_MODULE_WORKER` hint (Window / child iframe / 3xx-redirected module workers),
+          //   3. `hasNestedEsmMarker` (`__p2p_gw_esm=1` stripped strictly on `destination === 'worker'`).
+          body = injectWorkerBootstrap(
+            bounded.text,
+            swScope.location.origin,
+            { backendOrigin: activeSession.meta.backendOrigin },
+            { isModule: isModuleWorker }
+          );
         } else {
           body = bounded.stream;
         }

@@ -7,6 +7,7 @@
  * - Runs through patched `fetch()`, preserving inline CookieMirror sync and SW eviction recovery.
  */
 
+import { GATEWAY_INTERNAL_HEADERS } from '../shared/http_headers';
 import { rewriteBackendUrl } from '../shared/url_rewrite';
 import type { RuntimePatchConfig } from './types';
 
@@ -305,7 +306,7 @@ export function createVirtualEventSourceClass(
       }
 
       // Transient SW eviction 503: notify Portal and reconnect with a bounded floor even if retry:0 was sent.
-      if (resp.status === 503 && resp.headers.get('x-p2p-sw-evicted') === '1') {
+      if (resp.status === 503 && resp.headers.get(GATEWAY_INTERNAL_HEADERS.SW_EVICTED) === '1') {
         void resp.body?.cancel().catch(() => {});
         deps.notifyPortalSwEvicted?.();
         if (this.abortCtrl === ctrl) this.abortCtrl = null;
@@ -318,7 +319,7 @@ export function createVirtualEventSourceClass(
       // upstream HTTP 503/502/504 responses (without this gateway header) still close per WHATWG HTML §9.2.
       if (
         (resp.status === 502 || resp.status === 503 || resp.status === 504) &&
-        resp.headers.get('x-p2p-tunnel-unavailable') === '1'
+        resp.headers.get(GATEWAY_INTERNAL_HEADERS.TUNNEL_UNAVAILABLE) === '1'
       ) {
         void resp.body?.cancel().catch(() => {});
         if (this.abortCtrl === ctrl) this.abortCtrl = null;

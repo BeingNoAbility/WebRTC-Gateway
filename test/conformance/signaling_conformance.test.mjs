@@ -236,12 +236,17 @@ test('Go Signal V7 Conformance: HTTP air-gap, double-decode block, exact bridge 
   fs.writeFileSync(path.join(staticDir, '__p2p_gw__', 'assets', 'bridge.js'), 'console.log("br");');
   fs.writeFileSync(path.join(staticDir, '__p2p_gw__', 'assets', 'patch.js'), 'console.log("pt");');
   fs.writeFileSync(
+    path.join(staticDir, '__p2p_gw__', 'assets', 'worker_esm_patch.js'),
+    'export const ok = true;'
+  );
+  fs.writeFileSync(
     path.join(staticDir, '__p2p_gw__', 'manifest.json'),
     JSON.stringify({
       portal_js: '/__p2p_gw__/portal.js',
       portal_css: '/__p2p_gw__/portal.css',
       bridge_js: '/__p2p_gw__/assets/bridge.js',
       patch_js: '/__p2p_gw__/assets/patch.js',
+      worker_esm_patch_js: '/__p2p_gw__/assets/worker_esm_patch.js',
       sw_js: '/__p2p_gw__/sw.js',
     })
   );
@@ -369,6 +374,40 @@ test('Go Signal V7 Conformance: HTTP air-gap, double-decode block, exact bridge 
     extraHeaders: { 'Service-Worker': 'script' },
   });
   assert.equal(bridgeAsSw.status, 403, 'assets/bridge.js must reject Service-Worker: script');
+
+  const workerPatchOk = await rawHttpRequest({
+    port,
+    hostHeader: sandboxHost,
+    rawPath: '/__p2p_gw__/assets/worker_esm_patch.js',
+    extraHeaders: { 'Sec-Fetch-Dest': 'worker' },
+  });
+  assert.equal(workerPatchOk.status, 200, 'assets/worker_esm_patch.js must allow Sec-Fetch-Dest: worker');
+  assert.ok((workerPatchOk.headers['vary'] || '').toLowerCase().includes('service-worker'));
+  assert.ok((workerPatchOk.headers['vary'] || '').toLowerCase().includes('sec-fetch-dest'));
+
+  const workerPatchScriptOk = await rawHttpRequest({
+    port,
+    hostHeader: sandboxHost,
+    rawPath: '/__p2p_gw__/assets/worker_esm_patch.js',
+    extraHeaders: { 'Sec-Fetch-Dest': 'script' },
+  });
+  assert.equal(workerPatchScriptOk.status, 200, 'assets/worker_esm_patch.js must allow Sec-Fetch-Dest: script');
+
+  const workerPatchAsSw = await rawHttpRequest({
+    port,
+    hostHeader: sandboxHost,
+    rawPath: '/__p2p_gw__/assets/worker_esm_patch.js',
+    extraHeaders: { 'Sec-Fetch-Dest': 'serviceworker' },
+  });
+  assert.equal(workerPatchAsSw.status, 403, 'assets/worker_esm_patch.js must reject Sec-Fetch-Dest: serviceworker');
+
+  const workerPatchSwHdr = await rawHttpRequest({
+    port,
+    hostHeader: sandboxHost,
+    rawPath: '/__p2p_gw__/assets/worker_esm_patch.js',
+    extraHeaders: { 'Service-Worker': 'script' },
+  });
+  assert.equal(workerPatchSwHdr.status, 403, 'assets/worker_esm_patch.js must reject Service-Worker: script');
 
   // 4. Per-node secret enforcement: global fallback rejected for 'nas', per-node secret accepted!
   const wrongSecret = await connectRawWS({

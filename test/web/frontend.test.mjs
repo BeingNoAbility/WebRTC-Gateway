@@ -157,38 +157,68 @@ test('html_injector V8: external boot.js + patch.js (zero inline data-p2p-boot),
   assert.deepEqual(Array.from(bomOut.slice(0, 3)), [0xef, 0xbb, 0xbf]);
   assert.ok(new TextDecoder().decode(bomOut.slice(3)).startsWith('<script src='));
 
-  // Worker bootstrap preserves 'use strict' and guards importScripts for ES Module Workers.
+  // Classic Worker bootstrap preserves 'use strict', sets worker config, and loads bundled patch.js via importScripts.
   const workerOut = htmlMod.injectWorkerBootstrap(
-    `// banner\n'use strict';\nimport { x } from './m.js';`,
+    `// banner\n'use strict';\npostMessage('ok');`,
     'https://sbx-1.sandbox.example',
     { backendOrigin: 'http://app.local' }
   );
   assert.ok(workerOut.indexOf('__P2P_GW_WORKER_CFG__') > workerOut.indexOf("'use strict';"));
-  assert.ok(workerOut.includes("typeof importScripts==='function'"));
+  assert.ok(workerOut.includes('importScripts('));
+  assert.ok(!workerOut.includes('globalThis.fetch=function'), 'must not embed legacy inline ESM fetch patch');
 
-  // Runtime behavior verification of ESM Worker inline globalThis.fetch rewrite (no importScripts).
+  // ES Module Worker bootstrap emits a single static import with #p2p_b= fragment BEFORE user code/imports (TD-FE-07).
   const esmCode = htmlMod.injectWorkerBootstrap(
-    `await fetch('http://app.local/api/esm?k=1'); await fetch('https://other.example/keep');`,
+    `// banner\n'use strict';\nimport { x } from './m.js';\nconsole.log(x);`,
     'https://sbx-1.sandbox.example',
-    { backendOrigin: 'http://app.local' }
+    { backendOrigin: 'http://app.local' },
+    { isModule: true }
   );
+  const expectedEsmImport =
+    'import "https://sbx-1.sandbox.example/__p2p_gw__/assets/worker_esm_patch.js#p2p_b=http%3A%2F%2Fapp.local";';
+  assert.ok(esmCode.startsWith(`${expectedEsmImport}\n`));
+  assert.ok(esmCode.indexOf(expectedEsmImport) < esmCode.indexOf("import { x } from './m.js';"));
+  assert.ok(!esmCode.includes('worker_boot.js'));
+  assert.ok(!esmCode.includes('importScripts'));
+
+  // Runtime behavior verification of bundled worker_esm_patch.ts (global fallback + #p2p_b= URL parser).
+  const origGlobalFetch = globalThis.fetch;
+  const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const origWorkerCfg = globalThis.__P2P_GW_WORKER_CFG__;
+  const origEsmPatch = globalThis.__P2P_GW_ESM_PATCH__;
+  const origPatchInstalled = globalThis.__P2P_GW_PATCH_INSTALLED__;
   const seenUrls = [];
-  const fakeGlobal = {
-    fetch: async (u) => {
+  try {
+    delete globalThis.__P2P_GW_ESM_PATCH__;
+    delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { origin: 'https://sbx-1.sandbox.example', href: 'https://sbx-1.sandbox.example/worker.js' },
+    });
+    globalThis.fetch = async (u) => {
       seenUrls.push(typeof u === 'string' ? u : u.url);
       return { ok: true };
-    },
-  };
-  const runEsm = new Function(
-    'globalThis',
-    'location',
-    'Request',
-    'importScripts',
-    `return (async () => {\nconst fetch = (...a) => globalThis.fetch(...a);\n${esmCode}\n})();`
-  );
-  await runEsm(fakeGlobal, { href: 'https://sbx-1.sandbox.example/worker.js' }, Request, undefined);
-  assert.equal(fakeGlobal.__P2P_GW_ESM_PATCH__, true);
-  assert.deepEqual(seenUrls, ['/api/esm?k=1', 'https://other.example/keep']);
+    };
+    globalThis.__P2P_GW_WORKER_CFG__ = {
+      currentOrigin: 'https://sbx-1.sandbox.example',
+      backendOrigin: 'http://app.local',
+    };
+    await loadTsModule('web/src/patch/worker_esm_patch.ts', { fresh: true });
+    await globalThis.fetch('http://app.local/api/esm?k=1');
+    await globalThis.fetch('https://other.example/keep');
+    assert.equal(globalThis.__P2P_GW_ESM_PATCH__, true);
+    assert.deepEqual(seenUrls, ['/api/esm?k=1', 'https://other.example/keep']);
+  } finally {
+    globalThis.fetch = origGlobalFetch;
+    if (origLoc) Object.defineProperty(globalThis, 'location', origLoc);
+    else delete globalThis.location;
+    if (origWorkerCfg === undefined) delete globalThis.__P2P_GW_WORKER_CFG__;
+    else globalThis.__P2P_GW_WORKER_CFG__ = origWorkerCfg;
+    if (origEsmPatch === undefined) delete globalThis.__P2P_GW_ESM_PATCH__;
+    else globalThis.__P2P_GW_ESM_PATCH__ = origEsmPatch;
+    if (origPatchInstalled === undefined) delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+    else globalThis.__P2P_GW_PATCH_INSTALLED__ = origPatchInstalled;
+  }
 });
 
 test('url_rewrite V7: exact single-target origin only, blocks prefix/port/external spoofing, preserves pinned pk= in popups', () => {
@@ -2964,28 +2994,59 @@ test('Release Audit Stage 3 Web/SW/Portal P1 Regressions (G4, G11, G14, G16, G22
     assert.ok(touches >= 3, `P1-10 (G16): expected progress touch on each chunk + EOF, got ${touches}`);
   }
 
-  // 7. P1-11 (G27): ES Module Worker where importScripts exists AND throws TypeError still installs ESM fetch rewrite!
+  // 7. P1-11 (G27): ES Module Worker loads bundled worker_esm_patch via static import (zero importScripts)
+  //    and guards `//` protocol-relative paths against cross-origin drift.
   {
-    const injected = htmlMod.injectWorkerBootstrap('export const x = 1;', 'https://sbx-1.sandbox.example', {
-      backendOrigin: 'http://127.0.0.1:8080',
-    });
-    const preambleOnly = injected.slice(0, injected.indexOf('export const x = 1;'));
+    const injected = htmlMod.injectWorkerBootstrap(
+      'export const x = 1;',
+      'https://sbx-1.sandbox.example',
+      { backendOrigin: 'http://127.0.0.1:8080' },
+      { isModule: true }
+    );
+    assert.ok(
+      injected.startsWith(
+        'import "https://sbx-1.sandbox.example/__p2p_gw__/assets/worker_esm_patch.js#p2p_b=http%3A%2F%2F127.0.0.1%3A8080";\n'
+      )
+    );
+    assert.ok(!injected.includes('worker_boot.js'));
+    assert.ok(!injected.includes('importScripts'));
+
+    const origFetch = globalThis.fetch;
+    const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    const origCfg = globalThis.__P2P_GW_WORKER_CFG__;
+    const origFlag = globalThis.__P2P_GW_ESM_PATCH__;
+    const origInstalled = globalThis.__P2P_GW_PATCH_INSTALLED__;
     const fetchedUrls = [];
-    const fakeGlobal = {
-      fetch: async (u) => {
+    try {
+      delete globalThis.__P2P_GW_ESM_PATCH__;
+      delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { href: 'https://sbx-1.sandbox.example/worker.js', origin: 'https://sbx-1.sandbox.example' },
+      });
+      globalThis.fetch = async (u) => {
         fetchedUrls.push(String(u));
         return { ok: true };
-      },
-    };
-    const fakeLocation = { href: 'https://sbx-1.sandbox.example/worker.js', origin: 'https://sbx-1.sandbox.example' };
-    const fakeImportScripts = () => {
-      throw new TypeError("Module scripts don't support importScripts()");
-    };
-    const fn = new Function('globalThis', 'location', 'importScripts', preambleOnly);
-    fn(fakeGlobal, fakeLocation, fakeImportScripts);
-    await fakeGlobal.fetch('http://127.0.0.1:8080/api/data');
-    await fakeGlobal.fetch('http://127.0.0.1:8080//evil.example/leak');
-    assert.deepEqual(fetchedUrls, ['/api/data', 'https://sbx-1.sandbox.example//evil.example/leak']);
+      };
+      globalThis.__P2P_GW_WORKER_CFG__ = {
+        currentOrigin: 'https://sbx-1.sandbox.example',
+        backendOrigin: 'http://127.0.0.1:8080',
+      };
+      await loadTsModule('web/src/patch/worker_esm_patch.ts', { fresh: true });
+      await globalThis.fetch('http://127.0.0.1:8080/api/data');
+      await globalThis.fetch('http://127.0.0.1:8080//evil.example/leak');
+      assert.deepEqual(fetchedUrls, ['/api/data', 'https://sbx-1.sandbox.example//evil.example/leak']);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origLoc) Object.defineProperty(globalThis, 'location', origLoc);
+      else delete globalThis.location;
+      if (origCfg === undefined) delete globalThis.__P2P_GW_WORKER_CFG__;
+      else globalThis.__P2P_GW_WORKER_CFG__ = origCfg;
+      if (origFlag === undefined) delete globalThis.__P2P_GW_ESM_PATCH__;
+      else globalThis.__P2P_GW_ESM_PATCH__ = origFlag;
+      if (origInstalled === undefined) delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+      else globalThis.__P2P_GW_PATCH_INSTALLED__ = origInstalled;
+    }
   }
 
   // 8. P1-12 (G28): buildPatchedRequestInit clears keepalive when rebuilding a Request with ReadableStream body.
@@ -3008,17 +3069,23 @@ test('Release Audit Stage 3 Web/SW/Portal P1 Regressions (G4, G11, G14, G16, G22
   //    getOrCreateSandboxSalt falls back to memorySalts and stays stable across reconnects.
   {
     const origLS = globalThis.localStorage;
+    let setItemCalls = 0;
     try {
       Object.defineProperty(globalThis, 'localStorage', {
         configurable: true,
         value: {
           getItem() { return null; },
-          setItem() { throw new DOMException('QuotaExceededError', 'QuotaExceededError'); },
+          setItem() {
+            setItemCalls++;
+            throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+          },
         },
       });
-      const freshSandboxMod = await loadTsModule('web/src/shared/sandbox_origin.ts');
+      const freshSandboxMod = await loadTsModule('web/src/shared/sandbox_origin.ts', { fresh: true });
       const s1 = freshSandboxMod.getOrCreateSandboxSalt('quota-node');
       const s2 = freshSandboxMod.getOrCreateSandboxSalt('quota-node');
+      assert.ok(setItemCalls >= 1, 'P1-13 (G14): QuotaExceededError setItem branch must actually execute');
+      assert.match(s1, /^[0-9a-f]{32}$/);
       assert.equal(s1, s2, 'P1-13 (G14): sandbox salt must stay stable via memorySalts when localStorage is full');
     } finally {
       if (origLS === undefined) {
@@ -7927,43 +7994,60 @@ test('Round 7 regressions: WebDAV Destination, User-Agent synthesis, Firefox/Web
       assert.equal(workerCalls[1].init.keepalive, false, 'BUG-04: Gecko Worker Request fetch must force keepalive: false');
       assert.equal(workerCalls[2].init.keepalive, true, 'BUG-04: Gecko Worker cross-origin fetch preserves keepalive: true');
 
-      // (d) Adversarial P1-2: ES Module Worker inline bootstrap (`injectWorkerBootstrap`) on Gecko MUST ALSO
+      // (d) Adversarial P1-2: ES Module Worker bundled patch (`worker_esm_patch.ts`) on Gecko MUST ALSO
       //     force keepalive: false for same-origin string, Request, and rewritten backendOrigin fetches!
-      for (const [ua, expectDrop] of [
-        ['Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0', true],
-        ['Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36', false],
-      ]) {
-        const esmCalls = [];
-        const esmCode = htmlMod.injectWorkerBootstrap('', swOrigin, { backendOrigin });
-        const fakeGlobal = {
-          fetch: async (input, init) => {
+      const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      const origCfg = globalThis.__P2P_GW_WORKER_CFG__;
+      const origFlag = globalThis.__P2P_GW_ESM_PATCH__;
+      const origInstalled = globalThis.__P2P_GW_PATCH_INSTALLED__;
+      try {
+        for (const [ua, expectDrop] of [
+          ['Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0', true],
+          ['Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36', false],
+        ]) {
+          const esmCalls = [];
+          delete globalThis.__P2P_GW_ESM_PATCH__;
+          delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+          Object.defineProperty(globalThis, 'navigator', {
+            configurable: true,
+            value: { userAgent: ua },
+          });
+          Object.defineProperty(globalThis, 'location', {
+            configurable: true,
+            value: { origin: swOrigin, href: `${swOrigin}/worker.mjs` },
+          });
+          globalThis.fetch = async (input, init) => {
             esmCalls.push({ input, init });
             return new Response('ok');
-          },
-        };
-        const fakeImportScripts = () => {
-          throw new TypeError('importScripts is not allowed in module workers');
-        };
-        const fakeNav = { userAgent: ua };
-        const fakeLoc = { origin: swOrigin, href: `${swOrigin}/worker.mjs` };
-        const runEsm = new Function('globalThis', 'importScripts', 'navigator', 'location', 'Request', 'URL', esmCode);
-        runEsm(fakeGlobal, fakeImportScripts, fakeNav, fakeLoc, Request, URL);
+          };
+          globalThis.__P2P_GW_WORKER_CFG__ = { currentOrigin: swOrigin, backendOrigin };
+          await loadTsModule('web/src/patch/worker_esm_patch.ts', { fresh: true });
 
-        await fakeGlobal.fetch('/esm-beacon', { method: 'POST', keepalive: true, body: 's' });
-        await fakeGlobal.fetch(new Request(`${swOrigin}/esm-req`, { method: 'GET', keepalive: true }));
-        await fakeGlobal.fetch(`${backendOrigin}/esm-rew`, { method: 'POST', keepalive: true, body: 's' });
-        await fakeGlobal.fetch('https://external.example/esm-ext', { method: 'POST', keepalive: true, body: 's' });
+          await globalThis.fetch('/esm-beacon', { method: 'POST', keepalive: true, body: 's' });
+          await globalThis.fetch(new Request(`${swOrigin}/esm-req`, { method: 'GET', keepalive: true }));
+          await globalThis.fetch(`${backendOrigin}/esm-rew`, { method: 'POST', keepalive: true, body: 's' });
+          await globalThis.fetch('https://external.example/esm-ext', { method: 'POST', keepalive: true, body: 's' });
 
-        if (expectDrop) {
-          assert.equal(esmCalls[0].init.keepalive, false, 'P1-2: Gecko ESM Worker string fetch must force keepalive: false');
-          assert.equal(esmCalls[1].init.keepalive, false, 'P1-2: Gecko ESM Worker Request fetch must force keepalive: false');
-          assert.equal(esmCalls[2].input, '/esm-rew');
-          assert.equal(esmCalls[2].init.keepalive, false, 'P1-2: Gecko ESM Worker rewritten backendOrigin fetch must force keepalive: false');
-        } else {
-          assert.equal(esmCalls[0].init.keepalive, true, 'P1-2: Chrome ESM Worker preserves keepalive: true');
-          assert.equal(esmCalls[2].init.keepalive, true);
+          if (expectDrop) {
+            assert.equal(esmCalls[0].init.keepalive, false, 'P1-2: Gecko ESM Worker string fetch must force keepalive: false');
+            assert.equal(esmCalls[1].init.keepalive, false, 'P1-2: Gecko ESM Worker Request fetch must force keepalive: false');
+            assert.equal(esmCalls[2].input, '/esm-rew');
+            assert.equal(esmCalls[2].init.keepalive, false, 'P1-2: Gecko ESM Worker rewritten backendOrigin fetch must force keepalive: false');
+          } else {
+            assert.equal(esmCalls[0].init.keepalive, true, 'P1-2: Chrome ESM Worker preserves keepalive: true');
+            assert.equal(esmCalls[2].init.keepalive, true);
+          }
+          assert.equal(esmCalls[3].init.keepalive, true, 'P1-2: ESM Worker cross-origin fetch always preserves keepalive: true');
         }
-        assert.equal(esmCalls[3].init.keepalive, true, 'P1-2: ESM Worker cross-origin fetch always preserves keepalive: true');
+      } finally {
+        if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+        else delete globalThis.navigator;
+        if (origCfg === undefined) delete globalThis.__P2P_GW_WORKER_CFG__;
+        else globalThis.__P2P_GW_WORKER_CFG__ = origCfg;
+        if (origFlag === undefined) delete globalThis.__P2P_GW_ESM_PATCH__;
+        else globalThis.__P2P_GW_ESM_PATCH__ = origFlag;
+        if (origInstalled === undefined) delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+        else globalThis.__P2P_GW_PATCH_INSTALLED__ = origInstalled;
       }
     } finally {
       globalThis.window = origWin;
@@ -8142,104 +8226,126 @@ test('v5.0 GA UX & correctness regressions: i18n mappers, SW nav HTML error card
     assert.equal(html403.includes('<script'), false, 'nav error card must be strictly zero-script');
   }
 
-  // 3. ESM Worker inline patch rewrites streaming Request(backendOrigin) with duplex:'half', keepalive:false, and init.body overrides.
+  // 3. Bundled ESM Worker patch (`worker_esm_patch.ts`) rewrites streaming Request(backendOrigin) with
+  //    duplex:'half', keepalive:false, init.body overrides, and mode:'navigate' clamping.
   {
     const swOrigin = 'https://sbx-11223344556677889900aabb.sandbox.example.net';
     const backendOrigin = 'http://127.0.0.1:8080';
-    const injected = htmlInjMod.injectWorkerBootstrap('export const ok = 1;', swOrigin, { backendOrigin });
-    const preamble = injected.split('export const ok = 1;')[0];
-    assert.ok(preamble.includes("duplex='half'"), 'ESM Worker rewrite must pass duplex=half for streaming Request bodies');
+    const injected = htmlInjMod.injectWorkerBootstrap(
+      'export const ok = 1;',
+      swOrigin,
+      { backendOrigin },
+      { isModule: true }
+    );
+    assert.ok(
+      injected.includes(
+        `import "${swOrigin}/__p2p_gw__/assets/worker_esm_patch.js#p2p_b=${encodeURIComponent(backendOrigin)}";`
+      )
+    );
+    assert.ok(!injected.includes('worker_boot.js'));
 
     const seen = [];
-    const fakeGlobal = {
-      location: { href: `${swOrigin}/worker.mjs`, origin: swOrigin },
-      navigator: { userAgent: 'Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36' },
-      URL,
-      Request: class FakeRequest {
-        constructor(input, init) {
-          this.url = typeof input === 'string' ? input : input.url;
-          this.method = init?.method || 'POST';
-          this.headers = init?.headers || new Headers();
-          this.mode = init?.mode || 'cors';
-          this.body = init?.body ?? null;
-          this.keepalive = Boolean(init?.keepalive);
-          this.duplex = init?.duplex;
-          if (this.mode === 'navigate') {
-            throw new TypeError('Request mode cannot be navigate');
-          }
-          if (this.body != null && this.duplex !== 'half') {
-            throw new TypeError('RequestInit: duplex option is required when sending a body.');
-          }
-          if (this.body != null && this.keepalive) {
-            throw new TypeError('RequestInit: keepalive is not supported with ReadableStream body.');
-          }
+    class FakeRequest {
+      constructor(input, init) {
+        this.url = typeof input === 'string' ? input : input.url;
+        this.method = init?.method || 'POST';
+        this.headers = init?.headers || new Headers();
+        this.mode = init?.mode || 'cors';
+        this.body = init?.body ?? null;
+        this.keepalive = Boolean(init?.keepalive);
+        this.duplex = init?.duplex;
+        if (this.mode === 'navigate') {
+          throw new TypeError('Request mode cannot be navigate');
         }
-      },
-      importScripts() {
-        throw new TypeError('Module scripts do not support importScripts');
-      },
-      fetch(u, init) {
-        if (u instanceof fakeGlobal.Request && u.body != null && init?.keepalive) {
+        if (this.body instanceof ReadableStream && this.duplex !== 'half') {
+          throw new TypeError('RequestInit: duplex option is required when sending a stream body.');
+        }
+        if (this.body instanceof ReadableStream && this.keepalive) {
+          throw new TypeError('RequestInit: keepalive is not supported with ReadableStream body.');
+        }
+      }
+      arrayBuffer() {
+        return Promise.resolve(new ArrayBuffer(0));
+      }
+    }
+
+    const origFetch = globalThis.fetch;
+    const origReq = globalThis.Request;
+    const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origCfg = globalThis.__P2P_GW_WORKER_CFG__;
+    const origFlag = globalThis.__P2P_GW_ESM_PATCH__;
+    const origInstalled = globalThis.__P2P_GW_PATCH_INSTALLED__;
+    try {
+      delete globalThis.__P2P_GW_ESM_PATCH__;
+      delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { href: `${swOrigin}/worker.mjs`, origin: swOrigin },
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { userAgent: 'Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36' },
+      });
+      globalThis.Request = FakeRequest;
+      globalThis.fetch = (u, init) => {
+        if (u instanceof FakeRequest && u.body instanceof ReadableStream && init?.keepalive) {
           throw new TypeError('fetch: keepalive is not supported with ReadableStream body.');
         }
         seen.push({ u, init });
         return Promise.resolve('ok');
-      },
-    };
-    const runner = new Function(
-      'globalThis',
-      'location',
-      'navigator',
-      'URL',
-      'Request',
-      'importScripts',
-      preamble
-    );
-    runner(
-      fakeGlobal,
-      fakeGlobal.location,
-      fakeGlobal.navigator,
-      fakeGlobal.URL,
-      fakeGlobal.Request,
-      fakeGlobal.importScripts
-    );
-    const mkStream = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); c.close(); } });
+      };
+      globalThis.__P2P_GW_WORKER_CFG__ = { currentOrigin: swOrigin, backendOrigin };
+      await loadTsModule('web/src/patch/worker_esm_patch.ts', { fresh: true });
+      const mkStream = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); c.close(); } });
 
-    // 3a: Streaming POST with keepalive:true on Request + init.keepalive:true (must drop keepalive & stay rewritten!)
-    const kaReq = new fakeGlobal.Request(`${backendOrigin}/beacon`, {
-      method: 'POST',
-      body: mkStream(),
-      duplex: 'half',
-    });
-    kaReq.keepalive = true;
-    await fakeGlobal.fetch(kaReq, { keepalive: true });
-    assert.equal(seen[0].u.url, '/beacon');
-    assert.equal(seen[0].u.duplex, 'half');
-    assert.equal(seen[0].u.keepalive, false);
-    assert.equal(seen[0].init?.keepalive, false);
+      // 3a: Streaming POST with keepalive:true on Request + init.keepalive:true (must drop keepalive & stay rewritten!)
+      const kaReq = new FakeRequest(`${backendOrigin}/beacon`, {
+        method: 'POST',
+        body: mkStream(),
+        duplex: 'half',
+      });
+      kaReq.keepalive = true;
+      await globalThis.fetch(kaReq, { keepalive: true });
+      assert.equal(seen[0].u.url, '/beacon');
+      assert.equal(seen[0].u.duplex, 'half');
+      assert.equal(seen[0].u.keepalive, false);
 
-    // 3b: Request with body overridden by init.body (must omit u.body/duplex on base Request & stay rewritten!)
-    const overrideReq = new fakeGlobal.Request(`${backendOrigin}/override`, {
-      method: 'POST',
-      body: mkStream(),
-      duplex: 'half',
-    });
-    await fakeGlobal.fetch(overrideReq, { body: 'replacement-body' });
-    assert.equal(seen[1].u.url, '/override');
-    assert.equal(seen[1].u.body, null);
-    assert.equal(seen[1].init?.body, 'replacement-body');
+      // 3b: Request with body overridden by init.body (rebuilds with replacement body & rewritten URL!)
+      const overrideReq = new FakeRequest(`${backendOrigin}/override`, {
+        method: 'POST',
+        body: mkStream(),
+        duplex: 'half',
+      });
+      await globalThis.fetch(overrideReq, { body: 'replacement-body' });
+      assert.equal(seen[1].u.url, '/override');
+      assert.equal(seen[1].u.body, 'replacement-body');
 
-    // 3c: Request with mode:'navigate' clamped to same-origin and method override to GET drops stream body
-    const navReq = new fakeGlobal.Request(`${backendOrigin}/to-get`, {
-      method: 'POST',
-      body: mkStream(),
-      duplex: 'half',
-    });
-    navReq.mode = 'navigate';
-    await fakeGlobal.fetch(navReq, { method: 'GET' });
-    assert.equal(seen[2].u.url, '/to-get');
-    assert.equal(seen[2].u.mode, 'same-origin');
-    assert.equal(seen[2].u.body, null);
+      // 3c: Request with mode:'navigate' clamped to same-origin and method override to GET drops stream body
+      const navReq = new FakeRequest(`${backendOrigin}/to-get`, {
+        method: 'POST',
+        body: mkStream(),
+        duplex: 'half',
+      });
+      navReq.mode = 'navigate';
+      await globalThis.fetch(navReq, { method: 'GET' });
+      assert.equal(seen[2].u.url, '/to-get');
+      assert.equal(seen[2].u.mode, 'same-origin');
+      assert.equal(seen[2].u.body, null);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.Request = origReq;
+      if (origLoc) Object.defineProperty(globalThis, 'location', origLoc);
+      else delete globalThis.location;
+      if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+      else delete globalThis.navigator;
+      if (origCfg === undefined) delete globalThis.__P2P_GW_WORKER_CFG__;
+      else globalThis.__P2P_GW_WORKER_CFG__ = origCfg;
+      if (origFlag === undefined) delete globalThis.__P2P_GW_ESM_PATCH__;
+      else globalThis.__P2P_GW_ESM_PATCH__ = origFlag;
+      if (origInstalled === undefined) delete globalThis.__P2P_GW_PATCH_INSTALLED__;
+      else globalThis.__P2P_GW_PATCH_INSTALLED__ = origInstalled;
+    }
   }
 
   // 4. Event-driven waitForExpectedRootNav closes P2P_EXPECT_NAV vs FetchEvent IPC race without letting child iframes hijack rootClientId.
@@ -8296,8 +8402,12 @@ test('Round 8 black-box regressions (A1–A5, A7): least-privilege CSP, sync XHR
     assert.equal(rNone.policy, `script-src ${bootUrl} ${patchUrl}`);
     assert.ok(!rNone.policy.includes("'self'") && !rNone.policy.includes("'none'"));
 
+    const workerEsmPatchUrl = `${swOrigin}/__p2p_gw__/assets/worker_esm_patch.js`;
     const rWorkerNone = fetchMod.rewriteUpstreamCsp("default-src 'none'", { swOrigin, forWorker: true });
-    assert.equal(rWorkerNone.policy, `default-src 'none'; script-src ${bootUrl} ${patchUrl}`);
+    assert.equal(
+      rWorkerNone.policy,
+      `default-src 'none'; script-src ${workerEsmPatchUrl} ${patchUrl}`
+    );
 
     const rInline = fetchMod.rewriteUpstreamCsp("script-src 'unsafe-inline' https://cdn.example", { swOrigin });
     assert.equal(rInline.policy, `script-src 'unsafe-inline' https://cdn.example ${bootUrl} ${patchUrl}`);
@@ -8344,7 +8454,7 @@ test('Round 8 black-box regressions (A1–A5, A7): least-privilege CSP, sync XHR
     const rWorkerMixed = fetchMod.rewriteUpstreamCsp("default-src 'none'; script-src-elem https://cdn.example", { swOrigin, forWorker: true });
     assert.equal(
       rWorkerMixed.policy,
-      `default-src 'none'; script-src-elem https://cdn.example; script-src ${bootUrl} ${patchUrl}`
+      `default-src 'none'; script-src-elem https://cdn.example; script-src ${workerEsmPatchUrl} ${patchUrl}`
     );
 
     // P2 #5a: HTML with script-src 'none'; script-src-elem 'self' leaves script-src 'none' untouched!

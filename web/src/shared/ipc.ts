@@ -148,8 +148,137 @@ export type WsPortFromPortalMsg =
   | { type: 'WS_CLOSE'; code: number; reason: string; wasClean?: boolean }
   | { type: 'WS_ERROR'; message: string };
 
+// Ephemeral Bridge iframe -> Service Worker
+export type BridgeToSwMessage = {
+  type: 'SW_ATTACH_PORT';
+  tabId: string;
+  portalOrigin: string;
+  meta: BackendMeta;
+};
+
+// Service Worker -> Ephemeral Bridge iframe (over ackPort)
+export type SwToBridgeMessage = {
+  type: 'SW_ATTACH_ACK';
+  ok: boolean;
+};
+
+// Runtime Patch (App/Worker) -> Service Worker
+export type PatchToSwMessage =
+  | {
+      type: 'SW_WS_OPEN';
+      target: string;
+      protocols?: string[];
+      mutations?: ClientCookieMutation[];
+      seq?: number;
+    }
+  | { type: 'P2P_SW_KEEPALIVE' }
+  | { type: 'P2P_EXPECT_NAV' }
+  | { type: 'P2P_NAV_SETTLED' }
+  | { type: 'SW_PREPARE_DOWNLOAD'; target: string; filename?: string }
+  | { type: 'SW_EXPECT_CHILD_NAV'; target: string; method?: string; sameFrame?: boolean }
+  | { type: 'SW_REGISTER_BLOB_WORKER'; blobUrl: string }
+  | { type: 'SW_REGISTER_MODULE_WORKER'; target: string }
+  | { type: 'SW_COOKIE_MUTATE'; seq?: number; mutations: ClientCookieMutation[] };
+
+// Runtime Patch (App iframe) -> Portal window (window.parent / window.top)
+export type PatchToPortalMessage =
+  | { type: 'P2P_SW_EVICTED'; path?: string }
+  | { type: 'P2P_ROUTE_SYNC'; path: string }
+  | { type: 'P2P_TITLE_SYNC'; title: string };
+
+// Service Worker -> Portal (over bridgePort)
+export type SwToPortalMessage =
+  | { type: 'BRIDGE_PING'; pingId: string }
+  | { type: 'PORTAL_PONG'; pingId: string }
+  | { type: 'BRIDGE_ENTER_NONCE_ACK'; nonce: string }
+  | {
+      type: 'BRIDGE_UNCONTROLLED_NAV_RESULT';
+      probeId: string;
+      uncontrolled: boolean;
+      recoveryPath?: string;
+    }
+  | { type: 'BRIDGE_CLIENT_COOKIE_DELTAS'; deltas: CookieDelta[] }
+  | { type: 'PORTAL_DOWNLOAD_STARTED'; filename?: string }
+  | { type: 'PORTAL_COI_REQUIRED' }
+  | TunnelFetchRequestMsg
+  | TunnelWsOpenMsg
+  | { type: 'TUNNEL_WS_ABORT'; wsId: string };
+
+// Portal -> Service Worker (over bridgePort)
+export type PortalToSwMessage =
+  | { type: 'BRIDGE_META_UPDATE'; meta: BackendMeta; replaceCookies?: boolean }
+  | { type: 'PORTAL_PING'; pingId: string }
+  | { type: 'BRIDGE_PONG'; pingId: string }
+  | { type: 'BRIDGE_CHECK_UNCONTROLLED_NAV'; probeId: string }
+  | { type: 'BRIDGE_REGISTER_ENTER_NONCE'; nonce: string; nextPath: string }
+  | { type: 'BRIDGE_WS_CLOSED'; wsId: string }
+  | { type: 'BRIDGE_COOKIE_DELTAS'; deltas: CookieDelta[] }
+  | { type: 'BRIDGE_TAB_CLOSE' };
+
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isReadableStreamLike(v: unknown): v is ReadableStream<Uint8Array> {
+  if (typeof ReadableStream === 'function' && v instanceof ReadableStream) {
+    return true;
+  }
+  return isRecord(v) && typeof v.getReader === 'function' && typeof v.cancel === 'function';
+}
+
+export function parseTunnelFetchRequestMsg(v: unknown): TunnelFetchRequestMsg | null {
+  if (!isRecord(v) || v.type !== 'TUNNEL_FETCH_REQUEST' || typeof v.target !== 'string') return null;
+  const headers: HeaderField[] = [];
+  if (Array.isArray(v.headers)) {
+    for (const item of v.headers) {
+      if (isRecord(item) && typeof item.name === 'string' && typeof item.value === 'string') {
+        headers.push({ name: item.name, value: item.value });
+      }
+    }
+  }
+  const msg: TunnelFetchRequestMsg = {
+    type: 'TUNNEL_FETCH_REQUEST',
+    reqId: typeof v.reqId === 'string' ? v.reqId : '',
+    tabId: typeof v.tabId === 'string' ? v.tabId : '',
+    method: typeof v.method === 'string' ? v.method : '',
+    target: v.target,
+    headers,
+    hasBody: v.hasBody === true,
+  };
+  if (isReadableStreamLike(v.bodyStream)) {
+    msg.bodyStream = v.bodyStream;
+  }
+  if (v.chunkedBody === true) {
+    msg.chunkedBody = true;
+  }
+  if (typeof v.fetchCtx === 'number') {
+    msg.fetchCtx = v.fetchCtx;
+  }
+  if (Array.isArray(v.cookieMutations)) {
+    msg.cookieMutations = v.cookieMutations.filter(isClientCookieMutation);
+  }
+  return msg;
+}
+
+export function parseTunnelWsOpenMsg(v: unknown): TunnelWsOpenMsg | null {
+  if (!isRecord(v) || v.type !== 'TUNNEL_WS_OPEN' || typeof v.target !== 'string') return null;
+  const protocols = Array.isArray(v.protocols)
+    ? v.protocols.filter((p): p is string => typeof p === 'string')
+    : [];
+  const msg: TunnelWsOpenMsg = {
+    type: 'TUNNEL_WS_OPEN',
+    wsId: typeof v.wsId === 'string' ? v.wsId : '',
+    tabId: typeof v.tabId === 'string' ? v.tabId : '',
+    target: v.target,
+    protocols,
+  };
+  if (typeof v.fetchCtx === 'number') {
+    msg.fetchCtx = v.fetchCtx;
+  }
+  if (Array.isArray(v.cookieMutations)) {
+    msg.cookieMutations = v.cookieMutations.filter(isClientCookieMutation);
+  }
+  return msg;
 }
 
 export function isCookieDelta(v: unknown): v is CookieDelta {
@@ -169,13 +298,26 @@ export function isCookieDelta(v: unknown): v is CookieDelta {
 
 const ipcTextEncoder = new TextEncoder();
 const IPC_COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+export const MAX_CLIENT_COOKIE_PATH_BYTES = 1024;
 
-function hasCookieControlOrSemicolon(s: string): boolean {
+export function hasAsciiControlChar(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f || c === 0x3b) return true;
+    if (c < 0x20 || c === 0x7f) return true;
   }
   return false;
+}
+
+export function hasCookieControlOrSemicolon(s: string): boolean {
+  return hasAsciiControlChar(s) || s.includes(';');
+}
+
+export function isValidClientCookiePath(path: string): boolean {
+  return (
+    path.startsWith('/') &&
+    !hasCookieControlOrSemicolon(path) &&
+    ipcTextEncoder.encode(path).byteLength <= MAX_CLIENT_COOKIE_PATH_BYTES
+  );
 }
 
 export function isClientCookieMutation(v: unknown): v is ClientCookieMutation {
@@ -194,12 +336,7 @@ export function isClientCookieMutation(v: unknown): v is ClientCookieMutation {
     if (ipcTextEncoder.encode(v.value).byteLength > 4096) return false;
   }
   if (v.path !== undefined) {
-    if (
-      typeof v.path !== 'string' ||
-      !v.path.startsWith('/') ||
-      hasCookieControlOrSemicolon(v.path) ||
-      ipcTextEncoder.encode(v.path).byteLength > 1024
-    ) {
+    if (typeof v.path !== 'string' || !isValidClientCookiePath(v.path)) {
       return false;
     }
   }

@@ -1,6 +1,9 @@
 import type { CookieDelta } from '../shared/ipc';
 import type { UrlRewriteContext } from '../shared/url_rewrite';
 
+/** Non-enumerable marker placed on `nav_patch.ts` Worker/SharedWorker wrappers to prevent double-hinting. */
+export const PATCHED_WORKER_SYM = Symbol.for('p2p.gw.patchedWorker');
+
 export interface RuntimePatchConfig {
   nodeId: string;
   portalOrigin: string;

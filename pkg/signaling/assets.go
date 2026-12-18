@@ -24,20 +24,22 @@ var (
 )
 
 type assetManifest struct {
-	PortalJS  string `json:"portal_js"`
-	PortalCSS string `json:"portal_css"`
-	BridgeJS  string `json:"bridge_js"`
-	PatchJS   string `json:"patch_js"`
-	SWJS      string `json:"sw_js"`
+	PortalJS         string `json:"portal_js"`
+	PortalCSS        string `json:"portal_css"`
+	BridgeJS         string `json:"bridge_js"`
+	PatchJS          string `json:"patch_js"`
+	WorkerEsmPatchJS string `json:"worker_esm_patch_js"`
+	SWJS             string `json:"sw_js"`
 }
 
 func defaultAssetManifest() assetManifest {
 	return assetManifest{
-		PortalJS:  "/__p2p_gw__/portal.js",
-		PortalCSS: "/__p2p_gw__/portal.css",
-		BridgeJS:  "/__p2p_gw__/assets/bridge.js",
-		PatchJS:   "/__p2p_gw__/assets/patch.js",
-		SWJS:      "/__p2p_gw__/sw.js",
+		PortalJS:         "/__p2p_gw__/portal.js",
+		PortalCSS:        "/__p2p_gw__/portal.css",
+		BridgeJS:         "/__p2p_gw__/assets/bridge.js",
+		PatchJS:          "/__p2p_gw__/assets/patch.js",
+		WorkerEsmPatchJS: "/__p2p_gw__/assets/worker_esm_patch.js",
+		SWJS:             "/__p2p_gw__/sw.js",
 	}
 }
 
@@ -51,14 +53,15 @@ type preRenderedAsset struct {
 
 type assetStore struct {
 	// Pre-rendered assets (ready for zero-allocation serving when origins are fixed at startup).
-	indexHTML  *preRenderedAsset
-	bridgeHTML *preRenderedAsset
-	swJS       *preRenderedAsset
-	portalJS   *preRenderedAsset
-	portalCSS  *preRenderedAsset
-	bridgeJS   *preRenderedAsset
-	patchJS    *preRenderedAsset
-	faviconSVG *preRenderedAsset
+	indexHTML        *preRenderedAsset
+	bridgeHTML       *preRenderedAsset
+	swJS             *preRenderedAsset
+	portalJS         *preRenderedAsset
+	portalCSS        *preRenderedAsset
+	bridgeJS         *preRenderedAsset
+	patchJS          *preRenderedAsset
+	workerEsmPatchJS *preRenderedAsset
+	faviconSVG       *preRenderedAsset
 
 	// Raw templates retained ONLY for ephemeral-port LocalDev (:0) test mode.
 	rawIndexHTML  string
@@ -139,6 +142,11 @@ func (s *SignalServer) loadAndPreRenderAssets() error {
 	} else if raw != nil {
 		s.assets.patchJS = newPreRendered(raw, "application/javascript; charset=utf-8", assetCacheControl(s.manifest.PatchJS), "")
 	}
+	if raw, err := readOptional(strings.TrimPrefix(s.manifest.WorkerEsmPatchJS, "/")); err != nil {
+		return err
+	} else if raw != nil {
+		s.assets.workerEsmPatchJS = newPreRendered(raw, "application/javascript; charset=utf-8", assetCacheControl(s.manifest.WorkerEsmPatchJS), "")
+	}
 	if raw, err := readOptional("favicon.svg"); err != nil {
 		return err
 	} else if raw != nil {
@@ -191,6 +199,9 @@ func (s *SignalServer) loadAndPreRenderAssets() error {
 		if s.assets.patchJS == nil || len(s.assets.patchJS.body) == 0 {
 			missing = append(missing, strings.TrimPrefix(s.manifest.PatchJS, "/"))
 		}
+		if s.assets.workerEsmPatchJS == nil || len(s.assets.workerEsmPatchJS.body) == 0 {
+			missing = append(missing, strings.TrimPrefix(s.manifest.WorkerEsmPatchJS, "/"))
+		}
 		if len(s.assets.rawSWJS) == 0 {
 			missing = append(missing, strings.TrimPrefix(s.manifest.SWJS, "/"))
 		}
@@ -235,6 +246,9 @@ func (s *SignalServer) loadAssetManifest() error {
 		return err
 	}
 	if err := apply("patch_js", m.PatchJS, manifestSubAssetPathRe, &s.manifest.PatchJS); err != nil {
+		return err
+	}
+	if err := apply("worker_esm_patch_js", m.WorkerEsmPatchJS, manifestSubAssetPathRe, &s.manifest.WorkerEsmPatchJS); err != nil {
 		return err
 	}
 	if err := apply("sw_js", m.SWJS, manifestPathRegex, &s.manifest.SWJS); err != nil {
@@ -299,10 +313,12 @@ func (s *SignalServer) renderSWJS(portOverride string) *preRenderedAsset {
 	}
 	originsJSON, _ := json.Marshal(s.Policy.AllowedPortalOriginsList(portOverride))
 	patchJSON, _ := json.Marshal(s.manifest.PatchJS)
+	workerEsmPatchJSON, _ := json.Marshal(s.manifest.WorkerEsmPatchJS)
 	preamble := fmt.Sprintf(
-		"self.__P2P_GW_PORTAL_ORIGINS__=%s;self.__P2P_GW_PATCH_URL__=%s;\n",
+		"self.__P2P_GW_PORTAL_ORIGINS__=%s;self.__P2P_GW_PATCH_URL__=%s;self.__P2P_GW_WORKER_ESM_PATCH_URL__=%s;\n",
 		originsJSON,
 		patchJSON,
+		workerEsmPatchJSON,
 	)
 	body := make([]byte, 0, len(preamble)+len(s.assets.rawSWJS))
 	body = append(body, preamble...)
@@ -334,6 +350,16 @@ func isForbiddenWorkerScriptRequest(r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+// isForbiddenServiceWorkerScriptRequest blocks Service Worker registration of gateway sub-assets
+// while allowing ES Module Worker static descendant imports (which per HTML §10.2.5 carry
+// Sec-Fetch-Dest: worker / sharedworker, as well as script).
+func isForbiddenServiceWorkerScriptRequest(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Service-Worker")), "script") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "serviceworker")
 }
 
 // isValidSWScriptRequest ensures /__p2p_gw__/sw.js is only served to legitimate browser
@@ -477,6 +503,14 @@ func (s *SignalServer) serveSandboxAsset(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		servePreRendered(w, r, s.assets.patchJS)
+	case s.manifest.WorkerEsmPatchJS:
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Set("Vary", "Service-Worker, Sec-Fetch-Dest")
+		if isForbiddenServiceWorkerScriptRequest(r) {
+			http.Error(w, "Forbidden: worker patch script cannot be registered as a Service Worker", http.StatusForbidden)
+			return
+		}
+		servePreRendered(w, r, s.assets.workerEsmPatchJS)
 	default:
 		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)

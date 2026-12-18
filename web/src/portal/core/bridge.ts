@@ -22,10 +22,13 @@ import {
   type HeaderField,
 } from '../../protocol/tlv';
 import { buildAcceptLanguageHeader, buildUserAgentHeader } from '../../shared/accept_language';
+import { GATEWAY_INTERNAL_HEADERS } from '../../shared/http_headers';
 import {
   isClientCookieMutation,
   isCookieDelta,
   isRecord,
+  parseTunnelFetchRequestMsg,
+  parseTunnelWsOpenMsg,
   type BackendMeta,
   type CookieDelta,
   type RequestPortUpMsg,
@@ -76,10 +79,10 @@ const FORBIDDEN_SANDBOX_REQ_HEADERS = new Set([
   'x-original-url',
   'x-rewrite-url',
   'forwarded',
-  'x-p2p-dest-host',
-  'x-p2p-dest-scheme',
-  'x-p2p-upload-id',
-  'x-p2p-body-length',
+  GATEWAY_INTERNAL_HEADERS.DEST_HOST,
+  GATEWAY_INTERNAL_HEADERS.DEST_SCHEME,
+  GATEWAY_INTERNAL_HEADERS.UPLOAD_ID,
+  GATEWAY_INTERNAL_HEADERS.BODY_LENGTH,
 ]);
 
 const textEncoder = new TextEncoder();
@@ -387,15 +390,38 @@ export class TunnelBridge {
 
         case 'TUNNEL_FETCH_REQUEST': {
           const reqPort = ev.ports?.[0];
-          if (!reqPort) return;
-          void this.handleFetchRequest(data as unknown as TunnelFetchRequestMsg, reqPort);
+          const fetchMsg = reqPort ? parseTunnelFetchRequestMsg(data) : null;
+          if (!reqPort || !fetchMsg) {
+            const rawBody = data.bodyStream;
+            if (
+              rawBody &&
+              typeof rawBody === 'object' &&
+              typeof (rawBody as { cancel?: unknown }).cancel === 'function'
+            ) {
+              try {
+                void Promise.resolve((rawBody as ReadableStream).cancel()).catch(() => {});
+              } catch {
+                // ignore
+              }
+            }
+            if (reqPort) {
+              this.failReqPort(reqPort, 400, 'Malformed tunnel fetch request');
+            }
+            return;
+          }
+          void this.handleFetchRequest(fetchMsg, reqPort);
           break;
         }
 
         case 'TUNNEL_WS_OPEN': {
           const wsPort = ev.ports?.[0];
           if (!wsPort) return;
-          void this.handleWsOpen(data as unknown as TunnelWsOpenMsg, wsPort);
+          const wsMsg = parseTunnelWsOpenMsg(data);
+          if (!wsMsg) {
+            this.rejectWsPort(wsPort, 'Malformed tunnel WebSocket request');
+            return;
+          }
+          void this.handleWsOpen(wsMsg, wsPort);
           break;
         }
 
@@ -459,6 +485,13 @@ export class TunnelBridge {
   }
 
   async handleFetchRequest(msg: TunnelFetchRequestMsg, reqPort: MessagePort): Promise<void> {
+    if (!msg.hasBody && msg.bodyStream && typeof msg.bodyStream.cancel === 'function') {
+      try {
+        void Promise.resolve(msg.bodyStream.cancel()).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
     const reqBodyStream = msg.hasBody && msg.bodyStream ? msg.bodyStream : null;
 
     if (!this.mux || !this.meta) {

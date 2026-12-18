@@ -4,12 +4,13 @@
   "private": true,
   "description": "Zero-Client WebRTC P2P Gateway Web Portal & Service Worker",
   "scripts": {
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.sw.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "build": "npm run typecheck && node esbuild.config.mjs",
     "watch": "node esbuild.config.mjs --watch",
     "test": "node --test ../test/web/*.test.mjs",
     "test:conformance": "node --test ../test/conformance/signaling_conformance.test.mjs",
-    "test:e2e": "node --test ../test/e2e/browser_suite.test.mjs"
+    "test:e2e": "node --test ../test/e2e/browser_suite.test.mjs",
+    "test:cross-engine": "node --test ../test/e2e/cross_engine_smoke.test.mjs"
   },
   "keywords": [
     "webrtc",

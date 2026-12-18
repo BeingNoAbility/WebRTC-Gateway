@@ -72,6 +72,12 @@ interface BlobWorkerEntry {
   expiresAt: number;
 }
 
+interface ModuleWorkerHintEntry {
+  tabId: string;
+  target: string;
+  expiresAt: number;
+}
+
 export interface EnterNavCheck {
   method?: string;
   mode?: string;
@@ -93,6 +99,7 @@ const CHILD_NAV_WAIT_TIMEOUT_MS = 200;
 const ROOT_NAV_WAIT_TIMEOUT_MS = 80;
 const MAX_ROOT_NAV_WAITERS = 8;
 const BLOB_WORKER_TTL_MS = 5 * 60_000;
+const MODULE_WORKER_HINT_TTL_MS = 10_000;
 const MAX_ENTER_NONCES = 64;
 const MAX_DOWNLOAD_TOKENS = 128;
 const MAX_DOWNLOAD_TOKENS_PER_TAB = 32;
@@ -103,6 +110,8 @@ const MAX_CHILD_NAV_POST_WAITERS = 32;
 const MAX_CHILD_NAV_READ_WAITERS = 16;
 const MAX_BLOB_WORKERS = 256;
 const MAX_BLOB_WORKERS_PER_TAB = 64;
+const MAX_MODULE_WORKER_HINTS = 128;
+const MAX_MODULE_WORKER_HINTS_PER_TAB = 32;
 const CLIENT_PRUNE_INTERVAL_MS = 30_000;
 const CLIENT_PRUNE_GRACE_MS = 15_000;
 const ORPHAN_SESSION_GRACE_MS = 10_000;
@@ -152,7 +161,7 @@ function escapeHtmlAttr(raw: string): string {
 
 export function readServerInjectedPortalOrigins(): Set<string> {
   const out = new Set<string>();
-  const raw = (globalThis as { __P2P_GW_PORTAL_ORIGINS__?: unknown }).__P2P_GW_PORTAL_ORIGINS__;
+  const raw: unknown = globalThis.__P2P_GW_PORTAL_ORIGINS__;
   if (!Array.isArray(raw)) return out;
   for (const item of raw) {
     if (typeof item !== 'string') continue;
@@ -272,6 +281,7 @@ export class SessionRegistry {
   private childNavWaiters: ChildNavWaiter[] = [];
   private rootNavWaiters: RootNavWaiter[] = [];
   private blobWorkers = new Map<string, BlobWorkerEntry>();
+  private moduleWorkerHints: ModuleWorkerHintEntry[] = [];
   private pingWaiters = new Map<
     string,
     { resolve: (alive: boolean) => void; timer: ReturnType<typeof setTimeout> }
@@ -1065,6 +1075,9 @@ export class SessionRegistry {
         this.blobWorkers.delete(blobUrl);
       }
     }
+    if (this.moduleWorkerHints.length > 0) {
+      this.moduleWorkerHints = this.moduleWorkerHints.filter((h) => h.tabId !== tabId);
+    }
   }
 
   /**
@@ -1421,6 +1434,71 @@ export class SessionRegistry {
       this.blobWorkers.delete(blobUrl);
     }
     return session;
+  }
+
+  /**
+   * Records a short-lived, bounded, FIFO-consumable hint that a bound client just spawned a
+   * top-level ES Module Worker / SharedWorker (`{ type: 'module' }`) for `rawTarget`.
+   * Required because HTML Living Standard §10.2.5 sends `request.mode === 'same-origin'` for
+   * top-level module workers (indistinguishable from Classic Workers on `FetchEvent.request`),
+   * ensuring even single-file ESM workers without `import`/`export` receive static-import patching.
+   */
+  registerModuleWorkerHint(clientId: string, rawTarget: string, now = Date.now()): boolean {
+    if (!clientId) return false;
+    const session = this.getBoundSession(clientId, '');
+    if (!session) return false;
+    return this.registerModuleWorkerHintForTab(session.tabId, rawTarget, now);
+  }
+
+  /**
+   * Registers a bounded, FIFO-consumable module-worker hint directly on an already-authorized
+   * `tabId` (used for same-origin 3xx redirects of `{ type: 'module' }` Workers).
+   */
+  registerModuleWorkerHintForTab(tabId: string, rawTarget: string, now = Date.now()): boolean {
+    if (!tabId || !this.sessions.has(tabId)) return false;
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) return false;
+
+    this.moduleWorkerHints = this.moduleWorkerHints.filter(
+      (h) => h.expiresAt > now && this.sessions.has(h.tabId)
+    );
+
+    let tabCount = 0;
+    let oldestTabIdx = -1;
+    for (let i = 0; i < this.moduleWorkerHints.length; i++) {
+      if (this.moduleWorkerHints[i].tabId === tabId) {
+        if (oldestTabIdx === -1) oldestTabIdx = i;
+        tabCount++;
+      }
+    }
+    if (tabCount >= MAX_MODULE_WORKER_HINTS_PER_TAB && oldestTabIdx >= 0) {
+      this.moduleWorkerHints.splice(oldestTabIdx, 1);
+    }
+    while (this.moduleWorkerHints.length >= MAX_MODULE_WORKER_HINTS) {
+      this.moduleWorkerHints.shift();
+    }
+
+    this.moduleWorkerHints.push({
+      tabId,
+      target,
+      expiresAt: now + MODULE_WORKER_HINT_TTL_MS,
+    });
+    return true;
+  }
+
+  consumeModuleWorkerHint(tabId: string, rawTarget: string, now = Date.now()): boolean {
+    if (!tabId || this.moduleWorkerHints.length === 0) return false;
+    const target = sanitizeGatewaySubTarget(rawTarget);
+    if (!target) return false;
+
+    this.moduleWorkerHints = this.moduleWorkerHints.filter(
+      (h) => h.expiresAt > now && this.sessions.has(h.tabId)
+    );
+
+    const idx = this.moduleWorkerHints.findIndex((h) => h.tabId === tabId && h.target === target);
+    if (idx < 0) return false;
+    this.moduleWorkerHints.splice(idx, 1);
+    return true;
   }
 
   private async listExecutionReadyBoundWindows(
