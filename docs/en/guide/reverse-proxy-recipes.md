@@ -201,9 +201,21 @@ http://127.0.0.1:18082 {
 
 **Summary**: When a local HTTP service expects `X-Forwarded-Proto: https` (to generate HTTPS callback URLs or pass strict CSRF / OAuth checks) or requires static internal credentials such as `Authorization` or `X-API-Key`, normalize or inject those headers in the local reverse proxy.
 
-### 4.1 Forcing HTTPS Proxy Semantics (`X-Forwarded-Proto`)
+### 4.1 Forcing HTTPS Proxy Semantics (`X-Forwarded-Proto`) & Upstream `trusted_proxies`
 
-When `Agent -target` points to plaintext `http://127.0.0.1:...`, Agent sends `X-Forwarded-Proto: http` matching the target scheme. If an upstream app expects visitor-facing HTTPS semantics (common in self-hosted drives, home automation hubs, and web frameworks), override forwarding headers in the loopback reverse proxy and add `127.0.0.1` to the application's trusted-proxy configuration. Agent's `ProxyCookieJar` honors W3C potentially trustworthy loopback origins (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`), so `Secure`, `__Host-`, and `__Secure-` login cookies issued under this pattern are stored and replayed normally:
+Even when dialing `-target` directly without an extra Nginx or Caddy layer, Agent always acts as a standard reverse proxy and sends `X-Forwarded-For` with the verified visitor IP (never stripping it to impersonate direct `127.0.0.1` local traffic, which would bypass upstream local-auth exemptions, rate limits, and audit logs). Applications that enforce an explicit reverse-proxy allowlist — such as Home Assistant, which returns `400 Bad Request` when `X-Forwarded-For` arrives from an untrusted peer — must trust the Agent's loopback address (or container bridge CIDR) in their own configuration, for example in Home Assistant's `configuration.yaml`:
+
+```yaml
+http:
+  use_x_forwarded_for: true
+  trusted_proxies:
+    - 127.0.0.1
+    - ::1
+    # If Agent runs in a separate container network, add that bridge CIDR (RFC 5737 doc example)
+    - 198.51.100.0/24
+```
+
+When `Agent -target` points to plaintext `http://127.0.0.1:...`, Agent sends `X-Forwarded-Proto: http` matching the target scheme. If an upstream app additionally expects visitor-facing HTTPS semantics (common in self-hosted drives, home automation hubs, and web frameworks), override forwarding headers in a loopback reverse proxy; Agent's `ProxyCookieJar` honors W3C potentially trustworthy loopback origins (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`), so `Secure`, `__Host-`, and `__Secure-` login cookies issued under this pattern are stored and replayed normally:
 
 ```nginx
 # /etc/nginx/conf.d/p2p-https-proto.conf

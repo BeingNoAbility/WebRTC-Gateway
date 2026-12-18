@@ -9,7 +9,9 @@
 export const DEFAULT_IMAGE_TAG = 'v5.0.4'
 
 const NODE_ID_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/
+const HOST_ONLY_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/
 const HOST_PORT_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$/
+const RFC7065_TURN_URI_RE = /^turns?:(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?(?:\?transport=(udp|tcp))?$/i
 const PROXY_PREFIX_RE = /^\/[^\s"'`\\;{}]*$/
 const OUTER_ASCII_WS_RE = /^[ \t\r\n]|[ \t\r\n]$/
 const ASCII_CTL_RE = /[\x00-\x1f\x7f]/
@@ -21,14 +23,77 @@ const PLACEHOLDER_SECRET_PATTERNS = [
   /^(?:password|passw0rd|secret|admin|123456|12345678|qwerty)$/i,
 ]
 
+function isValidHostnameOnly(value) {
+  return HOST_ONLY_RE.test(value) && !value.includes('..')
+}
+
 function isValidHostPort(value) {
   if (!HOST_PORT_RE.test(value)) return false
   const idx = value.lastIndexOf(':')
-  if (idx < 0) return true
+  if (idx < 0) return !value.includes('..')
+  if (value.slice(0, idx).includes('..')) return false
   const portStr = value.slice(idx + 1)
   if (portStr.startsWith('0')) return false
   const port = Number(portStr)
   return Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
+function isValidTurnUrl(raw) {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed || trimmed.includes('//') || ASCII_CTL_RE.test(trimmed)) return false
+  const m = RFC7065_TURN_URI_RE.exec(trimmed)
+  if (!m) return false
+  const host = m[1]
+  if (
+    !host ||
+    host.replace(/\./g, '') === '' ||
+    host.startsWith('.') ||
+    host.endsWith('.') ||
+    host.includes('..')
+  ) {
+    return false
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const inner = host.slice(1, -1)
+    if (!inner.includes(':') || !/^[0-9a-fA-F:]+$/.test(inner)) return false
+  }
+  if (m[2]) {
+    if (m[2].startsWith('0')) return false
+    const p = Number(m[2])
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false
+  }
+  return true
+}
+
+function isValidProxyUrl(raw) {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) return true
+  if (ASCII_CTL_RE.test(trimmed) || /\s/.test(trimmed)) return false
+  let parsed
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  const scheme = parsed.protocol.toLowerCase()
+  if (scheme !== 'http:' && scheme !== 'https:' && scheme !== 'socks5:' && scheme !== 'socks5h:') {
+    return false
+  }
+  if (!parsed.hostname) return false
+  if (parsed.port) {
+    const p = Number(parsed.port)
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false
+  }
+  return true
+}
+
+function safeDockerFileBasename(rawPath) {
+  const normalized = String(rawPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  const seg = normalized.split('/').pop() || ''
+  if (!seg || seg === '.' || seg === '..' || /[\x00-\x1f\x7f:/\\]/.test(seg)) {
+    return 'file'
+  }
+  return seg
 }
 
 function utf8ByteLength(value) {
@@ -326,12 +391,16 @@ function normalizeLocalPort(raw) {
 
 function buildServerNginxSnippet({
   portalHost,
+  portalPort = '',
   sandboxServerName,
+  sandboxPort = '',
   tlsCertPath,
   tlsKeyPath,
   upstreamAddr,
   separateCerts = false,
 }) {
+  const effectivePortalPort = portalPort || '443'
+  const effectiveSandboxPort = sandboxPort || '443'
   const wsLocation = [
     '    location /ws/ {',
     `        proxy_pass http://${upstreamAddr};`,
@@ -353,8 +422,12 @@ function buildServerNginxSnippet({
     '    }',
   ]
 
-  if (separateCerts) {
+  if (separateCerts || effectivePortalPort !== effectiveSandboxPort) {
     const sandboxCertHost = sandboxServerName.replace(/^\*\./, '')
+    const portalCert = separateCerts ? `/etc/letsencrypt/live/${portalHost}/fullchain.pem` : tlsCertPath
+    const portalKey = separateCerts ? `/etc/letsencrypt/live/${portalHost}/privkey.pem` : tlsKeyPath
+    const sandboxCert = separateCerts ? `/etc/letsencrypt/live/${sandboxCertHost}/fullchain.pem` : tlsCertPath
+    const sandboxKey = separateCerts ? `/etc/letsencrypt/live/${sandboxCertHost}/privkey.pem` : tlsKeyPath
     return [
       'map $http_upgrade $connection_upgrade {',
       '    default upgrade;',
@@ -363,11 +436,11 @@ function buildServerNginxSnippet({
       '',
       '# Portal domain (uses its own TLS certificate)',
       'server {',
-      '    listen 443 ssl http2;',
+      `    listen ${effectivePortalPort} ssl http2;`,
       `    server_name ${portalHost};`,
       '',
-      `    ssl_certificate     /etc/letsencrypt/live/${portalHost}/fullchain.pem;`,
-      `    ssl_certificate_key /etc/letsencrypt/live/${portalHost}/privkey.pem;`,
+      `    ssl_certificate     ${portalCert};`,
+      `    ssl_certificate_key ${portalKey};`,
       '',
       ...wsLocation,
       '',
@@ -376,11 +449,11 @@ function buildServerNginxSnippet({
       '',
       '# Sandbox domain (separate root domain — uses its own wildcard or host TLS certificate)',
       'server {',
-      '    listen 443 ssl http2;',
+      `    listen ${effectiveSandboxPort} ssl http2;`,
       `    server_name ${sandboxServerName};`,
       '',
-      `    ssl_certificate     /etc/letsencrypt/live/${sandboxCertHost}/fullchain.pem;`,
-      `    ssl_certificate_key /etc/letsencrypt/live/${sandboxCertHost}/privkey.pem;`,
+      `    ssl_certificate     ${sandboxCert};`,
+      `    ssl_certificate_key ${sandboxKey};`,
       '',
       ...rootLocation,
       '}',
@@ -394,7 +467,7 @@ function buildServerNginxSnippet({
     '}',
     '',
     'server {',
-    '    listen 443 ssl http2;',
+    `    listen ${effectivePortalPort} ssl http2;`,
     `    server_name ${portalHost} ${sandboxServerName};`,
     '',
     `    ssl_certificate     ${tlsCertPath};`,
@@ -704,7 +777,9 @@ function buildAgentDockerCompose({ imageTag, nodeId, agentTargetKind, dirPath, f
   if (agentTargetKind === 'dir') {
     volumes.push(`      - ${dirPath || '/srv/share'}:/srv/share:ro`)
   } else if (agentTargetKind === 'file') {
-    volumes.push(`      - ${filePath || '/srv/share/release.tar.gz'}:/srv/share/file:ro`)
+    const hostFile = filePath || '/srv/share/release.tar.gz'
+    const containerFile = `/srv/share/${safeDockerFileBasename(hostFile)}`
+    volumes.push(`      - ${hostFile}:${containerFile}:ro`)
   }
 
   const netLines = dockerDesktopHost
@@ -1022,7 +1097,7 @@ export function generateConfigBundle(rawInput = {}) {
     ? `SIGNAL_SECRET=${shQuote(signalSecret)} ./signal -config server.yaml -check`
     : serverIsDocker
       ? 'docker compose run --rm signal -check'
-      : 'SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret /usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml -check'
+      : 'sudo -u p2pgw env SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret /usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml -check'
 
   const serverSecretSetup = [
     'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
@@ -1036,9 +1111,12 @@ export function generateConfigBundle(rawInput = {}) {
   let reverseProxyKind = ''
   if (!isLocal && input.tlsMode === 'nginx') {
     reverseProxyKind = 'nginx'
+    const portalParts = splitHostAndPort(portalHostPort)
     reverseProxyConfig = buildServerNginxSnippet({
-      portalHost: splitHostAndPort(portalHostPort).host,
+      portalHost: portalParts.host,
+      portalPort: portalParts.port,
       sandboxServerName,
+      sandboxPort,
       tlsCertPath,
       tlsKeyPath,
       upstreamAddr: '127.0.0.1:8888',
@@ -1110,7 +1188,9 @@ export function generateConfigBundle(rawInput = {}) {
   const resolvedDirPath = String(input.dirPath || '/srv/share').trim() || '/srv/share'
   const resolvedFilePath = String(input.filePath || '/srv/share/release.tar.gz').trim() || '/srv/share/release.tar.gz'
   const effectiveDirPath = agentIsDocker ? '/srv/share' : resolvedDirPath
-  const effectiveFilePath = agentIsDocker ? '/srv/share/file' : resolvedFilePath
+  const effectiveFilePath = agentIsDocker
+    ? `/srv/share/${safeDockerFileBasename(resolvedFilePath)}`
+    : resolvedFilePath
 
   const identityKeyPath = isLocal
     ? ''
@@ -1119,7 +1199,7 @@ export function generateConfigBundle(rawInput = {}) {
   const turnUrl = input.enableTurn ? String(input.turnUrl || '').trim() : ''
   const turnUser = input.enableTurn ? String(input.turnUser || '').trim() : ''
   if (input.enableTurn) {
-    if (!/^turns?:/i.test(turnUrl)) {
+    if (!isValidTurnUrl(turnUrl)) {
       issues.push({ level: 'error', code: 'invalid_turn_url' })
     }
     const turnPassHygiene = validateSecretHygiene(turnPass)
@@ -1141,8 +1221,11 @@ export function generateConfigBundle(rawInput = {}) {
   if (upstreamHost && !isValidHostPort(upstreamHost.toLowerCase())) {
     issues.push({ level: 'error', code: 'invalid_upstream_host' })
   }
-  if (sni && !isValidHostPort(sni.toLowerCase())) {
+  if (sni && !isValidHostnameOnly(sni.toLowerCase())) {
     issues.push({ level: 'error', code: 'invalid_sni' })
+  }
+  if (proxyUrl && !isValidProxyUrl(proxyUrl)) {
+    issues.push({ level: 'error', code: 'invalid_proxy_url' })
   }
 
   // ---- Intranet Reverse Proxy Snippet (Nginx / Caddy / Apache) ----
@@ -1275,7 +1358,9 @@ export function generateConfigBundle(rawInput = {}) {
   const agentBinPath = isLocal ? './agent' : '/usr/local/bin/agent'
   const agentCheckCmd = agentIsDocker
     ? 'docker compose run --rm agent -check'
-    : `${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
+    : isLocal
+      ? `${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
+      : `sudo -u p2pgw env ${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
 
   const agentSecretSetupLines = [
     'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',

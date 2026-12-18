@@ -22,9 +22,9 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-config` | `CONFIG_FILE` | — | 空 | 显式 YAML/JSON 配置文件路径 |
 | `-id` | `NODE_ID` | `node_id` | `homeserver` | 节点代号（自动按 DNS 规范转为小写；仅允许小写字母、数字、点、连字符，禁止 `sbx-` 前缀） |
 | `-signal` | `SIGNAL_URL` | `signal_url` | `ws://127.0.0.1:8888/ws` | 信令服务基地址（携带密钥连非回环地址时默认要求 `wss://`） |
-| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | 信令集群或节点专属准入密钥（HTTP Upgrade Bearer；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
+| `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | 信令集群或节点专属准入密钥（HTTP Upgrade Bearer，建议不少于 16 字节，与服务端要求一致；经非回环明文 `ws://` 发送时默认拒绝；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
 | `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | 空 | 访客 DTLS 通道内 RFC 9383 SPAKE2+ 口令（未设且无 `-allow-public` 时拒绝启动；与 `-allow-public` 互斥；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
-| `-target` | `TARGET_URL` | `target_url` | 空 | 本地 HTTP/HTTPS 反代目标（与 `-dir`/`-file` 三选一；若带子路径如 `http://127.0.0.1:3000/grafana`，未含该前缀的请求会自动补齐前缀，全部路径与 WebDAV `Destination` 严格禁锢在该子路径内） |
+| `-target` | `TARGET_URL` | `target_url` | 空 | 本地 HTTP/HTTPS 反代目标（与 `-dir`/`-file` 三选一，且拒绝与显式设置的静态专属参数 `-hide-dotfiles` / `-follow-symlinks` / `-file-inline-active` 混用；若带子路径如 `http://127.0.0.1:3000/grafana`，未含该前缀的请求会自动补齐前缀，全部路径与 WebDAV `Destination` 严格禁锢在该子路径内） |
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | 空 | 只读静态目录或单文件分享（`os.Root` 适配器，与 `-target` 互斥） |
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | 跳过本地自签 HTTPS 目标证书校验（如 TrueNAS / Proxmox / 路由器后台） |
 | `-identity-key` | `IDENTITY_KEY` | `identity_key` | 用户配置目录 | 持久化 Ed25519 私钥 PEM 路径（自动以 `0600` 原子创建） |
@@ -43,10 +43,10 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-follow-symlinks` | `FOLLOW_SYMLINKS` | `follow_symlinks` | `false` | 显式允许在根目录与当前能力 `path_prefix` 边界内解析有限跳数符号链接（默认 Fail-Closed `O_NOFOLLOW` 拒绝一切软链） |
 | `-file-inline-active` | `FILE_INLINE_ACTIVE` | `file_inline_active` | `false` | 允许静态文件内联执行脚本（关闭默认全文件 `CSP: sandbox`） |
 | `-upstream-host` | `UPSTREAM_HOST` | `upstream_host` | 空 | 覆写上游虚拟主机 `Host` 头（RFC 9110 `host[:port]`，仅 `-target` 有效，同步作用于 `Origin`/`Referer`/`Location`/WebDAV `Destination` 与 `ProxyCookieJar`） |
-| `-proxy` | `PROXY_URL` | `proxy_url` | 空 | 出站 HTTP/HTTPS/SOCKS5 代理（无效 URL 启动即拒） |
-| `-sni` | `SNI` | `sni` | 空 | HTTPS 目标服务的 TLS SNI 覆盖 |
+| `-proxy` | `PROXY_URL` | `proxy_url` | 空 | 出站代理（仅支持 `http` / `https` / `socks5` / `socks5h` 且仅 `-target` 模式有效；非法 URL 或不支持协议启动即拒） |
+| `-sni` | `SNI` | `sni` | 空 | HTTPS 目标服务的 TLS SNI 主机名覆盖（不含 `:port`，仅 `-target` 模式有效） |
 | `-ice-mdns` | `ICE_MDNS` | `ice_mdns` | `true` | 通过 mDNS 与 Fail-Closed 出站候选清洗隐藏内网 LAN/Docker/VPN 宿主 ICE IP |
-| `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | 自定义 STUN 列表（逗号分隔，仅限 `stun:`/`stuns:`；设为 `none`/`off` 禁用） |
+| `-stun-servers` | `STUN_SERVERS` | `stun_servers` | `stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302` | 自定义 STUN 列表（逗号分隔，严格校验 RFC 7064 `stun:`/`stuns:` 语法并拒绝 `//` 与非法端口；设为 `none`/`off` 禁用） |
 | `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置（严格校验 RFC 7065 `turn:`/`turns:` 语法，拒绝 `//` 与非法 `transport`；设置 `-turn-url` 时须同时提供 `-turn-user` 与 `-turn-pass`，且 `TURN_PASS(_FILE)` 同样 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
 | `-cross-origin-isolated` | `CROSS_ORIGIN_ISOLATED` | `cross_origin_isolated` | `false` | 显式宣告目标应用需要跨源隔离（Portal 在认证弹窗前自动切换至 `/?coi=1` 下发 `COOP`+`COEP: require-corp`，适配 `SharedArrayBuffer` / 多线程 WASM 应用） |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | 全局并发 P2PMux V8 流上限 |
@@ -54,7 +54,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-portal-url` | `PORTAL_URL` | `portal_url` | 空 | 门户基地址（仅允许 `http://`/`https://` 源，拒绝内嵌凭据、路径或非法协议；用于输出钉扎与分享链接） |
 | `-mint-link` | — | — | 空 | 离线签发 Ed25519 能力分享链接（默认读写，有效时长须 `>= 1s` 且 `<= 365d`，如 `2h`、`7d`；Portal 网页弹窗默认勾选只读）并退出；与 `-check` / `-health` / `-revoke-cap` 严格互斥 |
 | `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | 空 / `false` / `0` | 能力令牌路径前缀（严格拒绝 `.`/`..`/`//`/反斜杠/控制字符）、显式只读开关与并发连接限制 |
-| `-revoke-cap` | — | — | 空 | 按 JTI 离线吊销持久化状态文件中的能力令牌并退出（支持跨进程锁合并，绝不凭空创建 Ed25519 密钥；与 `-check` / `-health` / `-mint-link` 严格互斥） |
+| `-revoke-cap` | — | — | 空 | 按 JTI 离线吊销持久化状态文件中的能力令牌并退出（支持跨进程锁合并，绝不凭空创建 Ed25519 密钥；若状态文件尚不存在或 JTI 未知，仍写入离线墓碑并在 `stderr` 打印诊断警告提醒核对 `-id`/`-identity-key`/`-state-file`；不可与 `-ephemeral-identity`、`-check`、`-health` 或 `-mint-link` 同用） |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
 | `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 执行容器健康检查并校验 JSON `{"status":"ok"}` 响应体后退出（与 `-check` / `-mint-link` / `-revoke-cap` 严格互斥） |
 
