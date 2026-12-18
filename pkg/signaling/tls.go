@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -129,16 +130,33 @@ func NewReloadingCertProvider(certPath, keyPath string, expectedHosts ...string)
 	return p, nil
 }
 
+func readFileWithStat(path string) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(path) // #nosec G304 -- operator-configured TLS cert/key path
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, fi, nil
+}
+
 func (p *ReloadingCertProvider) reload() error {
-	cs, err := os.Stat(p.certPath)
+	certPEM, cs, err := readFileWithStat(p.certPath)
 	if err != nil {
 		return err
 	}
-	ks, err := os.Stat(p.keyPath)
+	keyPEM, ks, err := readFileWithStat(p.keyPath)
 	if err != nil {
 		return err
 	}
-	loaded, err := tls.LoadX509KeyPair(p.certPath, p.keyPath)
+	loaded, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return err
 	}

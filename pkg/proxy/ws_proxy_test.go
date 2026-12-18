@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1210,5 +1211,85 @@ func TestWSProxyRound7_Oversize1009BoundaryAndPartialDisconnectReset(t *testing.
 		case <-time.After(2 * time.Second):
 			t.Fatal("P1-3 regression: WSProxy deadlocked on wsTxMu under outbound backpressure + >16 MiB client message")
 		}
+	}
+}
+
+func TestV505_WSProxyDisableKeepAlivesAndRollbackDeltasOnFailure(t *testing.T) {
+	// A2-02: WSProxy transport MUST set DisableKeepAlives=true and forceClose() returns bool.
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer rejectSrv.Close()
+
+	pol, err := NewDestinationPolicy(rejectSrv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wp, err := NewWSProxy(WSProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr, ok := wp.client.Transport.(*http.Transport); !ok || !tr.DisableKeepAlives {
+		t.Fatal("A2-02 regression: WSProxy http.Transport must set DisableKeepAlives=true")
+	}
+	var capEmpty wsRawConnCapture
+	if capEmpty.forceClose() {
+		t.Fatal("A2-02: empty wsRawConnCapture.forceClose() must return false")
+	}
+
+	// A2-03: Failed WS upgrade (403) MUST still propagate rollbackDeltas when a racing JS cookie mutation collides with HttpOnly.
+	jar := NewProxyCookieJar()
+	targetURL, _ := url.Parse(rejectSrv.URL + "/ws")
+	jar.SaveResponseCookies(targetURL, []string{"sid=secret_val; Path=/; HttpOnly"})
+
+	cMux, sMux := newTestMuxPair(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		st, aerr := sMux.AcceptStream(context.Background())
+		if aerr != nil {
+			return
+		}
+		rh, _ := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+		wp.HandleStream(st, rh, "198.51.100.1", jar, nil)
+	}()
+
+	tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind:     protocol.StreamKindWS,
+		FetchCtx: protocol.FetchCtxSameOriginClient,
+		Method:   http.MethodGet,
+		Target:   "/ws",
+		CookieMutations: []protocol.CookieEntry{
+			{Op: protocol.CookieOpSet, Name: "sid", Value: "phantom", Path: "/"},
+		},
+	})
+	cs, err := cMux.OpenStream(tlv, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	rawResp, err := cs.ReadResponseHeaders(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	respHdr, err := protocol.DecodeResponseHeaders(rawResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if respHdr.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 status on rejected WS upgrade, got %d", respHdr.Status)
+	}
+	var sawDelVisible, sawHttpOnlyGuard bool
+	for _, cd := range respHdr.CookieDeltas {
+		if cd.Name == "sid" && cd.Op == protocol.CookieOpDel && !cd.HttpOnly {
+			sawDelVisible = true
+		}
+		if cd.Name == "sid" && cd.Op == protocol.CookieOpSet && cd.HttpOnly && cd.Value == "" {
+			sawHttpOnlyGuard = true
+		}
+	}
+	if !sawDelVisible || !sawHttpOnlyGuard {
+		t.Fatalf("A2-03 regression: failed WS upgrade dropped rollbackDeltas: %+v", respHdr.CookieDeltas)
 	}
 }

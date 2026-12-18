@@ -892,3 +892,77 @@ func TestRound8_H2UpgradeRequiredAndHealthJSONAndConcurrentCFIP(t *testing.T) {
 		openConns = append(openConns, r.conn)
 	}
 }
+
+func TestV505_Sandbox404NoStoreAndShutdownWSRace(t *testing.T) {
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:                 "127.0.0.1:0",
+		DevMode:              true,
+		AllowAnonymousAgents: true,
+		StaticFS:             testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	port := strings.Split(strings.TrimPrefix(ts.URL, "http://"), ":")[1]
+
+	// B2-F03: Sandbox unknown-path 404 MUST send Cache-Control: no-store.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/app-route-uncontrolled", nil)
+	req.Host = "sbx-abc123.localhost:" + port
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("B2-F03: expected 404 on sandbox unknown path, got %d", resp.StatusCode)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("B2-F03 regression: expected Cache-Control: no-store on sandbox 404, got %q", cc)
+	}
+
+	// A2-04: Concurrent Shutdown() racing against incoming WS upgrades must not race/panic on wsWG,
+	// and post-shutdown upgrades must fail closed with 503.
+	wsBase := "ws://" + strings.TrimPrefix(ts.URL, "http://")
+	var dialWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		dialWG.Add(1)
+		go func(idx int) {
+			defer dialWG.Done()
+			dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer dcancel()
+			path := "/ws/client/rnode"
+			if idx%2 == 0 {
+				path = "/ws/agent/rnode"
+			}
+			c, _, derr := websocket.Dial(dctx, wsBase+path, &websocket.DialOptions{
+				Host:       "localhost:" + port,
+				HTTPHeader: http.Header{"Origin": {"http://localhost:" + port}},
+			})
+			if derr == nil && c != nil {
+				_ = c.CloseNow()
+			}
+		}(i)
+	}
+	srv.Shutdown()
+	dialWG.Wait()
+
+	// Post-shutdown upgrade must receive 503 Service Unavailable.
+	dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dcancel()
+	c, upResp, derr := websocket.Dial(dctx, wsBase+"/ws/client/rnode", &websocket.DialOptions{
+		Host:       "localhost:" + port,
+		HTTPHeader: http.Header{"Origin": {"http://localhost:" + port}},
+	})
+	if c != nil {
+		_ = c.CloseNow()
+	}
+	if derr == nil || upResp == nil || upResp.StatusCode != http.StatusServiceUnavailable {
+		status := 0
+		if upResp != nil {
+			status = upResp.StatusCode
+		}
+		t.Fatalf("A2-04 regression: post-Shutdown WS upgrade expected 503, got status=%d err=%v", status, derr)
+	}
+}

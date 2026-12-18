@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path"
@@ -54,12 +55,17 @@ func GenerateEphemeralIdentity() (*Identity, error) {
 }
 
 func loadIdentityFromFile(cleanPath, origPath string) (*Identity, error) {
+	f, err := os.Open(cleanPath) // #nosec G304 -- operator-configured persistent Ed25519 identity key path
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 	if runtime.GOOS != "windows" {
-		if fi, serr := os.Stat(cleanPath); serr == nil && fi.Mode().Perm()&0077 != 0 {
+		if fi, serr := f.Stat(); serr == nil && fi.Mode().Perm()&0077 != 0 {
 			log.Printf("[Agent] WARNING: identity key %q has overly broad permissions (%04o); recommend chmod 0600", origPath, fi.Mode().Perm())
 		}
 	}
-	raw, err := os.ReadFile(cleanPath) // #nosec G304 -- operator-configured persistent Ed25519 identity key path
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}

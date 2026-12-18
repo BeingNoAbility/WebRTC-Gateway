@@ -112,11 +112,16 @@ func (c *CapabilityScope) AllowsDestination(kind uint8, method string, dest *Res
 // AllowsDestinationHeader validates RFC 4918 WebDAV Destination headers (e.g. COPY/MOVE)
 // Fail-Closed for ALL requests (including root targets without TargetSubpath or CapabilityScope):
 //   - Rejects duplicate headers, fragments, control chars, protocol-relative URIs (`//...`),
-//     non-HTTP(S) schemes, userinfo, and cross-origin absolute URIs (only single-slash relative
-//     paths, TargetOrigin(), EffectiveOrigin(), or verified same-origin virtualOrigin are allowed).
+//     non-HTTP(S) schemes, userinfo, and cross-origin absolute URIs.
+//   - When allowRealTargetOrigin is true (strictly owner sessions: sess.role == "owner"), permits
+//     TargetOrigin(), EffectiveOrigin(), or verified same-origin virtualOrigin.
+//   - When allowRealTargetOrigin is false (capability or public non-owner visitors), rejects
+//     TargetOrigin()/EffectiveOrigin() so non-owner visitors cannot probe hidden internal -target
+//     or -upstream-host via Destination header differential status codes (A2-01), permitting only
+//     single-slash relative paths or verified same-origin virtualOrigin.
 //   - Enforces TargetSubpath (unconditionally across all roles) and CapabilityScope.PathPrefix
 //     in both canonical decoded and un-collapsed wire forms.
-func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderField, fetchCtx uint8, capScope *CapabilityScope) bool {
+func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderField, fetchCtx uint8, capScope *CapabilityScope, allowRealTargetOrigin bool) bool {
 	hasCapPrefix := capScope != nil && capScope.PathPrefix != "" && capScope.PathPrefix != "/"
 	sameOriginClient := (fetchCtx & protocol.FetchCtxSameOriginClient) != 0
 	seen := false
@@ -186,9 +191,8 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 				port = defaultSchemePort(scheme)
 			}
 			host := strings.ToLower(u.Hostname())
-			originAllowed := p.IsExactTargetOrigin(scheme, host, port) ||
-				p.isEffectiveOrigin(scheme, host, port) ||
-				(sameOriginClient && p.isVirtualOrigin(scheme, host, port))
+			originAllowed := (sameOriginClient && p.isVirtualOrigin(scheme, host, port)) ||
+				(allowRealTargetOrigin && (p.IsExactTargetOrigin(scheme, host, port) || p.isEffectiveOrigin(scheme, host, port)))
 			if !originAllowed {
 				return false
 			}
@@ -1038,6 +1042,9 @@ func (p *DestinationPolicy) SanitizeRequestHeaders(
 		k := strings.ToLower(f.Name)
 		if allowWSUpgradeHeaders && k == "sec-websocket-protocol" {
 			out.Add(f.Name, f.Value)
+			continue
+		}
+		if strings.HasPrefix(k, "sec-websocket-") {
 			continue
 		}
 		if forbiddenRequestHeaders[k] || connDrop[k] {

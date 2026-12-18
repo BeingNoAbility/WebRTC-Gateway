@@ -83,6 +83,8 @@ type SignalServer struct {
 	messagesTotal   atomic.Uint64
 	rootCtx         context.Context
 	rootCancel      context.CancelFunc
+	wsStateMu       sync.Mutex
+	wsClosing       bool
 	wsWG            sync.WaitGroup
 
 	// Lock-free rate-limited operational rejection log gates (zero dynamic allocations).
@@ -228,9 +230,25 @@ func (s *SignalServer) ServeHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// tryEnterWS atomically admits a WebSocket upgrade into wsWG strictly BEFORE websocket.Accept
+// (http.Hijacker) runs, preventing a race with Shutdown()'s wsWG.Wait() (A2-04).
+func (s *SignalServer) tryEnterWS() bool {
+	s.wsStateMu.Lock()
+	defer s.wsStateMu.Unlock()
+	if s.wsClosing || s.rootCtx.Err() != nil {
+		return false
+	}
+	s.wsWG.Add(1)
+	return true
+}
+
 // Shutdown closes active sessions cleanly (1001 GoingAway + single bound-key flush),
 // then cancels rootCtx and waits boundedly for active WS handlers to exit their defers.
 func (s *SignalServer) Shutdown() {
+	s.wsStateMu.Lock()
+	s.wsClosing = true
+	s.wsStateMu.Unlock()
+
 	s.Broker.CloseAll()
 	s.rootCancel()
 

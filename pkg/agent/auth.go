@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -258,18 +259,23 @@ func (s *CapabilityStore) mergeStateLocked(st *persistedCapState, nowUnix int64)
 }
 
 func (s *CapabilityStore) loadFromDiskBody() error {
-	raw, err := os.ReadFile(s.stateFile) // #nosec G304 -- operator-configured state file path
+	f, err := os.Open(s.stateFile) // #nosec G304 -- operator-configured state file path
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
+	defer f.Close()
+	fi, serr := f.Stat()
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
 	st, err := parsePersistedCapState(raw)
 	if err != nil {
 		return fmt.Errorf("agent: corrupt capability state file %q: %w", s.stateFile, err)
 	}
-	fi, serr := os.Stat(s.stateFile)
 	s.mu.Lock()
 	s.mergeStateLocked(st, time.Now().Unix())
 	if serr == nil {

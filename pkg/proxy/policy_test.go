@@ -152,7 +152,7 @@ func TestProxyV7_SingleTargetPolicyAndUpstreamHost(t *testing.T) {
 				return
 			}
 			rh, _ := protocol.DecodeRequestHeaders(st.HeadersRaw())
-			hpLive.HandleStream(st, rh, "198.51.100.9", jarLive, nil)
+			hpLive.HandleStream(st, rh, "198.51.100.9", jarLive, nil, true)
 		}()
 		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
 			Kind: protocol.StreamKindHTTP, FetchCtx: protocol.FetchCtxSameOriginClient, Method: "GET", Target: target, Headers: hdrs,
@@ -355,13 +355,16 @@ func TestFetchContextFailClosed(t *testing.T) {
 	}
 	polRoot.SetVirtualOrigin("http://rootnode.internal")
 	writableScope := &CapabilityScope{PathPrefix: "/public", Readonly: false}
-	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://127.0.0.1:8080/public/sub/copy.txt"}}, protocol.FetchCtxSameOriginClient, writableScope) {
-		t.Fatal("valid exact-origin Destination inside /public must be allowed")
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://127.0.0.1:8080/public/sub/copy.txt"}}, protocol.FetchCtxSameOriginClient, writableScope, true) {
+		t.Fatal("valid exact-origin Destination inside /public must be allowed when allowRealTargetOrigin=true")
 	}
-	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://rootnode.internal/public/sub/copy.txt"}}, protocol.FetchCtxSameOriginClient, writableScope) {
+	if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://127.0.0.1:8080/public/sub/copy.txt"}}, protocol.FetchCtxSameOriginClient, writableScope, false) {
+		t.Fatal("A2-01 regression: non-owner capability session MUST reject real target origin Destination")
+	}
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://rootnode.internal/public/sub/copy.txt"}}, protocol.FetchCtxSameOriginClient, writableScope, false) {
 		t.Fatal("valid same-origin virtualOrigin Destination inside /public must be allowed")
 	}
-	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/public/moved.txt"}}, protocol.FetchCtxSameOriginClient, writableScope) {
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/public/moved.txt"}}, protocol.FetchCtxSameOriginClient, writableScope, false) {
 		t.Fatal("valid relative Destination inside /public must be allowed")
 	}
 	for _, badDest := range []string{
@@ -375,7 +378,7 @@ func TestFetchContextFailClosed(t *testing.T) {
 		"ftp://evil.example.org/public/x",
 		"",
 	} {
-		if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badDest}}, protocol.FetchCtxSameOriginClient, writableScope) {
+		if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badDest}}, protocol.FetchCtxSameOriginClient, writableScope, true) {
 			t.Fatalf("P1-4 / F-05 regression: Destination %q bypassed origin or /public capability scope", badDest)
 		}
 	}
@@ -383,23 +386,26 @@ func TestFetchContextFailClosed(t *testing.T) {
 	if polRoot.AllowsDestinationHeader([]protocol.HeaderField{
 		{Name: "Destination", Value: "/public/a"},
 		{Name: "Destination", Value: "/public/b"},
-	}, protocol.FetchCtxSameOriginClient, writableScope) {
+	}, protocol.FetchCtxSameOriginClient, writableScope, true) {
 		t.Fatal("duplicate Destination headers must fail closed")
 	}
 	// TargetSubpath (/subapp) must also reject Destination outside /subapp.
 	subScope := &CapabilityScope{PathPrefix: "/docs", Readonly: false}
-	if pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/docs/escape.txt"}}, protocol.FetchCtxSameOriginClient, subScope) {
+	if pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/docs/escape.txt"}}, protocol.FetchCtxSameOriginClient, subScope, true) {
 		t.Fatal("Destination missing TargetSubpath (/subapp) must fail closed")
 	}
-	if !pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://app.internal.example/subapp/docs/ok.txt"}}, protocol.FetchCtxSameOriginClient, subScope) {
-		t.Fatal("Destination inside /subapp/docs must be allowed")
+	if !pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://app.internal.example/subapp/docs/ok.txt"}}, protocol.FetchCtxSameOriginClient, subScope, true) {
+		t.Fatal("Destination inside /subapp/docs must be allowed when allowRealTargetOrigin=true")
+	}
+	if pol.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://app.internal.example/subapp/docs/ok.txt"}}, protocol.FetchCtxSameOriginClient, subScope, false) {
+		t.Fatal("A2-01 regression: non-owner session MUST reject -upstream-host EffectiveOrigin Destination")
 	}
 	// AllowsDestinationHeader checks path confinement directly (independent of Readonly method gating).
 	roScope := &CapabilityScope{PathPrefix: "/public", Readonly: true}
-	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/public/view.txt"}}, protocol.FetchCtxSameOriginClient, roScope) {
+	if !polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/public/view.txt"}}, protocol.FetchCtxSameOriginClient, roScope, false) {
 		t.Fatal("in-prefix Destination header on readonly scope must pass AllowsPath check")
 	}
-	if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/secret/view.txt"}}, protocol.FetchCtxSameOriginClient, roScope) {
+	if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/secret/view.txt"}}, protocol.FetchCtxSameOriginClient, roScope, false) {
 		t.Fatal("out-of-prefix Destination header on readonly scope must fail closed")
 	}
 
@@ -550,6 +556,7 @@ func TestDestinationPolicyWirePathPreservationAndConfinement(t *testing.T) {
 		[]protocol.HeaderField{{Name: "Destination", Value: "/my%20app/docs/a.txt"}},
 		protocol.FetchCtxSameOriginClient,
 		&CapabilityScope{PathPrefix: "/my app/docs"},
+		false,
 	) {
 		t.Fatal("P1-1: AllowsDestinationHeader must allow space-encoded TargetSubpath")
 	}
@@ -735,22 +742,22 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 	}
 
 	for _, sc := range scopes {
-		if !polSub.AllowsDestinationHeader(nil, protocol.FetchCtxSameOriginClient, sc.scope) {
+		if !polSub.AllowsDestinationHeader(nil, protocol.FetchCtxSameOriginClient, sc.scope, true) {
 			t.Fatalf("%s: request without Destination header must be allowed", sc.name)
 		}
 		for _, bad := range badDestinations {
-			if polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: bad}}, protocol.FetchCtxSameOriginClient, sc.scope) {
+			if polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: bad}}, protocol.FetchCtxSameOriginClient, sc.scope, true) {
 				t.Fatalf("%s: TargetSubpath=/dav MUST reject Destination %q", sc.name, bad)
 			}
 		}
 		if polSub.AllowsDestinationHeader([]protocol.HeaderField{
 			{Name: "Destination", Value: "/dav/a"},
 			{Name: "Destination", Value: "/dav/b"},
-		}, protocol.FetchCtxSameOriginClient, sc.scope) {
+		}, protocol.FetchCtxSameOriginClient, sc.scope, true) {
 			t.Fatalf("%s: TargetSubpath=/dav MUST reject duplicate Destination headers", sc.name)
 		}
 		for _, good := range goodDestinations {
-			if !polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: good}}, protocol.FetchCtxSameOriginClient, sc.scope) {
+			if !polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: good}}, protocol.FetchCtxSameOriginClient, sc.scope, true) {
 				t.Fatalf("%s: TargetSubpath=/dav MUST allow valid in-subpath Destination %q", sc.name, good)
 			}
 		}
@@ -758,10 +765,10 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 
 	// Scoped capability under TargetSubpath enforces BOTH TargetSubpath and PathPrefix.
 	scoped := &CapabilityScope{PathPrefix: "/dav/pub"}
-	if polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/dav/private/x"}}, protocol.FetchCtxSameOriginClient, scoped) {
+	if polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "/dav/private/x"}}, protocol.FetchCtxSameOriginClient, scoped, false) {
 		t.Fatal("scoped /dav/pub MUST reject /dav/private/x")
 	}
-	if !polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://demo.internal/dav/pub/ok.txt"}}, protocol.FetchCtxSameOriginClient, scoped) {
+	if !polSub.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://demo.internal/dav/pub/ok.txt"}}, protocol.FetchCtxSameOriginClient, scoped, false) {
 		t.Fatal("scoped /dav/pub MUST allow /dav/pub/ok.txt")
 	}
 
@@ -778,7 +785,7 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 		"/public\u3000",
 		"/public\x0b",
 	} {
-		if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: capBypass}}, protocol.FetchCtxSameOriginClient, pubCap) {
+		if polRoot.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: capBypass}}, protocol.FetchCtxSameOriginClient, pubCap, true) {
 			t.Fatalf("CapabilityScope=/public MUST reject parser-differential or cross-origin Destination %q", capBypass)
 		}
 	}
@@ -794,7 +801,7 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 		"http://192.0.2.10:8080/my%20dir/文档.txt",
 		"http://demo.internal/my%20dir/a%2Fb.txt",
 	} {
-		if !polSpace.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: okSpace}}, protocol.FetchCtxSameOriginClient, nil) {
+		if !polSpace.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: okSpace}}, protocol.FetchCtxSameOriginClient, nil, true) {
 			t.Fatalf("TargetSubpath='/my dir' MUST allow valid Destination %q", okSpace)
 		}
 	}
@@ -803,7 +810,7 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 		"/my%20dir%2Fescape/./x",
 		"https://evil.example/my%20dir/sub/a.txt",
 	} {
-		if polSpace.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badSpace}}, protocol.FetchCtxSameOriginClient, nil) {
+		if polSpace.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badSpace}}, protocol.FetchCtxSameOriginClient, nil, true) {
 			t.Fatalf("TargetSubpath='/my dir' MUST reject escape Destination %q", badSpace)
 		}
 	}
@@ -823,8 +830,23 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 		"HTTP://DAV.INTERNAL.EXAMPLE:80/dav/x.txt",
 		"http://demo.internal/dav/x.txt",
 	} {
-		if !polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: okRoot}}, protocol.FetchCtxSameOriginClient, nil) {
+		if !polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: okRoot}}, protocol.FetchCtxSameOriginClient, nil, true) {
 			t.Fatalf("F-05: root target must allow same-origin/effective/virtual Destination %q", okRoot)
+		}
+	}
+	// A2-01: Public/non-owner visitors (capScope == nil, allowRealTargetOrigin == false) MUST NOT probe
+	// hidden -target or -upstream-host origins, while still allowing relative & virtualOrigin Destinations!
+	for _, hiddenOriginDest := range []string{
+		"http://192.0.2.10:8080/dav/x.txt",
+		"http://dav.internal.example/dav/x.txt",
+	} {
+		if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: hiddenOriginDest}}, protocol.FetchCtxSameOriginClient, nil, false) {
+			t.Fatalf("A2-01 regression: non-owner (allowRealTargetOrigin=false, capScope=nil) allowed probing real/vhost origin %q", hiddenOriginDest)
+		}
+	}
+	for _, nonOwnerOk := range []string{"/dav/x.txt", "http://demo.internal/dav/x.txt"} {
+		if !polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: nonOwnerOk}}, protocol.FetchCtxSameOriginClient, nil, false) {
+			t.Fatalf("A2-01: non-owner must still allow relative/virtual Destination %q", nonOwnerOk)
 		}
 	}
 	for _, badRoot := range []string{
@@ -847,23 +869,23 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 		"/dav/a#frag",
 		"",
 	} {
-		if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badRoot}}, protocol.FetchCtxSameOriginClient, nil) {
+		if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badRoot}}, protocol.FetchCtxSameOriginClient, nil, true) {
 			t.Fatalf("F-05 regression: root target MUST reject unsafe/cross-origin Destination %q", badRoot)
 		}
 	}
 	// virtualOrigin MUST be rejected when FetchCtxSameOriginClient is unset (fetchCtx == 0) or virtualOrigin not configured.
-	if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://demo.internal/dav/x"}}, 0, nil) {
+	if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://demo.internal/dav/x"}}, 0, nil, true) {
 		t.Fatal("F-05 regression: cross-site (fetchCtx=0) MUST reject virtualOrigin Destination")
 	}
 	polNoVirt, _ := NewDestinationPolicy("http://192.0.2.10:8080", "")
-	if polNoVirt.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://demo.internal/dav/x"}}, protocol.FetchCtxSameOriginClient, nil) {
+	if polNoVirt.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://demo.internal/dav/x"}}, protocol.FetchCtxSameOriginClient, nil, true) {
 		t.Fatal("F-05 regression: policy without SetVirtualOrigin MUST reject virtualOrigin Destination")
 	}
 	// Duplicate Destination on root target with nil capScope MUST fail closed.
 	if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{
 		{Name: "Destination", Value: "/dav/a"},
 		{Name: "Destination", Value: "/dav/b"},
-	}, protocol.FetchCtxSameOriginClient, nil) {
+	}, protocol.FetchCtxSameOriginClient, nil, true) {
 		t.Fatal("F-05 regression: duplicate Destination headers on root target MUST fail closed")
 	}
 
@@ -881,7 +903,7 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 		"http://v6node.internal/dav/a.txt",
 		"http://v6node.internal:80/dav/a.txt",
 	} {
-		if !polIPv6.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: okV6}}, protocol.FetchCtxSameOriginClient, nil) {
+		if !polIPv6.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: okV6}}, protocol.FetchCtxSameOriginClient, nil, true) {
 			t.Fatalf("F-05 IPv6/vhost: must allow valid Destination %q", okV6)
 		}
 	}
@@ -897,15 +919,54 @@ func TestAllowsDestinationHeader_TargetSubpathEnforcedWithoutCapPrefix(t *testin
 		"http://[::1]:8080/dav%2Fescape",
 		"http://[::1]:8080/dav/a%5Cb",
 	} {
-		if polIPv6.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badV6}}, protocol.FetchCtxSameOriginClient, nil) {
+		if polIPv6.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: badV6}}, protocol.FetchCtxSameOriginClient, nil, true) {
 			t.Fatalf("F-05 IPv6/vhost: MUST reject unsafe Destination %q", badV6)
 		}
 	}
 	// Query-only absolute URI on root target is normalized to "/?a=1" and allowed only for exact origin.
-	if !polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://192.0.2.10:8080?a=1"}}, protocol.FetchCtxSameOriginClient, nil) {
+	if !polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "http://192.0.2.10:8080?a=1"}}, protocol.FetchCtxSameOriginClient, nil, true) {
 		t.Fatal("F-05: root target should allow exact-origin query-only Destination")
 	}
-	if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://evil.example?a=1"}}, protocol.FetchCtxSameOriginClient, nil) {
+	if polRootVHost.AllowsDestinationHeader([]protocol.HeaderField{{Name: "Destination", Value: "https://evil.example?a=1"}}, protocol.FetchCtxSameOriginClient, nil, true) {
 		t.Fatal("F-05: root target MUST reject cross-origin query-only Destination")
+	}
+}
+
+func TestA205_StripClientSecWebSocketHeaders(t *testing.T) {
+	pol, err := NewDestinationPolicy("http://192.0.2.10:8080", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := pol.Resolve("/ws", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := []protocol.HeaderField{
+		{Name: "Sec-WebSocket-Key", Value: "dGhlIHNhbXBsZSBub25jZQ=="},
+		{Name: "Sec-WebSocket-Version", Value: "13"},
+		{Name: "Sec-WebSocket-Extensions", Value: "permessage-deflate"},
+		{Name: "Sec-WebSocket-Accept", Value: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="},
+		{Name: "Sec-WebSocket-Protocol", Value: "chat, superchat"},
+		{Name: "X-Custom", Value: "ok"},
+	}
+
+	httpHdrs := pol.SanitizeRequestHeaders(fields, protocol.FetchCtxSameOriginClient, "GET", dest, "198.51.100.1", nil, false, false)
+	for _, forbidden := range []string{"Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "Sec-WebSocket-Accept", "Sec-WebSocket-Protocol"} {
+		if httpHdrs.Get(forbidden) != "" {
+			t.Fatalf("A2-05 regression: HTTP request leaked %s=%q", forbidden, httpHdrs.Get(forbidden))
+		}
+	}
+	if httpHdrs.Get("X-Custom") != "ok" {
+		t.Fatalf("expected X-Custom preserved, got %q", httpHdrs.Get("X-Custom"))
+	}
+
+	wsHdrs := pol.SanitizeRequestHeaders(fields, protocol.FetchCtxSameOriginClient, "GET", dest, "198.51.100.1", nil, true, false)
+	for _, forbidden := range []string{"Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "Sec-WebSocket-Accept"} {
+		if wsHdrs.Get(forbidden) != "" {
+			t.Fatalf("A2-05 regression: WS request leaked %s=%q", forbidden, wsHdrs.Get(forbidden))
+		}
+	}
+	if wsHdrs.Get("Sec-WebSocket-Protocol") != "chat, superchat" {
+		t.Fatalf("A2-05: WS request must preserve Sec-WebSocket-Protocol, got %q", wsHdrs.Get("Sec-WebSocket-Protocol"))
 	}
 }

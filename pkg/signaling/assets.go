@@ -478,6 +478,7 @@ func (s *SignalServer) serveSandboxAsset(w http.ResponseWriter, r *http.Request,
 		}
 		servePreRendered(w, r, s.assets.patchJS)
 	default:
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 	}
 }

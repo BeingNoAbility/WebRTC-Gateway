@@ -907,3 +907,165 @@ func TestStream_ClientHeadersFinDetachesImmediately(t *testing.T) {
 		t.Fatalf("CA-10 regression: expected client stream detached after HEADERS+FlagFin, active=%d", got)
 	}
 }
+
+func TestV505_MuxStreamGuardsAndDeterministicErrors(t *testing.T) {
+	// A1-01: CloseWrite on WS stream rejects with ErrInvalidFrameType; failed CloseWrite leaves localFin false so Close emits RESET.
+	{
+		var mu sync.Mutex
+		var captured [][]byte
+		m := New(Config{PoolSize: 1})
+		defer m.Close()
+		cdc := &captureDC{onSend: func(b []byte) {
+			cp := append([]byte(nil), b...)
+			mu.Lock()
+			captured = append(captured, cp)
+			mu.Unlock()
+		}}
+		m.AttachLaneDC(0, cdc)
+
+		wsHdr, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, Method: "GET", Target: "/ws",
+		})
+		wsSt, err := m.OpenStream(wsHdr, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wsSt.CloseWrite(); !errors.Is(err, protocol.ErrInvalidFrameType) {
+			t.Fatalf("A1-01: expected ErrInvalidFrameType for CloseWrite on WS stream, got %v", err)
+		}
+		_ = wsSt.Close()
+
+		httpHdr, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindHTTP, Method: "POST", Target: "/upload",
+		})
+		httpSt, err := m.OpenStream(httpHdr, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Detach lane DC so CloseWrite's sendFrame fails; localFin MUST stay false and writeFailed=true.
+		m.lanes[0].sendMu.Lock()
+		savedDC := m.lanes[0].dc
+		m.lanes[0].dc = nil
+		m.lanes[0].sendMu.Unlock()
+		if err := httpSt.CloseWrite(); err == nil {
+			t.Fatal("A1-01: expected CloseWrite to fail when lane DC is nil")
+		}
+		if httpSt.localFin.Load() {
+			t.Fatal("A1-01 regression: failed CloseWrite must NOT set localFin=true")
+		}
+		// Re-attach DC and call Close(): because writeFailed=true and localFin=false, Close MUST send TypeReset (not silent drop).
+		m.lanes[0].sendMu.Lock()
+		m.lanes[0].dc = savedDC
+		m.lanes[0].sendMu.Unlock()
+		mu.Lock()
+		beforeFrames := len(captured)
+		mu.Unlock()
+		_ = httpSt.Close()
+		foundReset := false
+		mu.Lock()
+		for _, raw := range captured[beforeFrames:] {
+			fr, derr := protocol.Decode(raw)
+			if derr == nil && fr.StreamID == httpSt.StreamID() && fr.Type == protocol.TypeReset {
+				foundReset = true
+			}
+		}
+		mu.Unlock()
+		if !foundReset {
+			t.Fatal("A1-01 regression: Close() after failed CloseWrite must emit TypeReset")
+		}
+	}
+
+	// A1-02: Reset / abortLocal purges inbound BEFORE cancel so blocked ReadWSChunk deterministically gets ErrStreamReset.
+	{
+		cm, sm, _, _ := newPair(t, 1, Config{}, Config{})
+		wsHdr, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, Method: "GET", Target: "/ws-reset",
+		})
+		cs, err := cm.OpenStream(wsHdr, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss, err := sm.AcceptStream(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		respTLV, _ := protocol.EncodeResponseHeaders(&protocol.ResponseHeaders{Status: 101})
+		if err := ss.WriteHeaders(respTLV, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.ReadResponseHeaders(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, rerr := cs.ReadWSChunk(context.Background())
+			errCh <- rerr
+		}()
+		// Reset from server side; client ReadWSChunk must observe ErrStreamReset (not ErrStreamClosed).
+		ss.Reset(protocol.ErrCodeCancel)
+		select {
+		case rerr := <-errCh:
+			if !errors.Is(rerr, ErrStreamReset) {
+				t.Fatalf("A1-02 regression: ReadWSChunk after peer Reset expected ErrStreamReset, got %v", rerr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("A1-02: ReadWSChunk hung after peer Reset")
+		}
+	}
+
+	// A1-03: waitSCTPBackpressure and acquireSendWindow honor cancelled ctx on fast path (zero buffered, full window).
+	{
+		m := New(Config{PoolSize: 1})
+		defer m.Close()
+		m.AttachLaneDC(0, &captureDC{})
+		hdr, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindHTTP, Method: "POST", Target: "/cancel-fast",
+		})
+		st, err := m.OpenStream(hdr, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := st.waitSCTPBackpressure(cctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("A1-03 regression: waitSCTPBackpressure ignored cancelled ctx on fast path: %v", err)
+		}
+		if n, err := st.acquireSendWindow(cctx, 1024); !errors.Is(err, context.Canceled) || n != 0 {
+			t.Fatalf("A1-03 regression: acquireSendWindow ignored cancelled ctx on fast path: n=%d err=%v", n, err)
+		}
+	}
+
+	// A1-05: Go onInboundWSClose rejects invalid UTF-8 close reason with PROTOCOL_ERROR Reset.
+	{
+		cm, sm, _, _ := newPair(t, 1, Config{}, Config{})
+		wsHdr, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind: protocol.StreamKindWS, Method: "GET", Target: "/ws-utf8",
+		})
+		cs, err := cm.OpenStream(wsHdr, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss, err := sm.AcceptStream(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		respTLV, _ := protocol.EncodeResponseHeaders(&protocol.ResponseHeaders{Status: 101})
+		if err := ss.WriteHeaders(respTLV, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cs.ReadResponseHeaders(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Craft WS_CLOSE with valid 2B code (1000) + invalid UTF-8 bytes (0xff 0xfe).
+		badClose := []byte{0x03, 0xe8, 0xff, 0xfe}
+		if err := cs.lane.sendFrame(cs.StreamID(), protocol.TypeWSClose, protocol.FlagNone, badClose); err != nil {
+			t.Fatal(err)
+		}
+		_, rerr := ss.ReadWSChunk(context.Background())
+		if !errors.Is(rerr, ErrStreamReset) {
+			t.Fatalf("A1-05 regression: invalid UTF-8 WS_CLOSE should reset stream with ErrStreamReset, got %v", rerr)
+		}
+	}
+}

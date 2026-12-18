@@ -827,3 +827,39 @@ func TestRound9_CookieJarDualTableIsolationAndDeterministicEviction(t *testing.T
 		}
 	}
 }
+
+func TestA206_DeterministicCookieSnapshotAndInheritanceOrder(t *testing.T) {
+	u, _ := url.Parse("https://sub.example.com/")
+	// Run multiple trials to expose Go map iteration randomization on unfixed code.
+	for trial := 0; trial < 32; trial++ {
+		jar := NewProxyCookieJar()
+		jar.SaveResponseCookies(u, []string{
+			"tok=parent_val; Domain=example.com; Path=/; Secure; SameSite=Strict",
+			"tok=host_val; Path=/; Secure; SameSite=None",
+		})
+		// 1. ExportNonHttpOnlySnapshot must deduplicate (tok, /) and deterministically emit host_val (hostOnly wins).
+		snap := jar.ExportNonHttpOnlySnapshot(u)
+		tokMatches := 0
+		for _, d := range snap {
+			if d.Name == "tok" && d.Path == "/" && !d.HttpOnly {
+				tokMatches++
+				if d.Value != "host_val" {
+					t.Fatalf("A2-06 regression (trial %d): expected deterministic hostOnly snapshot 'host_val', got %q", trial, d.Value)
+				}
+			}
+		}
+		if tokMatches != 1 {
+			t.Fatalf("A2-06 regression (trial %d): expected 1 deduplicated snapshot entry for (tok, /), got %d", trial, tokMatches)
+		}
+
+		// 2. ApplyClientMutations updating (tok, /) must deterministically inherit hostOnly SameSite=None (not parent Strict).
+		jar.ApplyClientMutations(u, []ClientCookieMutation{
+			{Op: "set", Name: "tok", Value: "js_updated", Path: "/", Secure: true},
+		})
+		// Cross-site request sends cookie ONLY when SameSite=None + Secure was inherited!
+		crossHdr := jar.BuildCookieHeaderWithContext(u, CookieRequestContext{Method: "GET", SameOriginClient: false})
+		if crossHdr != "tok=js_updated" {
+			t.Fatalf("A2-06 regression (trial %d): expected inherited SameSite=None from hostOnly cookie, cross-site Cookie=%q", trial, crossHdr)
+		}
+	}
+}

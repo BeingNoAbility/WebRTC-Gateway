@@ -31,14 +31,16 @@ func (c *wsRawConnCapture) set(nc net.Conn) {
 	c.mu.Unlock()
 }
 
-func (c *wsRawConnCapture) forceClose() {
+func (c *wsRawConnCapture) forceClose() bool {
 	c.mu.Lock()
 	nc := c.conn
 	c.mu.Unlock()
 	if nc != nil {
 		_ = nc.SetDeadline(time.Now())
 		_ = nc.Close()
+		return true
 	}
+	return false
 }
 
 type wsDialCaptureKey struct{}
@@ -96,11 +98,9 @@ func NewWSProxy(opts WSProxyOptions) (*WSProxy, error) {
 			}
 			return nc, err
 		},
+		DisableKeepAlives:   true,
 		TLSClientConfig:     targetTLS,
 		TLSHandshakeTimeout: defaultTLSHandshakeTimeout,
-		IdleConnTimeout:     90 * time.Second,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 16,
 	}
 	if opts.ProxyURL != nil {
 		targetTr.Proxy = http.ProxyURL(opts.ProxyURL)
@@ -122,12 +122,12 @@ func (wp *WSProxy) HandleStream(
 	// Step 1: Resolve destination first, then enforce capability scope against canonical path.
 	dest, err := wp.policy.Resolve(reqHdr.Target, true)
 	if err != nil {
-		wp.writeError(stream, http.StatusForbidden)
+		wp.writeError(stream, http.StatusForbidden, nil)
 		_ = stream.Close()
 		return
 	}
 	if !capScope.AllowsDestination(protocol.StreamKindWS, reqHdr.Method, dest) {
-		wp.writeError(stream, http.StatusForbidden)
+		wp.writeError(stream, http.StatusForbidden, nil)
 		_ = stream.Close()
 		return
 	}
@@ -178,7 +178,7 @@ func (wp *WSProxy) HandleStream(
 		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode <= 599 {
 			status = uint16(resp.StatusCode)
 		}
-		wp.writeError(stream, status)
+		wp.writeError(stream, status, rollbackDeltas)
 		_ = stream.Close()
 		return
 	}
@@ -192,7 +192,7 @@ func (wp *WSProxy) HandleStream(
 	if len(subprotocols) == 0 {
 		if len(spVals) > 0 || conn.Subprotocol() != "" {
 			_ = conn.CloseNow()
-			wp.writeError(stream, http.StatusBadGateway)
+			wp.writeError(stream, http.StatusBadGateway, rollbackDeltas)
 			_ = stream.Close()
 			return
 		}
@@ -207,7 +207,7 @@ func (wp *WSProxy) HandleStream(
 		}
 		if len(spVals) != 1 || spVals[0] == "" || negotiated != spVals[0] || !matched {
 			_ = conn.CloseNow()
-			wp.writeError(stream, http.StatusBadGateway)
+			wp.writeError(stream, http.StatusBadGateway, rollbackDeltas)
 			_ = stream.Close()
 			return
 		}
@@ -465,7 +465,9 @@ func (wp *WSProxy) HandleStream(
 			// on a cancelled context and flush a truncated FIN=1 frame to the backend! Force-close raw socket instead.
 			if curWriter != nil {
 				curWriter = nil
-				rawCapture.forceClose()
+				if !rawCapture.forceClose() {
+					_ = conn.CloseNow()
+				}
 			}
 			curBytes = 0
 		}
@@ -537,7 +539,9 @@ func (wp *WSProxy) HandleStream(
 						wcancel()
 						if werr != nil {
 							if writeTimedOut.Load() {
-								rawCapture.forceClose()
+								if !rawCapture.forceClose() {
+									_ = conn.CloseNow()
+								}
 							}
 							return
 						}
@@ -629,13 +633,13 @@ func isWSMessageTooBigErr(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "read limited")
 }
 
-func (wp *WSProxy) writeError(stream *mux.Stream, status uint16) {
-	respTLV, err := protocol.EncodeResponseHeaders(&protocol.ResponseHeaders{
-		Status: status,
-		Headers: []protocol.HeaderField{
-			{Name: "cache-control", Value: "no-store"},
-		},
-	})
+func (wp *WSProxy) writeError(stream *mux.Stream, status uint16, deltas []CookieDelta) {
+	respTLV, err := encodeBoundedResponseHeaders(
+		status,
+		0,
+		[]protocol.HeaderField{{Name: "cache-control", Value: "no-store"}},
+		prepareResponseCookieEntries(deltas),
+	)
 	if err == nil {
 		_ = stream.WriteHeaders(respTLV, true)
 	} else {
