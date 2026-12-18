@@ -1,20 +1,39 @@
 # ==============================================================================
-# Zero-Client WebRTC P2P Gateway - Hardened Docker Compose
+# Zero-Client WebRTC P2P Gateway - Hardened Docker Compose (Decoupled Profiles)
+#
+# Profiles:
+#   - `server` : Public Signaling Server (typically deployed on a VPS)
+#   - `agent`  : Intranet Agent (typically deployed on your NAS / homelab host)
 #
 # Quick start:
-#   1. Create a local `.env` (gitignored) with:
+#   1. Create a local `.env` (gitignored) with the variables for your role:
+#        # Signaling VPS (`--profile server`):
 #        SIGNAL_SECRET=<strong-random-cluster-secret-at-least-16-bytes>
-#        ACCESS_SECRET=<strong-visitor-access-secret>
 #        PORTAL_ORIGIN=https://portal.example.com
-#        SANDBOX_ORIGIN=https://*.sandbox.example.net  # Tier 1 cross-site wildcard (or https://app.example.net for Tier 2 restricted fixed host)
+#        SANDBOX_ORIGIN=https://*.sandbox.example.net  # Tier 1 cross-site wildcard (or https://app.example.net for Tier 2 fixed)
+#
+#        # Intranet Agent (`--profile agent`):
 #        SIGNAL_URL=wss://portal.example.com/ws
-#   2. Run: docker compose up -d
+#        SIGNAL_SECRET=<same-secret-as-signaling>
+#        ACCESS_SECRET=<strong-visitor-access-secret>
+#
+#   2. Start only the role needed on this host:
+#        docker compose --profile server up -d
+#        docker compose --profile agent up -d
+#      Or both together on a single host:
+#        docker compose --profile server --profile agent up -d
+#      (Tip: set `COMPOSE_PROFILES=server` or `COMPOSE_PROFILES=agent` in `.env`
+#       to make plain `docker compose up -d` select a default profile.)
+#      Prefer file-based secrets? Layer `docker-compose.secrets.example.yml`:
+#        docker compose -f docker-compose.yml -f docker-compose.secrets.example.yml --profile server up -d
+#
 #   3. Mint a scoped Ed25519 share link:
-#        docker compose run --rm agent -mint-link 24h -mint-readonly -portal-url https://portal.example.com
+#        docker compose --profile agent run --rm agent -mint-link 24h -mint-readonly -portal-url https://portal.example.com
 # ==============================================================================
 
 services:
   server:
+    profiles: ["server"]
     build:
       context: .
       dockerfile: Dockerfile.server
@@ -36,7 +55,7 @@ services:
           memory: 256M
           cpus: "1.0"
     healthcheck:
-      test: ["CMD", "/app/server", "-health"]
+      test: ["CMD", "/app/healthcheck.sh", "server"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -46,8 +65,8 @@ services:
       - "127.0.0.1:8888:8888"
     environment:
       - ADDR=:8888
-      - PORTAL_ORIGIN=${PORTAL_ORIGIN?Set PORTAL_ORIGIN in .env (e.g. https://portal.example.com)}
-      - SANDBOX_ORIGIN=${SANDBOX_ORIGIN?Set SANDBOX_ORIGIN in .env (e.g. https://*.sandbox.example.net or https://app.example.net)}
+      - PORTAL_ORIGIN=${PORTAL_ORIGIN:-}
+      - SANDBOX_ORIGIN=${SANDBOX_ORIGIN:-}
       - ALLOW_SAME_SITE_SANDBOX=${ALLOW_SAME_SITE_SANDBOX:-false}
       - BOUND_KEYS_FILE=/var/lib/webrtc-gateway/bound-keys.json
       - NODE_SECRETS_FILE=${NODE_SECRETS_FILE:-}
@@ -63,6 +82,8 @@ services:
       # or proxy container IP so X-Forwarded-For / CLIENT_IP_HEADER is honored for per-IP rate limiting.
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-127.0.0.0/8,::1/128}
       - CLIENT_IP_HEADER=${CLIENT_IP_HEADER:-}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
     volumes:
       - signal_state:/var/lib/webrtc-gateway
       - /etc/localtime:/etc/localtime:ro
@@ -73,6 +94,7 @@ services:
         max-file: "3"
 
   agent:
+    profiles: ["agent"]
     build:
       context: .
       dockerfile: Dockerfile.agent
@@ -96,14 +118,14 @@ services:
     network_mode: "host"
     environment:
       - NODE_ID=${NODE_ID:-homeserver}
-      - SIGNAL_URL=${SIGNAL_URL?Set SIGNAL_URL in .env (e.g. wss://portal.example.com/ws)}
-      - SIGNAL_SECRET=${SIGNAL_SECRET?Set SIGNAL_SECRET in .env}
-      - ACCESS_SECRET=${ACCESS_SECRET?Set ACCESS_SECRET in .env (or set ACCESS_SECRET= with ALLOW_PUBLIC=true)}
+      - SIGNAL_URL=${SIGNAL_URL:-}
+      - SIGNAL_SECRET=${SIGNAL_SECRET:-}
+      - ACCESS_SECRET=${ACCESS_SECRET:-}
       - ALLOW_PUBLIC=${ALLOW_PUBLIC:-false}
       - IDENTITY_KEY=/var/lib/webrtc-gateway/agent.ed25519.key
       - STATE_FILE=/var/lib/webrtc-gateway/agent.state.json
       - TARGET_URL=${TARGET_URL:-http://127.0.0.1:8080}
-      - FOLLOW_SYMLINKS=${FOLLOW_SYMLINKS:-false}
+      - FOLLOW_SYMLINKS=${FOLLOW_SYMLINKS:-}
       - ICE_MDNS=${ICE_MDNS:-true}
       - INSECURE_TARGET=${INSECURE_TARGET:-false}
       - UPSTREAM_HOST=${UPSTREAM_HOST:-}
@@ -113,6 +135,8 @@ services:
       - TURN_PASS=${TURN_PASS:-}
       - MAX_STREAMS=${MAX_STREAMS:-512}
       - METRICS_ADDR=${METRICS_ADDR:-127.0.0.1:9091}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
     volumes:
       - agent_identity:/var/lib/webrtc-gateway
       - /etc/localtime:/etc/localtime:ro
@@ -121,9 +145,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    depends_on:
-      server:
-        condition: service_healthy
 
 volumes:
   signal_state:

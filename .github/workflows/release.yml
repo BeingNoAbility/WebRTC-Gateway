@@ -253,6 +253,7 @@ jobs:
           cp "build_output/agent${BIN_EXT}" "build_output/signal${BIN_EXT}" "${STAGE_DIR}/"
           cp README.md README_en.md LICENSE "${STAGE_DIR}/"
           cp configs/*.example.yaml "${STAGE_DIR}/configs/"
+          cp -r deploy "${STAGE_DIR}/deploy"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
             (cd stage_output && zip -9 -r "../${ARCHIVE_NAME}.zip" "${ARCHIVE_NAME}")
             echo "filename=${ARCHIVE_NAME}.zip" >> "$GITHUB_OUTPUT"
@@ -268,6 +269,79 @@ jobs:
           path: ${{ steps.archive.outputs.filename }}
           retention-days: 1
 
+  build-docker:
+    name: Build & Push Docker (${{ matrix.service }})
+    needs: verify-release-readiness
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: server
+            dockerfile: Dockerfile.server
+            image_name: webrtc-p2p-server
+          - service: agent
+            dockerfile: Dockerfile.agent
+            image_name: webrtc-p2p-agent
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: refs/tags/${{ needs.verify-release-readiness.outputs.tag }}
+          persist-credentials: false
+
+      - name: Resolve Owner
+        id: repo_vars
+        run: |
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ghcr.io/${{ steps.repo_vars.outputs.owner }}/${{ matrix.image_name }}
+          tags: |
+            type=raw,value=${{ needs.verify-release-readiness.outputs.tag }}
+            type=semver,pattern={{version}},value=${{ needs.verify-release-readiness.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify-release-readiness.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.verify-release-readiness.outputs.is_prerelease != 'true' }}
+            type=raw,value=alpha,enable=${{ contains(needs.verify-release-readiness.outputs.tag, '-alpha.') }}
+            type=raw,value=beta,enable=${{ contains(needs.verify-release-readiness.outputs.tag, '-beta.') }}
+            type=raw,value=rc,enable=${{ contains(needs.verify-release-readiness.outputs.tag, '-rc.') }}
+          flavor: |
+            latest=false
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERSION=${{ needs.verify-release-readiness.outputs.tag }}
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
   publish-release:
     name: Publish GitHub Release
     needs: [ verify-release-readiness, build-matrix ]
@@ -275,6 +349,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -300,6 +376,13 @@ jobs:
           fi
           LC_ALL=C sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release_assets/webrtc-gateway_*
+            release_assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3

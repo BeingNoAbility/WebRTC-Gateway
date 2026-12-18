@@ -43,6 +43,8 @@ desktop.ini
 .env
 .env.*
 !.env.example
+secrets/
+*.secret
 *.ed25519.key
 test/*.local.json
 test/*.local.env

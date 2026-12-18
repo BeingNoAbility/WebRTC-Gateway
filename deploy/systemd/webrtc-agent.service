@@ -1,0 +1,34 @@
+[Unit]
+Description=WebRTC Gateway Intranet Agent
+Documentation=https://beingnoability.github.io/WebRTC-Gateway/guide/agent-configuration
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=p2pgw
+Group=p2pgw
+StateDirectory=webrtc-gateway
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/webrtc-gateway/agent.env
+ExecStart=/usr/local/bin/agent -config /etc/webrtc-gateway/agent.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+LimitNOFILE=65536
+
+# Security hardening (least privilege)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/webrtc-gateway
+
+[Install]
+WantedBy=multi-user.target

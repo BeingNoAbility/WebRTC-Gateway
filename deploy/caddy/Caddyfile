@@ -1,0 +1,34 @@
+# ==============================================================================
+# WebRTC Gateway - Production Caddyfile (Tier 1 Cross-Site Dual-Domain)
+#
+# Prerequisites:
+#   - Signal listening on 127.0.0.1:8888 with:
+#       portal_origin:  "https://portal.example.com"
+#       sandbox_origin: "https://*.sandbox.example.net"
+#       trusted_proxies: "127.0.0.0/8,::1/128"
+#   - Wildcard TLS (*.sandbox.example.net) requires a DNS-01 ACME plugin or
+#     pre-provisioned certificate files.
+# ==============================================================================
+
+portal.example.com {
+	reverse_proxy 127.0.0.1:8888 {
+		# Standard port 443 preserves Host automatically.
+		# If serving on a non-443 port (e.g. portal.example.com:8443), uncomment:
+		# header_up Host {http.request.hostport}
+	}
+}
+
+*.sandbox.example.net {
+	# Option A: Pre-provisioned wildcard certificate (e.g. certbot / acme.sh)
+	tls /etc/letsencrypt/live/sandbox.example.net/fullchain.pem /etc/letsencrypt/live/sandbox.example.net/privkey.pem
+
+	# Option B: Caddy DNS-01 module (uncomment if built with your DNS provider)
+	# tls {
+	# 	dns cloudflare {env.CF_API_TOKEN}
+	# }
+
+	reverse_proxy 127.0.0.1:8888 {
+		# If serving on a non-443 port (e.g. *.sandbox.example.net:8443), uncomment:
+		# header_up Host {http.request.hostport}
+	}
+}
