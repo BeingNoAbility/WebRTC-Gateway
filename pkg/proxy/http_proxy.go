@@ -122,7 +122,7 @@ func (p *HTTPProxy) HandleStream(
 		p.writeSimpleError(stream, isHead, http.StatusForbidden, "forbidden by share capability scope")
 		return
 	}
-	if !p.policy.AllowsDestinationHeader(reqHdr.Headers, capScope) {
+	if !p.policy.AllowsDestinationHeader(reqHdr.Headers, reqHdr.FetchCtx, capScope) {
 		msg := "destination not allowed"
 		if capScope != nil {
 			msg = "forbidden by share capability scope"

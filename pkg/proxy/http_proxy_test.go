@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -1858,5 +1859,100 @@ func TestSimpleErrorPreservesCookieRollbackDeltas(t *testing.T) {
 	}
 	if !hasHttpOnlyGuard(resp502Dial.CookieDeltas, "sid") {
 		t.Fatalf("CA-05 regression: 502 dial-failure error dropped HttpOnly rollback CookieDelta, got %+v", resp502Dial.CookieDeltas)
+	}
+}
+
+func TestHTTPProxy_F05_RootTargetBlocksCrossOriginDestinationWithZeroUpstreamDial(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastDest atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastDest.Store(r.Header.Get("Destination"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	pol, err := NewDestinationPolicy(upstream.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol.SetVirtualOrigin("http://dufs-node.internal")
+	hp, err := NewHTTPProxy(HTTPProxyOptions{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doCopy := func(fetchCtx uint8, destHdr string) (*protocol.ResponseHeaders, string) {
+		t.Helper()
+		cm, sm := newTestMuxPair(t)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			st, aerr := sm.AcceptStream(context.Background())
+			if aerr != nil {
+				return
+			}
+			rh, derr := protocol.DecodeRequestHeaders(st.TakeHeadersRaw())
+			if derr != nil {
+				return
+			}
+			hp.HandleStream(st, rh, "198.51.100.1", nil, nil)
+		}()
+		tlv, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+			Kind:     protocol.StreamKindHTTP,
+			FetchCtx: fetchCtx,
+			Method:   "COPY",
+			Target:   "/file.txt",
+			Headers:  []protocol.HeaderField{{Name: "destination", Value: destHdr}},
+		})
+		st, err := cm.OpenStream(tlv, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		rawHdr, err := st.ReadResponseHeaders(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _ := protocol.DecodeResponseHeaders(rawHdr)
+		body, _ := io.ReadAll(st)
+		<-done
+		return resp, string(body)
+	}
+
+	// 1. Negative: cross-origin / SSRF / protocol-relative / cross-site virtualOrigin Destinations
+	//    MUST fail closed with HTTP 403 and ZERO upstream dials!
+	for _, tc := range []struct {
+		fetchCtx uint8
+		dest     string
+	}{
+		{protocol.FetchCtxSameOriginClient, "https://evil.example.org/pwn.txt"},
+		{protocol.FetchCtxSameOriginClient, "http://169.254.169.254/latest/meta-data"},
+		{protocol.FetchCtxSameOriginClient, "//evil.example.org/pwn.txt"},
+		{0, "http://dufs-node.internal/cross-site.txt"},
+	} {
+		resp, body := doCopy(tc.fetchCtx, tc.dest)
+		if resp.Status != http.StatusForbidden || !strings.Contains(body, "destination not allowed") {
+			t.Fatalf("F-05 regression: fetchCtx=%d dest=%q expected 403, got status=%d body=%q", tc.fetchCtx, tc.dest, resp.Status, body)
+		}
+	}
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("F-05 regression: blocked cross-origin Destinations dialed upstream %d times (want 0)", got)
+	}
+
+	// 2. Positive: same-origin virtualOrigin and exact TargetOrigin succeed (204) and rewrite virtualOrigin.
+	respVirt, _ := doCopy(protocol.FetchCtxSameOriginClient, "http://dufs-node.internal/copied.txt")
+	if respVirt.Status != http.StatusNoContent {
+		t.Fatalf("valid virtualOrigin COPY expected 204, got %d", respVirt.Status)
+	}
+	if got, _ := lastDest.Load().(string); got != upstream.URL+"/copied.txt" {
+		t.Fatalf("expected virtualOrigin rewritten to %q, got %q", upstream.URL+"/copied.txt", got)
+	}
+	respExact, _ := doCopy(protocol.FetchCtxSameOriginClient, upstream.URL+"/copied2.txt")
+	if respExact.Status != http.StatusNoContent {
+		t.Fatalf("valid exact-origin COPY expected 204, got %d", respExact.Status)
+	}
+	if got := upstreamHits.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 upstream hits for valid Destinations, got %d", got)
 	}
 }

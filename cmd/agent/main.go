@@ -331,16 +331,7 @@ func runAgent(args []string) error {
 			}
 			statePath = keyPath + ".state.json"
 		}
-		capStore, serr := agent.NewCapabilityStoreWithFile(statePath)
-		if serr != nil {
-			return fmt.Errorf("load capability state %q failed: %w", statePath, serr)
-		}
-		jti := strings.TrimSpace(*revokeCap)
-		if rerr := capStore.Revoke(jti); rerr != nil {
-			return fmt.Errorf("revoke capability %q failed: %w", jti, rerr)
-		}
-		fmt.Printf("revoked %s\n", jti)
-		return nil
+		return runRevokeCap(statePath, strings.TrimSpace(*revokeCap), os.Stdout, os.Stderr)
 	}
 
 	var mintDur time.Duration
@@ -973,4 +964,25 @@ func formatSafeSignalURL(raw string) string {
 	su.RawQuery = ""
 	su.Fragment = ""
 	return cliLogSanitizer.Replace(su.Redacted())
+}
+
+func runRevokeCap(statePath, jti string, stdout, stderr io.Writer) error {
+	_, statErr := os.Stat(statePath)
+	stateExisted := statErr == nil
+	capStore, serr := agent.NewCapabilityStoreWithFile(statePath)
+	if serr != nil {
+		return fmt.Errorf("load capability state %q failed: %w", statePath, serr)
+	}
+	knownRecord := capStore.HasRecord(jti)
+	alreadyRevoked := capStore.IsRevoked(jti)
+	if rerr := capStore.Revoke(jti); rerr != nil {
+		return fmt.Errorf("revoke capability %q failed: %w", jti, rerr)
+	}
+	if !stateExisted {
+		fmt.Fprintf(stderr, "[Agent] WARNING: capability state file %q did not exist and was newly created; verify -id / -identity-key / -state-file matches the running Agent\n", statePath)
+	} else if !knownRecord && !alreadyRevoked {
+		fmt.Fprintf(stderr, "[Agent] WARNING: capability %q was not found in %q (offline revocation tombstone recorded; verify JTI and -id / -state-file)\n", jti, statePath)
+	}
+	fmt.Fprintf(stdout, "revoked %s (state: %s)\n", jti, statePath)
+	return nil
 }

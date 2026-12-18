@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"net/http"
@@ -723,5 +724,55 @@ func TestAgentCheck_StrictlyReadOnlyWithExistingStateFile(t *testing.T) {
 	}
 	if err := runAgent(args); err == nil {
 		t.Fatal("expected -check to fail closed when existing state file is corrupt JSON")
+	}
+}
+
+func TestF08a_RunRevokeCapOperatorWarningsAndStatePath(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "node.state.json")
+
+	// 1. State file does not exist -> creates state file, prints statePath on stdout, warns on stderr.
+	var out1, err1 bytes.Buffer
+	if err := runRevokeCap(statePath, "cap-brand-new", &out1, &err1); err != nil {
+		t.Fatalf("runRevokeCap on new state file failed: %v", err)
+	}
+	if !strings.Contains(out1.String(), "revoked cap-brand-new") || !strings.Contains(out1.String(), statePath) {
+		t.Fatalf("stdout missing jti or statePath: %q", out1.String())
+	}
+	if !strings.Contains(err1.String(), "WARNING") || !strings.Contains(err1.String(), "did not exist") {
+		t.Fatalf("stderr missing newly-created state file warning: %q", err1.String())
+	}
+
+	// 2. Existing state file without the target JTI -> warns on stderr about missing JTI, still records tombstone.
+	var out2, err2 bytes.Buffer
+	if err := runRevokeCap(statePath, "cap-unknown-jti", &out2, &err2); err != nil {
+		t.Fatalf("runRevokeCap on missing JTI failed: %v", err)
+	}
+	if !strings.Contains(err2.String(), "WARNING") || !strings.Contains(err2.String(), "was not found") {
+		t.Fatalf("stderr missing untracked JTI warning: %q", err2.String())
+	}
+
+	// 3. Existing state file containing a tracked JTI -> prints statePath on stdout, zero warnings on stderr!
+	store, err := agent.NewCapabilityStoreWithFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Track(agent.CapabilityPayload{
+		V:    agent.CapabilityVersion,
+		JTI:  "cap-known-1",
+		Node: "demo",
+		Exp:  time.Now().Add(time.Hour).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var out3, err3 bytes.Buffer
+	if err := runRevokeCap(statePath, "cap-known-1", &out3, &err3); err != nil {
+		t.Fatalf("runRevokeCap on tracked JTI failed: %v", err)
+	}
+	if !strings.Contains(out3.String(), "revoked cap-known-1") || !strings.Contains(out3.String(), statePath) {
+		t.Fatalf("stdout missing tracked jti or statePath: %q", out3.String())
+	}
+	if err3.Len() != 0 {
+		t.Fatalf("expected zero stderr warnings when revoking tracked JTI in existing state file, got: %q", err3.String())
 	}
 }

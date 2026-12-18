@@ -111,14 +111,28 @@ func FuzzAllowsDestinationHeader(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
+	polRoot, err := NewDestinationPolicy("http://127.0.0.1:8080", "")
+	if err != nil {
+		f.Fatal(err)
+	}
 	scope := &CapabilityScope{PathPrefix: "/sub/docs"}
 	f.Fuzz(func(t *testing.T, rawDest string) {
 		hdrs := []protocol.HeaderField{{Name: "Destination", Value: rawDest}}
-		allowed := pol.AllowsDestinationHeader(hdrs, scope)
+		// Root policy (no subpath, nil capScope) MUST still reject cross-origin / unsafe Destinations!
+		if polRoot.AllowsDestinationHeader(hdrs, protocol.FetchCtxSameOriginClient, nil) {
+			trimmed := strings.Trim(rawDest, " \t")
+			if !strings.HasPrefix(trimmed, "/") {
+				u, uerr := url.Parse(trimmed)
+				if uerr != nil || !polRoot.IsExactTargetOrigin(u.Scheme, u.Hostname(), u.Port()) {
+					t.Fatalf("F-05 fuzz invariant: root policy allowed cross-origin Destination %q", rawDest)
+				}
+			}
+		}
+		allowed := pol.AllowsDestinationHeader(hdrs, protocol.FetchCtxSameOriginClient, scope)
 		if !allowed {
 			return
 		}
-		// Invariant: any allowed Destination MUST stay within both TargetSubpath ("/sub") and
+		// Invariant: any allowed Destination MUST stay within exact origin + TargetSubpath ("/sub") +
 		// CapabilityScope ("/sub/docs") without CR/LF/NUL/fragment/dot-segments.
 		trimmed := strings.Trim(rawDest, " \t")
 		if trimmed == "" || strings.ContainsRune(trimmed, '#') {
@@ -139,6 +153,9 @@ func FuzzAllowsDestinationHeader(f *testing.F) {
 			u, uerr := url.Parse(trimmed)
 			if uerr != nil {
 				t.Fatalf("allowed unparseable Destination %q: %v", rawDest, uerr)
+			}
+			if !pol.IsExactTargetOrigin(u.Scheme, u.Hostname(), u.Port()) {
+				t.Fatalf("F-05 fuzz invariant: subpath policy allowed foreign-origin Destination %q", rawDest)
 			}
 			rawPath = u.RawPath
 			if rawPath == "" {
