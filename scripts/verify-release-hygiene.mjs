@@ -23,10 +23,25 @@ const rootDir = process.env.HYGIENE_ROOT_DIR
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[0-9]+)?$/;
 
+function usageAndExit(msg) {
+  if (msg) console.error(`ERROR: ${msg}`);
+  console.error('Usage: node scripts/verify-release-hygiene.mjs [--check-tag vX.Y.Z]');
+  process.exit(2);
+}
+
 let checkTag = null;
 for (let i = 2; i < process.argv.length; i++) {
-  if (process.argv[i] === '--check-tag' && i + 1 < process.argv.length) {
+  const arg = process.argv[i];
+  if (arg === '--check-tag') {
+    if (i + 1 >= process.argv.length || !process.argv[i + 1] || process.argv[i + 1].startsWith('-')) {
+      usageAndExit('--check-tag requires a tag value (e.g. v5.0.4)');
+    }
+    if (checkTag !== null) {
+      usageAndExit('duplicate --check-tag option');
+    }
     checkTag = process.argv[++i];
+  } else {
+    usageAndExit(`unknown argument "${arg}"`);
   }
 }
 
@@ -119,6 +134,11 @@ if (fs.existsSync(composePath)) {
     compose.includes(`webrtc-p2p-server:${expectedTag}`) && compose.includes(`webrtc-p2p-agent:${expectedTag}`),
     `docker-compose.yml image tags match ${expectedTag}`
   );
+  const versionArgMatches = [...compose.matchAll(/VERSION:\s*\$\{VERSION:-(v[^}]+)\}/g)];
+  check(
+    versionArgMatches.length >= 2 && versionArgMatches.every((m) => m[1] === expectedTag),
+    `docker-compose.yml VERSION build-arg defaults match ${expectedTag}`
+  );
 }
 
 const generatorPath = path.join(rootDir, 'docs', '.vitepress', 'theme', 'config-generator', 'generator.mjs');
@@ -132,38 +152,35 @@ if (fs.existsSync(generatorPath)) {
 }
 
 // 4. Verify web/dist is NOT tracked in Git and no .env file is tracked/unignored
-if (!process.env.HYGIENE_ROOT_DIR) {
-  try {
-    const trackedDist = execFileSync('git', ['ls-files', 'web/dist'], { cwd: rootDir })
-      .toString('utf8')
-      .trim();
-    check(trackedDist === '', 'web/dist/ has zero git-tracked build artifacts');
+const hasGitDir = fs.existsSync(path.join(rootDir, '.git'));
+if (!process.env.HYGIENE_ROOT_DIR && hasGitDir) {
+  const trackedDist = execFileSync('git', ['ls-files', 'web/dist'], { cwd: rootDir })
+    .toString('utf8')
+    .trim();
+  check(trackedDist === '', 'web/dist/ has zero git-tracked build artifacts');
 
-    const trackedEnv = execFileSync(
-      'git',
-      ['ls-files', '--cached', '--others', '--exclude-standard', '.env', '.env.*'],
-      { cwd: rootDir }
-    )
-      .toString('utf8')
-      .split('\n')
-      .map((s) => s.trim())
-      .filter((s) => s && s !== '.env.example');
-    check(trackedEnv.length === 0, 'No .env secret files are tracked or unignored');
+  const trackedEnv = execFileSync(
+    'git',
+    ['ls-files', '--cached', '--others', '--exclude-standard', '.env', '.env.*'],
+    { cwd: rootDir }
+  )
+    .toString('utf8')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '.env.example');
+  check(trackedEnv.length === 0, 'No .env secret files are tracked or unignored');
 
-    const trackedLocalDenylist = execFileSync(
-      'git',
-      ['ls-files', '--cached', '--others', '--exclude-standard', '.hygiene-private-patterns.local'],
-      { cwd: rootDir }
-    )
-      .toString('utf8')
-      .trim();
-    check(
-      trackedLocalDenylist === '',
-      'Local private denylist (.hygiene-private-patterns.local) is never tracked or unignored'
-    );
-  } catch {
-    // Non-git test directory
-  }
+  const trackedLocalDenylist = execFileSync(
+    'git',
+    ['ls-files', '--cached', '--others', '--exclude-standard', '.hygiene-private-patterns.local'],
+    { cwd: rootDir }
+  )
+    .toString('utf8')
+    .trim();
+  check(
+    trackedLocalDenylist === '',
+    'Local private denylist (.hygiene-private-patterns.local) is never tracked or unignored'
+  );
 }
 
 // 5. Privacy & Credential Hygiene Scan (Zero Private Data Invariant)
@@ -214,10 +231,13 @@ function walkFiles(dir) {
     ) {
       continue;
     }
+    if (entry.isSymbolicLink()) {
+      continue;
+    }
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       results = results.concat(walkFiles(full));
-    } else if (!BINARY_OR_GENERATED_EXTS.test(entry.name)) {
+    } else if (entry.isFile() && !BINARY_OR_GENERATED_EXTS.test(entry.name)) {
       results.push(full);
     }
   }
@@ -225,31 +245,31 @@ function walkFiles(dir) {
 }
 
 function getAuditFiles() {
-  if (process.env.HYGIENE_ROOT_DIR) {
+  if (process.env.HYGIENE_ROOT_DIR || !hasGitDir) {
     return walkFiles(rootDir).filter(
       (f) => !SELF_EXEMPT.has(path.relative(rootDir, f).replace(/\\/g, '/'))
     );
   }
-  try {
-    const out = execFileSync(
-      'git',
-      ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
-      { cwd: rootDir }
-    );
-    const files = [];
-    for (const rel of out.toString('utf8').split('\0').filter(Boolean)) {
-      if (SELF_EXEMPT.has(rel) || BINARY_OR_GENERATED_EXTS.test(rel)) continue;
-      const full = path.join(rootDir, rel);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        files.push(full);
-      }
+  const out = execFileSync(
+    'git',
+    ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+    { cwd: rootDir }
+  );
+  const files = [];
+  for (const rel of out.toString('utf8').split('\0').filter(Boolean)) {
+    if (SELF_EXEMPT.has(rel) || BINARY_OR_GENERATED_EXTS.test(rel)) continue;
+    const full = path.join(rootDir, rel);
+    let st;
+    try {
+      st = fs.lstatSync(full);
+    } catch {
+      continue;
     }
-    return files;
-  } catch {
-    return walkFiles(rootDir).filter(
-      (f) => !SELF_EXEMPT.has(path.relative(rootDir, f).replace(/\\/g, '/'))
-    );
+    if (!st.isSymbolicLink() && st.isFile()) {
+      files.push(full);
+    }
   }
+  return files;
 }
 
 const auditFiles = getAuditFiles();

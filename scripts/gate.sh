@@ -30,6 +30,7 @@ done
 step() { printf '\n==> %s\n' "$*"; }
 
 SKIPPED_TOOLS=()
+GOBIN_DIR="$(go env GOBIN)"
 GOPATH_BIN="$(go env GOPATH)/bin"
 
 run_go_analyzer() {
@@ -38,11 +39,16 @@ run_go_analyzer() {
   local bin=""
   if command -v "$name" >/dev/null 2>&1; then
     bin="$name"
+  elif [ -n "$GOBIN_DIR" ] && [ -x "${GOBIN_DIR}/${name}" ]; then
+    bin="${GOBIN_DIR}/${name}"
   elif [ -x "${GOPATH_BIN}/${name}" ]; then
     bin="${GOPATH_BIN}/${name}"
   fi
   if [ -n "$bin" ]; then
     "$bin" ./...
+  elif [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
+    echo "ERROR: ${name} is required in CI but not installed (install via: go install ${install_pkg})" >&2
+    exit 1
   else
     echo "WARN: ${name} is not installed; skipping (CI enforces this — install via: go install ${install_pkg})" >&2
     SKIPPED_TOOLS+=("$name")

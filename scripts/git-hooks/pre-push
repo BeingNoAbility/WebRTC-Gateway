@@ -11,9 +11,14 @@ do
             if [ "$local_sha" != "$z40" ]; then
                 head_sha=$(git rev-parse HEAD)
                 tag_commit=$(git rev-parse "${local_sha}^{commit}" 2>/dev/null || echo "$local_sha")
+                tag_ver=$(echo "$local_ref" | sed 's|refs/tags/v||')
+                tagged_file_ver=$(git show "${tag_commit}:VERSION" 2>/dev/null | tr -d '[:space:]')
+                if [ "$tagged_file_ver" != "$tag_ver" ]; then
+                    echo "[Git Pre-Push Hook] ERROR: tag v$tag_ver points to commit $tag_commit whose VERSION is '${tagged_file_ver:-<missing>}'." >&2
+                    exit 1
+                fi
 
                 if [ "$tag_commit" = "$head_sha" ]; then
-                    tag_ver=$(echo "$local_ref" | sed 's|refs/tags/v||')
                     echo ""
                     echo "================================================================="
                     echo "[Git Pre-Push Hook] Verifying release tag v$tag_ver against VERSION..."

@@ -94,12 +94,6 @@ services:
           memory: 512M
           cpus: "2.0"
     network_mode: "host"
-    healthcheck:
-      test: ["CMD", "/app/agent", "-health"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 5s
     environment:
       - NODE_ID=${NODE_ID:-homeserver}
       - SIGNAL_URL=${SIGNAL_URL?Set SIGNAL_URL in .env (e.g. wss://portal.example.com/ws)}
