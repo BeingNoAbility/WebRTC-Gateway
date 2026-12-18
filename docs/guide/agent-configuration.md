@@ -50,7 +50,11 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-turn-url` / `-turn-user` / `-turn-pass` | `TURN_URL` / `TURN_USER` / `TURN_PASS(_FILE)` | `turn_*` | 空 | 用户自建 TURN 中继配置（严格校验 RFC 7065 `turn:`/`turns:` 语法，拒绝 `//` 与非法 `transport`；设置 `-turn-url` 时须同时提供 `-turn-user` 与 `-turn-pass`，且 `TURN_PASS(_FILE)` 同样 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
 | `-cross-origin-isolated` | `CROSS_ORIGIN_ISOLATED` | `cross_origin_isolated` | `false` | 显式宣告目标应用需要跨源隔离（Portal 在认证弹窗前自动切换至 `/?coi=1` 下发 `COOP`+`COEP: require-corp`，适配 `SharedArrayBuffer` / 多线程 WASM 应用） |
 | `-max-streams` | `MAX_STREAMS` | `max_streams` | `512` | 全局并发 P2PMux V8 流上限 |
-| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址 |
+| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址（支持 `:0` 动态端口） |
+| `-ready-file` | `READY_FILE` | `ready_file` | 空 | 本地初始化与指标口就绪后，以 `0600` 原子写入紧凑 JSON 就绪文件并在优雅退出时清理（拒绝尾部路径分隔符或目录；与 `-check`/`-health`/`-mint-link`/`-revoke-cap` 显式组合时 Fail-Closed 拒绝） |
+| `-exit-on-stdin-eof` | — | — | `false` | **仅限 CLI Flag**（严禁入 YAML/环境变量）：当 `stdin` 遇到 EOF 时触发与 `SIGTERM` 一致的优雅停机（退出码 `0`），用于外部进程编排器或桌面 GUI 防止孤儿进程；与一次性命令互斥 |
+| `-log-level` | `LOG_LEVEL` | `log_level` | `info` | 结构化日志级别（`debug` / `info` / `warn` / `error`，大小写不敏感；非法值启动期 Fail-Closed 拒绝） |
+| `-log-format` | `LOG_FORMAT` | `log_format` | `text` | Go 标准库 `log/slog` 输出格式（`text` 或 `json` NDJSON；非法值启动期 Fail-Closed 拒绝） |
 | `-portal-url` | `PORTAL_URL` | `portal_url` | 空 | 门户基地址（仅允许 `http://`/`https://` 源，拒绝内嵌凭据、路径或非法协议；用于输出钉扎与分享链接） |
 | `-mint-link` | — | — | 空 | 离线签发 Ed25519 能力分享链接（默认读写，有效时长须 `>= 1s` 且 `<= 365d`，如 `2h`、`7d`；Portal 网页弹窗默认勾选只读）并退出；与 `-check` / `-health` / `-revoke-cap` 严格互斥 |
 | `-mint-path` / `-mint-readonly` / `-mint-max-conns` | — | — | 空 / `false` / `0` | 能力令牌路径前缀（严格拒绝 `.`/`..`/`//`/反斜杠/控制字符）、显式只读开关与并发连接限制（未同时传入 `-mint-link` 时启动期 Fail-Closed 拒绝） |
@@ -90,6 +94,43 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-tls-auto` | `TLS_AUTO` | `tls_auto` | `false` | 生成仅含回环与配置域名的自签证书（不泄露局域网 IP；与 `-tls-cert`/`-tls-key` 互斥） |
 | `-max-ip-conns` / `-max-ip-msgs` | `MAX_IP_CONNS` / `MAX_IP_MSGS` | `max_ip_conns` / `max_ip_msgs` | `64` / `120` | 每 IP（IPv6 按 `/64` 聚合）并发 WS 上限与访客 `/ws/client` 每 10 秒消息上限（已鉴权 `/ws/agent` 走独立每会话 `2000/10s` 高吞吐限流器） |
 | `-static` | `STATIC_DIR` | `static_dir` | 空 | 外部前端静态目录（未设时使用编译期内嵌 `web.DistFS`；显式传入时于 `-check` 与启动期 Fail-Closed 校验全部 8 个必需前端产物，含 `worker_esm_patch.<hash>.js`） |
-| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址（不得与 `-addr` 冲突） |
+| `-metrics-addr` | `METRICS_ADDR` | `metrics_addr` | 空 | Prometheus `/metrics` 与 `/healthz` 监听地址（不得与 `-addr` 冲突；支持 `:0` 动态端口） |
+| `-ready-file` | `READY_FILE` | `ready_file` | 空 | 同步 `net.Listen` 绑定主监听与指标监听后，以 `0600` 原子写入紧凑 JSON 就绪文件并在优雅退出时清理（拒绝尾部路径分隔符或目录；与 `-check`/`-health` 显式组合时 Fail-Closed 拒绝） |
+| `-exit-on-stdin-eof` | — | — | `false` | **仅限 CLI Flag**（严禁入 YAML/环境变量）：当 `stdin` 遇到 EOF 时触发与 `SIGTERM` 一致的优雅停机（退出码 `0`）；与 `-check`/`-health` 互斥 |
+| `-log-level` | `LOG_LEVEL` | `log_level` | `info` | 结构化日志级别（`debug` / `info` / `warn` / `error`，大小写不敏感；非法值 Fail-Closed 拒绝） |
+| `-log-format` | `LOG_FORMAT` | `log_format` | `text` | Go 标准库 `log/slog` 输出格式（`text` 或 `json` NDJSON；非法值 Fail-Closed 拒绝） |
 | `-version` / `-v` | — | — | `false` | 打印版本号并退出 |
 | `-health` / `-health-url` | — / `HEALTH_URL` | — | `false` / 空 | 探测 `/healthz` 并校验 JSON `{"status":"ok"}` 后退出（未设 `-health` 时显式传入 `-health-url` 将 Fail-Closed 拒绝） |
+
+---
+
+## 3. 守护进程就绪契约、`/healthz` 与 Prometheus 指标
+
+面向进程管理器、容器与桌面 GUI 编排，两个二进制提供以下稳定契约：
+
+- **单行版本输出**：`-version` / `-v` 输出单行 `webrtc-gateway-agent <version>` 或 `webrtc-gateway-signal <version>`；
+- **机器可读就绪文件（`-ready-file`）**：采用 `pkg/state.WriteAtomic` 以 `0600` 权限原子写入单行紧凑 JSON，优雅退出时尽力删除；若监听地址使用 `:0`（动态端口），就绪文件会回填操作系统实际分配的地址：
+  - `signal`：`{"component":"signal","version":"...","pid":1234,"addr":"127.0.0.1:41234","tls":false,"metrics_addr":"127.0.0.1:41235"}`（主监听与指标监听均已同步 `net.Listen` 就绪）；
+  - `agent`：`{"component":"agent","version":"...","pid":1235,"node":"homeserver","pk_hash":"...","metrics_addr":"127.0.0.1:41236"}`（代表本地身份/代理初始化与指标口就绪；与信令服务器的实时在线注册态以 `/healthz` 为准）；
+- **`/healthz` 响应**：
+  - `signal`（主监听与 `-metrics-addr` 监听均提供）：HTTP `200` `{"status":"ok","version":"..."}`；
+  - `agent`（`-metrics-addr` 提供）：已注册信令时返回 HTTP `200` `{"status":"ok","version":"...","node":"...","pk_hash":"..."}`，未注册/重连中返回 HTTP `503` `status:"connecting"`（绝不在 `/healthz` 暴露 `pinned_portal_url` 或任何私钥/口令）。
+
+### 3.1 Prometheus 指标清单（`/metrics`）
+
+| 组件 | 指标名 | 类型 | 说明 |
+| :--- | :--- | :--- | :--- |
+| Agent | `webrtc_agent_active_sessions` / `webrtc_agent_active_streams` | gauge | 当前活跃访客会话数 / 活跃代理流数 |
+| Agent | `webrtc_agent_auth_success_total` / `webrtc_agent_auth_failure_total` | counter | 通道内认证成功 / 拒绝累计次数 |
+| Agent | `webrtc_agent_streams_served_total` | counter | 累计处理的 HTTP/WebSocket 流总数 |
+| Agent | `webrtc_agent_mux_inbound_bytes` | gauge | 进程全局入站多路复用缓冲字节数 |
+| Agent | `webrtc_agent_tx_bytes_total` / `webrtc_agent_rx_bytes_total` | counter | WebRTC DataChannel（控制面 + 数据面）无锁累计收发字节数 |
+| Agent | `webrtc_agent_signaling_connected` | gauge | 当前是否已注册到信令服务器（`0` 或 `1`） |
+| Agent | `webrtc_agent_signaling_reconnects_total` | counter | 信令重连尝试累计次数 |
+| Agent | `webrtc_agent_ice_failed_total` | counter | PeerConnection 进入 ICE `Failed` 状态的累计次数 |
+| Agent | `webrtc_agent_upstream_errors_total` | counter | 上游 HTTP/WebSocket 传输或 502 失败累计次数 |
+| Agent | `webrtc_agent_build_info{version="..."}` | gauge | Agent 构建版本元信息（固定值 `1`） |
+| Signal | `webrtc_gateway_registered_nodes` / `webrtc_gateway_active_clients` | gauge | 当前在线节点数 / 活跃访客信令连接数 |
+| Signal | `webrtc_gateway_signaling_messages_total` / `webrtc_gateway_ratelimit_rejected_total` | counter | 累计放行信令消息数 / 限流拒绝数 |
+| Signal | `webrtc_gateway_agent_rejections_total{code="..."}` | counter | 按固定有界枚举码统计的 Agent 拒绝次数（`auth_failed`、`key_mismatch`、`rate_limited`、`invalid_node`、`capacity`、`protocol_error`） |
+| Signal | `webrtc_gateway_build_info{version="..."}` | gauge | 信令服务端构建版本元信息（固定值 `1`） |

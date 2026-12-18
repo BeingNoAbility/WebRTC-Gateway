@@ -68,7 +68,7 @@ sequenceDiagram
 
 - `web/src/protocol/`: P2PMux V8 wire frame codec, binary TLV codec, and 12-lane unified multiplexer;
 - `web/src/shared/`: Strict Transferable stream IPC contracts, WebCrypto / HKDF helpers, RFC 9383 SPAKE2+, Fail-Closed Ed25519 TOFU storage, structured SDP extraction/synthesis, 2-tier sandbox origin derivation, strict URL / WebDAV `Destination` rewriting, and `Accept-Language` / `User-Agent` synthesis;
-- `web/src/portal/`: Config and RFC 7065 ICE validation, signaling client, single-PC transport and unified silent reconnect, 3-state auth FSM, stats collection, cross-site Transferable bridge, stage recovery and modal `inert`/focus management (`stage_recovery.ts`), external stylesheet, and lightweight UI;
+- `web/src/portal/`: Config and RFC 7065 ICE validation, signaling client, single-PC transport and unified silent reconnect, 3-state auth FSM, stats collection, cross-site Transferable bridge, stage recovery and modal `inert`/focus management (`stage_recovery.ts`), zero-dependency pure-TS inline SVG QR encoder (`ui/qr_svg.ts`), external stylesheet, and lightweight UI;
 - `web/src/bridge/`, `web/src/sw/`, and `web/src/patch/`: Ephemeral bootstrap bridge page, modular Service Worker (anti-CSRF routing, multi-value response header preservation and standard `statusText` synthesis, Transferable stream bridge, native gzip decompression, byte-level external HTML5 injection, in-memory `CookieMirror`), and pure-compatibility DOM / Fetch / XHR / WebSocket / EventSource / Navigation / child-iframe (`child_iframe_patch.ts`) / `<object>`-`<embed>` allowlist (`object_embed_patch.ts`) patches.
 
 ---
@@ -90,10 +90,10 @@ sequenceDiagram
 
 | Layer | Packages | Responsibilities and Allowed Dependencies |
 | :--- | :--- | :--- |
-| **Foundation Primitives** | `pkg/protocol`, `pkg/config`, `pkg/state` | Zero business dependencies: `pkg/protocol` (stdlib only, frame/TLV codecs), `pkg/config` (strict YAML/env config), and `pkg/state` (single-writer atomic persistence and cross-platform file locks). |
+| **Foundation Primitives** | `pkg/protocol`, `pkg/config`, `pkg/state` | Zero business dependencies: `pkg/protocol` (stdlib only, frame/TLV codecs), `pkg/state` (single-writer atomic persistence and cross-platform file locks), and `pkg/config` (strict YAML/env config, `log/slog` setup, and graceful-shutdown / atomic ready-file helpers built on `pkg/state`). |
 | **Transport & Proxy** | `pkg/mux`, `pkg/proxy` | Depend only on Foundation: `pkg/mux` imports `pkg/protocol` for P2PMux V8 multiplexing and tiered memory budgets; `pkg/proxy` imports `pkg/mux` and `pkg/protocol` for single-target HTTP / streaming WS / `os.Root` static serving and split-pool `ProxyCookieJar`. |
 | **Control & Orchestration** | `pkg/signaling`, `pkg/agent` | `pkg/signaling` imports `pkg/config` and `pkg/state` for signaling brokering, Origin/CSP/rate limiting, and embedded asset serving; `pkg/agent` composes `pkg/config`, `pkg/mux`, `pkg/protocol`, `pkg/proxy`, `pkg/signaling`, and `pkg/state` for Ed25519 identity, WebRTC handshakes, in-DTLS auth, and stream routing. |
-| **Binary Entry Points** | `cmd/signal`, `cmd/agent` | CLI/config wiring, read-only `-check` preflight, graceful shutdown, and embedded `web.DistFS` injection (`cmd/signal`); `cmd/agent` also reuses shared validation/DTO primitives from `pkg/signaling`. |
+| **Binary Entry Points** | `cmd/signal`, `cmd/agent` | Modularly split (`main.go` / `config.go` / `commands.go` / `runtime.go`) for CLI/config wiring, read-only `-check` preflight, readiness/shutdown lifecycle (`-ready-file` / `-exit-on-stdin-eof`), `/metrics` & `/healthz`, and embedded `web.DistFS` injection (`cmd/signal`); `cmd/agent` also reuses shared validation/DTO primitives from `pkg/signaling`. |
 
 ### 2. Concurrency Lock Hierarchy and Lock-Free Cancellation
 

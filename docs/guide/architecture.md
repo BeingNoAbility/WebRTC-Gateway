@@ -68,7 +68,7 @@ sequenceDiagram
 
 - `web/src/protocol/`：P2PMux V8 线协议帧编解码、二进制 TLV 编解码与 12 通道统一多路复用器；
 - `web/src/shared/`：严格类型 Transferable 流 IPC 契约、WebCrypto / HKDF、RFC 9383 SPAKE2+、Fail-Closed Ed25519 TOFU 存储、结构化 SDP 抽取/合成、两档沙箱源推导、严格 URL / WebDAV `Destination` 重写与 `Accept-Language` / `User-Agent` 合成；
-- `web/src/portal/`：配置与 RFC 7065 ICE 校验、信令客户端、单 PC 传输与静默重连、3 态认证状态机、遥测采集、跨站 Transferable 桥接、舞台恢复与模态 `inert`/焦点管理（`stage_recovery.ts`）、外置样式与轻量 UI；
+- `web/src/portal/`：配置与 RFC 7065 ICE 校验、信令客户端、单 PC 传输与静默重连、3 态认证状态机、遥测采集、跨站 Transferable 桥接、舞台恢复与模态 `inert`/焦点管理（`stage_recovery.ts`）、零依赖纯 TS 内联 SVG 二维码编码器（`ui/qr_svg.ts`）、外置样式与轻量 UI；
 - `web/src/bridge/`、`web/src/sw/` 与 `web/src/patch/`：一次性引导桥接页、模块化 SW（抗 CSRF 路由、多值响应头合并与标准 `statusText` 合成、Transferable 流桥接、原生 Gzip 解压、字节级 HTML5 外置注入、内存 `CookieMirror`）以及仅作兼容层的 DOM / Fetch / XHR / WebSocket / EventSource / Navigation / 子帧桥接（`child_iframe_patch.ts`）与 `<object>`/`<embed>` 白名单补丁（`object_embed_patch.ts`）。
 
 ---
@@ -90,10 +90,10 @@ sequenceDiagram
 
 | 层级 | 包路径 | 职责与允许依赖方向 |
 | :--- | :--- | :--- |
-| **基础原语层** | `pkg/protocol`、`pkg/config`、`pkg/state` | 零业务依赖：`pkg/protocol`（仅标准库，帧与 TLV 编解码）、`pkg/config`（严格 YAML/环境配置）、`pkg/state`（单写者原子持久化与跨平台文件锁）。 |
+| **基础原语层** | `pkg/protocol`、`pkg/config`、`pkg/state` | 零业务依赖：`pkg/protocol`（仅标准库，帧与 TLV 编解码）、`pkg/state`（单写者原子持久化与跨平台文件锁）、`pkg/config`（严格 YAML/环境配置、`log/slog` 日志初始化与基于 `pkg/state` 的优雅停机/就绪文件辅助）。 |
 | **传输与代理层** | `pkg/mux`、`pkg/proxy` | 仅依赖基础层：`pkg/mux` 依赖 `pkg/protocol` 实现 P2PMux V8 多路复用与多层内存预算；`pkg/proxy` 依赖 `pkg/mux` 与 `pkg/protocol` 实现单目标 HTTP / 流式 WS / `os.Root` 静态代理与双池 `ProxyCookieJar`。 |
 | **控制与编排层** | `pkg/signaling`、`pkg/agent` | `pkg/signaling` 依赖 `pkg/config` 与 `pkg/state` 承担信令撮合、Origin/CSP/限流与内嵌资产分发；`pkg/agent` 组合 `pkg/config`、`pkg/mux`、`pkg/protocol`、`pkg/proxy`、`pkg/signaling` 与 `pkg/state` 完成 Ed25519 身份、WebRTC 握手、DTLS 通道认证与流路由。 |
-| **二进制入口层** | `cmd/signal`、`cmd/agent` | 仅负责 CLI/配置装配、预检 (`-check`)、优雅停机与内嵌 `web.DistFS` 注入（`cmd/signal`）；`cmd/agent` 复用了 `pkg/signaling` 中的共享校验与 DTO 原语。 |
+| **二进制入口层** | `cmd/signal`、`cmd/agent` | 模块化拆分（`main.go` / `config.go` / `commands.go` / `runtime.go`），仅负责 CLI/配置装配、只读预检 (`-check`)、就绪文件与优雅停机（`-ready-file` / `-exit-on-stdin-eof`）、`/metrics` 与 `/healthz` 以及内嵌 `web.DistFS` 注入（`cmd/signal`）；`cmd/agent` 复用了 `pkg/signaling` 中的共享校验与 DTO 原语。 |
 
 ### 2. 并发锁层级与无锁取消不变量
 
