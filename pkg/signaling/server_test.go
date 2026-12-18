@@ -1226,12 +1226,24 @@ func TestV51Wave2_SignalMetricsRejectionsAndBuildInfo(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 
-	// Release ag1 so the single IP slot frees while mnode remains bound to pub1.
-	_ = ag1.Close(websocket.StatusNormalClosure, "done")
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && srv.Broker.AgentCount() != 0 {
-		time.Sleep(10 * time.Millisecond)
+	waitAgentSlotsReleased := func(desc string) {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			srv.Limiter.mu.Lock()
+			active := srv.Limiter.agentGlobalConns
+			srv.Limiter.mu.Unlock()
+			if active == 0 && srv.Broker.AgentCount() == 0 {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for agent limiter slot release (%s)", desc)
 	}
+
+	// Release ag1 and wait for ReleaseAgentConn so the single IP slot frees while mnode remains bound to pub1.
+	_ = ag1.Close(websocket.StatusNormalClosure, "done")
+	waitAgentSlotsReleased("after ag1 close")
 
 	// 6. key_mismatch: attempt mnode with different Ed25519 key -> real NODE_OWNERSHIP_CONFLICT
 	pub2, priv2, _ := ed25519.GenerateKey(rand.Reader)
@@ -1253,11 +1265,13 @@ func TestV51Wave2_SignalMetricsRejectionsAndBuildInfo(t *testing.T) {
 	_, _, _ = conn2.Read(ctx)
 	_ = conn2.CloseNow()
 
-	// Wait for conn2 defer ReleaseAgentConn to finish.
-	deadline = time.Now().Add(3 * time.Second)
+	// Wait for conn2 rejection metric AND defer ReleaseAgentConn to finish before dialing conn3
+	// so conn3 never trips a spurious 429 rate_limited counter under -race scheduling jitter.
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && srv.agentRejections.keyMismatch.Load() == 0 {
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
+	waitAgentSlotsReleased("after conn2 key_mismatch close")
 
 	// 7. capacity: fill boundKeys table to MaxBoundNodeKeys with fresh timestamps and attempt a real new node registration.
 	now := time.Now()
@@ -1270,23 +1284,14 @@ func TestV51Wave2_SignalMetricsRejectionsAndBuildInfo(t *testing.T) {
 	}
 	srv.Broker.mu.Unlock()
 
-	var conn3 *websocket.Conn
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		c, r, derr := websocket.Dial(ctx, wsBase+"/ws/agent/cap-overflow", &websocket.DialOptions{
-			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
-		})
-		if derr == nil {
-			conn3 = c
-			break
-		}
-		if r != nil && r.Body != nil {
-			_ = r.Body.Close()
-		}
-		time.Sleep(10 * time.Millisecond)
+	conn3, resp3, err := websocket.Dial(ctx, wsBase+"/ws/agent/cap-overflow", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
+	})
+	if resp3 != nil && resp3.Body != nil {
+		_ = resp3.Body.Close()
 	}
-	if conn3 == nil {
-		t.Fatal("failed to dial conn3 for capacity test after conn2 closed")
+	if err != nil {
+		t.Fatalf("failed to dial conn3 for capacity test after conn2 slot release: %v", err)
 	}
 	_, chRaw3, _ := conn3.Read(ctx)
 	var ch3 ChallengeDTO
@@ -1302,25 +1307,17 @@ func TestV51Wave2_SignalMetricsRejectionsAndBuildInfo(t *testing.T) {
 	if !strings.Contains(string(errFrame), "REGISTRY_FULL") {
 		t.Fatalf("expected REGISTRY_FULL error frame on capacity exhaustion, got %q", string(errFrame))
 	}
+	waitAgentSlotsReleased("after conn3 capacity close")
 
 	// Re-register already-bound mnode to confirm existing bound nodes still succeed and registered_nodes=1.
-	var agFinal *websocket.Conn
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		c, r, derr := websocket.Dial(ctx, wsBase+"/ws/agent/mnode", &websocket.DialOptions{
-			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
-		})
-		if derr == nil {
-			agFinal = c
-			break
-		}
-		if r != nil && r.Body != nil {
-			_ = r.Body.Close()
-		}
-		time.Sleep(10 * time.Millisecond)
+	agFinal, respF, err := websocket.Dial(ctx, wsBase+"/ws/agent/mnode", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
+	})
+	if respF != nil && respF.Body != nil {
+		_ = respF.Body.Close()
 	}
-	if agFinal == nil {
-		t.Fatal("failed to re-dial bound mnode")
+	if err != nil {
+		t.Fatalf("failed to re-dial bound mnode after conn3 slot release: %v", err)
 	}
 	defer agFinal.CloseNow()
 	_, chRawF, _ := agFinal.Read(ctx)
