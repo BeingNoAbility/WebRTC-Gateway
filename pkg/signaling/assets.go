@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"html"
 	"io/fs"
-	"log"
+	"log/slog"
 	"mime"
 	"net/http"
 	"os"
@@ -209,7 +209,8 @@ func (s *SignalServer) loadAndPreRenderAssets() error {
 			return fmt.Errorf("signaling: static dir %q is missing required frontend assets: %s (Fail-Closed)", s.opts.StaticDir, strings.Join(missing, ", "))
 		}
 	} else if s.opts.StaticFS != nil && s.assets.rawSWJS == nil {
-		log.Printf("[Signal] WARNING: embedded web assets are missing (built without '-tags embedweb' and no -static dir); rebuild with 'make build' or pass -static")
+		slog.Warn("Embedded web assets are missing (built without '-tags embedweb' and no -static dir); rebuild with 'make build' or pass -static",
+			"component", "signal")
 	}
 	return nil
 }

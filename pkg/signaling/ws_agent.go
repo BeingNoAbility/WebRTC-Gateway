@@ -8,7 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -75,9 +75,10 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		unlock := s.Limiter.LockAuthScope(clientIP, authScope)
 		if s.Limiter.IsAuthLockedScoped(clientIP, authScope) {
 			unlock()
+			s.agentRejections.rateLimited.Add(1)
 			if ok, sup := s.errLogAgentLocked.allow(signalErrorLogInterval); ok {
-				log.Printf("[Signal] Agent auth locked (429) node=%s ip=%s (suppressed=%d)",
-					sanitizeLogField(nodeID), sanitizeLogField(clientIP), sup)
+				slog.Warn("Agent auth locked (429)",
+					"component", "signal", "node", sanitizeLogField(nodeID), "ip", sanitizeLogField(clientIP), "suppressed", sup)
 			}
 			http.Error(w, "Too Many Requests: IP temporarily locked", http.StatusTooManyRequests)
 			return
@@ -86,9 +87,10 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		if !ok {
 			s.Limiter.RecordFailedAuthScoped(clientIP, authScope)
 			unlock()
+			s.agentRejections.authFailed.Add(1)
 			if ok, sup := s.errLogAgentAuth.allow(signalErrorLogInterval); ok {
-				log.Printf("[Signal] Agent unauthorized (401) node=%s ip=%s (check SIGNAL_SECRET / -node-secrets-file; suppressed=%d)",
-					sanitizeLogField(nodeID), sanitizeLogField(clientIP), sup)
+				slog.Warn("Agent unauthorized (401) (check SIGNAL_SECRET / -node-secrets-file)",
+					"component", "signal", "node", sanitizeLogField(nodeID), "ip", sanitizeLogField(clientIP), "suppressed", sup)
 			}
 			http.Error(w, "Unauthorized: invalid or missing Bearer secret", http.StatusUnauthorized)
 			return
@@ -101,11 +103,13 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	// Rate-limit Agent upgrades in an isolated bucket AFTER secret verification so unauthenticated
 	// client floods or invalid-secret probes can never starve legitimate Agents.
 	if !s.Limiter.AllowAgentUpgrade(clientIP) {
+		s.agentRejections.rateLimited.Add(1)
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		return
 	}
 
 	if !s.Limiter.AcquireAgentConn(clientIP) {
+		s.agentRejections.rateLimited.Add(1)
 		http.Error(w, "Too Many Requests: Agent connection limit reached", http.StatusTooManyRequests)
 		return
 	}
@@ -150,8 +154,14 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 			} else if wasEvicted {
 				reason = "replaced"
 			}
-			log.Printf("[Signal] Agent offline node=%s pk=%s remote=%s reason=%s uptime=%s",
-				sanitizeLogField(nodeID), pkHash, sanitizeLogField(clientIP), reason, time.Since(registeredAt).Round(time.Millisecond)) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+			slog.Info("Agent offline", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+				"component", "signal",
+				"node", sanitizeLogField(nodeID),
+				"pk", pkHash,
+				"remote", sanitizeLogField(clientIP),
+				"reason", reason,
+				"uptime", time.Since(registeredAt).Round(time.Millisecond).String(),
+			)
 		}
 	}()
 
@@ -170,6 +180,9 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 	_, rawReg, err := conn.Read(hctx)
 	hcancel()
 	if err != nil {
+		if s.rootCtx.Err() == nil {
+			s.agentRejections.protocolError.Add(1)
+		}
 		if isWSProtocolReadError(err) {
 			closeStatus = websocket.StatusProtocolError
 			closeReason = "protocol error"
@@ -181,11 +194,13 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 
 	var regEnv InboundEnvelope
 	if err := json.Unmarshal(rawReg, &regEnv); err != nil || regEnv.Type != TypeRegister {
+		s.agentRejections.protocolError.Add(1)
 		sess.SendErrorAndClose("INVALID_REGISTER", "expected register message", websocket.StatusPolicyViolation)
 		return
 	}
 	pk, err := VerifyAgentRegistrationSignature(nodeID, nonce, regEnv.PK, regEnv.Sig)
 	if err != nil {
+		s.agentRejections.authFailed.Add(1)
 		sess.SendErrorAndClose("INVALID_SIGNATURE", err.Error(), websocket.StatusCode(4003))
 		return
 	}
@@ -197,18 +212,32 @@ func (s *SignalServer) handleAgentWS(w http.ResponseWriter, r *http.Request, nod
 		code := "REGISTER_FAILED"
 		if errors.Is(err, ErrNodeOwnershipConflict) {
 			code = "NODE_OWNERSHIP_CONFLICT"
+			s.agentRejections.keyMismatch.Add(1)
 		} else if errors.Is(err, ErrBoundKeyCapacityFull) {
 			code = "REGISTRY_FULL"
+			s.agentRejections.capacity.Add(1)
+		} else if !errors.Is(err, ErrBrokerClosed) {
+			s.agentRejections.protocolError.Add(1)
 		}
-		log.Printf("[Signal] Agent rejected node=%s pk=%s remote=%s code=%s",
-			sanitizeLogField(nodeID), pkHash, sanitizeLogField(clientIP), code) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		slog.Warn("Agent rejected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+			"component", "signal",
+			"node", sanitizeLogField(nodeID),
+			"pk", pkHash,
+			"remote", sanitizeLogField(clientIP),
+			"code", code,
+		)
 		sess.SendErrorAndClose(code, err.Error(), websocket.StatusCode(4003))
 		return
 	}
 	registered = true
 	registeredAt = time.Now()
-	log.Printf("[Signal] Agent online node=%s pk=%s remote=%s auth=%v",
-		sanitizeLogField(nodeID), pkHash, sanitizeLogField(clientIP), regEnv.RequireVisitorAuth) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+	slog.Info("Agent online", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		"component", "signal",
+		"node", sanitizeLogField(nodeID),
+		"pk", pkHash,
+		"remote", sanitizeLogField(clientIP),
+		"auth", regEnv.RequireVisitorAuth,
+	)
 
 	// Authenticated Agent gets its own high-throughput per-session message limiter (decoupled from visitor IP buckets).
 	agentMsgLim := NewSessionMessageLimiter(DefaultMaxAgentSessionMsgs)

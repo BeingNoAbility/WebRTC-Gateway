@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -11,11 +12,15 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -537,5 +542,233 @@ func TestV51Wave1_FailClosedContradictionsAndGroupedUsage(t *testing.T) {
 	}
 	if strings.Contains(helpOut, "\nOther:\n") {
 		t.Fatalf("signal -h contains uncategorized Other flags:\n%s", helpOut)
+	}
+}
+
+type syncSignalTestBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncSignalTestBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncSignalTestBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestV51Wave2_SignalDaemonContractsAndLogging(t *testing.T) {
+	origLogger := slog.Default()
+	defer slog.SetDefault(origLogger)
+
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("READY_FILE", "")
+	t.Setenv("LOG_LEVEL", "")
+	t.Setenv("LOG_FORMAT", "")
+	t.Setenv("SIGNAL_SECRET", "signal-contract-secret-16b")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("PORTAL_ORIGIN", "")
+	t.Setenv("SANDBOX_ORIGIN", "")
+
+	// 1. -version single-line output contract.
+	origStdout := os.Stdout
+	vr, vw, perr := os.Pipe()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	os.Stdout = vw
+	verErr := runSignal([]string{"-version"})
+	_ = vw.Close()
+	os.Stdout = origStdout
+	verBytes, _ := io.ReadAll(vr)
+	_ = vr.Close()
+	if verErr != nil {
+		t.Fatalf("runSignal(-version) failed: %v", verErr)
+	}
+	wantVerLine := "webrtc-gateway-signal " + Version + "\n"
+	if string(verBytes) != wantVerLine {
+		t.Fatalf("-version output = %q, want %q", string(verBytes), wantVerLine)
+	}
+
+	// 2. Mutual exclusion: -ready-file and -exit-on-stdin-eof with -check / -health MUST fail closed.
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "signal.ready.json")
+	for _, badArgs := range [][]string{
+		{"-ready-file", readyPath, "-check", "-addr", "127.0.0.1:0", "-dev"},
+		{"-ready-file", readyPath, "-health"},
+		{"-exit-on-stdin-eof", "-check", "-addr", "127.0.0.1:0", "-dev"},
+		{"-exit-on-stdin-eof", "-health"},
+	} {
+		if err := runSignal(badArgs); err == nil {
+			t.Fatalf("expected mutual-exclusion failure for %v", badArgs)
+		}
+	}
+
+	// 3. -exit-on-stdin-eof is CLI-only: YAML exit_on_stdin_eof MUST fail closed via KnownFields(true).
+	badYAML := filepath.Join(dir, "bad-signal-eof.yaml")
+	if err := os.WriteFile(badYAML, []byte("exit_on_stdin_eof: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-config", badYAML, "-check"}); err == nil || !strings.Contains(err.Error(), "exit_on_stdin_eof") {
+		t.Fatalf("expected YAML exit_on_stdin_eof to be rejected Fail-Closed, got: %v", err)
+	}
+
+	// 4. Trailing slash -ready-file fails closed; -check with ready_file in YAML is strictly read-only.
+	if err := runSignal([]string{"-ready-file", dir + "/", "-addr", "127.0.0.1:0", "-dev"}); err == nil {
+		t.Fatal("expected trailing slash -ready-file to fail closed")
+	}
+	roReady := filepath.Join(dir, "never-created", "signal.ready.json")
+	checkYAML := filepath.Join(dir, "check-signal.yaml")
+	if err := os.WriteFile(checkYAML, []byte("addr: 127.0.0.1:8888\ndev: true\nready_file: "+roReady+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-config", checkYAML, "-check"}); err != nil {
+		t.Fatalf("-check with ready_file in YAML failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(roReady)); !os.IsNotExist(err) {
+		t.Fatalf("-check must never create ready_file parent dir, stat err=%v", err)
+	}
+
+	// 5. Invalid -log-level / -log-format fail closed; JSON & error-level filtering work deterministically.
+	if err := runSignal([]string{"-addr", "127.0.0.1:8888", "-dev", "-log-level", "verbose", "-check"}); err == nil {
+		t.Fatal("expected invalid -log-level to fail closed")
+	}
+	if err := runSignal([]string{"-addr", "127.0.0.1:8888", "-dev", "-log-format", "yaml", "-check"}); err == nil {
+		t.Fatal("expected invalid -log-format to fail closed")
+	}
+
+	var jsonLogs syncSignalTestBuf
+	if err := runSignalWithIO([]string{"-addr", "127.0.0.1:8888", "-dev", "-log-format", "json", "-check"}, nil, &jsonLogs); err != nil {
+		t.Fatalf("-log-format json -check failed: %v", err)
+	}
+	jLines := strings.Split(strings.TrimSpace(jsonLogs.String()), "\n")
+	if len(jLines) == 0 {
+		t.Fatal("expected NDJSON log lines from -check")
+	}
+	for _, line := range jLines {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("invalid NDJSON log line %q: %v", line, err)
+		}
+	}
+
+	var errOnlyLogs syncSignalTestBuf
+	if err := runSignalWithIO([]string{"-addr", "127.0.0.1:8888", "-dev", "-log-level", "error", "-check"}, nil, &errOnlyLogs); err != nil {
+		t.Fatalf("-log-level error -check failed: %v", err)
+	}
+	if strings.TrimSpace(errOnlyLogs.String()) != "" {
+		t.Fatalf("expected -log-level error to suppress INFO logs, got: %q", errOnlyLogs.String())
+	}
+
+	// 6. Live daemon contract: synchronous net.Listen on ephemeral :0 resolves exact addr + metrics_addr
+	// into 0600 compact JSON -ready-file, metrics listener serves /healthz + new /metrics counters,
+	// and -exit-on-stdin-eof triggers clean exit (nil) + ready-file cleanup.
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	var daemonLogs syncSignalTestBuf
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runSignalWithIO([]string{
+			"-addr", "127.0.0.1:0",
+			"-dev",
+			"-metrics-addr", "127.0.0.1:0",
+			"-ready-file", readyPath,
+			"-exit-on-stdin-eof",
+			"-log-format", "json",
+		}, pr, &daemonLogs)
+	}()
+
+	var readyRaw []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(readyPath); rerr == nil && len(b) > 0 {
+			readyRaw = b
+			break
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("signal exited before writing ready-file: %v\nlogs:\n%s", err, daemonLogs.String())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if len(readyRaw) == 0 {
+		t.Fatalf("timed out waiting for signal ready-file; logs:\n%s", daemonLogs.String())
+	}
+	if runtime.GOOS != "windows" {
+		fi, serr := os.Stat(readyPath)
+		if serr != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("signal ready-file mode = %v (err=%v), want 0600", fi.Mode().Perm(), serr)
+		}
+	}
+	var rp signalReadyPayload
+	if err := json.Unmarshal(readyRaw, &rp); err != nil {
+		t.Fatalf("invalid signal ready-file JSON %q: %v", string(readyRaw), err)
+	}
+	if rp.Component != "signal" || rp.PID != os.Getpid() || rp.TLS {
+		t.Fatalf("unexpected signal ready payload: %+v", rp)
+	}
+	_, mainPort, err := net.SplitHostPort(rp.Addr)
+	if err != nil || mainPort == "0" || mainPort == "" {
+		t.Fatalf("expected resolved non-zero ephemeral addr, got %q (err=%v)", rp.Addr, err)
+	}
+	_, metPort, err := net.SplitHostPort(rp.MetricsAddr)
+	if err != nil || metPort == "0" || metPort == "" {
+		t.Fatalf("expected resolved non-zero ephemeral metrics_addr, got %q (err=%v)", rp.MetricsAddr, err)
+	}
+
+	// Probe both main /healthz and metrics listener /healthz + /metrics.
+	for _, url := range []string{
+		"http://" + rp.Addr + "/healthz",
+		"http://" + rp.MetricsAddr + "/healthz",
+	} {
+		resp, gerr := http.Get(url)
+		if gerr != nil {
+			t.Fatalf("GET %s failed: %v", url, gerr)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"status":"ok"`) {
+			t.Fatalf("GET %s returned %d body=%s", url, resp.StatusCode, string(body))
+		}
+	}
+	mResp, err := http.Get("http://" + rp.MetricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET metrics failed: %v", err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	for _, want := range []string{
+		`webrtc_gateway_agent_rejections_total{code="auth_failed"} 0`,
+		`webrtc_gateway_agent_rejections_total{code="key_mismatch"} 0`,
+		`webrtc_gateway_agent_rejections_total{code="rate_limited"} 0`,
+		`webrtc_gateway_agent_rejections_total{code="invalid_node"} 0`,
+		`webrtc_gateway_agent_rejections_total{code="capacity"} 0`,
+		`webrtc_gateway_agent_rejections_total{code="protocol_error"} 0`,
+		`webrtc_gateway_build_info{version=`,
+	} {
+		if !strings.Contains(string(mBody), want) {
+			t.Fatalf("signal /metrics missing %q:\n%s", want, string(mBody))
+		}
+	}
+
+	// Close stdin pipe -> clean shutdown (nil) AND ready-file removed.
+	_ = pw.Close()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("expected clean exit (nil) on stdin EOF, got: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for signal clean shutdown on stdin EOF")
+	}
+	if _, err := os.Stat(readyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected signal ready-file to be removed after shutdown, stat err=%v", err)
 	}
 }

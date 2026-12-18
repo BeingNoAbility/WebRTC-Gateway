@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -81,6 +81,7 @@ type SignalServer struct {
 	nodeSecrets     map[string]string
 	allowForceRekey bool
 	messagesTotal   atomic.Uint64
+	agentRejections agentRejectionCounters
 	rootCtx         context.Context
 	rootCancel      context.CancelFunc
 	wsStateMu       sync.Mutex
@@ -343,8 +344,8 @@ func (s *SignalServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if hostClass == HostRejected {
 		if ok, sup := s.errLogHost.allow(signalErrorLogInterval); ok {
 			ip := ExtractClientIP(r, s.trustedProxies, s.clientIPHeader)
-			log.Printf("[Signal] Rejected 421 Misdirected Request host=%s ip=%s (check reverse proxy Host forwarding and -portal-origin/-sandbox-origin; suppressed=%d)",
-				sanitizeLogField(r.Host), sanitizeLogField(ip), sup)
+			slog.Warn("Rejected 421 Misdirected Request (check reverse proxy Host forwarding and -portal-origin/-sandbox-origin)",
+				"component", "signal", "host", sanitizeLogField(r.Host), "ip", sanitizeLogField(ip), "suppressed", sup)
 		}
 		http.Error(w, "Misdirected Request: unauthorized Host header", http.StatusMisdirectedRequest)
 		return
@@ -398,6 +399,9 @@ func (s *SignalServer) handleWSRoute(w http.ResponseWriter, r *http.Request, can
 	}
 	nodeID, ok := NormalizeAndValidateNodeID(parts[1])
 	if !ok {
+		if kind == "agent" {
+			s.agentRejections.invalidNode.Add(1)
+		}
 		http.Error(w, "Bad Request: invalid node_id", http.StatusBadRequest)
 		return
 	}
@@ -408,22 +412,34 @@ func (s *SignalServer) handleWSRoute(w http.ResponseWriter, r *http.Request, can
 	if !s.Policy.CheckWSOrigin(r) {
 		if ok, sup := s.errLogOrigin.allow(signalErrorLogInterval); ok {
 			ip := ExtractClientIP(r, s.trustedProxies, s.clientIPHeader)
-			log.Printf("[Signal] Rejected 403 WS Origin origin=%s host=%s ip=%s (verify -portal-origin matches browser Origin; suppressed=%d)",
-				sanitizeLogField(r.Header.Get("Origin")), sanitizeLogField(r.Host), sanitizeLogField(ip), sup)
+			slog.Warn("Rejected 403 WS Origin (verify -portal-origin matches browser Origin)",
+				"component", "signal", "origin", sanitizeLogField(r.Header.Get("Origin")), "host", sanitizeLogField(r.Host), "ip", sanitizeLogField(ip), "suppressed", sup)
+		}
+		if kind == "agent" {
+			s.agentRejections.authFailed.Add(1)
 		}
 		http.Error(w, "Forbidden: origin rejected", http.StatusForbidden)
 		return
 	}
 	if r.Method != http.MethodGet {
+		if kind == "agent" {
+			s.agentRejections.protocolError.Add(1)
+		}
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
+		if kind == "agent" {
+			s.agentRejections.protocolError.Add(1)
+		}
 		http.Error(w, "Bad Request: WebSocket upgrade must not carry a body", http.StatusBadRequest)
 		return
 	}
 	if !isValidWSUpgradeRequest(r) {
+		if kind == "agent" {
+			s.agentRejections.protocolError.Add(1)
+		}
 		// RFC 9113 §8.2.2 forbids connection-specific Connection/Upgrade headers in HTTP/2 frames.
 		if r.ProtoMajor == 1 {
 			w.Header().Set("Connection", "Upgrade")
@@ -600,12 +616,22 @@ func (s *SignalServer) PrintStartupSummary() {
 	if s.clientIPHeader != "" {
 		ipHeaderMode = s.clientIPHeader
 	}
-	log.Printf("[Signal %s] Addr=%s | SandboxMode=%s | AgentAuth=%s | Limits=%d conns/IP, %d msgs/10s/IP | ClientIPHeader=%s",
-		s.opts.Version, s.opts.Addr, mode, authMode, s.opts.MaxIPConns, s.opts.MaxIPMessages, ipHeaderMode)
+	slog.Info("Signal server configured",
+		"component", "signal",
+		"version", s.opts.Version,
+		"addr", s.opts.Addr,
+		"sandbox_mode", mode,
+		"agent_auth", authMode,
+		"max_ip_conns", s.opts.MaxIPConns,
+		"max_ip_msgs", s.opts.MaxIPMessages,
+		"client_ip_header", ipHeaderMode,
+	)
 	if s.opts.AllowAnonymousAgents && !IsLoopbackBindAddr(s.opts.Addr) {
-		log.Printf("[Signal] WARNING: -allow-anonymous-agents is enabled on non-loopback address %s; any reachable host may register unbound nodes (configure SIGNAL_SECRET or -node-secrets-file for production)", s.opts.Addr)
+		slog.Warn("-allow-anonymous-agents is enabled on non-loopback address; any reachable host may register unbound nodes (configure SIGNAL_SECRET or -node-secrets-file for production)",
+			"component", "signal", "addr", s.opts.Addr)
 	}
 	if s.opts.AllowAllOrigins && !IsLoopbackBindAddr(s.opts.Addr) {
-		log.Printf("[Signal] WARNING: -allow-all-origins is enabled on non-loopback address %s; cross-site WebSocket hijacking (CSWSH) Origin validation is disabled (dev/testing only)", s.opts.Addr)
+		slog.Warn("-allow-all-origins is enabled on non-loopback address; cross-site WebSocket hijacking (CSWSH) Origin validation is disabled (dev/testing only)",
+			"component", "signal", "addr", s.opts.Addr)
 	}
 }

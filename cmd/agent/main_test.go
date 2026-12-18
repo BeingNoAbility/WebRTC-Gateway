@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1043,5 +1046,266 @@ func TestConfigValidationVectors_Agent(t *testing.T) {
 		if _, err := normalizeMintPath(badPath); err == nil {
 			t.Fatalf("cap_path.invalid %q accepted", badPath)
 		}
+	}
+}
+
+type syncTestBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncTestBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncTestBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestV51Wave2_AgentDaemonContractsAndLogging(t *testing.T) {
+	origLogger := slog.Default()
+	defer slog.SetDefault(origLogger)
+
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("READY_FILE", "")
+	t.Setenv("LOG_LEVEL", "")
+	t.Setenv("LOG_FORMAT", "")
+	t.Setenv("SIGNAL_SECRET", "agent-contract-secret-16b")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("ACCESS_SECRET", "agent-access-secret")
+	t.Setenv("ACCESS_SECRET_FILE", "")
+	t.Setenv("TURN_PASS", "")
+	t.Setenv("TURN_PASS_FILE", "")
+
+	// 1. -version single-line output contract.
+	origStdout := os.Stdout
+	vr, vw, perr := os.Pipe()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	os.Stdout = vw
+	verErr := runAgent([]string{"-version"})
+	_ = vw.Close()
+	os.Stdout = origStdout
+	verBytes, _ := io.ReadAll(vr)
+	_ = vr.Close()
+	if verErr != nil {
+		t.Fatalf("runAgent(-version) failed: %v", verErr)
+	}
+	wantVerLine := "webrtc-gateway-agent " + Version + "\n"
+	if string(verBytes) != wantVerLine {
+		t.Fatalf("-version output = %q, want %q", string(verBytes), wantVerLine)
+	}
+
+	// 2. Mutual exclusion: -ready-file and -exit-on-stdin-eof with one-shot commands MUST fail closed.
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "agent.ready.json")
+	for _, badArgs := range [][]string{
+		{"-ready-file", readyPath, "-check", "-id", "a1", "-target", "http://127.0.0.1:8080", "-ephemeral-identity"},
+		{"-ready-file", readyPath, "-health", "-health-url", "http://127.0.0.1:9091/healthz"},
+		{"-ready-file", readyPath, "-mint-link", "1h", "-id", "a1"},
+		{"-ready-file", readyPath, "-revoke-cap", "cap-123", "-id", "a1"},
+		{"-exit-on-stdin-eof", "-check", "-id", "a1", "-target", "http://127.0.0.1:8080", "-ephemeral-identity"},
+		{"-exit-on-stdin-eof", "-health", "-health-url", "http://127.0.0.1:9091/healthz"},
+		{"-exit-on-stdin-eof", "-mint-link", "1h", "-id", "a1"},
+		{"-exit-on-stdin-eof", "-revoke-cap", "cap-123", "-id", "a1"},
+	} {
+		if err := runAgent(badArgs); err == nil {
+			t.Fatalf("expected mutual-exclusion failure for %v", badArgs)
+		}
+	}
+
+	// 3. -exit-on-stdin-eof is CLI-only: YAML exit_on_stdin_eof MUST fail closed via KnownFields(true).
+	badYAML := filepath.Join(dir, "bad-exit-eof.yaml")
+	if err := os.WriteFile(badYAML, []byte("exit_on_stdin_eof: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAgent([]string{"-config", badYAML, "-check"}); err == nil || !strings.Contains(err.Error(), "exit_on_stdin_eof") {
+		t.Fatalf("expected YAML exit_on_stdin_eof to be rejected Fail-Closed, got: %v", err)
+	}
+
+	// 4. Trailing slash -ready-file fails closed; -check with valid ready_file in YAML writes ZERO files.
+	if err := runAgent([]string{"-ready-file", dir + "/", "-id", "a1", "-target", "http://127.0.0.1:8080", "-ephemeral-identity"}); err == nil {
+		t.Fatal("expected trailing slash -ready-file to fail closed")
+	}
+	checkYAML := filepath.Join(dir, "check-ready.yaml")
+	roReady := filepath.Join(dir, "never-created-dir", "agent.ready.json")
+	if err := os.WriteFile(checkYAML, []byte("node_id: checknode\ntarget_url: http://127.0.0.1:8080\nephemeral_identity: true\nready_file: "+roReady+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAgent([]string{"-config", checkYAML, "-check"}); err != nil {
+		t.Fatalf("-check with ready_file in YAML failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(roReady)); !os.IsNotExist(err) {
+		t.Fatalf("-check must be strictly read-only and never create ready_file parent dir, stat err=%v", err)
+	}
+
+	// 5. Env var precedence for SIGNAL_SECRET / ACCESS_SECRET / TURN_PASS: CLI > *_FILE > ENV > YAML.
+	secretFile := filepath.Join(dir, "turn.secret")
+	if err := os.WriteFile(secretFile, []byte("file-turn-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TURN_PASS_FILE", secretFile)
+	t.Setenv("TURN_PASS", "env-turn-pass")
+	if val, fromCLI, err := config.ResolveSecret("", false, "TURN_PASS", "TURN_PASS_FILE", "yaml-turn-pass"); err != nil || fromCLI || val != "file-turn-pass" {
+		t.Fatalf("expected *_FILE > ENV > YAML precedence, got val=%q fromCLI=%v err=%v", val, fromCLI, err)
+	}
+	t.Setenv("TURN_PASS_FILE", "")
+	if val, fromCLI, err := config.ResolveSecret("", false, "TURN_PASS", "TURN_PASS_FILE", "yaml-turn-pass"); err != nil || fromCLI || val != "env-turn-pass" {
+		t.Fatalf("expected ENV > YAML precedence, got val=%q fromCLI=%v err=%v", val, fromCLI, err)
+	}
+	if val, fromCLI, err := config.ResolveSecret("cli-turn-pass", true, "TURN_PASS", "TURN_PASS_FILE", "yaml-turn-pass"); err != nil || !fromCLI || val != "cli-turn-pass" {
+		t.Fatalf("expected CLI > ENV precedence, got val=%q fromCLI=%v err=%v", val, fromCLI, err)
+	}
+
+	// 6. Invalid -log-level / -log-format fail closed; JSON & error-level filtering work deterministically.
+	if err := runAgent([]string{"-id", "a1", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-log-level", "trace", "-check"}); err == nil {
+		t.Fatal("expected invalid -log-level to fail closed")
+	}
+	if err := runAgent([]string{"-id", "a1", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-log-format", "xml", "-check"}); err == nil {
+		t.Fatal("expected invalid -log-format to fail closed")
+	}
+
+	var jsonLogs syncTestBuf
+	if err := runAgentWithIO([]string{"-id", "jsonnode", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-log-format", "json", "-check"}, nil, &jsonLogs); err != nil {
+		t.Fatalf("-log-format json -check failed: %v", err)
+	}
+	jLines := strings.Split(strings.TrimSpace(jsonLogs.String()), "\n")
+	if len(jLines) == 0 {
+		t.Fatal("expected at least 1 JSON log line from -check")
+	}
+	for _, line := range jLines {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("invalid NDJSON log line %q: %v", line, err)
+		}
+	}
+
+	var errOnlyLogs syncTestBuf
+	if err := runAgentWithIO([]string{"-id", "quietnode", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-log-level", "error", "-check"}, nil, &errOnlyLogs); err != nil {
+		t.Fatalf("-log-level error -check failed: %v", err)
+	}
+	if strings.TrimSpace(errOnlyLogs.String()) != "" {
+		t.Fatalf("expected -log-level error to suppress INFO logs, got: %q", errOnlyLogs.String())
+	}
+
+	// 7. Live daemon contract: -ready-file (0600 compact JSON + ephemeral :0 metrics_addr),
+	// Agent /healthz includes "pk_hash" and NEVER "pinned_portal_url", and -exit-on-stdin-eof
+	// triggers clean exit (nil) + ready-file removal.
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	var daemonLogs syncTestBuf
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runAgentWithIO([]string{
+			"-id", "liveagent",
+			"-signal", "ws://127.0.0.1:1/ws",
+			"-target", "http://127.0.0.1:8080",
+			"-portal-url", "https://portal.example.com",
+			"-ephemeral-identity",
+			"-metrics-addr", "127.0.0.1:0",
+			"-ready-file", readyPath,
+			"-exit-on-stdin-eof",
+			"-log-format", "json",
+		}, pr, &daemonLogs)
+	}()
+
+	var readyRaw []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(readyPath); rerr == nil && len(b) > 0 {
+			readyRaw = b
+			break
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("agent exited before writing ready-file: %v\nlogs:\n%s", err, daemonLogs.String())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if len(readyRaw) == 0 {
+		t.Fatalf("timed out waiting for agent ready-file; logs:\n%s", daemonLogs.String())
+	}
+	if runtime.GOOS != "windows" {
+		fi, serr := os.Stat(readyPath)
+		if serr != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("agent ready-file mode = %v (err=%v), want 0600", fi.Mode().Perm(), serr)
+		}
+	}
+	var rp agentReadyPayload
+	if err := json.Unmarshal(readyRaw, &rp); err != nil {
+		t.Fatalf("invalid ready-file JSON %q: %v", string(readyRaw), err)
+	}
+	if rp.Component != "agent" || rp.Node != "liveagent" || rp.PID != os.Getpid() || len(rp.PKHash) != 22 {
+		t.Fatalf("unexpected agent ready payload: %+v", rp)
+	}
+	host, port, err := net.SplitHostPort(rp.MetricsAddr)
+	if err != nil || host != "127.0.0.1" || port == "0" || port == "" {
+		t.Fatalf("expected resolved non-zero ephemeral metrics_addr, got %q (err=%v)", rp.MetricsAddr, err)
+	}
+
+	// Probe /healthz: must return 503 (connecting) with pk_hash and NEVER pinned_portal_url.
+	resp, err := http.Get("http://" + rp.MetricsAddr + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while signaling offline, got %d (%s)", resp.StatusCode, string(body))
+	}
+	var hz map[string]any
+	if err := json.Unmarshal(body, &hz); err != nil {
+		t.Fatalf("invalid /healthz JSON: %v (%s)", err, string(body))
+	}
+	if hz["pk_hash"] != rp.PKHash || hz["node"] != "liveagent" || hz["status"] != "connecting" {
+		t.Fatalf("unexpected /healthz payload: %+v", hz)
+	}
+	if _, leaked := hz["pinned_portal_url"]; leaked {
+		t.Fatalf("/healthz MUST NOT include pinned_portal_url: %+v", hz)
+	}
+
+	// Probe /metrics: verify new additive counters are exported.
+	mResp, err := http.Get("http://" + rp.MetricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics failed: %v", err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	_ = mResp.Body.Close()
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", mResp.StatusCode)
+	}
+	for _, want := range []string{
+		"webrtc_agent_tx_bytes_total ",
+		"webrtc_agent_rx_bytes_total ",
+		"webrtc_agent_signaling_connected 0",
+		"webrtc_agent_signaling_reconnects_total ",
+		"webrtc_agent_ice_failed_total ",
+		"webrtc_agent_upstream_errors_total ",
+		"webrtc_agent_build_info{version=",
+	} {
+		if !strings.Contains(string(mBody), want) {
+			t.Fatalf("agent /metrics missing %q:\n%s", want, string(mBody))
+		}
+	}
+
+	// Close stdin pipe -> graceful exit (nil) AND ready-file removed.
+	_ = pw.Close()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("expected clean exit (nil) on stdin EOF, got: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for agent clean shutdown on stdin EOF")
+	}
+	if _, err := os.Stat(readyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected agent ready-file to be removed after shutdown, stat err=%v", err)
 	}
 }

@@ -40,7 +40,10 @@ bound_keys_file: "/var/lib/webrtc-gateway/bound-keys.json"
 # max_ip_conns: 64
 # max_ip_msgs: 120
 
-# --- Frontend Override, Dev & Metrics ---
+# --- Frontend Override, Dev, Logging & Metrics ---
 # static_dir: ""                            # External web/dist override (default: embedded web.DistFS)
 # allow_all_origins: false                  # Dev/testing only (disables WebSocket CSWSH Origin checks)
 # metrics_addr: "127.0.0.1:9090"
+# ready_file: "/run/webrtc-gateway/signal.ready.json" # Atomic 0600 JSON readiness file (removed on graceful exit)
+# log_level: "info"                         # debug | info | warn | error
+# log_format: "text"                        # text | json (stdlib log/slog)

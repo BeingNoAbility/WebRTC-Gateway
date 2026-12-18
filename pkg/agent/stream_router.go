@@ -1,7 +1,8 @@
 package agent
 
 import (
-	"log"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -25,7 +26,7 @@ func (a *Agent) serveMuxStreams(sess *VisitorSession, m *mux.Mux) {
 			defer a.metrics.ActiveStreams.Add(-1)
 			defer func() {
 				if rec := recover(); rec != nil {
-					log.Printf("[Agent] Recovered panic in stream handler: %v", rec)
+					slog.Error("Recovered panic in stream handler", "component", "agent", "panic", fmt.Sprint(rec))
 					st.Reset(protocol.ErrCodeInternalError)
 				}
 			}()
@@ -87,11 +88,11 @@ func (a *Agent) dispatchStream(sess *VisitorSession, stream *mux.Stream) {
 		if !sess.tryAcquireWSSlot() {
 			if ok, sup := a.errLogWSLimit.allow(agentErrorLogInterval); ok {
 				if sup > 0 {
-					log.Printf("[Agent] Rejected WebSocket stream: per-session limit (%d) reached (session=%s suppressed=%d)",
-						protocol.DefaultMaxWSConns, sanitizeLogField(sess.signalSessionID), sup)
+					slog.Warn("Rejected WebSocket stream: per-session limit reached",
+						"component", "agent", "limit", protocol.DefaultMaxWSConns, "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
 				} else {
-					log.Printf("[Agent] Rejected WebSocket stream: per-session limit (%d) reached (session=%s)",
-						protocol.DefaultMaxWSConns, sanitizeLogField(sess.signalSessionID))
+					slog.Warn("Rejected WebSocket stream: per-session limit reached",
+						"component", "agent", "limit", protocol.DefaultMaxWSConns, "session", sanitizeLogField(sess.signalSessionID))
 				}
 			}
 			stream.Reset(protocol.ErrCodeRefusedStream)

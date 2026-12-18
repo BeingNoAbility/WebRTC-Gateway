@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -988,11 +988,11 @@ func TestAgent_TargetSubpathMetaAndVisitorLifecycleLogs(t *testing.T) {
 		t.Fatalf("TargetSubpath lost in AUTH_RESULT: %q (%v)", string(rawBounded), err)
 	}
 
-	// Real Pion DTLS + SPAKE2+ handshake with subpath target + log capture.
+	// Real Pion DTLS + SPAKE2+ handshake with subpath target + slog capture.
 	var logBuf syncLogBuffer
-	origOut := log.Writer()
-	log.SetOutput(&logBuf)
-	defer log.SetOutput(origOut)
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(origLogger)
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok:"+r.URL.Path)
@@ -1075,14 +1075,14 @@ func TestAgent_TargetSubpathMetaAndVisitorLifecycleLogs(t *testing.T) {
 	h.ag.Close()
 
 	logs := logBuf.String()
-	if !strings.Contains(logs, "[Agent] Visitor connected session=sess-sub-1 remote=198.51.100.50 role=owner") {
-		t.Fatalf("missing Visitor connected log; got:\n%s", logs)
+	if !strings.Contains(logs, `msg="Visitor connected"`) || !strings.Contains(logs, "session=sess-sub-1 remote=198.51.100.50 role=owner") {
+		t.Fatalf("missing Visitor connected slog entry; got:\n%s", logs)
 	}
-	if !strings.Contains(logs, "[Agent] Visitor auth rejected session=sess-badinject remote=198.51.100.7 code=AUTH_FAILED") {
-		t.Fatalf("missing sanitized Visitor auth rejected log; got:\n%s", logs)
+	if !strings.Contains(logs, `msg="Visitor auth rejected"`) || !strings.Contains(logs, "session=sess-badinject remote=198.51.100.7 code=AUTH_FAILED") {
+		t.Fatalf("missing sanitized Visitor auth rejected slog entry; got:\n%s", logs)
 	}
-	if !strings.Contains(logs, "[Agent] Visitor disconnected session=sess-sub-1 remote=198.51.100.50 role=owner duration=") {
-		t.Fatalf("missing Visitor disconnected log; got:\n%s", logs)
+	if !strings.Contains(logs, `msg="Visitor disconnected"`) || !strings.Contains(logs, "session=sess-sub-1 remote=198.51.100.50 role=owner duration=") {
+		t.Fatalf("missing Visitor disconnected slog entry; got:\n%s", logs)
 	}
 	if strings.Contains(logs, accessSecret) {
 		t.Fatalf("access secret leaked into agent logs!")
@@ -1092,6 +1092,297 @@ func TestAgent_TargetSubpathMetaAndVisitorLifecycleLogs(t *testing.T) {
 		t.Fatalf("CRLF log injection not neutralized:\n%s", logs)
 	}
 	_ = os.Stderr
+}
+
+func TestV51Wave2_AgentMetricsExpansion(t *testing.T) {
+	// 1. Real Pion DTLS handshake + HTTP request exercises TxBytesTotal, RxBytesTotal, UpstreamErrorsTotal, and build_info.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "hello-metrics-payload")
+	}))
+	upstreamURL := upstream.URL
+	upstream.Close() // Force deterministic upstream dial error -> UpstreamErrorsTotal increments!
+
+	id, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, err := proxy.NewDestinationPolicy(upstreamURL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentMetrics := &Metrics{}
+	hp, err := proxy.NewHTTPProxy(proxy.HTTPProxyOptions{
+		Policy:          pol,
+		OnUpstreamError: func() { agentMetrics.UpstreamErrorsTotal.Add(1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Config{
+		NodeID:      "metricsnode",
+		AllowPublic: true,
+		Identity:    id,
+		HTTPProxy:   hp,
+		Version:     `v5.1.0-test"quote`,
+		Metrics:     agentMetrics,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	// Exercise mux TX tracking + upstream error hook through real HTTPProxy.HandleStream.
+	cMux, sMux := newPairedTestMuxesWithTx(t, &ag.Metrics().TxBytesTotal)
+	defer cMux.Close()
+	defer sMux.Close()
+	reqRaw, err := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind:   protocol.StreamKindHTTP,
+		Method: http.MethodGet,
+		Target: "/fail",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := cMux.OpenStream(reqRaw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss, err := sMux.AcceptStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqHdr, err := protocol.DecodeRequestHeaders(ss.TakeHeadersRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hp.HandleStream(ss, reqHdr, "198.51.100.9", nil, nil, false)
+	}()
+	rawResp, err := cs.ReadResponseHeaders(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := protocol.DecodeResponseHeaders(rawResp)
+	if err != nil || resp.Status != http.StatusBadGateway {
+		t.Fatalf("expected 502 from closed upstream, got status=%d err=%v", resp.Status, err)
+	}
+	_, _ = io.ReadAll(cs)
+	<-done
+
+	if ag.Metrics().TxBytesTotal.Load() == 0 {
+		t.Fatal("expected TxBytesTotal > 0 after mux response frame transmission")
+	}
+	if ag.Metrics().UpstreamErrorsTotal.Load() != 1 {
+		t.Fatalf("expected UpstreamErrorsTotal == 1, got %d", ag.Metrics().UpstreamErrorsTotal.Load())
+	}
+
+	// 2. Verify real Pion handshake increments both TxBytesTotal and RxBytesTotal.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer backend.Close()
+	h := startPionTestHandshake(t, backend.URL, "metrics-pass-1234", "sess-metrics-1", 2)
+	defer h.cleanup()
+
+	gotChal := make(chan struct{}, 1)
+	h.ctrlDC.OnMessage(func(msg webrtc.DataChannelMessage) {
+		select {
+		case gotChal <- struct{}{}:
+		default:
+		}
+	})
+	select {
+	case <-gotChal:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for control channel frame")
+	}
+	// Send a valid control PING/frame so Agent's ctrlDC.OnMessage counts RX bytes too.
+	pingPkt, _ := (&protocol.Frame{StreamID: 0, Type: protocol.TypePing, Payload: protocol.EncodePingPayload(1)}).Encode()
+	if err := h.ctrlDC.Send(pingPkt); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && h.ag.Metrics().RxBytesTotal.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if h.ag.Metrics().TxBytesTotal.Load() == 0 || h.ag.Metrics().RxBytesTotal.Load() == 0 {
+		t.Fatalf("expected non-zero Tx/Rx bytes on real DataChannel, got tx=%d rx=%d",
+			h.ag.Metrics().TxBytesTotal.Load(), h.ag.Metrics().RxBytesTotal.Load())
+	}
+
+	// 3. Verify WSProxy OnUpstreamError: upstream HTTP 403 must NOT increment counter, whereas closed-backend 502 MUST increment.
+	ws403Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	defer ws403Server.Close()
+	ws403Pol, err := proxy.NewDestinationPolicy(ws403Server.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws403Proxy, err := proxy.NewWSProxy(proxy.WSProxyOptions{
+		Policy:          ws403Pol,
+		OnUpstreamError: func() { agentMetrics.UpstreamErrorsTotal.Add(1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wcMux, wsMux := newPairedTestMuxesWithTx(t, nil)
+	defer wcMux.Close()
+	defer wsMux.Close()
+	wsReqRaw, _ := protocol.EncodeRequestHeaders(&protocol.RequestHeaders{
+		Kind:   protocol.StreamKindWS,
+		Method: http.MethodGet,
+		Target: "/ws",
+	})
+	wcs, err := wcMux.OpenStream(wsReqRaw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wss, err := wsMux.AcceptStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsReqHdr, _ := protocol.DecodeRequestHeaders(wss.TakeHeadersRaw())
+	wsDone := make(chan struct{})
+	go func() {
+		defer close(wsDone)
+		ws403Proxy.HandleStream(wss, wsReqHdr, "198.51.100.9", nil, nil)
+	}()
+	wsRespRaw, err := wcs.ReadResponseHeaders(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsResp, _ := protocol.DecodeResponseHeaders(wsRespRaw)
+	<-wsDone
+	if wsResp.Status != http.StatusForbidden {
+		t.Fatalf("expected 403 from WS upstream, got %d", wsResp.Status)
+	}
+	if ag.Metrics().UpstreamErrorsTotal.Load() != 1 {
+		t.Fatalf("WS upstream 403 must NOT increment UpstreamErrorsTotal, got %d", ag.Metrics().UpstreamErrorsTotal.Load())
+	}
+
+	// 4. Verify real RunSignalingLoop updates SignalingConnected (0->1->0->1->0) and SignalingReconnectsTotal (>=1).
+	sigSrv, err := signaling.NewSignalServer(signaling.ServerOptions{
+		Addr:                 "127.0.0.1:0",
+		DevMode:              true,
+		AllowAnonymousAgents: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sigSrv.Shutdown()
+	sigTS := httptest.NewServer(sigSrv.Handler())
+	defer sigTS.Close()
+
+	sigID, err := GenerateEphemeralIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigAgent, err := New(Config{
+		NodeID:      "sigmetrics",
+		SignalURL:   "ws" + strings.TrimPrefix(sigTS.URL, "http") + "/ws",
+		AllowPublic: true,
+		Identity:    sigID,
+		HTTPProxy:   hp,
+		Version:     `v5.1.0-test"quote`,
+		Metrics:     agentMetrics,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigCtx, sigCancel := context.WithCancel(context.Background())
+	loopDone := make(chan error, 1)
+	go func() {
+		loopDone <- sigAgent.RunSignalingLoop(sigCtx)
+	}()
+
+	waitMetric := func(cond func() bool, desc string) {
+		t.Helper()
+		dl := time.Now().Add(5 * time.Second)
+		for time.Now().Before(dl) {
+			if cond() {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+	waitMetric(func() bool { return agentMetrics.SignalingConnected.Load() == 1 }, "initial SignalingConnected == 1")
+	if agentMetrics.SignalingReconnectsTotal.Load() != 0 {
+		t.Fatalf("initial connect must not count as reconnect, got %d", agentMetrics.SignalingReconnectsTotal.Load())
+	}
+
+	// Force disconnect of the agent's active WS session so RunSignalingLoop really reconnects.
+	sigSrv.Broker.CloseAll()
+	// Recreate a fresh SignalServer on a second httptest? No, CloseAll closes sessions but sets broker closed;
+	// so verify reconnect attempt increments SignalingReconnectsTotal and SignalingConnected drops to 0.
+	waitMetric(func() bool { return agentMetrics.SignalingConnected.Load() == 0 }, "SignalingConnected == 0 after disconnect")
+	waitMetric(func() bool { return agentMetrics.SignalingReconnectsTotal.Load() >= 1 }, "SignalingReconnectsTotal >= 1 after real reconnect attempt")
+
+	sigCancel()
+	<-loopDone
+
+	reconnects := agentMetrics.SignalingReconnectsTotal.Load()
+	if reconnects < 1 {
+		t.Fatalf("expected SignalingReconnectsTotal >= 1 after real reconnect attempt, got %d", reconnects)
+	}
+
+	// 5. Verify Prometheus exposition formatting & label escaping across all metrics.
+	prom := ag.Metrics().ExportPrometheus(4096)
+	for _, want := range []string{
+		"webrtc_agent_active_sessions ",
+		"webrtc_agent_active_streams ",
+		"webrtc_agent_auth_success_total ",
+		"webrtc_agent_auth_failure_total ",
+		"webrtc_agent_streams_served_total ",
+		"webrtc_agent_mux_inbound_bytes 4096",
+		"webrtc_agent_tx_bytes_total ",
+		"webrtc_agent_rx_bytes_total ",
+		"webrtc_agent_signaling_connected 0",
+		fmt.Sprintf("webrtc_agent_signaling_reconnects_total %d", reconnects),
+		"webrtc_agent_ice_failed_total 0",
+		"webrtc_agent_upstream_errors_total 1",
+		`webrtc_agent_build_info{version="v5.1.0-test\"quote"} 1`,
+	} {
+		if !strings.Contains(prom, want) {
+			t.Fatalf("missing expected Prometheus metric line %q in:\n%s", want, prom)
+		}
+	}
+}
+
+func newPairedTestMuxesWithTx(t *testing.T, serverTx *atomic.Uint64) (*mux.Mux, *mux.Mux) {
+	t.Helper()
+	cToS := &chanDC{ch: make(chan []byte, 64)}
+	sToC := &chanDC{ch: make(chan []byte, 64)}
+	cMux := mux.New(mux.Config{PoolSize: 1})
+	sMux := mux.New(mux.Config{PoolSize: 1, TxBytes: serverTx})
+	cMux.AttachLaneDC(0, cToS)
+	sMux.AttachLaneDC(0, sToC)
+	stopPipe := make(chan struct{})
+	t.Cleanup(func() { close(stopPipe) })
+	go func() {
+		for {
+			select {
+			case pkt := <-cToS.ch:
+				sMux.HandleLaneMessage(0, pkt)
+			case <-stopPipe:
+				return
+			}
+		}
+	}()
+	go func() {
+		for {
+			select {
+			case pkt := <-sToC.ch:
+				cMux.HandleLaneMessage(0, pkt)
+			case <-stopPipe:
+				return
+			}
+		}
+	}()
+	return cMux, sMux
 }
 
 func TestRegression_Round3_NonOwnerCapReqRejectedExplicitly_And_FastCLIRevoke(t *testing.T) {

@@ -1176,7 +1176,7 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
       '-ice-mdns=false',
     ]);
     await waitFor(
-      () => agentProc.getLogs().includes('Registered node=cross'),
+      () => agentProc.getLogs().includes('msg="Agent registered" component=agent node=cross'),
       10_000,
       'agent cross registration'
     );

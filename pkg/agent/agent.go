@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -92,6 +92,8 @@ type Config struct {
 	PoolSize            int
 	CrossOriginIsolated bool                // Opt-in: advertise COOP/COEP isolation preference to Portal
 	ReadOnly            bool                // Dry-run (-check): strictly read-only state validation, zero disk writes/locks
+	Version             string              // Optional build version for webrtc_agent_build_info metric
+	Metrics             *Metrics            // Optional shared Metrics instance (allocated automatically if nil)
 	SendSignal          func(msg any) error // Injectable signaling sender for tests
 }
 
@@ -328,6 +330,14 @@ func New(cfg Config) (*Agent, error) {
 		})
 	}
 
+	metrics := cfg.Metrics
+	if metrics == nil {
+		metrics = &Metrics{}
+	}
+	if cfg.Version != "" {
+		metrics.Version = cfg.Version
+	}
+
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	a := &Agent{
 		cfg:           cfg,
@@ -338,7 +348,7 @@ func New(cfg Config) (*Agent, error) {
 		cookieMgr:     proxy.NewSessionCookieManager(proxy.MaxCookieSessions),
 		authLimiter:   NewVisitorAuthLimiter(),
 		capStore:      capStore,
-		metrics:       &Metrics{},
+		metrics:       metrics,
 		rootCtx:       rootCtx,
 		rootCancel:    rootCancel,
 		offerSem:      make(chan struct{}, MaxOfferConcurrency),
@@ -550,11 +560,22 @@ func (a *Agent) closeSession(sess *VisitorSession) {
 			dur = time.Since(authAt).Round(time.Millisecond)
 		}
 		if capJTI != "" {
-			log.Printf("[Agent] Visitor disconnected session=%s remote=%s role=%s jti=%s duration=%s",
-				sanitizeLogField(sigID), sanitizeLogField(clientIP), role, sanitizeLogField(capJTI), dur) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+			slog.Info("Visitor disconnected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+				"component", "agent",
+				"session", sanitizeLogField(sigID),
+				"remote", sanitizeLogField(clientIP),
+				"role", role,
+				"jti", sanitizeLogField(capJTI),
+				"duration", dur.String(),
+			)
 		} else {
-			log.Printf("[Agent] Visitor disconnected session=%s remote=%s role=%s duration=%s",
-				sanitizeLogField(sigID), sanitizeLogField(clientIP), role, dur) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+			slog.Info("Visitor disconnected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+				"component", "agent",
+				"session", sanitizeLogField(sigID),
+				"remote", sanitizeLogField(clientIP),
+				"role", role,
+				"duration", dur.String(),
+			)
 		}
 	}
 	if capJTI != "" {

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -343,7 +343,7 @@ func (s *CapabilityStore) MaybeReload() {
 		loadErr = s.loadFromDisk()
 	}
 	if loadErr != nil {
-		log.Printf("[Agent] Reload capability state failed: %v", loadErr)
+		slog.Warn("Reload capability state failed", "component", "agent", "err", loadErr)
 	}
 }
 
@@ -432,11 +432,11 @@ func (s *CapabilityStore) applyRevokeAndPersist(mutate func(nowUnix int64) error
 
 		raw, err := json.Marshal(snap)
 		if err != nil {
-			log.Printf("[Agent] Marshal capability state failed: %v", err)
+			slog.Error("Marshal capability state failed", "component", "agent", "err", err)
 			return fmt.Errorf("%w: %v", ErrCapPersistFailed, err)
 		}
 		if err := state.WriteAtomic(s.stateFile, raw, 0600); err != nil {
-			log.Printf("[Agent] Persist capability state failed: %v", err)
+			slog.Error("Persist capability state failed", "component", "agent", "err", err)
 			return fmt.Errorf("%w: %v", ErrCapPersistFailed, err)
 		}
 		if fi, serr := os.Stat(s.stateFile); serr == nil {
@@ -506,11 +506,11 @@ func (s *CapabilityStore) Track(p CapabilityPayload) error {
 
 		raw, err := json.Marshal(snap)
 		if err != nil {
-			log.Printf("[Agent] Marshal capability state failed: %v", err)
+			slog.Error("Marshal capability state failed", "component", "agent", "err", err)
 			return err
 		}
 		if err := state.WriteAtomic(s.stateFile, raw, 0600); err != nil {
-			log.Printf("[Agent] Persist capability state failed: %v", err)
+			slog.Error("Persist capability state failed", "component", "agent", "err", err)
 			return err
 		}
 
