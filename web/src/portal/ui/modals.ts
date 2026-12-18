@@ -45,8 +45,13 @@ export function formatPortalShareLink(
   return link;
 }
 
+export interface PortalModalsOptions {
+  onOpenChange?: (isOpen: boolean) => void;
+}
+
 export class PortalModals {
   private readonly host: HTMLElement;
+  private readonly onOpenChange?: (isOpen: boolean) => void;
   private activeOverlay: HTMLElement | null = null;
   private activeKind: 'auth' | 'key-mismatch' | 'share' | 'settings' | null = null;
   private activeDismissible = false;
@@ -56,8 +61,9 @@ export class PortalModals {
   private authInput: HTMLInputElement | null = null;
   private readonly boundOnKeyDown: (ev: KeyboardEvent) => void;
 
-  constructor(host: HTMLElement) {
+  constructor(host: HTMLElement, opts: PortalModalsOptions = {}) {
     this.host = host;
+    this.onOpenChange = opts.onOpenChange;
     this.boundOnKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape' && this.activeOverlay && this.activeDismissible) {
         ev.preventDefault();
@@ -66,21 +72,29 @@ export class PortalModals {
     };
   }
 
-  close(): void {
-    if (this.activeOverlay) {
-      window.removeEventListener('keydown', this.boundOnKeyDown);
-      // Clear any password inputs before detaching from DOM.
-      const pwInputs = this.activeOverlay.querySelectorAll('input[type="password"]');
-      pwInputs.forEach((inp) => {
-        (inp as HTMLInputElement).value = '';
-      });
-      this.activeOverlay.remove();
-      this.activeOverlay = null;
-      this.activeKind = null;
-      this.activeDismissible = false;
-      this.authErrBox = null;
-      this.authSubmitBtn = null;
-      this.authInput = null;
+  isOpen(): boolean {
+    return this.activeOverlay !== null;
+  }
+
+  private detachActiveOverlay(finalizeClose: boolean): void {
+    if (!this.activeOverlay) return;
+    window.removeEventListener('keydown', this.boundOnKeyDown);
+    // Clear any password inputs before detaching from DOM.
+    const pwInputs = this.activeOverlay.querySelectorAll('input[type="password"]');
+    pwInputs.forEach((inp) => {
+      (inp as HTMLInputElement).value = '';
+    });
+    this.activeOverlay.remove();
+    this.activeOverlay = null;
+    this.activeKind = null;
+    this.activeDismissible = false;
+    this.authErrBox = null;
+    this.authSubmitBtn = null;
+    this.authInput = null;
+    if (finalizeClose) {
+      // Notify callers (e.g. clear `appFrame.inert`) BEFORE restoring previous focus so
+      // focusing a previously-focused element inside the stage is never suppressed by `inert`.
+      this.onOpenChange?.(false);
       if (this.previousFocus && typeof this.previousFocus.focus === 'function' && this.previousFocus.isConnected) {
         try {
           this.previousFocus.focus();
@@ -90,6 +104,10 @@ export class PortalModals {
       }
       this.previousFocus = null;
     }
+  }
+
+  close(): void {
+    this.detachActiveOverlay(true);
   }
 
   closeAuthModal(): void {
@@ -104,11 +122,17 @@ export class PortalModals {
     kind: 'auth' | 'key-mismatch' | 'share' | 'settings',
     danger = false
   ): void {
-    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    this.close();
-    this.previousFocus = prev;
+    const wasOpen = this.activeOverlay !== null;
+    if (wasOpen) {
+      // Transitioning directly between modals: keep the original previousFocus and keep
+      // `onOpenChange` active without a momentary `false` gap that would drop `appFrame.inert`.
+      this.detachActiveOverlay(false);
+    } else {
+      this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-modal', 'true');
+    card.setAttribute('tabindex', '-1');
     const titleEl = card.querySelector('.p2p-modal-title');
     if (titleEl) {
       const titleId = `p2p-modal-title-${kind}`;
@@ -128,6 +152,22 @@ export class PortalModals {
     this.activeDismissible = dismissible;
     if (dismissible) {
       window.addEventListener('keydown', this.boundOnKeyDown);
+    }
+    if (!wasOpen) {
+      this.onOpenChange?.(true);
+    }
+    // Move keyboard focus into the newly opened dialog (after onOpenChange blurs/inerts appFrame)
+    // so Tab traversal and Escape dismissal work immediately across all modal kinds.
+    const firstFocusable = card.querySelector(
+      'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])'
+    ) as HTMLElement | null;
+    const focusTarget = firstFocusable ?? card;
+    if (typeof focusTarget.focus === 'function') {
+      try {
+        focusTarget.focus();
+      } catch {
+        // ignore
+      }
     }
   }
 

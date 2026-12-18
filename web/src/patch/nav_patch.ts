@@ -296,22 +296,77 @@ export function installNavigationPatch(
     return origWindowOpen(url, target, features);
   };
 
-  // Support detached `<a download>` programmatic downloads (`document.createElement('a'); a.click()`).
+  // Support detached programmatic `a.click()` (`document.createElement('a'); a.click()`) for both
+  // `<a download>` streaming downloads and non-download navigation / backendOrigin URL rewriting.
   if (typeof HTMLAnchorElement !== 'undefined' && HTMLAnchorElement.prototype) {
     const origAnchorClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement): void {
-      if (!this.isConnected && this.hasAttribute('download')) {
+      if (!this.isConnected) {
         const rawHref = this.getAttribute('href') || '';
-        const subTarget = swHandle ? toSameOriginGatewaySubTarget(rawHref, cfg) : null;
-        if (subTarget) {
-          triggerSwStreamingDownload(subTarget, this.getAttribute('download') || '');
-          return;
-        }
-        if (isDirectAppFrame) {
-          const extHref = toExternalHttpUrl(rewriteBackendUrl(rawHref, makeRewriteCtx(cfg)));
-          if (extHref) {
-            origWindowOpen(extHref, '_blank', 'noopener,noreferrer');
-            return;
+        if (rawHref && !rawHref.startsWith('#')) {
+          const ctx = makeRewriteCtx(cfg);
+          if (this.hasAttribute('download')) {
+            const subTarget = swHandle ? toSameOriginGatewaySubTarget(rawHref, cfg) : null;
+            if (subTarget) {
+              triggerSwStreamingDownload(subTarget, this.getAttribute('download') || '');
+              return;
+            }
+            if (isDirectAppFrame) {
+              const extHref = toExternalHttpUrl(rewriteBackendUrl(rawHref, ctx));
+              if (extHref) {
+                origWindowOpen(extHref, '_blank', 'noopener,noreferrer');
+                return;
+              }
+            }
+          } else {
+            const ownTarget = this.getAttribute('target') || '';
+            const baseTarget = ownTarget
+              ? ''
+              : (typeof document.querySelector === 'function'
+                  ? document.querySelector('base[target]')?.getAttribute('target') || ''
+                  : '');
+            const rawTarget = ownTarget || baseTarget;
+            const tgt = rawTarget.trim().toLowerCase();
+            if (tgt === '_top' || tgt === '_parent') {
+              this.setAttribute('target', '_self');
+            }
+            if (tgt === '_blank') {
+              const popup = resolvePortalPopupUrl(rawHref, ctx);
+              if (popup) {
+                origWindowOpen(popup, '_blank', 'noopener');
+                return;
+              }
+            }
+            const rewritten = rewriteBackendUrl(rawHref, ctx);
+            if (rewritten !== rawHref) {
+              this.setAttribute('href', rewritten);
+            }
+            if (
+              isDirectAppFrame &&
+              (!tgt || tgt === '_self' || tgt === '_top' || tgt === '_parent')
+            ) {
+              const extHref = toExternalHttpUrl(rewritten);
+              if (extHref) {
+                origWindowOpen(extHref, '_blank', 'noopener,noreferrer');
+                return;
+              }
+            }
+            if (isNamedFrameTarget(rawTarget) && swHandle) {
+              const subTarget = toSameOriginGatewaySubTarget(rewritten, cfg);
+              if (subTarget) {
+                const relTokens = (this.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+                const suppressesReferrer =
+                  relTokens.includes('noreferrer') ||
+                  (this.getAttribute('referrerpolicy') || '').toLowerCase() === 'no-referrer';
+                if (suppressesReferrer) {
+                  void sendChildNavExpectation(subTarget, 'GET', true).then(() => {
+                    origWindowOpen(subTarget, rawTarget);
+                  });
+                  return;
+                }
+                void sendChildNavExpectation(subTarget, 'GET', false);
+              }
+            }
           }
         }
       }

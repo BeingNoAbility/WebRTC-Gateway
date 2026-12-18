@@ -33,9 +33,8 @@ function isReadableStreamLike(val: unknown): boolean {
 }
 
 /**
- * Detects the Gecko/Firefox browser engine from a User-Agent string. Kept neutral so
- * independent engine-specific compatibility guards (keepalive SW bypass vs. main-thread
- * sync XHR SW bypass) never semantically couple to one another.
+ * Detects the Gecko/Firefox browser engine from a User-Agent string (used to downgrade
+ * same-origin `fetch(..., { keepalive: true })` which bypasses Service Worker on Gecko).
  */
 export function isGeckoEngine(userAgent?: string): boolean {
   const ua =
@@ -56,19 +55,20 @@ export function isGeckoFetchKeepaliveSwBypass(userAgent?: string): boolean {
 }
 
 /**
- * Detects main-thread Window environments whose browser engine bypasses Service Worker
- * interception for synchronous XMLHttpRequest (`open(..., false)`), which would otherwise leak
- * request paths, bodies, and `X-P2P-Cookie-Mutations` straight to the public signaling server.
- * - Chromium (Blink), Safari (WebKit), and unknown engines fail closed -> `true`.
- * - Firefox (Gecko) intercepts main-thread sync XHR through SW -> `false`.
- * - Web Workers (`!isWindow`) are intercepted through SW -> `false`.
+ * Detects main-thread Window environments where same-origin synchronous XMLHttpRequest
+ * (`open(..., false)`) MUST fail closed across all browser engines:
+ * - Chromium (Blink) and Safari (WebKit) bypass Service Worker interception for sync XHR,
+ *   leaking request paths, bodies, and `X-P2P-Cookie-Mutations` to the public signaling server.
+ * - Firefox (Gecko) routes sync XHR through the SW, but synchronously freezes the shared
+ *   top-level Portal main thread while waiting, deadlocking Portal's MessagePort handler
+ *   (3s–15s freeze, timeout errors, and post-unfreeze ghost replay of mutating requests).
+ * - Web Workers (`!isWindow`) run off the main thread and tunnel sync XHR cleanly -> `false`.
  */
 export function isMainThreadSyncXhrSwBypass(
-  userAgent?: string,
+  _userAgent?: string,
   isWindow = typeof window !== 'undefined' && typeof document !== 'undefined'
 ): boolean {
-  if (!isWindow) return false;
-  return !isGeckoEngine(userAgent);
+  return Boolean(isWindow);
 }
 
 export function buildPatchedRequestInit(
@@ -209,14 +209,14 @@ export function installXhrPatch(cfg: RuntimePatchConfig, opts: XhrPatchOptions =
       meta.observed = true;
     }
     if (meta?.sameOrigin && !meta.async && blockSameOriginSyncXhr) {
-      // Fail-Closed: prevent main-thread sync XHR on Chromium/WebKit from bypassing the Service Worker
-      // and leaking target path, POST body, or X-P2P-Cookie-Mutations to the public signaling server.
+      // Fail-Closed across all engines: main-thread sync XHR either bypasses Service Worker
+      // isolation (Chromium/WebKit) or deadlocks the shared Portal main thread (Firefox/Gecko).
       if (!warnedSyncXhr) {
         warnedSyncXhr = true;
         console.error(
           '[WebRTC Gateway] Blocked same-origin synchronous XMLHttpRequest on the main thread ' +
-            '(this browser bypasses Service Worker for sync XHR, which would leak requests to the signaling server). ' +
-            'Use asynchronous XHR/fetch or Firefox instead.'
+            '(synchronous XHR either bypasses Service Worker isolation or deadlocks the Portal tunnel on the main thread). ' +
+            'Use asynchronous XHR/fetch or run synchronous XHR inside a Web Worker instead.'
         );
       }
       const errMsg =

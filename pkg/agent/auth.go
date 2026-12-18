@@ -554,6 +554,18 @@ func (s *CapabilityStore) Revoke(jti string) error {
 	})
 }
 
+// HasRecord reports whether jti is currently tracked in the store's capability records.
+func (s *CapabilityStore) HasRecord(jti string) bool {
+	jti = strings.TrimSpace(jti)
+	if jti == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.records[jti]
+	s.mu.Unlock()
+	return ok
+}
+
 // IsRevoked performs a lock-free pure-memory lookup against the latest published revocation snapshot.
 // Never performs disk I/O or OS flock; safe to invoke while holding session mutexes.
 func (s *CapabilityStore) IsRevoked(jti string) bool {

@@ -31,6 +31,11 @@ import {
   type IcePreferences,
 } from './core/config';
 import { PeerSession, type AuthSuccessInfo } from './core/peer_session';
+import {
+  maybeDelegateInitialAppFrameFocus,
+  runEvictedSwRecovery,
+  syncAppFrameInert,
+} from './core/stage_recovery';
 import { StatsCollector } from './core/stats_collector';
 import {
   getLang,
@@ -94,7 +99,11 @@ const hudHostEl = document.getElementById('hudHost') as HTMLElement;
 // 128-bit CSPRNG tabId (unguessable across tabs/origins).
 const tabId = `tab_${randomHex(16)}`;
 
-const modals = new PortalModals(modalHostEl);
+const modals = new PortalModals(modalHostEl, {
+  onOpenChange: (isOpen) => {
+    syncAppFrameInert(appFrame, isOpen, document);
+  },
+});
 const statsCollector = new StatsCollector();
 let sessionAbort: AbortController | null = null;
 let transport: PeerSession | null = null;
@@ -562,24 +571,48 @@ async function attachEphemeralBridge(
   }
 }
 
+function revealStageOverlayForDetachedFrame(): void {
+  if (appFrame) return;
+  if (lastStageRender) {
+    lastStageRender();
+  } else {
+    renderStageNotice(() => localizeStatusNotice('connecting', activeNodeId));
+  }
+}
+
 async function recoverEvictedSw(recoveryPath?: string): Promise<void> {
   if (recoveringSw || !activeBridge || !activeAuthInfo || !activeSandboxOrigin || !activeMeta) return;
   recoveringSw = true;
   try {
-    if (await activeBridge.pingSw(1_500)) {
-      return;
-    }
-    if (!activeAuthInfo) return;
-    if (recoveryPath && recoveryPath.startsWith('/') && !recoveryPath.startsWith('//')) {
-      currentAppPath = recoveryPath;
-    }
-    pill.appendLog('[Bridge] Service Worker was evicted by browser — re-bootstrapping sandbox cleanly');
-    if (appFrame) {
-      appFrame.remove();
-      appFrame = null;
-      activeBridge.setAppFrame(null);
-    }
-    await mountSandboxAndApp(activeAuthInfo, activeIsCap);
+    const bridge = activeBridge;
+    await runEvictedSwRecovery(
+      {
+        pingSw: (timeoutMs) => bridge.pingSw(timeoutMs),
+        isActive: () =>
+          Boolean(activeAuthInfo && activeBridge === bridge && sessionAbort && !sessionAbort.signal.aborted),
+        setRecoveryPath: (p) => {
+          currentAppPath = p;
+        },
+        log: (line) => pill.appendLog(line),
+        detachAppFrame: () => {
+          if (appFrame) {
+            appFrame.remove();
+            appFrame = null;
+            bridge.setAppFrame(null);
+          }
+        },
+        hasMux: () => Boolean(transport?.getMux()),
+        hasAppFrame: () => Boolean(appFrame),
+        restoreStageOverlay: () => {
+          revealStageOverlayForDetachedFrame();
+        },
+        mountSandboxAndApp: async () => {
+          if (!activeAuthInfo) return;
+          await mountSandboxAndApp(activeAuthInfo, activeIsCap);
+        },
+      },
+      recoveryPath
+    );
   } finally {
     recoveringSw = false;
   }
@@ -594,7 +627,10 @@ async function mountSandboxAndApp(
   const signal = sessionAbort?.signal;
   if (!activeTransport || !signal || signal.aborted) return;
   const mux = activeTransport.getMux();
-  if (!mux) return;
+  if (!mux) {
+    revealStageOverlayForDetachedFrame();
+    return;
+  }
 
   activeAuthInfo = info;
   activeIsCap = isCap;
@@ -682,6 +718,7 @@ async function mountSandboxAndApp(
   if (appFrame) {
     appFrame.remove();
     appFrame = null;
+    revealStageOverlayForDetachedFrame();
   }
   if (bridgeFrame) {
     bridgeFrame.remove();
@@ -704,6 +741,10 @@ async function mountSandboxAndApp(
     return;
   }
   if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
+  if (activeTransport.getMux() !== mux) {
+    revealStageOverlayForDetachedFrame();
+    return;
+  }
 
   const safePath = resolveInitialAppPath(currentAppPath, activeMeta.targetSubpath);
   currentAppPath = safePath;
@@ -721,6 +762,10 @@ async function mountSandboxAndApp(
     return;
   }
   if (signal.aborted || myMountGen !== mountGeneration || transport !== activeTransport) return;
+  if (activeTransport.getMux() !== mux) {
+    revealStageOverlayForDetachedFrame();
+    return;
+  }
 
   appFrameCommitted = false;
   rootDownloadSeen = false;
@@ -729,11 +774,20 @@ async function mountSandboxAndApp(
   aFrame.className = 'p2p-app-frame';
   aFrame.setAttribute('sandbox', APP_IFRAME_SANDBOX);
   aFrame.setAttribute('allow', APP_IFRAME_ALLOW);
+  syncAppFrameInert(aFrame, modals.isOpen(), document);
+  let initialFocusDelegated = false;
   aFrame.addEventListener('load', () => {
     if (appFrame === aFrame && !rootDownloadSeen) {
       appFrameCommitted = true;
       if (downloadBannerFilename) {
         setBanner(false);
+      }
+      if (!initialFocusDelegated) {
+        initialFocusDelegated = true;
+        maybeDelegateInitialAppFrameFocus(aFrame, {
+          modalOpen: modals.isOpen(),
+          doc: document,
+        });
       }
     }
   });

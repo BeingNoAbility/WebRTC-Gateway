@@ -24,7 +24,7 @@ WebRTC Gateway 采用统一配置加载器（`pkg/config`）：
 | `-signal` | `SIGNAL_URL` | `signal_url` | `ws://127.0.0.1:8888/ws` | 信令服务基地址（携带密钥连非回环地址时默认要求 `wss://`） |
 | `-signal-secret` | `SIGNAL_SECRET` / `SIGNAL_SECRET_FILE` | `signal_secret` | 空 | 信令集群或节点专属准入密钥（HTTP Upgrade Bearer；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
 | `-access-secret` | `ACCESS_SECRET` / `ACCESS_SECRET_FILE` | `access_secret` | 空 | 访客 DTLS 通道内 RFC 9383 SPAKE2+ 口令（未设且无 `-allow-public` 时拒绝启动；与 `-allow-public` 互斥；`*_FILE` 仅裁行尾换行且 Fail-Closed 拒绝首尾空格/Tab 与控制字符） |
-| `-target` | `TARGET_URL` | `target_url` | 空 | 本地 HTTP/HTTPS 反代目标（与 `-dir`/`-file` 三选一） |
+| `-target` | `TARGET_URL` | `target_url` | 空 | 本地 HTTP/HTTPS 反代目标（与 `-dir`/`-file` 三选一；若带子路径如 `http://127.0.0.1:3000/grafana`，未含该前缀的请求会自动补齐前缀，全部路径与 WebDAV `Destination` 严格禁锢在该子路径内） |
 | `-dir` / `-file` | `DIR_PATH` / `FILE_PATH` | `dir_path` / `file_path` | 空 | 只读静态目录或单文件分享（`os.Root` 适配器，与 `-target` 互斥） |
 | `-insecure-target` | `INSECURE_TARGET` | `insecure_target` | `false` | 跳过本地自签 HTTPS 目标证书校验（如 TrueNAS / Proxmox / 路由器后台） |
 | `-identity-key` | `IDENTITY_KEY` | `identity_key` | 用户配置目录 | 持久化 Ed25519 私钥 PEM 路径（自动以 `0600` 原子创建） |

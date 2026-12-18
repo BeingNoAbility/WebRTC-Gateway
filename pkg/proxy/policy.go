@@ -110,13 +110,15 @@ func (c *CapabilityScope) AllowsDestination(kind uint8, method string, dest *Res
 }
 
 // AllowsDestinationHeader validates RFC 4918 WebDAV Destination headers (e.g. COPY/MOVE)
-// against both TargetSubpath (unconditionally for Owner, Public, and capability sessions)
-// and any restricted CapabilityScope.PathPrefix so writes cannot escape either boundary (P1-4 / G2).
-func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderField, capScope *CapabilityScope) bool {
+// Fail-Closed for ALL requests (including root targets without TargetSubpath or CapabilityScope):
+//   - Rejects duplicate headers, fragments, control chars, protocol-relative URIs (`//...`),
+//     non-HTTP(S) schemes, userinfo, and cross-origin absolute URIs (only single-slash relative
+//     paths, TargetOrigin(), EffectiveOrigin(), or verified same-origin virtualOrigin are allowed).
+//   - Enforces TargetSubpath (unconditionally across all roles) and CapabilityScope.PathPrefix
+//     in both canonical decoded and un-collapsed wire forms.
+func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderField, fetchCtx uint8, capScope *CapabilityScope) bool {
 	hasCapPrefix := capScope != nil && capScope.PathPrefix != "" && capScope.PathPrefix != "/"
-	if p.TargetSubpath == "" && !hasCapPrefix {
-		return true
-	}
+	sameOriginClient := (fetchCtx & protocol.FetchCtxSameOriginClient) != 0
 	seen := false
 	for _, f := range headers {
 		if !strings.EqualFold(f.Name, "destination") {
@@ -145,19 +147,60 @@ func (p *DestinationPolicy) AllowsDestinationHeader(headers []protocol.HeaderFie
 			}
 			rawPath = raw
 		} else {
-			u, err := url.Parse(raw)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			sep := strings.Index(raw, "://")
+			if sep <= 0 {
 				return false
 			}
-			// Preserve exact un-collapsed wire path (u.RawPath) before u.EscapedPath() fallback:
-			// Go's EscapedPath() silently discards u.RawPath whenever any byte such as '|', space,
-			// or non-ASCII fails validEncoded(), which would turn `%2F` into '/' (P1-1).
-			rawPath = u.RawPath
-			if rawPath == "" {
-				rawPath = u.EscapedPath()
+			scheme := strings.ToLower(raw[:sep])
+			if scheme != "http" && scheme != "https" {
+				return false
 			}
-			if rawPath == "" {
+			restStart := sep + 3
+			restIdx := -1
+			for i := restStart; i < len(raw); i++ {
+				if raw[i] == '/' || raw[i] == '?' {
+					restIdx = i
+					break
+				}
+			}
+			var authority string
+			if restIdx == -1 {
+				authority = raw[restStart:]
+			} else {
+				authority = raw[restStart:restIdx]
+			}
+			if authority == "" || strings.HasSuffix(authority, ":") || strings.ContainsAny(authority, "@\\ \t%") {
+				return false
+			}
+			u, err := url.Parse(raw)
+			if err != nil || u.Opaque != "" || u.User != nil || u.Host == "" || u.Host != authority || u.Hostname() == "" || strings.ToLower(u.Scheme) != scheme {
+				return false
+			}
+			port := u.Port()
+			if port != "" {
+				pNum, aerr := strconv.Atoi(port)
+				if aerr != nil || pNum < 1 || pNum > 65535 || strconv.Itoa(pNum) != port {
+					return false
+				}
+			} else {
+				port = defaultSchemePort(scheme)
+			}
+			host := strings.ToLower(u.Hostname())
+			originAllowed := p.IsExactTargetOrigin(scheme, host, port) ||
+				p.isEffectiveOrigin(scheme, host, port) ||
+				(sameOriginClient && p.isVirtualOrigin(scheme, host, port))
+			if !originAllowed {
+				return false
+			}
+			// Extract the exact un-collapsed wire suffix directly from `raw` (matching
+			// rewriteVirtualDestinationHeader) so Go's EscapedPath() never silently discards
+			// u.RawPath on bytes like '|' or non-ASCII UTF-8 and turns `%2F` into '/' (P1-1).
+			if restIdx == -1 {
 				rawPath = "/"
+			} else if raw[restIdx] == '/' {
+				rawPath = raw[restIdx:]
+			} else {
+				rawPath = "/" + raw[restIdx:]
 			}
 		}
 		// Because the proxy forwards Destination headers verbatim without path normalization,
@@ -468,6 +511,19 @@ func (p *DestinationPolicy) isEffectiveOrigin(scheme, host, port string) bool {
 	return s == p.TargetScheme && h == p.UpstreamHostName && port == p.UpstreamPort
 }
 
+func (p *DestinationPolicy) isVirtualOrigin(scheme, host, port string) bool {
+	vp := p.virtualOrigin.Load()
+	if vp == nil || *vp == "" {
+		return false
+	}
+	s := normalizeOriginScheme(scheme)
+	if port == "" {
+		port = defaultSchemePort(s)
+	}
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	return s+"://"+canonicalHostPort(s, h, port) == *vp
+}
+
 func normalizeOriginScheme(scheme string) string {
 	s := strings.ToLower(scheme)
 	switch s {
@@ -658,8 +714,10 @@ func (p *DestinationPolicy) Resolve(rawTarget string, isWS bool) (*ResolvedDesti
 	}
 
 	// Subpath confinement: ensure `-target http://host/subpath` can NEVER be escaped in EITHER
-	// wire or decoded canonical form (blocks `/../admin`, `/subpath%2Fsecret`, `/subpath/..%2fadmin`,
-	// and `/..%2f..%2fadmin` Fail-Closed).
+	// wire or decoded canonical form — requests lacking the subpath prefix (e.g. `/api/health`,
+	// `/../admin`, `/subpath%2Fsecret`) are strictly confined by auto-prefixing TargetSubpath,
+	// while encoded traversals that would escape TargetSubpath (`/subpath/..%2fadmin`,
+	// `/..%2f..%2fadmin`) fail closed.
 	finalPath := parsed.wirePath
 	finalRawPath := parsed.wireRawPath
 	finalCanonical := parsed.canonicalPath

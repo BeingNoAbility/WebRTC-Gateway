@@ -450,7 +450,11 @@ export async function executeTunnelRequest(
       const alive = await registry.pingBridgePort(session, BRIDGE_PING_TIMEOUT_MS);
       if (!alive) {
         registry.evictDeadPort(session.tabId, session.port);
+        throw err;
       }
+      // Bridge port answered BRIDGE_PONG: Portal was temporarily stalled rather than evicted.
+      // Surface a gateway timeout instead of false-positive SW eviction (`x-p2p-sw-evicted: 1`).
+      throw new Error('Gateway timeout waiting for Portal request acknowledgement');
     }
     throw err;
   }
