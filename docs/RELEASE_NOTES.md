@@ -1,32 +1,32 @@
 # WebRTC Gateway Release Notes
 
-## [v5.0.4] - 2026-12-18
+## [v5.0.5] - 2026-12-18
 
-> 稳定维护版本（Patch）：零线协议变更，同时更新 `:v5.0.4` 与 `:latest` 多架构容器镜像标签。完整变更日志见 [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md)，各项技术实现细节见行末对应 commit 注释。
+> 稳定维护版本（Patch）：零线协议变更，同时更新 `:v5.0.5` 与 `:latest` 多架构容器镜像标签。完整变更日志见 [CHANGELOG.md](https://github.com/BeingNoAbility/WebRTC-Gateway/blob/main/CHANGELOG.md)，各项技术实现细节见行末对应 commit 注释。
 
 ### 中文摘要
 
-- 修复应用通过 `<object>` / `<embed>` 加载图标或文档时在 Chrome、Firefox、Safari 下绕过隧道并可能向信令服务器泄漏路径的问题，现可正常安全渲染（[`1a1375b`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/1a1375b6f32ee6356a9bec36d85b4bc98ece476b)）。
-- 修复 WebDAV 根路径部署下跨源 `COPY` / `MOVE` `Destination` 校验缺口，非法跨源目标现一律返回 `403` 拦截（[`eb0bb35`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/eb0bb3558b140950b37fcf90c6551760067c004c)）。
-- 修复 Firefox 主线程同步 XHR 导致页面冻结及超时误报 Service Worker 驱逐的问题，三引擎主线程统一安全拦截并保持 Web Worker 同步请求可用（[`1a1375b`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/1a1375b6f32ee6356a9bec36d85b4bc98ece476b)）。
-- 修复 Service Worker 驱逐与断线同时发生时界面可能卡在空白态、Portal 弹窗开启时与内嵌应用争抢键盘焦点，以及离屏链接点击导航失效的问题（[`1a1375b`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/1a1375b6f32ee6356a9bec36d85b4bc98ece476b)）。
-- 增强 `agent -revoke-cap` 命令提示，明确输出实际生效的状态文件路径并对新建文件或未找到对应链接 ID 的情况给出告警（[`eb0bb35`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/eb0bb3558b140950b37fcf90c6551760067c004c)）。
-- 同步更新中英文浏览器兼容性、安全架构、Agent 配置指南及 `v5.1` 演进待办文档（[`b459cd9`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/b459cd99ab2706941ef66cf5a05b79181963a985)）。
+- 修复 Safari/WebKit 并发启动同地址 Web Worker 时请求绕过隧道导致 404 泄漏的问题，Home Assistant 等并发 Worker 应用现可正常加载（[`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633)）。
+- 修复 Firefox 下部分 `POST` 请求体丢失为 0 字节、入口控制台报错 `sw.js:8` 以及应用调用强制刷新后脱离隧道的问题，强刷恢复同时保留页面 `#hash` 路由（[`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633)、[`e0cee27`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/e0cee272894a66a8c55ea270fd9586c5f6b300ca)）。
+- 强化沙箱与上传可靠性：`<object>`/`<embed>` 全面改用严格白名单并遵循上游 `frame-ancestors` 限制，拦截非法控制字符 Cookie 避免卡死标签页，并防止中止中的分块上传被错误提交为截断请求（[`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633)）。
+- 修复 Portal 断线时密码弹窗可能残留卡死以及键盘 Tab/Escape 绕过公钥不匹配红屏警告的问题，完善弹窗焦点隔离与无障碍交互（[`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633)）。
+- 加固 Go 后端安全性与稳定性：限制非 Owner 访客通过 WebDAV `Destination` 探测内网真实源站、完善 WebSocket 失败回滚与信令优雅关停，并收紧多路复用锁顺序及 TURN 参数校验（[`e0cee27`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/e0cee272894a66a8c55ea270fd9586c5f6b300ca)）。
+- 优化 CI/Docker 构建与测试稳定性：CI 新增单架构 Docker 构建校验、修复 `docker-compose.yml` Agent 健康检查覆盖及浏览器 E2E 启动超时问题，并同步双语反代/兼容性指南与配置生成器校验（[`5fc9415`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/5fc941574b88b717cc1562a9de564ee48e297360)、[`515a1b4`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/515a1b4d79ec8899dbc5c59abc1d73fca1bc8ffc)、[`4e81d2a`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/4e81d2a009290c151c6342e656414575306eb246)）。
 
 ### English Summary
 
-- Fixed `<object>` / `<embed>` icons and embedded resources bypassing the tunnel and leaking paths to the signaling server across Chrome, Firefox, and Safari so they now render safely through the tunnel ([`1a1375b`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/1a1375b6f32ee6356a9bec36d85b4bc98ece476b)).
-- Fixed WebDAV `COPY` / `MOVE` `Destination` validation on root-path targets so cross-origin destinations are always rejected fail-closed with HTTP `403` ([`eb0bb35`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/eb0bb3558b140950b37fcf90c6551760067c004c)).
-- Fixed Firefox main-thread synchronous XHR freezing the Portal and triggering false Service Worker eviction errors, enforcing uniform main-thread blocking across all engines while keeping Web Worker sync XHR working ([`1a1375b`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/1a1375b6f32ee6356a9bec36d85b4bc98ece476b)).
-- Fixed recovery stalls when Service Worker eviction coincides with disconnects, keyboard focus contention between Portal dialogs and embedded apps, and detached anchor link clicks ([`1a1375b`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/1a1375b6f32ee6356a9bec36d85b4bc98ece476b)).
-- Improved `agent -revoke-cap` CLI feedback by printing the resolved state file path and warning when creating a new state file or revoking an unknown capability ID ([`eb0bb35`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/eb0bb3558b140950b37fcf90c6551760067c004c)).
-- Synchronized bilingual browser compatibility, security, Agent configuration, and `v5.1` roadmap documentation ([`b459cd9`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/b459cd99ab2706941ef66cf5a05b79181963a985)).
+- Fixed Safari/WebKit concurrent identical-URL Web Workers bypassing the tunnel and leaking 404s to the signaling server so worker-heavy apps like Home Assistant load cleanly ([`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633)).
+- Fixed Firefox `POST` request bodies being silently emptied, `sw.js:8` entry console errors, and forced hard reloads escaping tunnel control while preserving `#hash` routes on recovery ([`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633), [`e0cee27`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/e0cee272894a66a8c55ea270fd9586c5f6b300ca)).
+- Hardened sandbox security and upload integrity with a strict `<object>`/`<embed>` allowlist honoring upstream `frame-ancestors`, control-character cookie sanitization preventing tab lockups, and proper error aborting so cancelled chunked uploads never commit truncated payloads ([`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633)).
+- Fixed Portal authentication modals getting stuck across disconnects and keyboard navigation bypassing the TOFU key-mismatch red screen, improving dialog focus isolation and accessibility ([`2753af3`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/2753af3493237bb2a5080679c3bc73d850262633)).
+- Hardened Go backend security and reliability by confining real target origin WebDAV `Destination` headers strictly to Owner sessions, improving WebSocket failure cookie rollback and graceful signaling shutdown, and tightening mux lock order and TURN validation ([`e0cee27`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/e0cee272894a66a8c55ea270fd9586c5f6b300ca)).
+- Improved CI/Docker and test reliability by adding CI Docker build verification, fixing the `docker-compose.yml` Agent healthcheck override and Chrome CDP startup timeouts, and synchronizing bilingual reverse-proxy/compatibility guides and Config Generator validation ([`5fc9415`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/5fc941574b88b717cc1562a9de564ee48e297360), [`515a1b4`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/515a1b4d79ec8899dbc5c59abc1d73fca1bc8ffc), [`4e81d2a`](https://github.com/BeingNoAbility/WebRTC-Gateway/commit/4e81d2a009290c151c6342e656414575306eb246)).
 
 ### 容器镜像拉取 / Docker Images
 
 ```bash
-docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.4
-docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.4
+docker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.0.5
+docker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.5
 # 或拉取最新稳定版 / Or pull the latest stable release tag
 docker pull ghcr.io/beingnoability/webrtc-p2p-server:latest
 docker pull ghcr.io/beingnoability/webrtc-p2p-agent:latest
