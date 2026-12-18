@@ -246,7 +246,7 @@ func New(cfg Config) (*Agent, error) {
 	}
 
 	if cfg.SignalSecret != "" {
-		if err := config.ValidateBearerSecret("SIGNAL_SECRET", cfg.SignalSecret, 0); err != nil {
+		if err := config.ValidateBearerSecret("SIGNAL_SECRET", cfg.SignalSecret, signaling.MinSignalSecretBytes); err != nil {
 			return nil, fmt.Errorf("agent: %w", err)
 		}
 	}

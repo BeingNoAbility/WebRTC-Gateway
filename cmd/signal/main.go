@@ -107,13 +107,13 @@ func runSignal(args []string) error {
 	signalSecretFlag := fs.String("signal-secret", "", "Shared secret (>=16 bytes) for Agent HTTP Upgrade Bearer auth (prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET)")
 	nodeSecretsFlag := fs.String("node-secrets-file", "", "Optional YAML/JSON map of node_id -> per-node registration secret (>=16 bytes)")
 	allowForceRekeyFlag := fs.Bool("allow-force-rekey", false, "Allow authenticated agents to rotate bound node keys via force_rekey (default false for shared secret)")
-	allowAnonFlag := fs.Bool("allow-anonymous-agents", false, "Explicitly permit anonymous Agent registration without SIGNAL_SECRET")
+	allowAnonFlag := fs.Bool("allow-anonymous-agents", false, "[DEV/DANGER] Explicitly permit anonymous Agent registration without SIGNAL_SECRET")
 	boundKeysFlag := fs.String("bound-keys-file", "", "Optional JSON file path to persist Ed25519 node bindings across restarts")
 	portalOriginFlag := fs.String("portal-origin", "", "Explicit Portal origin (e.g. https://portal.example.com)")
 	sandboxOriginFlag := fs.String("sandbox-origin", "", "Explicit Sandbox origin: wildcard https://*.sandbox.example.net (Tier 1) or fixed https://app.example.net (Tier 2 restricted)")
 	devFlag := fs.Bool("dev", false, "Explicit local loopback dev mode (*.localhost; requires loopback -addr)")
 	allowSameSiteFlag := fs.Bool("allow-same-site-sandbox", false, "Allow Tier 2 same-site wildcard sandbox with Origin-Agent-Cluster isolation")
-	allowAllOriginsFlag := fs.Bool("allow-all-origins", false, "Allow all WebSocket Origins (dev/testing only)")
+	allowAllOriginsFlag := fs.Bool("allow-all-origins", false, "[DEV/DANGER] Disable WebSocket Origin CSWSH checks (allow all origins; dev/testing only)")
 	maxIPConnsFlag := fs.Int("max-ip-conns", 0, "Max concurrent WebSocket connections per IP (default 64)")
 	maxIPMsgsFlag := fs.Int("max-ip-msgs", 0, "Max signaling messages per IP per 10s (default 120)")
 	trustedProxiesFlag := fs.String("trusted-proxies", "", "Comma-separated trusted proxy IPs/CIDRs (default loopback only)")
@@ -121,6 +121,14 @@ func runSignal(args []string) error {
 	metricsAddrFlag := fs.String("metrics-addr", "", "Optional Prometheus /metrics + /healthz listen address (prefer loopback)")
 	healthFlag := fs.Bool("health", false, "Run health probe against /healthz and exit")
 	healthURLFlag := fs.String("health-url", "", "Optional custom URL for -health")
+	fs.Usage = func() {
+		config.PrintGroupedFlagUsage(
+			fs.Output(),
+			fmt.Sprintf("Usage: %s [options]\nWebRTC Gateway Signaling Server (%s)", fs.Name(), Version),
+			fs,
+			signalFlagGroups(),
+		)
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -141,6 +149,9 @@ func runSignal(args []string) error {
 
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	if !*healthFlag && explicit["health-url"] {
+		return errors.New("-health-url requires -health (Fail-Closed)")
+	}
 
 	var fileCfg serverFileConfig
 	if cfgPath := config.ResolveExplicitConfigPath(*cfgFlag); cfgPath != "" {
@@ -373,6 +384,31 @@ func runSignal(args []string) error {
 		_ = metricsSrv.Shutdown(shutCtx)
 	}
 	return nil
+}
+
+func signalFlagGroups() []config.FlagGroup {
+	return []config.FlagGroup{
+		{
+			Title: "Core Listener & TLS",
+			Flags: []string{"addr", "static", "tls-auto", "tls-cert", "tls-key", "config"},
+		},
+		{
+			Title: "Origins & Sandbox Isolation",
+			Flags: []string{"portal-origin", "sandbox-origin", "allow-same-site-sandbox"},
+		},
+		{
+			Title: "Agent Auth & Rate Limits",
+			Flags: []string{"signal-secret", "node-secrets-file", "allow-force-rekey", "bound-keys-file", "max-ip-conns", "max-ip-msgs"},
+		},
+		{
+			Title: "Reverse Proxy & Metrics",
+			Flags: []string{"trusted-proxies", "client-ip-header", "metrics-addr"},
+		},
+		{
+			Title: "One-Shot Commands / Dev Danger Flags",
+			Flags: []string{"check", "health", "health-url", "v", "version", "dev", "allow-all-origins", "allow-anonymous-agents"},
+		},
+	}
 }
 
 // parseTCPListenPort validates a host:port listen address with a strict numeric TCP port (0..65535).

@@ -151,6 +151,9 @@ func NewSignalServer(opts ServerOptions) (*SignalServer, error) {
 	if opts.SignalSecret == "" && len(normNodeSecrets) == 0 && !opts.AllowAnonymousAgents {
 		return nil, errors.New("signaling: SIGNAL_SECRET (or node_secrets_file) is required unless -allow-anonymous-agents is explicitly enabled (Fail-Closed)")
 	}
+	if opts.AllowAnonymousAgents && (opts.SignalSecret != "" || len(normNodeSecrets) > 0) {
+		return nil, errors.New("signaling: -allow-anonymous-agents cannot be combined with SIGNAL_SECRET or -node-secrets-file (Fail-Closed)")
+	}
 	trusted, err := ParseTrustedProxies(opts.TrustedProxies)
 	if err != nil {
 		return nil, fmt.Errorf("signaling: %w", err)
@@ -601,5 +604,8 @@ func (s *SignalServer) PrintStartupSummary() {
 		s.opts.Version, s.opts.Addr, mode, authMode, s.opts.MaxIPConns, s.opts.MaxIPMessages, ipHeaderMode)
 	if s.opts.AllowAnonymousAgents && !IsLoopbackBindAddr(s.opts.Addr) {
 		log.Printf("[Signal] WARNING: -allow-anonymous-agents is enabled on non-loopback address %s; any reachable host may register unbound nodes (configure SIGNAL_SECRET or -node-secrets-file for production)", s.opts.Addr)
+	}
+	if s.opts.AllowAllOrigins && !IsLoopbackBindAddr(s.opts.Addr) {
+		log.Printf("[Signal] WARNING: -allow-all-origins is enabled on non-loopback address %s; cross-site WebSocket hijacking (CSWSH) Origin validation is disabled (dev/testing only)", s.opts.Addr)
 	}
 }

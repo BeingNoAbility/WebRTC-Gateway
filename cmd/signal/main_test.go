@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -353,13 +354,14 @@ func TestRound8_SignalPreflightChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	requiredFiles := map[string]string{
-		"index.html":                  "<!doctype html>",
-		"__p2p_gw__/portal.js":        "console.log('portal');",
-		"__p2p_gw__/portal.css":       "body{}",
-		"__p2p_gw__/bridge.html":      "<!doctype html>",
-		"__p2p_gw__/sw.js":            "// sw",
-		"__p2p_gw__/assets/bridge.js": "// bridge",
-		"__p2p_gw__/assets/patch.js":  "// patch",
+		"index.html":                            "<!doctype html>",
+		"__p2p_gw__/portal.js":                  "console.log('portal');",
+		"__p2p_gw__/portal.css":                 "body{}",
+		"__p2p_gw__/bridge.html":                "<!doctype html>",
+		"__p2p_gw__/sw.js":                      "// sw",
+		"__p2p_gw__/assets/bridge.js":           "// bridge",
+		"__p2p_gw__/assets/patch.js":            "// patch",
+		"__p2p_gw__/assets/worker_esm_patch.js": "// worker esm patch",
 	}
 	for rel, body := range requiredFiles {
 		if err := os.WriteFile(filepath.Join(completeStatic, rel), []byte(body), 0o600); err != nil {
@@ -436,5 +438,104 @@ func TestYAML_MaxIPZeroFailsClosed(t *testing.T) {
 	// Explicit CLI override wins over YAML 0.
 	if err := runSignal([]string{"-config", connsZeroCfg, "-max-ip-conns", "32", "-check"}); err != nil {
 		t.Fatalf("expected CLI -max-ip-conns 32 to override YAML 0, got: %v", err)
+	}
+}
+
+func TestV51Wave1_FailClosedContradictionsAndGroupedUsage(t *testing.T) {
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+
+	// 1. Explicit -health-url without -health MUST fail closed.
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18120",
+		"-dev",
+		"-allow-anonymous-agents",
+		"-health-url", "http://127.0.0.1:18120/healthz",
+		"-check",
+	}); err == nil || !strings.Contains(err.Error(), "-health-url requires -health") {
+		t.Fatalf("expected -health-url without -health to fail closed, got: %v", err)
+	}
+
+	// 2. -allow-anonymous-agents combined with SIGNAL_SECRET or -node-secrets-file MUST fail closed.
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18121",
+		"-dev",
+		"-signal-secret", "signal-secret-16bytes-ok",
+		"-allow-anonymous-agents",
+		"-check",
+	}); err == nil || !strings.Contains(err.Error(), "-allow-anonymous-agents cannot be combined") {
+		t.Fatalf("expected -allow-anonymous-agents + SIGNAL_SECRET to fail closed, got: %v", err)
+	}
+	dir := t.TempDir()
+	nsFile := filepath.Join(dir, "node-secrets.yaml")
+	if err := os.WriteFile(nsFile, []byte("nas: per-node-secret-16bytes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18122",
+		"-dev",
+		"-node-secrets-file", nsFile,
+		"-allow-anonymous-agents",
+		"-check",
+	}); err == nil || !strings.Contains(err.Error(), "-allow-anonymous-agents cannot be combined") {
+		t.Fatalf("expected -allow-anonymous-agents + -node-secrets-file to fail closed, got: %v", err)
+	}
+
+	// 3. -allow-same-site-sandbox in inapplicable modes (-dev, Tier 1 cross-site wildcard, Tier 2 fixed) MUST fail closed.
+	for _, badArgs := range [][]string{
+		{"-addr", "127.0.0.1:18123", "-dev", "-allow-anonymous-agents", "-allow-same-site-sandbox", "-check"},
+		{
+			"-addr", "0.0.0.0:18124",
+			"-portal-origin", "https://portal.example.com",
+			"-sandbox-origin", "https://*.sandbox.example.net",
+			"-signal-secret", "signal-secret-16bytes-ok",
+			"-allow-same-site-sandbox",
+			"-check",
+		},
+		{
+			"-addr", "0.0.0.0:18125",
+			"-portal-origin", "https://portal.example.com",
+			"-sandbox-origin", "https://app.example.net",
+			"-signal-secret", "signal-secret-16bytes-ok",
+			"-allow-same-site-sandbox",
+			"-check",
+		},
+	} {
+		if err := runSignal(badArgs); err == nil || !strings.Contains(err.Error(), "-allow-same-site-sandbox") {
+			t.Fatalf("expected inapplicable -allow-same-site-sandbox %v to fail closed, got: %v", badArgs, err)
+		}
+	}
+
+	// 4. Grouped -h usage prints all 5 sections, marks dev danger flags, and has zero "Other:" flags.
+	origStderr := os.Stderr
+	r, w, perr := os.Pipe()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	os.Stderr = w
+	helpErr := runSignal([]string{"-h"})
+	_ = w.Close()
+	os.Stderr = origStderr
+	helpBytes, _ := io.ReadAll(r)
+	_ = r.Close()
+	if helpErr != nil {
+		t.Fatalf("runSignal(-h) returned unexpected error: %v", helpErr)
+	}
+	helpOut := string(helpBytes)
+	for _, want := range []string{
+		"Core Listener & TLS:",
+		"Origins & Sandbox Isolation:",
+		"Agent Auth & Rate Limits:",
+		"Reverse Proxy & Metrics:",
+		"One-Shot Commands / Dev Danger Flags:",
+		"[DEV/DANGER]",
+	} {
+		if !strings.Contains(helpOut, want) {
+			t.Fatalf("signal -h missing %q:\n%s", want, helpOut)
+		}
+	}
+	if strings.Contains(helpOut, "\nOther:\n") {
+		t.Fatalf("signal -h contains uncategorized Other flags:\n%s", helpOut)
 	}
 }

@@ -270,6 +270,9 @@ func NewDomainPolicy(
 	}
 
 	if devMode || (pRaw == "" && sRaw == "") {
+		if allowSameSiteSandbox {
+			return nil, fmt.Errorf("%w: -allow-same-site-sandbox is only valid with explicit same-site wildcard -sandbox-origin (not -dev / loopback mode)", ErrInvalidOriginConfig)
+		}
 		if !IsLoopbackBindAddr(listenAddr) {
 			return nil, ErrPublicRequiresOrigins
 		}
@@ -331,6 +334,9 @@ func NewDomainPolicy(
 		if s.host == p.host || pSite == sSite {
 			return nil, fmt.Errorf("%w: fixed -sandbox-origin must use a distinct eTLD+1 from -portal-origin", ErrInvalidOriginConfig)
 		}
+		if allowSameSiteSandbox {
+			return nil, fmt.Errorf("%w: -allow-same-site-sandbox is only valid with a same-site wildcard -sandbox-origin, not fixed -sandbox-origin", ErrInvalidOriginConfig)
+		}
 		dp.Mode = SandboxModeFixed
 		dp.RestrictedSandbox = true
 		dp.IsSameSite = false
@@ -345,6 +351,8 @@ func NewDomainPolicy(
 		}
 		dp.IsSameSite = true
 		dp.RestrictedSandbox = true
+	} else if allowSameSiteSandbox {
+		return nil, fmt.Errorf("%w: -allow-same-site-sandbox is only valid when -portal-origin and wildcard -sandbox-origin share eTLD+1 (cross-site Tier 1 does not need it)", ErrInvalidOriginConfig)
 	}
 	return dp, nil
 }

@@ -32,7 +32,7 @@ bound_keys_file: "/var/lib/webrtc-gateway/bound-keys.json"
 # signal_secret: ""                         # Prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env (>= 16 bytes)
 # node_secrets_file: "/etc/webrtc-gateway/node-secrets.yaml"
 # allow_force_rekey: false                  # Auto: true only with node_secrets_file and no shared SIGNAL_SECRET
-# allow_anonymous_agents: false             # Local/isolated testing only
+# allow_anonymous_agents: false             # Local/isolated testing only (mutually exclusive with signal_secret / node_secrets_file)
 
 # --- Reverse Proxy / CDN Real IP & Rate Limits ---
 # trusted_proxies: "127.0.0.0/8,::1/128"    # Add Docker bridge (e.g. 172.17.0.0/16) or proxy/CDN CIDRs
@@ -42,5 +42,5 @@ bound_keys_file: "/var/lib/webrtc-gateway/bound-keys.json"
 
 # --- Frontend Override, Dev & Metrics ---
 # static_dir: ""                            # External web/dist override (default: embedded web.DistFS)
-# allow_all_origins: false                  # Dev/testing only
+# allow_all_origins: false                  # Dev/testing only (disables WebSocket CSWSH Origin checks)
 # metrics_addr: "127.0.0.1:9090"

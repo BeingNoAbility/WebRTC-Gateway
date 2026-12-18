@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -264,6 +265,60 @@ func TestAuthLimiterFailClosedWhenSaturated(t *testing.T) {
 	}
 	if !tab.RecordFailure("198.51.100.251", now) {
 		t.Fatal("RecordFailure must return true (locked) when saturated in fail-closed mode")
+	}
+}
+
+func TestAuthLimiterScopedKeyIsolationAndVerbatimKeys(t *testing.T) {
+	tab := NewAuthLockoutTable(AuthLockoutConfig{
+		MaxFailures:     3,
+		LockoutDuration: time.Minute,
+		MaxPendingKeys:  32,
+		MaxLockedKeys:   32,
+	})
+	now := time.Now()
+	kA := AuthScopeKey("192.0.2.10", "nodeA")
+	kATrailSpace := AuthScopeKey("192.0.2.10", "nodeA ")
+	kB := AuthScopeKey("192.0.2.10", "nodeB")
+
+	// Lock kA explicitly via RecordFailureKey; neither kATrailSpace nor kB may collide or mutate.
+	for i := 0; i < 3; i++ {
+		tab.RecordFailureKey(kA, now)
+	}
+	if ok, _ := tab.AllowKey(kA, now); ok {
+		t.Fatal("expected kA to be locked")
+	}
+	if ok, _ := tab.AllowKey(kATrailSpace, now); !ok {
+		t.Fatal("AllowKey must not TrimSpace composite scoped keys (kATrailSpace collided with kA)")
+	}
+	if ok, _ := tab.AllowKey(kB, now); !ok {
+		t.Fatal("expected kB to remain unlocked when kA is locked")
+	}
+
+	// Resetting kB or kATrailSpace must NOT clear kA.
+	tab.ResetKey(kB)
+	tab.ResetKey(kATrailSpace)
+	if ok, _ := tab.AllowKey(kA, now); ok {
+		t.Fatal("ResetKey on unrelated scope cleared kA lockout")
+	}
+	tab.ResetKey(kA)
+	if ok, _ := tab.AllowKey(kA, now); !ok {
+		t.Fatal("ResetKey(kA) did not clear kA lockout")
+	}
+
+	// Verify IPRateLimiter scoped helpers share IPv6 /64 prefix within a scope while isolating across scopes.
+	lim := NewIPRateLimiter(64, 120)
+	for i := 0; i < authLockoutThreshold; i++ {
+		lim.RecordFailedAuthScoped("2001:db8:abcd:1234::1", "node-alpha")
+	}
+	if !lim.IsAuthLockedScoped("2001:db8:abcd:1234::beef", "node-alpha") {
+		t.Fatal("expected IPv6 /64 sibling to share lockout for same scope")
+	}
+	if lim.IsAuthLockedScoped("2001:db8:abcd:1234::1", "node-beta") {
+		t.Fatal("lockout on node-alpha leaked into node-beta")
+	}
+	lim.ResetFailedAuthScoped("2001:db8:abcd:1234::1", "node-beta")
+	if !lim.IsAuthLockedScoped("2001:db8:abcd:1234::1", "node-alpha") {
+		t.Fatal("reset on node-beta cleared lockout on node-alpha")
 	}
 }
 
@@ -964,5 +1019,143 @@ func TestV505_Sandbox404NoStoreAndShutdownWSRace(t *testing.T) {
 			status = upResp.StatusCode
 		}
 		t.Fatalf("A2-04 regression: post-Shutdown WS upgrade expected 503, got status=%d err=%v", status, derr)
+	}
+}
+
+func TestStaticDirRequiresWorkerEsmPatchAsset(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "__p2p_gw__", "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseFiles := map[string]string{
+		"index.html":                  "<!doctype html><html><head></head><body>ok</body></html>",
+		"__p2p_gw__/portal.js":        "console.log('portal');",
+		"__p2p_gw__/portal.css":       "body{}",
+		"__p2p_gw__/bridge.html":      "<!doctype html><html><head></head><body></body></html>",
+		"__p2p_gw__/sw.js":            "// sw",
+		"__p2p_gw__/assets/bridge.js": "// bridge",
+		"__p2p_gw__/assets/patch.js":  "// patch",
+	}
+	for rel, content := range baseFiles {
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Missing worker_esm_patch.js MUST fail closed at startup.
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:         "127.0.0.1:0",
+		DevMode:      true,
+		SignalSecret: testStrongSecret,
+		StaticDir:    dir,
+	}); err == nil || !strings.Contains(err.Error(), "worker_esm_patch") {
+		t.Fatalf("expected missing worker_esm_patch.js to fail closed, got: %v", err)
+	}
+
+	// Adding hashed worker_esm_patch.<hash>.js in manifest succeeds, serves 200 on script, 403 on serviceworker.
+	hashedName := "worker_esm_patch.0123456789.js"
+	if err := os.WriteFile(filepath.Join(dir, "__p2p_gw__", "assets", hashedName), []byte("export {};"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestBody := `{"worker_esm_patch_js":"/__p2p_gw__/assets/` + hashedName + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "__p2p_gw__", "manifest.json"), []byte(manifestBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:          "127.0.0.1:8888",
+		PortalOrigin:  "https://portal.example.com",
+		SandboxOrigin: "https://*.sandbox.example.net",
+		SignalSecret:  testStrongSecret,
+		StaticDir:     dir,
+	})
+	if err != nil {
+		t.Fatalf("expected complete static dir with hashed worker_esm_patch to succeed, got: %v", err)
+	}
+	defer srv.Shutdown()
+
+	reqOK := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net/__p2p_gw__/assets/"+hashedName, nil)
+	reqOK.Host = "sbx-1.sandbox.example.net"
+	reqOK.Header.Set("Sec-Fetch-Dest", "worker")
+	recOK := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for hashed worker_esm_patch with Sec-Fetch-Dest: worker, got %d", recOK.Code)
+	}
+	if !strings.Contains(recOK.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected immutable Cache-Control on hashed worker_esm_patch, got %q", recOK.Header().Get("Cache-Control"))
+	}
+
+	reqBad := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net/__p2p_gw__/assets/"+hashedName, nil)
+	reqBad.Host = "sbx-1.sandbox.example.net"
+	reqBad.Header.Set("Sec-Fetch-Dest", "serviceworker")
+	recBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Dest: serviceworker on worker_esm_patch, got %d", recBad.Code)
+	}
+}
+
+func TestAllowAllOriginsNonLoopbackWarningAndAnonymousContradiction(t *testing.T) {
+	// Contradiction: AllowAnonymousAgents + SignalSecret or NodeSecrets must fail closed.
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:                 "127.0.0.1:8888",
+		DevMode:              true,
+		SignalSecret:         testStrongSecret,
+		AllowAnonymousAgents: true,
+		StaticFS:             testDistFS(),
+	}); err == nil {
+		t.Fatal("expected AllowAnonymousAgents + SignalSecret to fail closed")
+	}
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:                 "127.0.0.1:8888",
+		DevMode:              true,
+		NodeSecrets:          map[string]string{"nas": testStrongSecret},
+		AllowAnonymousAgents: true,
+		StaticFS:             testDistFS(),
+	}); err == nil {
+		t.Fatal("expected AllowAnonymousAgents + NodeSecrets to fail closed")
+	}
+
+	// Non-loopback AllowAllOrigins must emit a loud WARNING in PrintStartupSummary().
+	srvPub, err := NewSignalServer(ServerOptions{
+		Addr:            "0.0.0.0:8888",
+		PortalOrigin:    "https://portal.example.com",
+		SandboxOrigin:   "https://*.sandbox.example.net",
+		SignalSecret:    testStrongSecret,
+		AllowAllOrigins: true,
+		StaticFS:        testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvPub.Shutdown()
+
+	var pubBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&pubBuf)
+	srvPub.PrintStartupSummary()
+	log.SetOutput(origOut)
+	if !strings.Contains(pubBuf.String(), "WARNING: -allow-all-origins is enabled on non-loopback address") {
+		t.Fatalf("expected non-loopback -allow-all-origins warning, got: %q", pubBuf.String())
+	}
+
+	// Loopback AllowAllOrigins does not emit the non-loopback warning.
+	srvLocal, err := NewSignalServer(ServerOptions{
+		Addr:            "127.0.0.1:8888",
+		DevMode:         true,
+		SignalSecret:    testStrongSecret,
+		AllowAllOrigins: true,
+		StaticFS:        testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvLocal.Shutdown()
+
+	var localBuf bytes.Buffer
+	log.SetOutput(&localBuf)
+	srvLocal.PrintStartupSummary()
+	log.SetOutput(origOut)
+	if strings.Contains(localBuf.String(), "WARNING: -allow-all-origins") {
+		t.Fatalf("did not expect non-loopback -allow-all-origins warning on loopback bind, got: %q", localBuf.String())
 	}
 }

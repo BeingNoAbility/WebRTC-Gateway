@@ -1,0 +1,157 @@
+{
+  "version": 1,
+  "node_id": {
+    "valid": [
+      "homeserver",
+      "my-app",
+      "node.01",
+      "a",
+      "nas-prod-1"
+    ],
+    "invalid": [
+      "",
+      "   ",
+      "sbx-reserved",
+      "SBX-upper",
+      "-leading-dash",
+      "trailing-dash-",
+      "bad_underscore",
+      "two..dots",
+      "has space",
+      "bad/slash"
+    ]
+  },
+  "portal_url": {
+    "valid": [
+      "https://portal.example.com",
+      "https://portal.example.com:8443",
+      "http://127.0.0.1:8888",
+      "https://portal.example.com/"
+    ],
+    "invalid": [
+      "ftp://portal.example.com",
+      "javascript:alert(1)",
+      "https://user:pass@portal.example.com",
+      "https://portal.example.com/subpath",
+      "https://portal.example.com?a=1",
+      "https://portal.example.com#frag",
+      "https://portal.example.com:0",
+      "https://portal.example.com:70000",
+      "https://portal.example.com\r\n"
+    ]
+  },
+  "secret": {
+    "bearer_valid": [
+      "0123456789abcdef",
+      "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "valid interior space 1234",
+      "安全密钥六字"
+    ],
+    "bearer_invalid": [
+      "too-short",
+      "15-bytes-secret",
+      "安全密钥五",
+      "   ",
+      "\u0085\u0085\u0085\u0085\u0085\u0085\u0085\u0085",
+      " 0123456789abcdef",
+      "0123456789abcdef ",
+      "\t0123456789abcdef",
+      "0123456789abcdef\n",
+      "01234567\t89abcdef",
+      "01234567\u007f89abcdef"
+    ],
+    "access_valid": [
+      "k9Lm2Np4Qr7St0Vw3Xy6Za8B",
+      "valid interior space",
+      "中文访问口令"
+    ],
+    "access_invalid": [
+      "   ",
+      "\t\r\n",
+      "\u0085\u0085\u0085\u0085",
+      " leading-space-pass",
+      "trailing-space-pass ",
+      "mid\ttab-pass",
+      "ctrl\u0007pass",
+      "del\u007fpass"
+    ]
+  },
+  "turn_url": {
+    "valid": [
+      "turn:turn.example.com:3478?transport=udp",
+      "turns:turn.example.com:5349?transport=tcp",
+      "turn:turn.example.com",
+      "turns:[2001:db8::1]:5349?transport=tcp"
+    ],
+    "invalid": [
+      "http://turn.example.com:3478",
+      "turn://turn.example.com:3478",
+      "turn:turn.example.com:0",
+      "turn:turn.example.com:03478",
+      "turn:turn.example.com:70000",
+      "turn:turn.example.com:3478?transport=sctp",
+      "turn:.leading.example:3478",
+      "turn:trailing.example.:3478",
+      "turn:..double.example:3478",
+      "turn:.:3478"
+    ]
+  },
+  "proxy_url": {
+    "valid": [
+      "http://127.0.0.1:7890",
+      "https://proxy.example.com:8443",
+      "socks5://127.0.0.1:1080",
+      "socks5h://proxy.example.com:1080"
+    ],
+    "invalid": [
+      "ftp://127.0.0.1:21",
+      "socks4://127.0.0.1:1080",
+      "not a url",
+      "http://",
+      "http://proxy.example.com:0",
+      "http://proxy.example.com:70000",
+      "http://proxy.example.com:",
+      "http://127.0.0.1:7890\r\n"
+    ]
+  },
+  "upstream_host": {
+    "valid": [
+      "app.example.com",
+      "app.example.com:8443",
+      "sub-1.internal.example:8080",
+      "my-app.local"
+    ],
+    "invalid": [
+      "http://app.example.com",
+      "app.example.com/path",
+      "user@app.example.com",
+      "app.example.com:0",
+      "app.example.com:70000",
+      "app.example.com?q=1",
+      "app.example.com#frag",
+      "bad host.example.com"
+    ]
+  },
+  "cap_path": {
+    "valid": [
+      "",
+      "/",
+      "/public",
+      "/public/",
+      "/api/v1/files",
+      "docs/readme"
+    ],
+    "invalid": [
+      "/../secret",
+      "/a/../b",
+      "/./here",
+      "/a/%2e%2e/b",
+      "/a/..;foo/b",
+      "/double//slash",
+      "/back\\slash",
+      "/has?query",
+      "/has#frag",
+      "/ctrl\u0007path"
+    ]
+  }
+}

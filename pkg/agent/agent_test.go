@@ -109,12 +109,24 @@ func TestSignalURLWhitespacePlaintextRejected(t *testing.T) {
 	if _, err := New(Config{
 		NodeID:       "nas",
 		SignalURL:    "  ws://portal.example.com/ws",
-		SignalSecret: "secret-token",
+		SignalSecret: "signal-secret-16bytes-ok",
 		AccessSecret: "visitor-pass",
 		Identity:     id,
 		HTTPProxy:    hp,
-	}); err == nil {
-		t.Fatal("leading whitespace bypassed non-loopback plaintext ws:// SIGNAL_SECRET rejection")
+	}); err == nil || !strings.Contains(err.Error(), "plaintext") {
+		t.Fatalf("leading whitespace bypassed non-loopback plaintext ws:// SIGNAL_SECRET rejection, got err=%v", err)
+	}
+
+	// Short (<16 byte) SIGNAL_SECRET must fail closed symmetrically with Signal server.
+	if _, err := New(Config{
+		NodeID:       "nas",
+		SignalURL:    "wss://portal.example.com/ws",
+		SignalSecret: "short-15-bytes!",
+		AccessSecret: "visitor-pass",
+		Identity:     id,
+		HTTPProxy:    hp,
+	}); err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
+		t.Fatalf("expected <16-byte SIGNAL_SECRET to fail closed, got err=%v", err)
 	}
 
 	// Whitespace-only ACCESS_SECRET or SIGNAL_SECRET must fail closed.
@@ -131,24 +143,24 @@ func TestSignalURLWhitespacePlaintextRejected(t *testing.T) {
 	if _, err := New(Config{
 		NodeID:       "nas",
 		SignalURL:    "wss://portal.example.com/ws",
-		SignalSecret: "secret",
+		SignalSecret: "signal-secret-16bytes-ok",
 		AccessSecret: "\t  ",
 		Identity:     id,
 		HTTPProxy:    hp,
-	}); err == nil {
-		t.Fatal("whitespace-only ACCESS_SECRET must be rejected")
+	}); err == nil || !strings.Contains(err.Error(), "ACCESS_SECRET") {
+		t.Fatalf("whitespace-only ACCESS_SECRET must be rejected, got err=%v", err)
 	}
 
 	// Missing host in SignalURL must fail closed.
 	if _, err := New(Config{
 		NodeID:       "nas",
 		SignalURL:    "wss://",
-		SignalSecret: "secret",
+		SignalSecret: "signal-secret-16bytes-ok",
 		AccessSecret: "visitor-pass",
 		Identity:     id,
 		HTTPProxy:    hp,
-	}); err == nil {
-		t.Fatal("missing host in SignalURL must be rejected")
+	}); err == nil || !strings.Contains(err.Error(), "invalid signal URL") {
+		t.Fatalf("missing host in SignalURL must be rejected, got err=%v", err)
 	}
 }
 
@@ -312,12 +324,12 @@ func TestAgentV7_Negative_NoRateLimitBypassAndZeroABBADeadlock(t *testing.T) {
 	if _, err := New(Config{
 		NodeID:       "nas",
 		SignalURL:    "ws://signal.example.com/ws",
-		SignalSecret: "secret-leak",
+		SignalSecret: "signal-secret-16bytes-ok",
 		AllowPublic:  true,
 		Identity:     id,
 		HTTPProxy:    hp,
-	}); err == nil {
-		t.Fatal("expected plaintext ws:// with SIGNAL_SECRET to non-loopback host to fail closed")
+	}); err == nil || !strings.Contains(err.Error(), "plaintext") {
+		t.Fatalf("expected plaintext ws:// with SIGNAL_SECRET to non-loopback host to fail closed, got err=%v", err)
 	}
 }
 

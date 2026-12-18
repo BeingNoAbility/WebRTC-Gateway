@@ -103,6 +103,8 @@ func agentStartupHint(err error) string {
 		return "Choose one backend mode: '-target http://127.0.0.1:8080', '-dir /srv/share', or '-file /path/to/file' (config generator: " + configGeneratorDocURL + ")."
 	case strings.Contains(msg, "refusing to send SIGNAL_SECRET over plaintext"):
 		return "Switch '-signal' to 'wss://...' for public signaling servers, or pass '-allow-insecure-signal' for isolated testing only."
+	case strings.Contains(msg, "SIGNAL_SECRET must be at least"):
+		return "Use a random secret of at least 16 bytes (e.g. 'openssl rand -hex 24') matching the signaling server."
 	case strings.Contains(msg, "-turn-url requires non-empty -turn-user and -turn-pass"):
 		return "When setting '-turn-url', also set '-turn-user' and TURN_PASS / TURN_PASS_FILE."
 	default:
@@ -118,7 +120,7 @@ func runAgent(args []string) error {
 	cfgFlag := fs.String("config", "", "Explicit YAML/JSON config path (also CONFIG_FILE; never auto-loaded from CWD)")
 	nodeID := fs.String("id", "", "Node ID (lowercase DNS-safe, default homeserver)")
 	signalURL := fs.String("signal", "", "Signaling server base URL (e.g. wss://portal.example.com/ws)")
-	signalSecret := fs.String("signal-secret", "", "Shared signaling secret (prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET)")
+	signalSecret := fs.String("signal-secret", "", "Shared signaling secret (>=16 bytes; prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET)")
 	allowInsecureSignal := fs.Bool("allow-insecure-signal", false, "Allow sending SIGNAL_SECRET over plaintext non-loopback ws:// (dev only)")
 	forceRekey := fs.Bool("force-rekey", false, "Force update bound Ed25519 key on signaling server (requires SIGNAL_SECRET)")
 	accessSecret := fs.String("access-secret", "", "Visitor access password (prefer ACCESS_SECRET_FILE or ACCESS_SECRET)")
@@ -154,6 +156,14 @@ func runAgent(args []string) error {
 
 	healthFlag := fs.Bool("health", false, "Probe local Agent /healthz endpoint and exit")
 	healthURL := fs.String("health-url", "", "Optional custom URL for -health")
+	fs.Usage = func() {
+		config.PrintGroupedFlagUsage(
+			fs.Output(),
+			fmt.Sprintf("Usage: %s [options]\nWebRTC Gateway Intranet Agent (%s)", fs.Name(), Version),
+			fs,
+			agentFlagGroups(),
+		)
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -192,6 +202,14 @@ func runAgent(args []string) error {
 	}
 	if oneShotCount > 1 {
 		return errors.New("-check, -health, -mint-link, and -revoke-cap are mutually exclusive (Fail-Closed)")
+	}
+	if !explicit["mint-link"] && strings.TrimSpace(*mintLink) == "" {
+		if explicit["mint-path"] || explicit["mint-readonly"] || explicit["mint-max-conns"] {
+			return errors.New("-mint-path, -mint-readonly, and -mint-max-conns require -mint-link (Fail-Closed)")
+		}
+	}
+	if !*healthFlag && explicit["health-url"] {
+		return errors.New("-health-url requires -health (Fail-Closed)")
 	}
 
 	var fileCfg agentFileConfig
@@ -326,7 +344,7 @@ func runAgent(args []string) error {
 	if *mintMaxConns < 0 {
 		return fmt.Errorf("-mint-max-conns cannot be negative (%d)", *mintMaxConns)
 	}
-	if strings.TrimSpace(*portalURL) != "" {
+	if *portalURL != "" {
 		normPortalURL, perr := validatePortalURL(*portalURL)
 		if perr != nil {
 			return perr
@@ -454,7 +472,7 @@ func runAgent(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := config.ValidateBearerSecret("SIGNAL_SECRET", resolvedSignalSecret, 0); err != nil {
+	if err := config.ValidateBearerSecret("SIGNAL_SECRET", resolvedSignalSecret, signaling.MinSignalSecretBytes); err != nil {
 		return err
 	}
 	resolvedAccessSecret, accFromCLI, err := config.ResolveSecret(
@@ -523,6 +541,9 @@ func runAgent(args []string) error {
 				return errors.New("invalid -upstream-host (must be valid RFC 9110 host[:port] without scheme, path, or userinfo)")
 			}
 			return fmt.Errorf("invalid -target URL: %w", err)
+		}
+		if pol.TargetScheme != "https" && (strings.TrimSpace(*sni) != "" || *insecureTarget) {
+			return errors.New("-sni and -insecure-target are only valid for https:// -target URLs (Fail-Closed)")
 		}
 		httpProxy, err = proxy.NewHTTPProxy(proxy.HTTPProxyOptions{
 			Policy:             pol,
@@ -871,19 +892,55 @@ func formatShareLink(portalURL, nodeID, pkHash, tok, pathPrefix string) (link st
 // parseTargetProxyURL enforces Fail-Closed outbound proxy URL parsing and supported schemes
 // (http, https, socks5, socks5h) at startup / -check time.
 func parseTargetProxyURL(raw string) (*url.URL, error) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return nil, errors.New("invalid -proxy URL: contains control characters (Fail-Closed)")
+		}
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, nil
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
 		return nil, errors.New("invalid -proxy URL (Fail-Closed)")
+	}
+	if port := u.Port(); port != "" {
+		pNum, perr := strconv.Atoi(port)
+		if perr != nil || pNum < 1 || pNum > 65535 {
+			return nil, fmt.Errorf("invalid -proxy port %q (must be 1..65535) (Fail-Closed)", port)
+		}
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "https", "socks5", "socks5h":
 		return u, nil
 	default:
 		return nil, fmt.Errorf("unsupported -proxy scheme %q (must be http, https, socks5, or socks5h)", u.Scheme)
+	}
+}
+
+func agentFlagGroups() []config.FlagGroup {
+	return []config.FlagGroup{
+		{
+			Title: "Core Connection",
+			Flags: []string{"id", "signal", "signal-secret", "allow-insecure-signal", "force-rekey", "portal-url", "cross-origin-isolated"},
+		},
+		{
+			Title: "Target / Static Mode",
+			Flags: []string{"target", "upstream-host", "proxy", "sni", "insecure-target", "dir", "file", "hide-dotfiles", "file-inline-active", "follow-symlinks"},
+		},
+		{
+			Title: "Security & ICE",
+			Flags: []string{"access-secret", "allow-public", "identity-key", "state-file", "ephemeral-identity", "ice-mdns", "stun-servers", "turn-url", "turn-user", "turn-pass", "max-streams"},
+		},
+		{
+			Title: "Diagnostics & Config",
+			Flags: []string{"config", "metrics-addr", "check", "v", "version"},
+		},
+		{
+			Title: "One-Shot Management Commands",
+			Flags: []string{"mint-link", "mint-path", "mint-readonly", "mint-max-conns", "revoke-cap", "health", "health-url"},
+		},
 	}
 }
 
@@ -949,14 +1006,14 @@ func validateTURNConfig(turnURL, turnUser, turnPass string) (string, error) {
 // validatePortalURL validates an explicit -portal-url Fail-Closed (http:// or https:// origin only,
 // rejecting javascript:/ftp: schemes, embedded userinfo, paths, queries, fragments, or CTL bytes).
 func validatePortalURL(raw string) (string, error) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("invalid -portal-url: contains control characters (Fail-Closed)")
+		}
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
-	}
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
-			return "", fmt.Errorf("invalid -portal-url: contains control characters (Fail-Closed)")
-		}
 	}
 	pu, err := url.Parse(trimmed)
 	if err != nil || pu.Hostname() == "" {

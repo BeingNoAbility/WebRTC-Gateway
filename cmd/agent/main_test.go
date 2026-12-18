@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,8 @@ import (
 
 	"webrtc-gateway/pkg/agent"
 	"webrtc-gateway/pkg/config"
+	"webrtc-gateway/pkg/proxy"
+	"webrtc-gateway/pkg/signaling"
 )
 
 func TestAgentCLIHelpers(t *testing.T) {
@@ -842,6 +846,202 @@ func TestV505_STUNValidationAndStaticFlagGating(t *testing.T) {
 	} {
 		if err := runAgent(badArgs); err == nil {
 			t.Fatalf("A1-06 regression: expected %v to fail closed", badArgs)
+		}
+	}
+}
+
+func TestV51Wave1_FailClosedContradictionsAndGroupedUsage(t *testing.T) {
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("SIGNAL_SECRET", "0123456789abcdef")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("ACCESS_SECRET", "visitor-pass-1234")
+	t.Setenv("ACCESS_SECRET_FILE", "")
+	t.Setenv("HIDE_DOTFILES", "")
+	t.Setenv("FILE_INLINE_ACTIVE", "")
+	t.Setenv("FOLLOW_SYMLINKS", "")
+
+	// 1. Orphan -mint-* flags without -mint-link MUST fail closed.
+	for _, badArgs := range [][]string{
+		{"-id", "m1", "-mint-path", "/public", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-check"},
+		{"-id", "m2", "-mint-readonly", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-check"},
+		{"-id", "m3", "-mint-max-conns", "3", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-check"},
+	} {
+		if err := runAgent(badArgs); err == nil || !strings.Contains(err.Error(), "-mint-link") {
+			t.Fatalf("expected orphan mint flag %v to fail closed with -mint-link error, got: %v", badArgs, err)
+		}
+	}
+
+	// 2. Explicit -health-url without -health MUST fail closed.
+	if err := runAgent([]string{
+		"-id", "h1",
+		"-target", "http://127.0.0.1:8080",
+		"-health-url", "http://127.0.0.1:9090/healthz",
+		"-ephemeral-identity",
+		"-check",
+	}); err == nil || !strings.Contains(err.Error(), "-health-url requires -health") {
+		t.Fatalf("expected explicit -health-url without -health to fail closed, got: %v", err)
+	}
+
+	// 3. -sni and -insecure-target on plaintext http:// -target MUST fail closed, while https:// passes.
+	for _, badArgs := range [][]string{
+		{"-id", "tls1", "-target", "http://127.0.0.1:8080", "-sni", "app.example.com", "-ephemeral-identity", "-check"},
+		{"-id", "tls2", "-target", "http://127.0.0.1:8080", "-insecure-target", "-ephemeral-identity", "-check"},
+	} {
+		if err := runAgent(badArgs); err == nil || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("expected TLS flag on http:// target %v to fail closed, got: %v", badArgs, err)
+		}
+	}
+	if err := runAgent([]string{
+		"-id", "tls-ok",
+		"-target", "https://127.0.0.1:8443",
+		"-sni", "app.example.com",
+		"-insecure-target",
+		"-ephemeral-identity",
+		"-check",
+	}); err != nil {
+		t.Fatalf("expected -sni + -insecure-target on https:// target to pass -check, got: %v", err)
+	}
+
+	// 4. Agent SIGNAL_SECRET shorter than 16 bytes MUST fail closed with actionable hint.
+	t.Setenv("SIGNAL_SECRET", "short-15-bytes!")
+	err := runAgent([]string{"-id", "sec1", "-target", "http://127.0.0.1:8080", "-ephemeral-identity", "-check"})
+	if err == nil || !strings.Contains(err.Error(), "at least 16 bytes") {
+		t.Fatalf("expected <16-byte SIGNAL_SECRET on agent to fail closed, got: %v", err)
+	}
+	if hint := agentStartupHint(err); !strings.Contains(hint, "16 bytes") {
+		t.Fatalf("expected actionable 16-byte hint for short SIGNAL_SECRET, got %q", hint)
+	}
+
+	// 5. Grouped -h usage prints all 5 sections and zero uncategorized "Other:" flags.
+	origStderr := os.Stderr
+	r, w, perr := os.Pipe()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	os.Stderr = w
+	helpErr := runAgent([]string{"-h"})
+	_ = w.Close()
+	os.Stderr = origStderr
+	helpBytes, _ := io.ReadAll(r)
+	_ = r.Close()
+	if helpErr != nil {
+		t.Fatalf("runAgent(-h) returned unexpected error: %v", helpErr)
+	}
+	helpOut := string(helpBytes)
+	for _, group := range []string{
+		"Core Connection:",
+		"Target / Static Mode:",
+		"Security & ICE:",
+		"Diagnostics & Config:",
+		"One-Shot Management Commands:",
+	} {
+		if !strings.Contains(helpOut, group) {
+			t.Fatalf("agent -h missing group %q:\n%s", group, helpOut)
+		}
+	}
+	if strings.Contains(helpOut, "\nOther:\n") {
+		t.Fatalf("agent -h contains uncategorized Other flags:\n%s", helpOut)
+	}
+}
+
+func TestConfigValidationVectors_Agent(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "test", "fixtures", "config_validation_vectors.json"))
+	if err != nil {
+		t.Fatalf("read shared validation vectors: %v", err)
+	}
+	var vec struct {
+		NodeID struct {
+			Valid   []string `json:"valid"`
+			Invalid []string `json:"invalid"`
+		} `json:"node_id"`
+		PortalURL struct {
+			Valid   []string `json:"valid"`
+			Invalid []string `json:"invalid"`
+		} `json:"portal_url"`
+		TurnURL struct {
+			Valid   []string `json:"valid"`
+			Invalid []string `json:"invalid"`
+		} `json:"turn_url"`
+		ProxyURL struct {
+			Valid   []string `json:"valid"`
+			Invalid []string `json:"invalid"`
+		} `json:"proxy_url"`
+		UpstreamHost struct {
+			Valid   []string `json:"valid"`
+			Invalid []string `json:"invalid"`
+		} `json:"upstream_host"`
+		CapPath struct {
+			Valid   []string `json:"valid"`
+			Invalid []string `json:"invalid"`
+		} `json:"cap_path"`
+	}
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		t.Fatalf("parse shared validation vectors: %v", err)
+	}
+
+	for _, okID := range vec.NodeID.Valid {
+		if _, ok := signaling.NormalizeAndValidateNodeID(okID); !ok {
+			t.Fatalf("node_id.valid %q rejected", okID)
+		}
+	}
+	for _, badID := range vec.NodeID.Invalid {
+		if _, ok := signaling.NormalizeAndValidateNodeID(badID); ok {
+			t.Fatalf("node_id.invalid %q accepted", badID)
+		}
+	}
+
+	for _, okURL := range vec.PortalURL.Valid {
+		if _, err := validatePortalURL(okURL); err != nil {
+			t.Fatalf("portal_url.valid %q rejected: %v", okURL, err)
+		}
+	}
+	for _, badURL := range vec.PortalURL.Invalid {
+		if _, err := validatePortalURL(badURL); err == nil {
+			t.Fatalf("portal_url.invalid %q accepted", badURL)
+		}
+	}
+
+	for _, okTurn := range vec.TurnURL.Valid {
+		if _, err := validateTURNConfig(okTurn, "relay-user", "relay-pass-123456"); err != nil {
+			t.Fatalf("turn_url.valid %q rejected: %v", okTurn, err)
+		}
+	}
+	for _, badTurn := range vec.TurnURL.Invalid {
+		if _, err := validateTURNConfig(badTurn, "relay-user", "relay-pass-123456"); err == nil {
+			t.Fatalf("turn_url.invalid %q accepted", badTurn)
+		}
+	}
+
+	for _, okProxy := range vec.ProxyURL.Valid {
+		if _, err := parseTargetProxyURL(okProxy); err != nil {
+			t.Fatalf("proxy_url.valid %q rejected: %v", okProxy, err)
+		}
+	}
+	for _, badProxy := range vec.ProxyURL.Invalid {
+		if _, err := parseTargetProxyURL(badProxy); err == nil {
+			t.Fatalf("proxy_url.invalid %q accepted", badProxy)
+		}
+	}
+
+	for _, okHost := range vec.UpstreamHost.Valid {
+		if _, _, _, err := proxy.NormalizeUpstreamHost("http", okHost); err != nil {
+			t.Fatalf("upstream_host.valid %q rejected: %v", okHost, err)
+		}
+	}
+	for _, badHost := range vec.UpstreamHost.Invalid {
+		if _, _, _, err := proxy.NormalizeUpstreamHost("http", badHost); err == nil {
+			t.Fatalf("upstream_host.invalid %q accepted", badHost)
+		}
+	}
+
+	for _, okPath := range vec.CapPath.Valid {
+		if _, err := normalizeMintPath(okPath); err != nil {
+			t.Fatalf("cap_path.valid %q rejected: %v", okPath, err)
+		}
+	}
+	for _, badPath := range vec.CapPath.Invalid {
+		if _, err := normalizeMintPath(badPath); err == nil {
+			t.Fatalf("cap_path.invalid %q accepted", badPath)
 		}
 	}
 }
