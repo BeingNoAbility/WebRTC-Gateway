@@ -10,22 +10,19 @@
 
 ---
 
-## Track A：`v5.1` 前端热点拆解与测试模块化
+## Track A：`v5.2+` 前端按需拆解与类型卫生
 
-> 目标：在**零协议变更、零行为回归**前提下，优先在 `v5.1` Wave 3 拆解核心前端热点文件并推进测试模块化，低收益外观拆分顺延至 `v5.2+` 按需进行。
+> 目标：在**零协议变更、零行为回归**前提下，将剩余前端单文件拆解与辅助类型收口延后至 `v5.2+` 触及对应模块时按需进行（`fetch_router.ts` 拆解与路径级 CSP 改写、`PortalController` / `SandboxMountManager` 与核心单测、以及按领域拆分的前端/E2E/移动端无障碍测试均已于 `v5.1` 完成）。
 
-### 1. Service Worker 与门户热点拆解
+### 1. 前端单文件按需拆解
 
-- **`TD-FE-01`（`v5.1` Wave 3）拆解 `web/src/sw/fetch_router.ts`（约 3,000 行）**：按职责拆分为 `csp_rewriter.ts`（CSP 改写与 nonce 传播，拆解时顺带支持带路径的 `backendOrigin/path` 源表达式改写）、`response_headers.ts`（状态码表 / 头净化 / RFC 5987）、`request_headers.ts`（请求头与 Fetch Metadata / WebDAV 改写）、`fetch_auth.ts`（抗 CSRF 门禁）、`gateway_pages.ts`（网关合成错误与跨源提示页）、`download_handler.ts`（复用主路由通用隧道辅助，消除重复逻辑），使 `fetch_router.ts` 收敛至 ~350–400 行纯编排层。
-- **`TD-FE-05`（`v5.1` Wave 3）抽离可单测的 `PortalController`（`web/src/portal/app.ts`，约 1,165 行）**：消除顶层模块级可变 `let` 与 import 即执行副作用，抽离 `PortalController` 与 `SandboxMountManager`，并为 `app.ts`、`signaling_client.ts`、`stats_collector.ts` 与 `sw.ts` 补齐单元测试。
 - **`TD-FE-02`（延后 / 按需 `v5.2+`）拆解 `web/src/sw/session_registry.ts`（约 1,950 行）**：按需抽离 `enter_nonce_store.ts`、`download_token_store.ts`、`child_nav_queue.ts` 与 `client_pruner.ts`，统一泛型有界 TTL 集合淘汰逻辑。
 - **`TD-FE-03`（延后 / 按需 `v5.2+`）拆解补丁单文件（`object_embed_patch.ts`、`cookie_patch.ts`、`child_iframe_patch.ts`、`nav_patch.ts`）**：在触及对应模块的功能或缺陷修复时顺势按关注点拆出子模块（MIME/CSP 白名单、W3C CookieStore Polyfill、`ChildRealmBridge` 类与下载/表单/Worker 子补丁）。
 - **`TD-FE-04`（延后 / 按需 `v5.2+`）拆解 `portal/core/bridge.ts`、`sw/stream_bridge.ts` 与 `portal/ui/modals.ts`**：在触及对应模块时按需拆出 `http_bridge.ts` / `ws_bridge.ts`、`request_body.ts` 与独立弹窗视图模块。
 
-### 2. 剩余类型契约与测试模块化
+### 2. 剩余类型契约与辅助收口
 
 - **`TD-FE-06`（延后 / 按需 `v5.2+`）收口剩余前端重复工具与 `RealmWindow` 类型**：在 `shared/csp.ts`、`env.d.ts`、`GATEWAY_INTERNAL_HEADERS`、Cookie 路径卫生与核心 IPC 联合类型落地后，剩余项（`MessageChannel` 带超时 RPC 封装、属性描述符保存恢复、`setIdlHandler` 与 `RealmWindow` 类型消除剩余 `as unknown as` 强转）随热点模块拆解顺势收口。
-- **`TD-FE-08`（`v5.1` Wave 3 / Phase B）按领域拆分前端测试并消除旧睡眠等待**：在 `test/web/_loader.mjs` 缓存与 Playwright Chromium / Firefox / WebKit 跨引擎冒烟套件落地后，继续将编年体追加的 `test/web/frontend.test.mjs` 与 `test/e2e/browser_suite.test.mjs` 按领域拆分为独立测试文件，替换 `frontend.test.mjs` 中既有短 `setTimeout` 等待为确定性条件等待（`waitFor` / 事件承诺），并补充移动端视口（390px）与键盘无障碍 CDP 自动化断言。
 
 ---
 
@@ -38,10 +35,9 @@
 
 ---
 
-## Track C：`v5.1` / `v5.2` 传输安全演进与跨引擎兼容剖析
+## Track C：`v5.2+` 传输安全演进与协议扩展
 
 - **`TD-SEC-01`（触发条件：`pion/webrtc/v5` 正式 GA）P2P 数据面升级至 DTLS 1.3 与混合后量子密钥交换**：升级 `go.mod` 至 `pion/webrtc/v5`（引入 `pion/dtls/v4`），在保持线协议零变更、前端零改动及向后兼容 DTLS 1.2 自动回退的前提下，与现代浏览器协商 **DTLS 1.3 + 混合 `X25519MLKEM768`**，消除数据面“先截获、后解密（HNDL）”暴露面；补充 Chrome CDP E2E 与 `coturn` 中继场景测试，验证较大后量子握手分片在受限 MTU 下的建联稳定性，并新增 DTLS 协商版本监控指标（保持 Go 默认混合 ML-KEM `CurvePreferences` 不被覆写）。
-- **`TD-COMPAT-03`（`v5.1` Wave 3）WebKit / Safari `libwebrtc` SCTP DataChannel 流式吞吐专项剖析**：第九轮黑盒测试在 Playwright WebKitGTK 27.2 上观测到经网关的 HTTP 二进制大响应与 2.5 MiB WebSocket 单消息均呈现约 `~1.6 s` 起步延迟与 `~1 MB/s` 节拍上限（同引擎非网关 SW 仅 15 ms，Chromium/Firefox 无此现象）；在 `proxyCopyBufPool` 对齐 `DefaultChunkSize`（`32760 B`）之后，需在真机 macOS Safari 与 WebKitGTK 环境抓取 SCTP / `bufferedAmountLowThreshold` / 信道窗口剖析数据，定位是否由 WebKit `libwebrtc` 进程间 IPC 节拍或默认流控参数导致并评估无副作用优化方案。
 - **`TD-COMPAT-02`（延后 / 按需 `v5.2+`）P2PMux 响应 Cookie TLV 扩展 `SameSite` 标志位**：当前 V8 响应 Cookie TLV `opFlags` 仅保留 `Secure`/`HttpOnly` 标志位，导致浏览器侧 `window.cookieStore.getAll()` 对服务端下发条目统一默认显示 `sameSite: 'lax'`（Go `ProxyCookieJar` 侧已严格按上游真实 `SameSite` 规则执行）；在后续线协议演进时利用保留位透传 `Strict`/`Lax`/`None` 状态。
 
 ---

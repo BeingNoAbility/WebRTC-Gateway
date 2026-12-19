@@ -54,7 +54,7 @@ go test -race -v -run TestName ./pkg/mux
 
 # Run web TypeScript build and unit/vector tests (or filter by test name)
 npm --prefix web run build && npm --prefix web test
-node --test --test-name-pattern "Accept-Language" test/web/frontend.test.mjs
+node --test --test-name-pattern "Accept-Language" test/web/sw_csp_headers.test.mjs
 
 # Run black-box Go signaling conformance suite
 node --test test/conformance/signaling_conformance.test.mjs

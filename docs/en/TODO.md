@@ -10,22 +10,19 @@
 
 ---
 
-## Track A: `v5.1` Frontend Hotspot Decomposition and Test Modularization
+## Track A: `v5.2+` Opportunistic Frontend Decomposition and Type Hygiene
 
-> Goal: With **zero wire-protocol changes and zero behavior regressions**, prioritize decomposing high-churn frontend hotspots and modularizing tests in `v5.1` Wave 3 while deferring lower-return cosmetic splits to opportunistic `v5.2+` touchpoints.
+> Goal: With **zero wire-protocol changes and zero behavior regressions**, defer remaining single-file frontend splits and helper-type cleanups to opportunistic `v5.2+` touchpoints (`fetch_router.ts` decomposition with path-preserving CSP rewriting, `PortalController` / `SandboxMountManager` extraction and core unit suites, and domain-modularized web/E2E/mobile-a11y tests shipped in `v5.1`).
 
-### 1. Service Worker and Portal Hotspot Decomposition
+### 1. Opportunistic Single-File Decomposition
 
-- **`TD-FE-01` (`v5.1` Wave 3) Decompose `web/src/sw/fetch_router.ts` (~3,000 lines)**: Split cleanly into `csp_rewriter.ts` (CSP directive/nonce rewriting, including path-qualified `backendOrigin/path` source expressions), `response_headers.ts` (status texts, header sanitization, RFC 5987), `request_headers.ts` (request header, Fetch Metadata, and WebDAV normalization), `fetch_auth.ts` (anti-CSRF gate), `gateway_pages.ts` (synthetic error & cross-origin interstitial pages), and `download_handler.ts` (sharing tunnel-dispatch helpers to remove duplication), leaving `fetch_router.ts` as a ~350–400 line orchestrator.
-- **`TD-FE-05` (`v5.1` Wave 3) Extract testable `PortalController` from `web/src/portal/app.ts` (~1,165 lines)**: Eliminate top-level module mutable globals and import-time DOM side effects by extracting `PortalController` and `SandboxMountManager`, and add unit tests for `app.ts`, `signaling_client.ts`, `stats_collector.ts`, and `sw.ts`.
 - **`TD-FE-02` (Deferred / Opportunistic `v5.2+`) Decompose `web/src/sw/session_registry.ts` (~1,950 lines)**: Opportunistically extract `enter_nonce_store.ts`, `download_token_store.ts`, `child_nav_queue.ts`, and `client_pruner.ts` with a shared bounded TTL eviction helper.
 - **`TD-FE-03` (Deferred / Opportunistic `v5.2+`) Decompose patch files (`object_embed_patch.ts`, `cookie_patch.ts`, `child_iframe_patch.ts`, `nav_patch.ts`)**: Opportunistically extract focused sub-modules (MIME/CSP allowlist, W3C CookieStore polyfill, `ChildRealmBridge` class, and download/form/worker sub-patches) when touching those files for bugs or features.
 - **`TD-FE-04` (Deferred / Opportunistic `v5.2+`) Decompose `portal/core/bridge.ts`, `sw/stream_bridge.ts`, and `portal/ui/modals.ts`**: Opportunistically split `http_bridge.ts` / `ws_bridge.ts`, `request_body.ts`, and per-dialog view modules when modifying those areas.
 
-### 2. Remaining Type Hygiene and Test Modularization
+### 2. Remaining Type Hygiene and Helper Deduplication
 
 - **`TD-FE-06` (Deferred / Opportunistic `v5.2+`) Remaining frontend helper deduplication and `RealmWindow` typing**: Following delivery of `shared/csp.ts`, `env.d.ts`, `GATEWAY_INTERNAL_HEADERS`, shared cookie path hygiene, and core IPC discriminated unions, fold remaining helper deduplication (`MessageChannel` timeout RPC wrapper, descriptor save/restore, `setIdlHandler`, and a `RealmWindow` type eliminating remaining `as unknown as` casts) into hotspot refactors.
-- **`TD-FE-08` (`v5.1` Wave 3 / Phase B) Modularize frontend test suites and eliminate legacy sleeps**: Following `_loader.mjs` memoization and the Playwright Chromium / Firefox / WebKit cross-engine smoke suite, split `test/web/frontend.test.mjs` and `test/e2e/browser_suite.test.mjs` by domain, replace legacy short `setTimeout` waits in `frontend.test.mjs` with deterministic condition waits (`waitFor` / event promises), and add mobile-viewport (390px) plus keyboard-a11y CDP assertions.
 
 ---
 
@@ -38,10 +35,9 @@
 
 ---
 
-## Track C: `v5.1` / `v5.2` Transport Security Evolution and Cross-Engine Compatibility Profiling
+## Track C: `v5.2+` Transport Security Evolution and Protocol Extensions
 
 - **`TD-SEC-01` (Trigger: `pion/webrtc/v5` GA) Upgrade P2P data-plane transport to DTLS 1.3 with hybrid post-quantum key exchange**: Upgrade `go.mod` to `pion/webrtc/v5` (bringing in `pion/dtls/v4`) so Agent negotiates **DTLS 1.3 + hybrid `X25519MLKEM768`** with modern browsers while preserving zero wire-protocol changes, zero frontend changes, and automatic DTLS 1.2 fallback to close the data-plane Harvest-Now-Decrypt-Later (HNDL) gap; add Chrome CDP E2E and `coturn` relay regression tests verifying fragmented PQ DTLS handshakes under constrained MTUs, and expose negotiated DTLS version metrics (keeping Go's default hybrid ML-KEM `CurvePreferences` intact).
-- **`TD-COMPAT-03` (`v5.1` Wave 3) Profile WebKit / Safari `libwebrtc` SCTP DataChannel streaming throughput**: Round 9 black-box testing on Playwright WebKitGTK 27.2 observed a `~1.6 s` initial stall and `~1 MB/s` paced ceiling on both HTTP binary downloads and 2.5 MiB WebSocket single messages through the gateway (while a non-gateway SW in the same engine streamed 4 MiB in 15 ms, and Chromium/Firefox showed no such ceiling); following `proxyCopyBufPool` alignment to `DefaultChunkSize` (`32760 B`), capture SCTP / `bufferedAmountLowThreshold` / window profiles on real macOS Safari and WebKitGTK to determine whether WebKit `libwebrtc` IPC pacing or flow-control tuning is actionable without side effects.
 - **`TD-COMPAT-02` (Deferred / Opportunistic `v5.2+`) Extend P2PMux Response Cookie TLV with `SameSite` flags**: Current V8 Response Cookie TLV `opFlags` carry `Secure` and `HttpOnly` only, causing browser `window.cookieStore.getAll()` to report default `sameSite: 'lax'` for server-authored cookies even though the Go `ProxyCookieJar` enforces the upstream's exact `SameSite` attribute; use reserved `opFlags` bits in a future wire-protocol revision to convey `Strict`/`Lax`/`None`.
 
 ---
