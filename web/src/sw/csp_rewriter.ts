@@ -1,0 +1,717 @@
+/**
+ * Service Worker CSP3 Directive Analyzer & Least-Privilege Rewriter
+ * - Preserves upstream CSP directives while stripping conflicting `frame-ancestors` (and
+ *   HTTP-mode `upgrade-insecure-requests`).
+ * - Rewrites exact `backendOrigin` (and `connect-src` `backendWsOrigin`) tokens to `'self'` and
+ *   path-scoped `backendOrigin/path` tokens to `${swOrigin}/path` (or `${swWsOrigin}/path` on
+ *   `connect-src`), preserving case-sensitive path restrictions with strict Fail-Closed URL guards.
+ * - Propagates or generates per-response script nonces and permits ONLY exact gateway script URLs
+ *   when upstream policies restrict scripts without `'self'`.
+ * - Keeps `object-src` / `frame-src` `blob:` synthesis strictly whole-origin-only (Fail-Closed).
+ */
+
+import { forEachCspPolicy } from '../shared/csp';
+import { toAsciiLower } from '../shared/http_headers';
+import {
+  GATEWAY_BOOT_SCRIPT_PATH,
+  resolvePatchAssetUrl,
+  resolveWorkerEsmPatchAssetUrl,
+} from './html_injector';
+
+const CSP_NONCE_TOKEN_RE = /^'nonce-([A-Za-z0-9+/=_-]{1,128})'$/i;
+
+const CSP_SOURCE_DIRECTIVES = new Set([
+  'default-src',
+  'script-src',
+  'script-src-elem',
+  'style-src',
+  'style-src-elem',
+  'img-src',
+  'font-src',
+  'connect-src',
+  'media-src',
+  'object-src',
+  'frame-src',
+  'child-src',
+  'worker-src',
+  'form-action',
+  'manifest-src',
+]);
+
+const NON_FETCH_SOURCE_KEYWORDS = new Set([
+  "'unsafe-inline'",
+  "'unsafe-eval'",
+  "'wasm-unsafe-eval'",
+  "'strict-dynamic'",
+  "'unsafe-hashes'",
+  "'report-sample'",
+]);
+
+export interface SandboxCspAnalysis {
+  hasSandbox: boolean;
+  blocksSameOriginScripts: boolean;
+  blocksSubframes: boolean;
+}
+
+function normalizeOrigin(raw: string | undefined, allowWs = false): string {
+  if (!raw) return '';
+  const cleaned = raw.endsWith('/') ? raw.slice(0, -1) : raw;
+  if (!cleaned || cleaned.includes('?') || cleaned.includes('#') || cleaned.includes('\\')) {
+    return '';
+  }
+  const schemeSep = cleaned.indexOf('://');
+  if (schemeSep <= 0) return '';
+  const afterScheme = cleaned.slice(schemeSep + 3);
+  if (!afterScheme || afterScheme.includes('/') || afterScheme.includes('@')) {
+    return '';
+  }
+  for (let i = 0; i < cleaned.length; i++) {
+    const c = cleaned.charCodeAt(i);
+    if (c <= 0x20 || c > 0x7e) return '';
+  }
+  try {
+    const u = new URL(cleaned);
+    const validProto = allowWs
+      ? u.protocol === 'ws:' || u.protocol === 'wss:'
+      : u.protocol === 'http:' || u.protocol === 'https:';
+    if (!validProto || u.username || u.password || u.pathname !== '/' || u.search || u.hash) {
+      return '';
+    }
+    const canonicalHost = toAsciiLower(u.host);
+    const rawAuthorityLower = toAsciiLower(afterScheme);
+    const defaultPort = u.protocol === 'https:' || u.protocol === 'wss:' ? '443' : '80';
+    if (
+      rawAuthorityLower !== canonicalHost &&
+      !(u.port === '' && rawAuthorityLower === `${canonicalHost}:${defaultPort}`)
+    ) {
+      return '';
+    }
+    return `${u.protocol}//${canonicalHost}`;
+  } catch {
+    return '';
+  }
+}
+
+function normalizeHttpOrigin(raw?: string): { httpOrigin: string; wsOrigin: string } {
+  const httpOrigin = normalizeOrigin(raw, false);
+  if (!httpOrigin) return { httpOrigin: '', wsOrigin: '' };
+  const wsOrigin = httpOrigin.startsWith('https://')
+    ? `wss://${httpOrigin.slice('https://'.length)}`
+    : `ws://${httpOrigin.slice('http://'.length)}`;
+  return { httpOrigin, wsOrigin };
+}
+
+function parseStrictCspUrlToken(
+  tok: string
+): { url: URL; parsedOrigin: string; rawPath: string } | null {
+  if (!tok) return null;
+  const schemeSep = tok.indexOf('://');
+  if (schemeSep <= 0 || tok.includes('?') || tok.includes('#') || tok.includes('\\')) {
+    return null;
+  }
+  // Fail-Closed: CSP3 URL source-expressions are strictly ASCII VCHAR without `;` or `,`.
+  // Rejecting non-ASCII characters across the entire token prevents UTS #46 IDNA folding
+  // (e.g. U+212A Kelvin sign) and WHATWG URL whitespace/control stripping or path encoding drift.
+  for (let i = 0; i < tok.length; i++) {
+    const c = tok.charCodeAt(i);
+    if (c <= 0x20 || c > 0x7e || c === 0x3b /* ; */ || c === 0x2c /* , */) {
+      return null;
+    }
+  }
+  const afterScheme = tok.slice(schemeSep + 3);
+  const firstSlash = afterScheme.indexOf('/');
+  const rawAuthority = firstSlash >= 0 ? afterScheme.slice(0, firstSlash) : afterScheme;
+  // Fail-Closed: block both populated (`user@host`) and empty (`@host`) userinfo prefixes.
+  if (!rawAuthority || rawAuthority.includes('@')) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(tok);
+  } catch {
+    return null;
+  }
+  if (
+    (url.protocol !== 'http:' &&
+      url.protocol !== 'https:' &&
+      url.protocol !== 'ws:' &&
+      url.protocol !== 'wss:') ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+  // Fail-Closed: require raw authority to canonically match `url.host` (or explicit default port),
+  // blocking invalid/non-canonical WHATWG URL folding (`host:`, `:0443`, `:08080`, `127.1`, `0x7f000001`).
+  const canonicalHost = toAsciiLower(url.host);
+  const rawAuthorityLower = toAsciiLower(rawAuthority);
+  const defaultPort = url.protocol === 'https:' || url.protocol === 'wss:' ? '443' : '80';
+  if (
+    rawAuthorityLower !== canonicalHost &&
+    !(url.port === '' && rawAuthorityLower === `${canonicalHost}:${defaultPort}`)
+  ) {
+    return null;
+  }
+  const parsedOrigin = `${url.protocol}//${canonicalHost}`;
+  const rawPath = firstSlash >= 0 ? afterScheme.slice(firstSlash) : '';
+  return { url, parsedOrigin, rawPath };
+}
+
+function isWhatwgDotSegment(seg: string): boolean {
+  const low = toAsciiLower(seg);
+  return (
+    low === '.' ||
+    low === '..' ||
+    low === '%2e' ||
+    low === '.%2e' ||
+    low === '%2e.' ||
+    low === '%2e%2e'
+  );
+}
+
+function isExactBackendOriginToken(tok: string, canonicalBackendOrigin: string): boolean {
+  if (!canonicalBackendOrigin) return false;
+  const parsed = parseStrictCspUrlToken(tok);
+  if (!parsed) return false;
+  if (parsed.url.protocol !== 'http:' && parsed.url.protocol !== 'https:') return false;
+  if (parsed.parsedOrigin !== canonicalBackendOrigin) return false;
+  return parsed.rawPath === '' || parsed.rawPath === '/';
+}
+
+/**
+ * Rewrites a single CSP source token referencing `backendOrigin` (or `backendWsOrigin` on
+ * `connect-src`) into `'self'` for exact origin matches or `${swOrigin}${pathname}` /
+ * `${swWsOrigin}${pathname}` for path-scoped matches while preserving exact case-sensitive paths.
+ * Rejects userinfo spoofing, suffix/port spoofing, non-canonical hosts/ports, query/fragment
+ * tokens, backslashes, and literal or percent-encoded dot-segment traversals Fail-Closed.
+ */
+export function rewriteBackendCspToken(
+  tok: string,
+  directiveName: string,
+  backendOrigin: string,
+  backendWsOrigin: string,
+  swOrigin: string,
+  swWsOrigin: string
+): string {
+  if (!backendOrigin || !tok) return tok;
+  const normBackend = normalizeHttpOrigin(backendOrigin);
+  if (!normBackend.httpOrigin) return tok;
+  const normBackendWs = normalizeOrigin(backendWsOrigin, true) || normBackend.wsOrigin;
+  const normSw = normalizeHttpOrigin(swOrigin);
+  const normSwWs = normalizeOrigin(swWsOrigin, true) || normSw.wsOrigin;
+  const normDirective = toAsciiLower(directiveName);
+
+  const parsed = parseStrictCspUrlToken(tok);
+  if (!parsed) return tok;
+
+  const { url, parsedOrigin, rawPath } = parsed;
+  const isHttpMatch =
+    (url.protocol === 'http:' || url.protocol === 'https:') &&
+    parsedOrigin === normBackend.httpOrigin;
+  const isWsMatch =
+    normDirective === 'connect-src' &&
+    Boolean(normBackendWs) &&
+    (url.protocol === 'ws:' || url.protocol === 'wss:') &&
+    parsedOrigin === normBackendWs;
+
+  if (!isHttpMatch && !isWsMatch) {
+    return tok;
+  }
+
+  // Exact origin match (with or without a single trailing slash, including normalized default ports).
+  if (rawPath === '' || rawPath === '/') {
+    return "'self'";
+  }
+
+  // Fail-Closed: do not normalize literal or percent-encoded dot-segment paths (`/.`, `/..`, `/%2e%2e/`)
+  // or any path mutated by WHATWG URL parsing, because CSP3 path-part matching is literal segment-based
+  // and collapsing dot segments could widen a restriction.
+  const rawSegs = rawPath.split('/');
+  if (rawSegs.some(isWhatwgDotSegment) || url.pathname !== rawPath || url.pathname.length <= 1) {
+    return tok;
+  }
+
+  const targetOrigin = isWsMatch ? normSwWs : normSw.httpOrigin;
+  if (!targetOrigin) {
+    return "'self'";
+  }
+  return `${targetOrigin}${rawPath}`;
+}
+
+export function hasSandboxCspDirective(cspValue: string): boolean {
+  let found = false;
+  forEachCspPolicy([cspValue], (dirs) => {
+    if (dirs.some((d) => d.name === 'sandbox')) {
+      found = true;
+      return false;
+    }
+  });
+  return found;
+}
+
+/**
+ * Analyzes one or more Content-Security-Policy header values under W3C CSP3 multi-policy
+ * intersection and first-directive-wins semantics:
+ * - `blocksSameOriginScripts`: true if ANY policy's `sandbox` omits `allow-scripts` or `allow-same-origin`.
+ * - `blocksSubframes`: true if ANY policy's effective frame directive (`frame-src` > `child-src` > `default-src`)
+ *   is empty or strictly `'none'`.
+ */
+export function analyzeSandboxCsp(cspValues: string[]): SandboxCspAnalysis {
+  let hasSandbox = false;
+  let blocksSameOriginScripts = false;
+  let blocksSubframes = false;
+
+  forEachCspPolicy(cspValues, (parsedDirs) => {
+    const dirs = new Map<string, string[]>();
+    for (const dir of parsedDirs) {
+      dirs.set(dir.name, dir.tokens.map(toAsciiLower));
+    }
+
+    const sandboxTokens = dirs.get('sandbox');
+    if (sandboxTokens !== undefined) {
+      hasSandbox = true;
+      if (!sandboxTokens.includes('allow-scripts') || !sandboxTokens.includes('allow-same-origin')) {
+        blocksSameOriginScripts = true;
+      }
+    }
+
+    const frameTokens = dirs.get('frame-src') ?? dirs.get('child-src') ?? dirs.get('default-src');
+    if (frameTokens !== undefined) {
+      const blocksInPolicy =
+        frameTokens.length === 0 || frameTokens.every((t) => t === "'none'");
+      if (blocksInPolicy) {
+        blocksSubframes = true;
+      }
+    }
+  });
+
+  return { hasSandbox, blocksSameOriginScripts, blocksSubframes };
+}
+
+/**
+ * Strips only conflicting `frame-ancestors` (and HTTP-mode `upgrade-insecure-requests`) from a
+ * no-script sandbox CSP while preserving all other directives and tokens (returns `rawValue`
+ * verbatim when neither conflicting directive is present).
+ */
+export function stripFrameAncestorsFromSandboxCsp(rawValue: string, isHttpSw: boolean): string {
+  let needsStrip = false;
+  forEachCspPolicy([rawValue], (dirs) => {
+    if (
+      dirs.some(
+        (d) => d.name === 'frame-ancestors' || (isHttpSw && d.name === 'upgrade-insecure-requests')
+      )
+    ) {
+      needsStrip = true;
+      return false;
+    }
+  });
+  if (!needsStrip) {
+    return rawValue;
+  }
+
+  const outPolicies: string[] = [];
+  forEachCspPolicy([rawValue], (dirs) => {
+    const keptDirs: string[] = [];
+    for (const dir of dirs) {
+      if (dir.name === 'frame-ancestors') continue;
+      if (isHttpSw && dir.name === 'upgrade-insecure-requests') continue;
+      keptDirs.push(dir.raw);
+    }
+    if (keptDirs.length > 0) {
+      outPolicies.push(keptDirs.join('; '));
+    }
+  });
+  return outPolicies.join(', ');
+}
+
+function generateGatewayCspNonce(): string {
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('WebCrypto getRandomValues unavailable for CSP nonce generation');
+  }
+  const buf = new Uint8Array(16);
+  crypto.getRandomValues(buf);
+  let bin = '';
+  for (let i = 0; i < buf.length; i++) {
+    bin += String.fromCharCode(buf[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function gatewayScriptSources(swOrigin?: string, forWorker = false): string[] {
+  const safeOrigin = (swOrigin || '').replace(/\/+$/, '');
+  if (!safeOrigin) return [];
+  if (forWorker) {
+    return [
+      `${safeOrigin}${resolveWorkerEsmPatchAssetUrl()}`,
+      `${safeOrigin}${resolvePatchAssetUrl()}`,
+    ];
+  }
+  return [`${safeOrigin}${GATEWAY_BOOT_SCRIPT_PATH}`, `${safeOrigin}${resolvePatchAssetUrl()}`];
+}
+
+export function extractPreferredCspNonce(cspValues: string[], forWorker = false): string | undefined {
+  let found: string | undefined;
+  for (const rawValue of cspValues) {
+    if (analyzeSandboxCsp([rawValue]).blocksSameOriginScripts) continue;
+    forEachCspPolicy([rawValue], (dirs) => {
+      const hasScriptSrc = dirs.some((d) => d.name === 'script-src');
+      const hasScriptSrcElem = dirs.some((d) => d.name === 'script-src-elem');
+      const effectiveDirName = forWorker
+        ? hasScriptSrc
+          ? 'script-src'
+          : 'default-src'
+        : hasScriptSrcElem
+          ? 'script-src-elem'
+          : hasScriptSrc
+            ? 'script-src'
+            : 'default-src';
+      for (const dir of dirs) {
+        if (dir.name === effectiveDirName) {
+          for (const tok of dir.tokens) {
+            const m = CSP_NONCE_TOKEN_RE.exec(tok);
+            if (m) {
+              found = m[1];
+              return false;
+            }
+          }
+        }
+      }
+    });
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function rewriteScriptDirectiveTokens(
+  tokens: string[],
+  state: {
+    detectedNonce: string | undefined;
+    gwSources: string[];
+    forWorker: boolean;
+  }
+): { tokens: string[]; modified: boolean } {
+  let dirNonce: string | undefined;
+  let hasSelf = false;
+  let hasWildcard = false;
+  let hasStrictDynamic = false;
+  let hasUnsafeInline = false;
+
+  for (const tok of tokens) {
+    const m = CSP_NONCE_TOKEN_RE.exec(tok);
+    if (m && !dirNonce) {
+      dirNonce = m[1];
+    }
+    const low = tok.toLowerCase();
+    if (low === "'self'") hasSelf = true;
+    else if (low === '*') hasWildcard = true;
+    else if (low === "'strict-dynamic'") hasStrictDynamic = true;
+    else if (low === "'unsafe-inline'") hasUnsafeInline = true;
+  }
+
+  if (dirNonce) {
+    const needsWorkerUrlAllowance =
+      state.forWorker &&
+      state.gwSources.length > 0 &&
+      (hasStrictDynamic || (!hasSelf && !hasWildcard));
+    if (!state.detectedNonce || state.detectedNonce === dirNonce) {
+      state.detectedNonce = dirNonce;
+      if (!needsWorkerUrlAllowance) {
+        return { tokens, modified: false };
+      }
+      const base = hasStrictDynamic
+        ? tokens.filter((tok) => tok.toLowerCase() !== "'strict-dynamic'")
+        : [...tokens];
+      base.push(...state.gwSources);
+      return { tokens: base, modified: true };
+    }
+    // Multi-header/comma-separated CSP with distinct nonces: permit the already-chosen
+    // gateway script nonce alongside this policy's nonce so injected scripts pass ALL policies.
+    const sharedTok = `'nonce-${state.detectedNonce}'`;
+    const next = hasStrictDynamic && state.forWorker
+      ? tokens.filter((tok) => tok.toLowerCase() !== "'strict-dynamic'")
+      : [...tokens];
+    if (!next.includes(sharedTok)) {
+      next.push(sharedTok);
+    }
+    if (needsWorkerUrlAllowance) {
+      next.push(...state.gwSources);
+    }
+    return { tokens: next, modified: true };
+  }
+
+  // Without `'strict-dynamic'`, existing `'self'` or `*` already permits same-origin gateway scripts.
+  if (!hasStrictDynamic && (hasSelf || hasWildcard)) {
+    return { tokens, modified: false };
+  }
+
+  // Under HTML `'strict-dynamic'`, CSP3 ignores URL host sources — generate/reuse a per-response nonce
+  // while keeping `'strict-dynamic'` intact (`'strict-dynamic'` already disables `'unsafe-inline'`).
+  if (hasStrictDynamic && !state.forWorker) {
+    if (!state.detectedNonce) {
+      state.detectedNonce = generateGatewayCspNonce();
+    }
+    const next = tokens.filter((tok) => tok.toLowerCase() !== "'none'");
+    const nonceTok = `'nonce-${state.detectedNonce}'`;
+    if (!next.includes(nonceTok)) {
+      next.push(nonceTok);
+    }
+    return { tokens: next, modified: true };
+  }
+
+  // Restricted directive (e.g. `'none'`, `https://cdn.example`, `'unsafe-inline' https://cdn.example`):
+  // strip `'none'` and permit ONLY the two exact gateway script URLs — never widening to `'self'`
+  // (which would allow arbitrary same-origin `/probe.js`) and never injecting a nonce that would
+  // disable upstream `'unsafe-inline'`.
+  const next = tokens.filter((tok) => {
+    const low = tok.toLowerCase();
+    if (low === "'none'") return false;
+    if (state.forWorker && low === "'strict-dynamic'") return false;
+    return true;
+  });
+  if (state.gwSources.length > 0) {
+    next.push(...state.gwSources);
+    return { tokens: next, modified: true };
+  }
+  if (!hasUnsafeInline) {
+    if (!state.detectedNonce) {
+      state.detectedNonce = generateGatewayCspNonce();
+    }
+    next.push(`'nonce-${state.detectedNonce}'`);
+  } else {
+    next.unshift("'self'");
+  }
+  return { tokens: next, modified: true };
+}
+
+function objectTokensPermitSameOrigin(
+  tokens: string[],
+  swOrigin?: string,
+  backendOrigin?: string
+): boolean {
+  if (tokens.length === 0) return false;
+  const swScheme = swOrigin?.startsWith('https://')
+    ? 'https:'
+    : swOrigin?.startsWith('http://')
+      ? 'http:'
+      : '';
+  const backendScheme = backendOrigin?.startsWith('https://')
+    ? 'https:'
+    : backendOrigin?.startsWith('http://')
+      ? 'http:'
+      : '';
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low === "'self'" || low === '*') return true;
+    if (swScheme && low === swScheme) return true;
+    if (backendScheme && low === backendScheme) return true;
+  }
+  return false;
+}
+
+function stripNonFetchSourceKeywords(tokens: string[]): string[] {
+  return tokens.filter((tok) => {
+    const low = tok.toLowerCase();
+    if (NON_FETCH_SOURCE_KEYWORDS.has(low)) return false;
+    if (
+      low.startsWith("'nonce-") ||
+      low.startsWith("'sha256-") ||
+      low.startsWith("'sha384-") ||
+      low.startsWith("'sha512-")
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function anyPolicyBlocksSameOriginObjects(
+  cspValues: string[],
+  opts: { swOrigin?: string; backendOrigin?: string }
+): boolean {
+  const { httpOrigin: backendOrigin } = normalizeHttpOrigin(opts.backendOrigin);
+  const { httpOrigin: swOrigin } = normalizeHttpOrigin(opts.swOrigin);
+  let blocked = false;
+  forEachCspPolicy(cspValues, (dirs) => {
+    let objectTokens: string[] | null = null;
+    let defaultTokens: string[] | null = null;
+    for (const dir of dirs) {
+      if (dir.name === 'object-src' || dir.name === 'default-src') {
+        const mapped = backendOrigin
+          ? dir.tokens.map((tok) => (isExactBackendOriginToken(tok, backendOrigin) ? "'self'" : tok))
+          : dir.tokens;
+        if (dir.name === 'object-src') objectTokens = mapped;
+        else defaultTokens = mapped;
+      }
+    }
+    const effective = objectTokens ?? defaultTokens;
+    if (effective && !objectTokensPermitSameOrigin(effective, swOrigin || opts.swOrigin, backendOrigin)) {
+      blocked = true;
+      return false;
+    }
+  });
+  return blocked;
+}
+
+/**
+ * Rewrites an upstream non-sandbox Content-Security-Policy value so upstream XSS protections
+ * remain intact while removing conflicting `frame-ancestors`, mapping exact `backendOrigin` -> `'self'`
+ * and path-scoped `backendOrigin/path` -> `${swOrigin}/path` (or `${swWsOrigin}/path` on `connect-src`),
+ * permitting `blob:` on `object-src` ONLY when upstream already allows whole-origin same-origin/backend
+ * objects (never relaxing `object-src 'none'`, path-scoped `object-src`, or `default-src 'none'`),
+ * and permitting ONLY the two exact gateway script URLs (`/boot.js` + `/assets/patch.*.js`) or a
+ * per-response CSP nonce.
+ */
+export function rewriteUpstreamCsp(
+  rawValue: string,
+  opts: {
+    swOrigin?: string;
+    backendOrigin?: string;
+    preferredNonce?: string;
+    forWorker?: boolean;
+    allowObjectBlobSynthesis?: boolean;
+  } = {}
+): { policy: string; scriptNonce?: string } {
+  const { httpOrigin: backendOrigin, wsOrigin: backendWsOrigin } = normalizeHttpOrigin(
+    opts.backendOrigin
+  );
+  const { httpOrigin: swOrigin, wsOrigin: swWsOrigin } = normalizeHttpOrigin(opts.swOrigin);
+  const effectiveSwOrigin = swOrigin || opts.swOrigin;
+  const isHttpSw = Boolean(effectiveSwOrigin && toAsciiLower(effectiveSwOrigin).startsWith('http://'));
+  const forWorker = Boolean(opts.forWorker);
+  const canSynthesizeObjectBlob =
+    !forWorker &&
+    opts.allowObjectBlobSynthesis !== false &&
+    !anyPolicyBlocksSameOriginObjects([rawValue], {
+      swOrigin: effectiveSwOrigin,
+      backendOrigin: opts.backendOrigin,
+    });
+  const state = {
+    detectedNonce: opts.preferredNonce ?? extractPreferredCspNonce([rawValue], forWorker),
+    gwSources: gatewayScriptSources(effectiveSwOrigin, forWorker),
+    forWorker,
+  };
+
+  const rewrittenPolicies: string[] = [];
+  forEachCspPolicy([rawValue], (parsedDirs) => {
+    const directives: Array<{ name: string; tokens: string[] }> = [];
+    for (const dir of parsedDirs) {
+      if (dir.name === 'frame-ancestors') continue;
+      if (isHttpSw && dir.name === 'upgrade-insecure-requests') continue;
+      directives.push({ name: dir.name, tokens: dir.tokens.slice() });
+    }
+    if (directives.length === 0) return;
+
+    const hasScriptSrc = directives.some((d) => d.name === 'script-src');
+    const hasScriptSrcElem = directives.some((d) => d.name === 'script-src-elem');
+
+    // First rewrite backendOrigin / backendOrigin/path tokens on source directives so effective
+    // object-src / frame-src checks see the post-rewrite origins consistently regardless of ordering.
+    for (const dir of directives) {
+      if (CSP_SOURCE_DIRECTIVES.has(dir.name) && backendOrigin) {
+        dir.tokens = dir.tokens.map((tok) =>
+          rewriteBackendCspToken(tok, dir.name, backendOrigin, backendWsOrigin, swOrigin, swWsOrigin)
+        );
+      }
+    }
+
+    const objectDir = directives.find((d) => d.name === 'object-src');
+    const frameDir = directives.find((d) => d.name === 'frame-src');
+    const childDir = directives.find((d) => d.name === 'child-src');
+    const defaultDir = directives.find((d) => d.name === 'default-src');
+    const effectiveObjectDir = objectDir ?? defaultDir;
+    const effectiveFrameDir = frameDir ?? childDir ?? defaultDir;
+
+    const renderedDirs: string[] = [];
+    let synthesizedScriptDir: { name: string; tokens: string[] } | null = null;
+    let synthesizedObjectDir: { name: string; tokens: string[] } | null = null;
+    let synthesizedFrameDir: { name: string; tokens: string[] } | null = null;
+
+    // F-06: Preserve upstream `object-src` / `frame-src` security while allowing `object_embed_patch.ts`
+    // `blob:` rendering ONLY when upstream already permits whole-origin same-origin/backend object loads
+    // across ALL policies in the response (Chromium checks both `object-src` and `frame-src` for document
+    // `<object>` such as SVG; never relax upstream `object-src 'none'`, `frame-src 'none'`, or `default-src 'none'`).
+    if (
+      canSynthesizeObjectBlob &&
+      effectiveObjectDir &&
+      objectTokensPermitSameOrigin(effectiveObjectDir.tokens, effectiveSwOrigin, backendOrigin)
+    ) {
+      if (!effectiveObjectDir.tokens.some((tok) => tok.toLowerCase() === 'blob:')) {
+        if (objectDir) {
+          objectDir.tokens = [...objectDir.tokens, 'blob:'];
+        } else {
+          synthesizedObjectDir = {
+            name: 'object-src',
+            tokens: [...stripNonFetchSourceKeywords(effectiveObjectDir.tokens), 'blob:'],
+          };
+        }
+      }
+      if (
+        effectiveFrameDir &&
+        objectTokensPermitSameOrigin(effectiveFrameDir.tokens, effectiveSwOrigin, backendOrigin) &&
+        !effectiveFrameDir.tokens.some((tok) => tok.toLowerCase() === 'blob:')
+      ) {
+        if (frameDir) {
+          frameDir.tokens = [...frameDir.tokens, 'blob:'];
+        } else {
+          synthesizedFrameDir = {
+            name: 'frame-src',
+            tokens: [...stripNonFetchSourceKeywords(effectiveFrameDir.tokens), 'blob:'],
+          };
+        }
+      }
+    }
+
+    for (const dir of directives) {
+      let tokens = dir.tokens;
+
+      if (
+        dir.name === 'default-src' &&
+        (state.forWorker ? !hasScriptSrc : !hasScriptSrc && !hasScriptSrcElem)
+      ) {
+        // Keep `default-src` untouched (never relax `default-src 'none'` into `default-src 'self'`
+        // which would open img-src/object-src/frame-src/connect-src). Synthesize a minimal
+        // `script-src-elem` (HTML) or `script-src` (Workers, where importScripts ignores script-src-elem).
+        const res = rewriteScriptDirectiveTokens(tokens, state);
+        if (res.modified) {
+          synthesizedScriptDir = {
+            name: state.forWorker ? 'script-src' : 'script-src-elem',
+            tokens: res.tokens,
+          };
+        }
+      } else if (
+        state.forWorker
+          ? dir.name === 'script-src'
+          : dir.name === 'script-src-elem' || (dir.name === 'script-src' && !hasScriptSrcElem)
+      ) {
+        const res = rewriteScriptDirectiveTokens(tokens, state);
+        tokens = res.tokens;
+      }
+
+      const deduped: string[] = [];
+      for (const tok of tokens) {
+        if (!deduped.includes(tok)) deduped.push(tok);
+      }
+      renderedDirs.push(deduped.length > 0 ? `${dir.name} ${deduped.join(' ')}` : dir.name);
+    }
+
+    for (const synth of [synthesizedScriptDir, synthesizedObjectDir, synthesizedFrameDir]) {
+      if (!synth) continue;
+      const deduped: string[] = [];
+      for (const tok of synth.tokens) {
+        if (!deduped.includes(tok)) deduped.push(tok);
+      }
+      renderedDirs.push(`${synth.name} ${deduped.join(' ')}`);
+    }
+
+    if (renderedDirs.length > 0) {
+      rewrittenPolicies.push(renderedDirs.join('; '));
+    }
+  });
+
+  return {
+    policy: rewrittenPolicies.join(', '),
+    scriptNonce: state.detectedNonce,
+  };
+}
