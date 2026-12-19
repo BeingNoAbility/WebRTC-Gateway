@@ -39,6 +39,7 @@
 
 - **`TD-SEC-01`（触发条件：`pion/webrtc/v5` 正式 GA）P2P 数据面升级至 DTLS 1.3 与混合后量子密钥交换**：升级 `go.mod` 至 `pion/webrtc/v5`（引入 `pion/dtls/v4`），在保持线协议零变更、前端零改动及向后兼容 DTLS 1.2 自动回退的前提下，与现代浏览器协商 **DTLS 1.3 + 混合 `X25519MLKEM768`**，消除数据面“先截获、后解密（HNDL）”暴露面；补充 Chrome CDP E2E 与 `coturn` 中继场景测试，验证较大后量子握手分片在受限 MTU 下的建联稳定性，并新增 DTLS 协商版本监控指标（保持 Go 默认混合 ML-KEM `CurvePreferences` 不被覆写）。
 - **`TD-COMPAT-02`（延后 / 按需 `v5.2+`）P2PMux 响应 Cookie TLV 扩展 `SameSite` 标志位**：当前 V8 响应 Cookie TLV `opFlags` 仅保留 `Secure`/`HttpOnly` 标志位，导致浏览器侧 `window.cookieStore.getAll()` 对服务端下发条目统一默认显示 `sameSite: 'lax'`（Go `ProxyCookieJar` 侧已严格按上游真实 `SameSite` 规则执行）；在后续线协议演进时利用保留位透传 `Strict`/`Lax`/`None` 状态。
+- **`TD-COMPAT-04`（延后 / 按需 `v5.2+`）动态 `about:blank` / `about:srcdoc` 子帧 `<form>` 与 `<a>` 导航补丁覆盖**：涉及模块 `web/src/patch/child_iframe_patch.ts` 与 `web/src/patch/nav_patch.ts`；在后续按需拆解 `child_iframe_patch.ts`（`TD-FE-03`）时，将跨 Realm 桥接从脚本请求/Worker/Cookie 扩展至动态 `about:blank` / `about:srcdoc` 子帧内的 `<form>`、`<a>` 与 `window.open` 防泄密与目标分类逻辑，并补齐三引擎回归测试。
 
 ---
 
