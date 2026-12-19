@@ -37,13 +37,15 @@ type HTTPProxyOptions struct {
 	SNI                string
 	ProxyURL           *url.URL
 	CustomTransport    http.RoundTripper // Optional in-process RoundTripper (used by os.Root static adapter)
+	OnUpstreamError    func()            // Optional lock-free hook invoked on upstream transport/502 errors
 }
 
 // HTTPProxy reverse-proxies P2PMux V8 HTTP streams strictly to the Agent's single configured target.
 type HTTPProxy struct {
-	policy     *DestinationPolicy
-	client     *http.Client
-	errLogGate errorLogGate
+	policy          *DestinationPolicy
+	client          *http.Client
+	errLogGate      errorLogGate
+	onUpstreamError func()
 }
 
 func NewHTTPProxy(opts HTTPProxyOptions) (*HTTPProxy, error) {
@@ -82,8 +84,9 @@ func NewHTTPProxy(opts HTTPProxyOptions) (*HTTPProxy, error) {
 	}
 
 	return &HTTPProxy{
-		policy: opts.Policy,
-		client: &http.Client{Transport: targetTr, CheckRedirect: noRedirect},
+		policy:          opts.Policy,
+		client:          &http.Client{Transport: targetTr, CheckRedirect: noRedirect},
+		onUpstreamError: opts.OnUpstreamError,
 	}, nil
 }
 
@@ -219,6 +222,9 @@ func (p *HTTPProxy) HandleStream(
 		if stream.Context().Err() != nil {
 			return
 		}
+		if p.onUpstreamError != nil {
+			p.onUpstreamError()
+		}
 		logUpstreamFailure(&p.errLogGate, "HTTPProxy", p.policy.TargetHostPort, err)
 		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream request failed", rollbackDeltas)
 		return
@@ -283,6 +289,9 @@ func (p *HTTPProxy) HandleStream(
 		}
 		if allSupported {
 			if len(ceTokens) > maxStackedContentEncodings {
+				if p.onUpstreamError != nil {
+					p.onUpstreamError()
+				}
 				p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream response has too many Content-Encoding layers", cookieDeltas)
 				return
 			}
@@ -297,6 +306,9 @@ func (p *HTTPProxy) HandleStream(
 		if derr != nil {
 			if stream.Context().Err() != nil {
 				return
+			}
+			if p.onUpstreamError != nil {
+				p.onUpstreamError()
 			}
 			p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream compressed response invalid", cookieDeltas)
 			return
@@ -373,6 +385,9 @@ func (p *HTTPProxy) HandleStream(
 		respFlags |= protocol.RespFlagDecompressGzip
 	}
 	if resp.StatusCode < 100 || resp.StatusCode > 599 {
+		if p.onUpstreamError != nil {
+			p.onUpstreamError()
+		}
 		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "invalid upstream HTTP status", cookieDeltas)
 		return
 	}
@@ -385,6 +400,9 @@ func (p *HTTPProxy) HandleStream(
 	cookieEntries := prepareResponseCookieEntries(cookieDeltas)
 	respTLV, err := encodeBoundedResponseHeaders(statusCode, respFlags, outFields, cookieEntries)
 	if err != nil {
+		if p.onUpstreamError != nil {
+			p.onUpstreamError()
+		}
 		msg := "upstream response headers exceed gateway limit"
 		if errors.Is(err, protocol.ErrTLVTooLarge) {
 			msg = "upstream response headers exceed gateway limit (64 KiB)"

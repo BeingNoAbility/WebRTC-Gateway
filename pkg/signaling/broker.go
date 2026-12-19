@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,11 +237,11 @@ func (b *SignalBroker) persistBoundKeys(ver uint64, snapshot map[string]persiste
 	}
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
-		log.Printf("[Signal] Marshal bound keys failed: %v", err)
+		slog.Error("Marshal bound keys failed", "component", "signal", "err", err)
 		return
 	}
 	if err := b.boundKeysStore.Save(ver, raw); err != nil {
-		log.Printf("[Signal] Persist bound keys failed: %v", err)
+		slog.Error("Persist bound keys failed", "component", "signal", "err", err)
 	}
 }
 

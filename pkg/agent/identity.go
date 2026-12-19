@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -62,7 +62,8 @@ func loadIdentityFromFile(cleanPath, origPath string) (*Identity, error) {
 	defer f.Close()
 	if runtime.GOOS != "windows" {
 		if fi, serr := f.Stat(); serr == nil && fi.Mode().Perm()&0077 != 0 {
-			log.Printf("[Agent] WARNING: identity key %q has overly broad permissions (%04o); recommend chmod 0600", origPath, fi.Mode().Perm())
+			slog.Warn("Identity key has overly broad permissions; recommend chmod 0600",
+				"component", "agent", "path", origPath, "mode", fmt.Sprintf("%04o", fi.Mode().Perm()))
 		}
 	}
 	raw, err := io.ReadAll(f)

@@ -19,8 +19,7 @@ function shortHash(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 10);
 }
 
-function writeHashedAsset(srcPath, baseName, ext, subDir = '') {
-  const data = fs.readFileSync(srcPath);
+function writeHashedBuffer(data, baseName, ext, subDir = '') {
   const hash = shortHash(data);
   const hashedName = `${baseName}.${hash}.${ext}`;
   const targetDir = subDir ? path.join(gwDir, subDir) : gwDir;
@@ -28,7 +27,7 @@ function writeHashedAsset(srcPath, baseName, ext, subDir = '') {
   return subDir ? `/__p2p_gw__/${subDir}/${hashedName}` : `/__p2p_gw__/${hashedName}`;
 }
 
-function finalizeHtmlAndManifest(isWatch) {
+async function finalizeHtmlAndManifest(isWatch) {
   if (fs.existsSync('src/favicon.svg')) {
     fs.copyFileSync('src/favicon.svg', path.join(outdir, 'favicon.svg'));
   }
@@ -37,16 +36,24 @@ function finalizeHtmlAndManifest(isWatch) {
   let portalCSS = '/__p2p_gw__/portal.css';
   let bridgeJS = '/__p2p_gw__/assets/bridge.js';
   let patchJS = '/__p2p_gw__/assets/patch.js';
+  let workerEsmPatchJS = '/__p2p_gw__/assets/worker_esm_patch.js';
   const swJS = '/__p2p_gw__/sw.js';
 
-  if (isWatch) {
-    if (fs.existsSync('src/portal/portal.css')) {
-      fs.copyFileSync('src/portal/portal.css', path.join(gwDir, 'portal.css'));
+  if (fs.existsSync('src/portal/portal.css')) {
+    const rawCss = fs.readFileSync('src/portal/portal.css', 'utf8');
+    const transformed = await esbuild.transform(rawCss, {
+      loader: 'css',
+      minify: !isWatch,
+    });
+    const cssBytes = Buffer.from(transformed.code, 'utf8');
+    if (isWatch) {
+      fs.writeFileSync(path.join(gwDir, 'portal.css'), cssBytes);
+    } else {
+      portalCSS = writeHashedBuffer(cssBytes, 'portal', 'css');
     }
-  } else {
-    if (fs.existsSync('src/portal/portal.css')) {
-      portalCSS = writeHashedAsset('src/portal/portal.css', 'portal', 'css');
-    }
+  }
+
+  if (!isWatch) {
     const renameToHashed = (name, subDir = '') => {
       const targetDir = subDir ? path.join(gwDir, subDir) : gwDir;
       const rawPath = path.join(targetDir, `${name}.js`);
@@ -58,6 +65,7 @@ function finalizeHtmlAndManifest(isWatch) {
     portalJS = renameToHashed('portal');
     bridgeJS = renameToHashed('bridge', 'assets');
     patchJS = renameToHashed('patch', 'assets');
+    workerEsmPatchJS = renameToHashed('worker_esm_patch', 'assets');
   }
 
   const manifest = {
@@ -65,6 +73,7 @@ function finalizeHtmlAndManifest(isWatch) {
     portal_css: portalCSS,
     bridge_js: bridgeJS,
     patch_js: patchJS,
+    worker_esm_patch_js: workerEsmPatchJS,
     sw_js: swJS,
   };
   fs.writeFileSync(path.join(gwDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
@@ -89,6 +98,82 @@ function finalizeHtmlAndManifest(isWatch) {
   }
 }
 
+function watchStaticSourceAssets() {
+  // Watch parent directories rather than individual file paths so atomic rename-replace saves
+  // (Vim/VS Code/editors) never detach Linux inotify watchers from the replaced inode.
+  const watchedDirs = new Map([
+    ['src', new Set(['index.html', 'favicon.svg'])],
+    [path.join('src', 'bridge'), new Set(['bridge.html'])],
+    [path.join('src', 'portal'), new Set(['portal.css'])],
+  ]);
+
+  let timer = null;
+  let syncing = false;
+  let pendingResync = false;
+  let closed = false;
+  const watchers = [];
+
+  const runSync = async () => {
+    if (closed) return;
+    if (syncing) {
+      pendingResync = true;
+      return;
+    }
+    syncing = true;
+    try {
+      do {
+        pendingResync = false;
+        await finalizeHtmlAndManifest(true);
+      } while (pendingResync && !closed);
+    } catch (err) {
+      console.error('[watch] Failed to sync static HTML/CSS/SVG assets:', err);
+    } finally {
+      syncing = false;
+    }
+  };
+
+  const scheduleSync = () => {
+    if (closed) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void runSync();
+    }, 50);
+  };
+
+  for (const [dir, targetNames] of watchedDirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      const watcher = fs.watch(dir, (_eventType, filename) => {
+        if (!filename || targetNames.has(String(filename))) {
+          scheduleSync();
+        }
+      });
+      watcher.on('error', (err) => {
+        console.error(`[watch] Watcher error on ${dir}:`, err);
+      });
+      watchers.push(watcher);
+    } catch (err) {
+      console.error(`[watch] Unable to watch ${dir}:`, err);
+    }
+  }
+
+  return () => {
+    closed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    for (const watcher of watchers) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
+
 async function build() {
   const isWatch = process.argv.includes('--watch');
 
@@ -97,7 +182,10 @@ async function build() {
   };
 
   const portalOptions = {
-    entryPoints: { portal: 'src/portal/app.ts' },
+    entryPoints: {
+      portal: 'src/portal/app.ts',
+      'assets/worker_esm_patch': 'src/patch/worker_esm_patch.ts',
+    },
     bundle: true,
     outdir: gwDir,
     format: 'esm',
@@ -125,18 +213,30 @@ async function build() {
   };
 
   if (isWatch) {
-    finalizeHtmlAndManifest(true);
+    await finalizeHtmlAndManifest(true);
+    const stopStaticWatch = watchStaticSourceAssets();
     const [portalCtx, classicCtx] = await Promise.all([
       esbuild.context(portalOptions),
       esbuild.context(classicOptions),
     ]);
     await Promise.all([portalCtx.watch(), classicCtx.watch()]);
+    let shuttingDown = false;
+    const shutdown = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      stopStaticWatch();
+      void Promise.all([portalCtx.dispose(), classicCtx.dispose()])
+        .catch(() => {})
+        .finally(() => process.exit(0));
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
     console.log(`Watching web assets (${appVersion})...`);
     return;
   }
 
   await Promise.all([esbuild.build(portalOptions), esbuild.build(classicOptions)]);
-  finalizeHtmlAndManifest(false);
+  await finalizeHtmlAndManifest(false);
   console.log(`Web build completed successfully (${appVersion}).`);
 }
 

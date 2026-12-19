@@ -111,7 +111,15 @@ func (t *AuthLockoutTable) pruneExpiredLocked(now time.Time) {
 // Returns (false, retryAfter) when the key is locked, the locked table is saturated,
 // or the global failure sliding window is exhausted.
 func (t *AuthLockoutTable) Allow(rawIP string, now time.Time) (bool, time.Duration) {
-	key := RateLimitKey(rawIP)
+	return t.AllowKey(RateLimitKey(rawIP), now)
+}
+
+// AllowKey reports whether an already-normalized key (such as an IP key or composite
+// AuthScopeKey) may attempt authentication at now without re-parsing it as an IP address.
+func (t *AuthLockoutTable) AllowKey(key string, now time.Time) (bool, time.Duration) {
+	if key == "" {
+		key = "_unknown_"
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -139,14 +147,23 @@ func (t *AuthLockoutTable) Allow(rawIP string, now time.Time) (bool, time.Durati
 // RecordFailure increments failure tracking for rawIP at now and returns true if the key
 // is now locked out or the lockout table is saturated.
 func (t *AuthLockoutTable) RecordFailure(rawIP string, now time.Time) bool {
-	key := RateLimitKey(rawIP)
+	return t.RecordFailureKey(RateLimitKey(rawIP), now)
+}
+
+// RecordFailureKey increments failure tracking for an already-normalized key at now
+// without re-parsing it as an IP address, returning true if the key is now locked out
+// or the lockout table is saturated.
+func (t *AuthLockoutTable) RecordFailureKey(key string, now time.Time) bool {
+	if key == "" {
+		key = "_unknown_"
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.pruneExpiredLocked(now)
 
-	// Check alreadyLocked BEFORE recording into globalRing so a single locked-out IP cannot
-	// keep pumping the global sliding ring and DoS legitimate users from other IPs.
+	// Check alreadyLocked BEFORE recording into globalRing so a single locked-out key cannot
+	// keep pumping the global sliding ring and DoS legitimate users from other keys.
 	if _, alreadyLocked := t.locked[key]; alreadyLocked {
 		return true
 	}
@@ -210,7 +227,15 @@ func (t *AuthLockoutTable) RecordFailure(rawIP string, now time.Time) bool {
 
 // Reset clears any pending or active lockout entry for rawIP upon successful authentication.
 func (t *AuthLockoutTable) Reset(rawIP string) {
-	key := RateLimitKey(rawIP)
+	t.ResetKey(RateLimitKey(rawIP))
+}
+
+// ResetKey clears any pending or active lockout entry for an already-normalized key
+// without re-parsing it as an IP address.
+func (t *AuthLockoutTable) ResetKey(key string) {
+	if key == "" {
+		key = "_unknown_"
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 

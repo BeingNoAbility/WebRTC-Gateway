@@ -9,8 +9,8 @@
  *   total live blobs) and revokes them on replacement, DOM removal, CSP denial, or non-persisted `pagehide`.
  */
 
+import { forEachCspPolicy, parseCspPolicy } from '../shared/csp';
 import {
-  ASCII_WS_SPLIT_RE,
   parseEffectiveMime,
   splitHeaderOutsideQuotes,
   toAsciiLower,
@@ -75,18 +75,11 @@ export function cspPolicyBlocksObjectBlob(originalPolicy: string, blockedURI: st
   if (!policy) return false;
   let objectTokens: string[] | null = null;
   let defaultTokens: string[] | null = null;
-  const seen = new Set<string>();
-  for (const rawDir of policy.split(';')) {
-    const trimmed = trimAscii(rawDir);
-    if (!trimmed) continue;
-    const parts = trimmed.split(ASCII_WS_SPLIT_RE);
-    const name = toAsciiLower(parts[0]);
-    if (seen.has(name)) continue;
-    seen.add(name);
-    if (name === 'object-src') {
-      objectTokens = parts.slice(1).map(toAsciiLower);
-    } else if (name === 'default-src') {
-      defaultTokens = parts.slice(1).map(toAsciiLower);
+  for (const dir of parseCspPolicy(policy)) {
+    if (dir.name === 'object-src') {
+      objectTokens = dir.tokens.map(toAsciiLower);
+    } else if (dir.name === 'default-src') {
+      defaultTokens = dir.tokens.map(toAsciiLower);
     }
   }
   const effective = objectTokens ?? defaultTokens;
@@ -243,24 +236,19 @@ export function cspRestrictsFrameAncestors(
 ): boolean {
   const value = trimAscii(rawCsp || '');
   if (!value) return false;
-  for (const rawPolicy of value.split(',')) {
-    const seen = new Set<string>();
-    for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = trimAscii(rawDir);
-      if (!trimmed) continue;
-      const parts = trimmed.split(ASCII_WS_SPLIT_RE);
-      const name = toAsciiLower(parts[0]);
-      if (seen.has(name)) continue;
-      seen.add(name);
-      if (name === 'frame-ancestors') {
-        const tokens = parts.slice(1).map(toAsciiLower);
+  let restricted = false;
+  forEachCspPolicy([value], (dirs) => {
+    for (const dir of dirs) {
+      if (dir.name === 'frame-ancestors') {
+        const tokens = dir.tokens.map(toAsciiLower);
         if (!frameAncestorsPermitsSameOrigin(tokens, pageScheme, pageOrigin)) {
-          return true;
+          restricted = true;
+          return false;
         }
       }
     }
-  }
-  return false;
+  });
+  return restricted;
 }
 
 /**
@@ -279,36 +267,31 @@ export function cspRestrictsActiveObjectBlob(
 ): boolean {
   const value = trimAscii(rawCsp || '');
   if (!value) return false;
-  for (const rawPolicy of value.split(',')) {
-    const seen = new Set<string>();
-    for (const rawDir of rawPolicy.split(';')) {
-      const trimmed = trimAscii(rawDir);
-      if (!trimmed) continue;
-      const parts = trimmed.split(ASCII_WS_SPLIT_RE);
-      const name = toAsciiLower(parts[0]);
-      // W3C CSP3 §2.2.1: duplicate directive names within a single policy are ignored (first wins).
-      if (seen.has(name)) continue;
-      seen.add(name);
-      if (NON_RESTRICTIVE_OBJECT_CSP_DIRECTIVES.has(name)) {
+  let restricted = false;
+  forEachCspPolicy([value], (dirs) => {
+    for (const dir of dirs) {
+      if (NON_RESTRICTIVE_OBJECT_CSP_DIRECTIVES.has(dir.name)) {
         continue;
       }
-      if (name === 'frame-ancestors') {
-        const tokens = parts.slice(1).map(toAsciiLower);
+      if (dir.name === 'frame-ancestors') {
+        const tokens = dir.tokens.map(toAsciiLower);
         if (frameAncestorsPermitsSameOrigin(tokens, pageScheme, pageOrigin)) {
           continue;
         }
-        return true;
+        restricted = true;
+        return false;
       }
-      if (name === 'object-src') {
-        const tokens = parts.slice(1).map(toAsciiLower);
+      if (dir.name === 'object-src') {
+        const tokens = dir.tokens.map(toAsciiLower);
         if (tokens.length === 2 && tokens[0] === 'blob:' && tokens[1] === 'data:') {
           continue;
         }
       }
-      return true;
+      restricted = true;
+      return false;
     }
-  }
-  return false;
+  });
+  return restricted;
 }
 
 export type ObjectEmbedResponseValidation =

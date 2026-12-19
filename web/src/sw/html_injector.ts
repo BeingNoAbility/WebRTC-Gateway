@@ -35,11 +35,19 @@ const SAFE_NONCE_RE = /^[A-Za-z0-9+/=_-]{1,128}$/;
 export const GATEWAY_BOOT_SCRIPT_PATH = '/__p2p_gw__/boot.js';
 
 export function resolvePatchAssetUrl(): string {
-  const injected = (globalThis as { __P2P_GW_PATCH_URL__?: unknown }).__P2P_GW_PATCH_URL__;
+  const injected: unknown = globalThis.__P2P_GW_PATCH_URL__;
   if (typeof injected === 'string' && injected.startsWith('/__p2p_gw__/')) {
     return injected;
   }
   return '/__p2p_gw__/assets/patch.js';
+}
+
+export function resolveWorkerEsmPatchAssetUrl(): string {
+  const injected: unknown = globalThis.__P2P_GW_WORKER_ESM_PATCH_URL__;
+  if (typeof injected === 'string' && injected.startsWith('/__p2p_gw__/')) {
+    return injected;
+  }
+  return '/__p2p_gw__/assets/worker_esm_patch.js';
 }
 
 export function pruneAndBoundBootConfig(cfg: PatchInjectConfig, now = Date.now()): PatchInjectConfig {
@@ -760,45 +768,227 @@ export function createHtmlInjectorTransform(
   });
 }
 
+function isJsLineTerminator(c: number): boolean {
+  return c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029;
+}
+
+function isJsWhitespace(c: number): boolean {
+  return (
+    c === 0x20 || c === 0x09 || c === 0x0b || c === 0x0c || c === 0x00a0 || c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff ||
+    isJsLineTerminator(c)
+  );
+}
+
+function isJsIdentPart(c: number): boolean {
+  // Include `\` (0x5c) so UnicodeEscapeSequence identifiers (`in\u0061`) are never split as `in`.
+  return (
+    !isJsWhitespace(c) &&
+    ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) ||
+      c === 0x5f || c === 0x24 || c === 0x5c || c >= 0x80)
+  );
+}
+
+function skipToLineEnd(s: string, i: number): number {
+  while (i < s.length && !isJsLineTerminator(s.charCodeAt(i))) i++;
+  return i;
+}
+
+function consumeLineBreak(s: string, i: number): number {
+  if (i >= s.length) return i;
+  const c = s.charCodeAt(i);
+  if (c === 0x0d && i + 1 < s.length && s.charCodeAt(i + 1) === 0x0a) return i + 2;
+  return isJsLineTerminator(c) ? i + 1 : i;
+}
+
+function consumeAfterSemicolon(s: string, semiPos: number): number {
+  let i = semiPos + 1;
+  while (i < s.length && isJsWhitespace(s.charCodeAt(i)) && !isJsLineTerminator(s.charCodeAt(i))) i++;
+  return consumeLineBreak(s, i);
+}
+
+function skipBlockComment(s: string, start: number): { end: number; hasLineBreak: boolean } {
+  let i = start + 2;
+  let hasLineBreak = false;
+  while (i + 1 < s.length && !(s.charCodeAt(i) === 0x2a && s.charCodeAt(i + 1) === 0x2f)) {
+    if (isJsLineTerminator(s.charCodeAt(i))) hasLineBreak = true;
+    i++;
+  }
+  return { end: i + 1 < s.length ? i + 2 : s.length, hasLineBreak };
+}
+
+function skipWsAndComments(s: string, i: number, atLineStart = false): number {
+  while (i < s.length) {
+    const c = s.charCodeAt(i);
+    if (isJsWhitespace(c)) {
+      if (isJsLineTerminator(c)) atLineStart = true;
+      i++;
+    } else if (c === 0x2f && s.startsWith('//', i)) {
+      i = skipToLineEnd(s, i + 2);
+    } else if (c === 0x2f && s.startsWith('/*', i)) {
+      const blk = skipBlockComment(s, i);
+      if (blk.hasLineBreak) atLineStart = true;
+      i = blk.end;
+    } else if (c === 0x3c && s.startsWith('<!--', i)) {
+      i = skipToLineEnd(s, i + 4);
+    } else if (atLineStart && c === 0x2d && s.startsWith('-->', i)) {
+      i = skipToLineEnd(s, i + 3);
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+const CONTINUING_EXPR_PUNCT = '.([`?*/%,:=&|^<>';
+
+function continuesStringExpression(s: string, pos: number): boolean {
+  if (pos >= s.length) return false;
+  const ch = s[pos];
+  if (CONTINUING_EXPR_PUNCT.includes(ch)) return true;
+  if (ch === '+' || ch === '-') return !(pos + 1 < s.length && s[pos + 1] === ch);
+  if (ch === '!') return pos + 1 < s.length && s[pos + 1] === '=';
+  if (s.startsWith('in', pos) && (pos + 2 >= s.length || !isJsIdentPart(s.charCodeAt(pos + 2)))) {
+    return true;
+  }
+  return s.startsWith('instanceof', pos) && (pos + 10 >= s.length || !isJsIdentPart(s.charCodeAt(pos + 10)));
+}
+
 /**
- * Injects Web Worker bootstrap URL rewrite helper while preserving leading `'use strict';`
- * and UTF-8 BOM. Supports BOTH Classic Workers (`importScripts`) AND ES Module Workers.
+ * Finds the safe worker bootstrap insertion offset:
+ * - ESM (`isModule === true`): right after leading BOM + ES2023 `#!` hashbang.
+ * - Classic (`isModule === false`): also preserves consecutive ECMA-262 directive prologue
+ *   strings while rejecting multiline non-directive expressions (`"use strict"\nin\u00a0{}`).
+ */
+function findWorkerBootstrapInsertOffset(source: string, isModule = false): number {
+  const n = source.length;
+  let pos = source.charCodeAt(0) === 0xfeff ? 1 : 0;
+  if (source.startsWith('#!', pos)) {
+    pos = consumeLineBreak(source, skipToLineEnd(source, pos + 2));
+  }
+  if (isModule) return pos;
+
+  let insertAt = pos;
+  let cursor = pos;
+  let atLineStart = true;
+  while (cursor < n) {
+    const strStart = skipWsAndComments(source, cursor, atLineStart);
+    if (strStart >= n) break;
+    const quote = source.charCodeAt(strStart);
+    if (quote !== 0x27 && quote !== 0x22) break;
+
+    let k = strStart + 1;
+    let closed = false;
+    while (k < n) {
+      const sc = source.charCodeAt(k);
+      if (sc === 0x5c) {
+        k += k + 2 < n && source.charCodeAt(k + 1) === 0x0d && source.charCodeAt(k + 2) === 0x0a ? 3 : 2;
+      } else if (sc === quote) {
+        k++;
+        closed = true;
+        break;
+      } else if (sc === 0x0a || sc === 0x0d) {
+        break;
+      } else {
+        k++;
+      }
+    }
+    if (!closed) break;
+
+    let hasLineBreak = false;
+    while (k < n) {
+      const c = source.charCodeAt(k);
+      if (isJsWhitespace(c) && !isJsLineTerminator(c)) {
+        k++;
+      } else if (c === 0x2f && source.startsWith('/*', k)) {
+        const blk = skipBlockComment(source, k);
+        k = blk.end;
+        if (blk.hasLineBreak) {
+          hasLineBreak = true;
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+
+    let stmtEnd = n;
+    let endedWithSemi = false;
+    if (k < n && !hasLineBreak) {
+      const term = source.charCodeAt(k);
+      if (term === 0x3b) {
+        endedWithSemi = true;
+        stmtEnd = consumeAfterSemicolon(source, k);
+      } else if (isJsLineTerminator(term)) {
+        hasLineBreak = true;
+        stmtEnd = consumeLineBreak(source, k);
+      } else if ((term === 0x2f && source.startsWith('//', k)) || (term === 0x3c && source.startsWith('<!--', k))) {
+        hasLineBreak = true;
+        stmtEnd = consumeLineBreak(source, skipToLineEnd(source, k + (term === 0x2f ? 2 : 4)));
+      } else {
+        break;
+      }
+    } else if (hasLineBreak) {
+      stmtEnd = k;
+    }
+
+    if (!endedWithSemi && hasLineBreak) {
+      const nextPos = skipWsAndComments(source, stmtEnd, true);
+      if (nextPos < n && source.charCodeAt(nextPos) === 0x3b) {
+        stmtEnd = consumeAfterSemicolon(source, nextPos);
+        endedWithSemi = true;
+      } else if (nextPos < n && continuesStringExpression(source, nextPos)) {
+        break;
+      }
+    }
+
+    insertAt = stmtEnd;
+    cursor = stmtEnd;
+    atLineStart =
+      (hasLineBreak && !endedWithSemi) ||
+      (stmtEnd > 0 && isJsLineTerminator(source.charCodeAt(stmtEnd - 1)));
+  }
+  return insertAt;
+}
+
+/**
+ * Injects Web Worker bootstrap URL rewrite helper while preserving BOM, `#!` hashbang, and
+ * (for Classic Workers) ECMA-262 directive prologues:
+ * - ESM (`opts?.isModule === true`): static `import` of hashed `worker_esm_patch.<hash>.js` with
+ *   optional `#p2p_b=<encodedBackendOrigin>` fragment (stripped over HTTP, CSP3 exact-path safe).
+ * - Classic (`!opts?.isModule`): initializes `__P2P_GW_WORKER_CFG__` and loads `patch.<hash>.js`.
  */
 export function injectWorkerBootstrap(
   source: string,
   sandboxOrigin: string,
-  cfg: Pick<PatchInjectConfig, 'backendOrigin'>
+  cfg: Pick<PatchInjectConfig, 'backendOrigin'>,
+  opts?: { isModule?: boolean }
 ): string {
   const safeOrigin = sandboxOrigin.replace(/\/+$/, '');
-  const backendOriginJson = JSON.stringify(cfg.backendOrigin || '');
-  const safeOriginJson = JSON.stringify(safeOrigin);
-  const patchUrlJson = JSON.stringify(`${safeOrigin}${resolvePatchAssetUrl()}`);
+  const isModule = Boolean(opts?.isModule);
+  let preamble: string;
+  if (isModule) {
+    const frag = cfg.backendOrigin ? `#p2p_b=${encodeURIComponent(cfg.backendOrigin)}` : '';
+    const esmPatchUrlJson = JSON.stringify(`${safeOrigin}${resolveWorkerEsmPatchAssetUrl()}${frag}`);
+    preamble = `import ${esmPatchUrlJson};\n`;
+  } else {
+    const safeCfgJson = JSON.stringify({
+      currentOrigin: safeOrigin,
+      backendOrigin: cfg.backendOrigin || '',
+    })
+      .replace(/</g, '\\u003c')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    const patchUrlJson = JSON.stringify(`${safeOrigin}${resolvePatchAssetUrl()}`);
+    preamble = `globalThis.__P2P_GW_WORKER_CFG__=${safeCfgJson};\ntry{importScripts(${patchUrlJson});}catch(_){}\n`;
+  }
 
-  const preamble =
-    `globalThis.__P2P_GW_WORKER_CFG__={currentOrigin:${safeOriginJson},backendOrigin:${backendOriginJson}};\n` +
-    // P1-11 (G27) & P1-2 (G4) & Round 7 P1-2 (BUG-04): Module Workers inherit WorkerGlobalScope.importScripts
-    // (which throws TypeError when called). Track importScripts success explicitly so ESM Workers still install
-    // the fetch rewrite patch, guard `//` paths against scheme-relative cross-origin drift, and downgrade
-    // same-origin `keepalive: true` on Gecko/Firefox so Module Worker fetches never bypass the SW to Signaling.
-    `let __p2pImp=false;if(typeof importScripts==='function'){try{importScripts(${patchUrlJson});__p2pImp=true;}catch(_){}}` +
-    `if(!__p2pImp&&typeof globalThis.fetch==='function'&&!globalThis.__P2P_GW_ESM_PATCH__){` +
-    `globalThis.__P2P_GW_ESM_PATCH__=true;` +
-    `const __oF=globalThis.fetch.bind(globalThis),__tO=${backendOriginJson},` +
-    `__ua=typeof navigator!=='undefined'&&typeof navigator.userAgent==='string'?navigator.userAgent:'',` +
-    `__gk=/\\bGecko\\/\\d/i.test(__ua)&&!/\\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\\b/i.test(__ua);` +
-    `globalThis.fetch=function(u,i){try{const isR=u instanceof Request,r=isR?u.url:String(u),p=new URL(r,location.href);` +
-    `let n=r,rw=false;if(__tO&&p.origin===__tO){const s=p.search||(p.href.split('#',1)[0].endsWith('?')?'?':''),raw=p.pathname+s+p.hash;n=raw.startsWith('//')?location.origin+raw:raw;rw=true;}` +
-    `const so=rw||p.origin===location.origin,dk=__gk&&so&&Boolean((i&&i.keepalive!==undefined)?i.keepalive:(isR&&u.keepalive));` +
-    `if(rw){if(isR){const hb=Boolean(i&&i.body!==undefined),nm=(i&&i.method?String(i.method):u.method).toUpperCase(),bm=nm!=='GET'&&nm!=='HEAD',fb=u.body!=null&&!hb&&bm,bi={method:u.method,headers:u.headers,mode:u.mode==='navigate'?'same-origin':u.mode,credentials:u.credentials,cache:u.cache,redirect:u.redirect,referrer:u.referrer,referrerPolicy:u.referrerPolicy,integrity:u.integrity,keepalive:(dk||fb)?false:u.keepalive,signal:u.signal};const ni=(dk||(fb&&i&&i.keepalive))?Object.assign({},i,{keepalive:false}):i;if(__gk&&!hb&&bm&&typeof u.arrayBuffer==='function'){return u.arrayBuffer().then(function(ab){if(ab.byteLength>0){bi.body=ab;}return __oF(new Request(n,bi),ni);});}if(fb){bi.body=u.body;bi.duplex='half';}return __oF(new Request(n,bi),ni);}const ni=dk?Object.assign({},i,{keepalive:false}):i;return __oF(n,ni);}` +
-    `if(dk){return __oF(u,Object.assign({},i,{keepalive:false}));}}catch(_){}return __oF(u,i);};}\n`;
-
-  // Preserve leading UTF-8 BOM, ES2023 `#!` hashbang line, and `'use strict'` directive prologue.
-  const prefixRe =
-    /^(\uFEFF?(?:#![^\r\n]*(?:\r?\n|$))?(?:(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*['"]use strict['"]\s*;?\s*)?)/;
-  const match = prefixRe.exec(source);
-  if (match && match[1].length > 0) {
-    const sep = match[1].endsWith('\n') ? '' : '\n';
-    return `${match[1]}${sep}${preamble}${source.slice(match[1].length)}`;
+  const insertAt = findWorkerBootstrapInsertOffset(source, isModule);
+  if (insertAt > 0) {
+    const prefix = source.slice(0, insertAt);
+    const sep =
+      prefix === '\uFEFF' || isJsLineTerminator(prefix.charCodeAt(prefix.length - 1)) ? '' : '\n';
+    return `${prefix}${sep}${preamble}${source.slice(insertAt)}`;
   }
   return `${preamble}${source}`;
 }

@@ -21,6 +21,21 @@ export function isNonHttpScheme(rawUrl: string): boolean {
   return NON_HTTP_SCHEMES_RE.test(rawUrl);
 }
 
+/**
+ * Detects whether a URL (resolved against optional `baseHref`) carries authority credentials
+ * (`username` or `password`), so Worker/SharedWorker wrappers can preserve browser credential
+ * rejection verbatim before `rewriteBackendUrl()` would strip userinfo.
+ */
+export function hasUrlCredentials(rawUrl: string, baseHref = ''): boolean {
+  try {
+    const trimmed = rawUrl.trim();
+    const parsed = baseHref ? new URL(trimmed, baseHref) : new URL(trimmed);
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return false;
+  }
+}
+
 function parseCurrentOriginUrl(currentOrigin: string): URL | null {
   if (!currentOrigin || currentOrigin === 'null') return null;
   try {
@@ -50,7 +65,9 @@ function resolveEffectiveBase(ctx: UrlRewriteContext): { curUrl: URL; baseHref: 
     return {
       curUrl,
       baseHref: resolvedBase.href,
-      crossOriginBase: resolvedBase.origin !== curUrl.origin,
+      crossOriginBase:
+        resolvedBase.origin !== curUrl.origin ||
+        (resolvedBase.protocol !== 'http:' && resolvedBase.protocol !== 'https:'),
     };
   } catch {
     return { curUrl, baseHref: curBase, crossOriginBase: false };
@@ -193,6 +210,21 @@ export function rewriteWebSocketTarget(rawUrl: string, ctx: UrlRewriteContext): 
  */
 export function resolvePortalPopupUrl(rawUrl: string, ctx: UrlRewriteContext): string | null {
   if (!rawUrl || isNonHttpScheme(rawUrl)) return null;
+  if (!ctx.nodeId || !ctx.nodeId.trim()) return null;
+  if (!ctx.portalOrigin || ctx.portalOrigin.includes('?') || ctx.portalOrigin.includes('#')) {
+    return null;
+  }
+  const portalUrl = parseCurrentOriginUrl(ctx.portalOrigin);
+  if (
+    !portalUrl ||
+    portalUrl.username ||
+    portalUrl.password ||
+    portalUrl.pathname !== '/' ||
+    portalUrl.search ||
+    portalUrl.hash
+  ) {
+    return null;
+  }
   const eff = resolveEffectiveBase(ctx);
   if (!eff) return null;
 
@@ -207,12 +239,15 @@ export function resolvePortalPopupUrl(rawUrl: string, ctx: UrlRewriteContext): s
     return null;
   }
   // Never wrap links that already target Portal itself!
-  if (ctx.portalOrigin && resolved.origin === ctx.portalOrigin && ctx.portalOrigin !== eff.curUrl.origin) {
+  if (resolved.origin === portalUrl.origin && portalUrl.origin !== eff.curUrl.origin) {
     return null;
   }
 
   let subPath: string | null = null;
   if (resolved.origin === eff.curUrl.origin) {
+    if (resolved.pathname.startsWith('/__p2p_gw__/')) {
+      return null;
+    }
     subPath = `${resolved.pathname}${extractRawSearch(resolved)}${resolved.hash}`;
   } else {
     const targetMatch = matchTargetOrigin(trimmed, resolved, ctx.targetOrigin);
@@ -226,7 +261,7 @@ export function resolvePortalPopupUrl(rawUrl: string, ctx: UrlRewriteContext): s
   if (ctx.pinnedPk) {
     params.unshift(`pk=${encodeURIComponent(ctx.pinnedPk)}`);
   }
-  return `${ctx.portalOrigin}/#${encodeURIComponent(ctx.nodeId)}?${params.join('&')}`;
+  return `${portalUrl.origin}/#${encodeURIComponent(ctx.nodeId)}?${params.join('&')}`;
 }
 
 /**

@@ -41,7 +41,7 @@
 
 | 文档 | 核心内容概述 | 推荐阅读对象 |
 | :--- | :--- | :--- |
-| **[Agent 与服务端配置](./agent-configuration)** | 按“核心常用”与“进阶微调”分组的完整 CLI 参数、环境变量、`*_FILE` 密钥文件与 YAML 字段字典。 | 按需查阅参数 |
+| **[Agent 与服务端配置](./configuration)** | 按“核心常用”与“进阶微调”分组的完整 CLI 参数、环境变量、`*_FILE` 密钥文件与 YAML 字段字典。 | 按需查阅参数 |
 | **[浏览器兼容性矩阵](./browser-compatibility)** | Chrome / Edge CI 实测支持与 Safari / Firefox 边界与休眠恢复说明。 | 前端与移动端用户 |
 | **[故障排查与常见问题](./troubleshooting)** | 对称 NAT 与 TURN、安全上下文与显式源配置、漫游重连、TOFU 密钥变更与常见启动报错处理。 | 故障排查人员 |
 

@@ -10,7 +10,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
@@ -206,7 +206,7 @@ func (p *ReloadingCertProvider) GetCertificate(*tls.ClientHelloInfo) (*tls.Certi
 	cs, cerr := os.Stat(p.certPath)
 	ks, kerr := os.Stat(p.keyPath)
 	if cerr != nil || kerr != nil {
-		log.Printf("[Signal] TLS cert stat failed (keeping active cert): certErr=%v keyErr=%v", cerr, kerr)
+		slog.Warn("TLS cert stat failed (keeping active cert)", "component", "signal", "cert_err", cerr, "key_err", kerr)
 		p.mu.Lock()
 		p.lastCheck = time.Now()
 		p.mu.Unlock()
@@ -214,7 +214,7 @@ func (p *ReloadingCertProvider) GetCertificate(*tls.ClientHelloInfo) (*tls.Certi
 	}
 	if certFileChanged(ci, cs) || certFileChanged(ki, ks) {
 		if err := p.reload(); err != nil {
-			log.Printf("[Signal] TLS cert hot-reload failed (keeping active cert): %v", err)
+			slog.Warn("TLS cert hot-reload failed (keeping active cert)", "component", "signal", "err", err)
 			p.mu.Lock()
 			p.lastCheck = time.Now()
 			p.mu.Unlock()

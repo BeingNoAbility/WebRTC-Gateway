@@ -1,9 +1,9 @@
 # Server Use Cases & Deployment Recipes
 
 > [!TIP]
-> **Skip manual template editing**: Use the [Interactive Config Generator](./config-generator) to export `server.yaml`, a standalone server `docker-compose.yml`, Nginx / Caddy snippets, and `-check` commands (starting points: [2 Domains + Wildcard](./config-generator?preset=tier1-dual-domain) · [1 Domain + Wildcard](./config-generator?preset=tier2-single-domain) · [2 Ordinary Domains](./config-generator?preset=tier2-no-wildcard)).
+> **Skip manual template editing**: Open the [Interactive Config Generator (Public Signaling Only)](./config-generator?scope=signal) to export `server.yaml`, a standalone server `docker-compose.yml`, Nginx / Caddy snippets, a redacted generic Agent template, and `-check` commands (starting points: [Public Signaling Only](./config-generator?scope=signal) · [Per-Node Secrets + Metrics](./config-generator?scope=signal&preset=signal-multi-node) · [Both Sides (2 Domains)](./config-generator?preset=tier1-dual-domain) · [1 Domain + Wildcard](./config-generator?preset=tier2-single-domain)).
 
-This page keeps full static reference templates and security boundaries across topologies, including advanced setups such as per-node secret maps, CDN fronting, and `-static` overrides. See [Production Deployment](./deployment) for domain planning and [Agent & Server Configuration](./agent-configuration) for the full parameter table.
+This page keeps full static reference templates and security boundaries across topologies, including advanced setups such as per-node secret maps, CDN fronting, and `-static` overrides. See [Production Deployment](./deployment) for domain planning and [Agent & Server Configuration](./configuration) for the full parameter table.
 
 ---
 
@@ -283,7 +283,7 @@ docker run -d \
   -e IDENTITY_KEY=/var/lib/webrtc-gateway/nas-media.ed25519.key \
   -e STATE_FILE=/var/lib/webrtc-gateway/nas-media.state.json \
   -e TARGET_URL=http://127.0.0.1:8096 \
-  ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.5
+  ghcr.io/beingnoability/webrtc-p2p-agent:v5.1.0
 ```
 
 > [!TIP]

@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -82,15 +82,21 @@ func (a *Agent) RunSignalingLoop(ctx context.Context) error {
 
 	backoff := 1 * time.Second
 	const maxBackoff = 30 * time.Second
+	attempt := 0
 
 	for {
 		if ctx.Err() != nil {
 			a.Close()
 			return ctx.Err()
 		}
+		if attempt > 0 {
+			a.metrics.SignalingReconnectsTotal.Add(1)
+		}
+		attempt++
 
 		registeredAt, connErr := a.runOneSignalingConn(ctx, dialURL, redactedURL)
 		a.sigRegistered.Store(false)
+		a.metrics.SignalingConnected.Store(0)
 		if ctx.Err() != nil {
 			a.Close()
 			return ctx.Err()
@@ -101,7 +107,11 @@ func (a *Agent) RunSignalingLoop(ctx context.Context) error {
 		}
 		wait := jitterDuration(backoff)
 		if connErr != nil {
-			log.Printf("[Agent] Signaling disconnected (%v), retrying in %v...", connErr, wait.Round(time.Millisecond))
+			slog.Warn("Signaling disconnected; retrying",
+				"component", "agent",
+				"err", sanitizeLogMessage(connErr.Error(), 240),
+				"retry_in", wait.Round(time.Millisecond).String(),
+			)
 		}
 
 		timer := time.NewTimer(wait)
@@ -172,7 +182,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("[Agent] Recovered panic in signaling writer: %v", rec)
+				slog.Error("Recovered panic in signaling writer", "component", "agent", "panic", fmt.Sprint(rec))
 				connCancel()
 			}
 		}()
@@ -207,7 +217,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("[Agent] Recovered panic in signaling watchdog: %v", rec)
+				slog.Error("Recovered panic in signaling watchdog", "component", "agent", "panic", fmt.Sprint(rec))
 				connCancel()
 			}
 		}()
@@ -220,7 +230,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 			case <-watchTicker.C:
 				idle := time.Since(connStart) - time.Duration(lastAliveNanos.Load())
 				if idle > agentSignalReadTimeout {
-					log.Printf("[Agent] Signaling connection read/keepalive timeout (%v)", agentSignalReadTimeout)
+					slog.Warn("Signaling connection read/keepalive timeout", "component", "agent", "timeout", agentSignalReadTimeout.String())
 					connCancel()
 					return
 				}
@@ -293,15 +303,17 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 	a.sigSend = enqueue
 	a.sigMu.Unlock()
 	a.sigRegistered.Store(true)
+	a.metrics.SignalingConnected.Store(1)
 	registeredAt = time.Now()
 	defer func() {
 		a.sigRegistered.Store(false)
+		a.metrics.SignalingConnected.Store(0)
 		a.sigMu.Lock()
 		a.sigSend = a.cfg.SendSignal
 		a.sigMu.Unlock()
 	}()
 
-	log.Printf("[Agent] Registered node=%s pk=%s at %s", a.cfg.NodeID, a.cfg.Identity.PKHash(), redactedURL)
+	slog.Info("Agent registered", "component", "agent", "node", a.cfg.NodeID, "pk", a.cfg.Identity.PKHash(), "signal", redactedURL)
 
 	// Step 2: Steady-state read loop.
 	for {
@@ -325,7 +337,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 					go func(o signaling.OfferRelayDTO, sdp string, s *VisitorSession) {
 						defer func() {
 							if rec := recover(); rec != nil {
-								log.Printf("[Agent] Recovered panic in completeOffer (session=%s): %v", sanitizeLogField(o.SessionID), rec)
+								slog.Error("Recovered panic in completeOffer", "component", "agent", "session", sanitizeLogField(o.SessionID), "panic", fmt.Sprint(rec))
 								a.closeSession(s)
 							}
 						}()
@@ -339,7 +351,7 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 				a.HandleCandidate(cand)
 			}
 		case signaling.TypeError:
-			log.Printf("[Agent] Signal error (%s): %s", sanitizeLogField(env.Code), sanitizeLogMessage(env.Error, 120))
+			slog.Warn("Signal error", "component", "agent", "code", sanitizeLogField(env.Code), "err", sanitizeLogMessage(env.Error, 120))
 		}
 	}
 }

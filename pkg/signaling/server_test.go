@@ -8,10 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -267,6 +268,60 @@ func TestAuthLimiterFailClosedWhenSaturated(t *testing.T) {
 	}
 }
 
+func TestAuthLimiterScopedKeyIsolationAndVerbatimKeys(t *testing.T) {
+	tab := NewAuthLockoutTable(AuthLockoutConfig{
+		MaxFailures:     3,
+		LockoutDuration: time.Minute,
+		MaxPendingKeys:  32,
+		MaxLockedKeys:   32,
+	})
+	now := time.Now()
+	kA := AuthScopeKey("192.0.2.10", "nodeA")
+	kATrailSpace := AuthScopeKey("192.0.2.10", "nodeA ")
+	kB := AuthScopeKey("192.0.2.10", "nodeB")
+
+	// Lock kA explicitly via RecordFailureKey; neither kATrailSpace nor kB may collide or mutate.
+	for i := 0; i < 3; i++ {
+		tab.RecordFailureKey(kA, now)
+	}
+	if ok, _ := tab.AllowKey(kA, now); ok {
+		t.Fatal("expected kA to be locked")
+	}
+	if ok, _ := tab.AllowKey(kATrailSpace, now); !ok {
+		t.Fatal("AllowKey must not TrimSpace composite scoped keys (kATrailSpace collided with kA)")
+	}
+	if ok, _ := tab.AllowKey(kB, now); !ok {
+		t.Fatal("expected kB to remain unlocked when kA is locked")
+	}
+
+	// Resetting kB or kATrailSpace must NOT clear kA.
+	tab.ResetKey(kB)
+	tab.ResetKey(kATrailSpace)
+	if ok, _ := tab.AllowKey(kA, now); ok {
+		t.Fatal("ResetKey on unrelated scope cleared kA lockout")
+	}
+	tab.ResetKey(kA)
+	if ok, _ := tab.AllowKey(kA, now); !ok {
+		t.Fatal("ResetKey(kA) did not clear kA lockout")
+	}
+
+	// Verify IPRateLimiter scoped helpers share IPv6 /64 prefix within a scope while isolating across scopes.
+	lim := NewIPRateLimiter(64, 120)
+	for i := 0; i < authLockoutThreshold; i++ {
+		lim.RecordFailedAuthScoped("2001:db8:abcd:1234::1", "node-alpha")
+	}
+	if !lim.IsAuthLockedScoped("2001:db8:abcd:1234::beef", "node-alpha") {
+		t.Fatal("expected IPv6 /64 sibling to share lockout for same scope")
+	}
+	if lim.IsAuthLockedScoped("2001:db8:abcd:1234::1", "node-beta") {
+		t.Fatal("lockout on node-alpha leaked into node-beta")
+	}
+	lim.ResetFailedAuthScoped("2001:db8:abcd:1234::1", "node-beta")
+	if !lim.IsAuthLockedScoped("2001:db8:abcd:1234::1", "node-alpha") {
+		t.Fatal("reset on node-beta cleared lockout on node-alpha")
+	}
+}
+
 func TestSignalV7_BoundKeyPersistenceAndNonEviction(t *testing.T) {
 	dir := t.TempDir()
 	bkPath := filepath.Join(dir, "bound_keys.json")
@@ -480,9 +535,9 @@ func TestSignal_AgentLifecycleLogsAndSanitization(t *testing.T) {
 	}
 
 	var logBuf syncSignalLogBuf
-	origOut := log.Writer()
-	log.SetOutput(&logBuf)
-	defer log.SetOutput(origOut)
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(origLogger)
 
 	const secret = "signal-log-secret-never-print"
 	srv, err := NewSignalServer(ServerOptions{
@@ -547,13 +602,13 @@ func TestSignal_AgentLifecycleLogsAndSanitization(t *testing.T) {
 
 	logs := logBuf.String()
 	for _, want := range []string{
-		"[Signal] Agent online node=lognode pk=" + wantPK + " remote=127.0.0.1 auth=true",
-		"[Signal] Agent rejected node=lognode pk=" + agentPKHash(pub3) + " remote=127.0.0.1 code=NODE_OWNERSHIP_CONFLICT",
-		"[Signal] Agent offline node=lognode pk=" + wantPK + " remote=127.0.0.1 reason=replaced uptime=",
-		"[Signal] Agent offline node=lognode pk=" + wantPK + " remote=127.0.0.1 reason=disconnected uptime=",
+		`msg="Agent online" component=signal node=lognode pk=` + wantPK + ` remote=127.0.0.1 auth=true`,
+		`msg="Agent rejected" component=signal node=lognode pk=` + agentPKHash(pub3) + ` remote=127.0.0.1 code=NODE_OWNERSHIP_CONFLICT`,
+		`msg="Agent offline" component=signal node=lognode pk=` + wantPK + ` remote=127.0.0.1 reason=replaced uptime=`,
+		`msg="Agent offline" component=signal node=lognode pk=` + wantPK + ` remote=127.0.0.1 reason=disconnected uptime=`,
 	} {
 		if !strings.Contains(logs, want) {
-			t.Fatalf("missing expected signal log %q in:\n%s", want, logs)
+			t.Fatalf("missing expected signal slog %q in:\n%s", want, logs)
 		}
 	}
 	if strings.Contains(logs, secret) {
@@ -964,5 +1019,337 @@ func TestV505_Sandbox404NoStoreAndShutdownWSRace(t *testing.T) {
 			status = upResp.StatusCode
 		}
 		t.Fatalf("A2-04 regression: post-Shutdown WS upgrade expected 503, got status=%d err=%v", status, derr)
+	}
+}
+
+func TestStaticDirRequiresWorkerEsmPatchAsset(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "__p2p_gw__", "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseFiles := map[string]string{
+		"index.html":                  "<!doctype html><html><head></head><body>ok</body></html>",
+		"__p2p_gw__/portal.js":        "console.log('portal');",
+		"__p2p_gw__/portal.css":       "body{}",
+		"__p2p_gw__/bridge.html":      "<!doctype html><html><head></head><body></body></html>",
+		"__p2p_gw__/sw.js":            "// sw",
+		"__p2p_gw__/assets/bridge.js": "// bridge",
+		"__p2p_gw__/assets/patch.js":  "// patch",
+	}
+	for rel, content := range baseFiles {
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Missing worker_esm_patch.js MUST fail closed at startup.
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:         "127.0.0.1:0",
+		DevMode:      true,
+		SignalSecret: testStrongSecret,
+		StaticDir:    dir,
+	}); err == nil || !strings.Contains(err.Error(), "worker_esm_patch") {
+		t.Fatalf("expected missing worker_esm_patch.js to fail closed, got: %v", err)
+	}
+
+	// Adding hashed worker_esm_patch.<hash>.js in manifest succeeds, serves 200 on script, 403 on serviceworker.
+	hashedName := "worker_esm_patch.0123456789.js"
+	if err := os.WriteFile(filepath.Join(dir, "__p2p_gw__", "assets", hashedName), []byte("export {};"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestBody := `{"worker_esm_patch_js":"/__p2p_gw__/assets/` + hashedName + `"}`
+	if err := os.WriteFile(filepath.Join(dir, "__p2p_gw__", "manifest.json"), []byte(manifestBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:          "127.0.0.1:8888",
+		PortalOrigin:  "https://portal.example.com",
+		SandboxOrigin: "https://*.sandbox.example.net",
+		SignalSecret:  testStrongSecret,
+		StaticDir:     dir,
+	})
+	if err != nil {
+		t.Fatalf("expected complete static dir with hashed worker_esm_patch to succeed, got: %v", err)
+	}
+	defer srv.Shutdown()
+
+	reqOK := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net/__p2p_gw__/assets/"+hashedName, nil)
+	reqOK.Host = "sbx-1.sandbox.example.net"
+	reqOK.Header.Set("Sec-Fetch-Dest", "worker")
+	recOK := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for hashed worker_esm_patch with Sec-Fetch-Dest: worker, got %d", recOK.Code)
+	}
+	if !strings.Contains(recOK.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected immutable Cache-Control on hashed worker_esm_patch, got %q", recOK.Header().Get("Cache-Control"))
+	}
+
+	reqBad := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net/__p2p_gw__/assets/"+hashedName, nil)
+	reqBad.Host = "sbx-1.sandbox.example.net"
+	reqBad.Header.Set("Sec-Fetch-Dest", "serviceworker")
+	recBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Dest: serviceworker on worker_esm_patch, got %d", recBad.Code)
+	}
+}
+
+func TestAllowAllOriginsNonLoopbackWarningAndAnonymousContradiction(t *testing.T) {
+	// Contradiction: AllowAnonymousAgents + SignalSecret or NodeSecrets must fail closed.
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:                 "127.0.0.1:8888",
+		DevMode:              true,
+		SignalSecret:         testStrongSecret,
+		AllowAnonymousAgents: true,
+		StaticFS:             testDistFS(),
+	}); err == nil {
+		t.Fatal("expected AllowAnonymousAgents + SignalSecret to fail closed")
+	}
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:                 "127.0.0.1:8888",
+		DevMode:              true,
+		NodeSecrets:          map[string]string{"nas": testStrongSecret},
+		AllowAnonymousAgents: true,
+		StaticFS:             testDistFS(),
+	}); err == nil {
+		t.Fatal("expected AllowAnonymousAgents + NodeSecrets to fail closed")
+	}
+
+	// Non-loopback AllowAllOrigins must emit a loud WARNING in PrintStartupSummary().
+	srvPub, err := NewSignalServer(ServerOptions{
+		Addr:            "0.0.0.0:8888",
+		PortalOrigin:    "https://portal.example.com",
+		SandboxOrigin:   "https://*.sandbox.example.net",
+		SignalSecret:    testStrongSecret,
+		AllowAllOrigins: true,
+		StaticFS:        testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvPub.Shutdown()
+
+	var pubBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&pubBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	srvPub.PrintStartupSummary()
+	slog.SetDefault(origLogger)
+	if !strings.Contains(pubBuf.String(), "level=WARN") || !strings.Contains(pubBuf.String(), "-allow-all-origins is enabled on non-loopback address") {
+		t.Fatalf("expected non-loopback -allow-all-origins warning, got: %q", pubBuf.String())
+	}
+
+	// Loopback AllowAllOrigins does not emit the non-loopback warning.
+	srvLocal, err := NewSignalServer(ServerOptions{
+		Addr:            "127.0.0.1:8888",
+		DevMode:         true,
+		SignalSecret:    testStrongSecret,
+		AllowAllOrigins: true,
+		StaticFS:        testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvLocal.Shutdown()
+
+	var localBuf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&localBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	srvLocal.PrintStartupSummary()
+	slog.SetDefault(origLogger)
+	if strings.Contains(localBuf.String(), "-allow-all-origins is enabled on non-loopback") {
+		t.Fatalf("did not expect non-loopback -allow-all-origins warning on loopback bind, got: %q", localBuf.String())
+	}
+}
+
+func TestV51Wave2_SignalMetricsRejectionsAndBuildInfo(t *testing.T) {
+	srv, err := NewSignalServer(ServerOptions{
+		Addr:         "127.0.0.1:0",
+		DevMode:      true,
+		SignalSecret: testStrongSecret,
+		MaxIPConns:   1,
+		Version:      `v5.1.0-rc"1`,
+		StaticFS:     testDistFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. invalid_node: reserved sbx-* node ID on /ws/agent/
+	resp, err := http.Get(ts.URL + "/ws/agent/sbx-reserved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for sbx-* agent node, got %d", resp.StatusCode)
+	}
+
+	// 2. protocol_error: non-WS HTTP GET on valid /ws/agent/node
+	resp, err = http.Get(ts.URL + "/ws/agent/mnode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("expected 426 for non-WS agent GET, got %d", resp.StatusCode)
+	}
+
+	// 3. auth_failed: wrong Bearer secret on WS upgrade
+	_, resp, err = websocket.Dial(ctx, wsBase+"/ws/agent/mnode", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer wrong-secret-value-1234"}},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong agent secret, got resp=%v err=%v", resp, err)
+	}
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	// 4. Register ag1 (binds mnode to pub1 and occupies the 1 allowed agent conn for 127.0.0.1).
+	pub1, priv1, _ := ed25519.GenerateKey(rand.Reader)
+	ag1 := registerTestAgent(t, wsBase+"/ws/agent/mnode", testStrongSecret, pub1, priv1, "mnode", true)
+
+	// 5. rate_limited: real 429 from AcquireAgentConn when exceeding MaxIPConns=1
+	_, resp, err = websocket.Dial(ctx, wsBase+"/ws/agent/mnode2", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when exceeding MaxIPConns=1, got resp=%v err=%v", resp, err)
+	}
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	waitAgentSlotsReleased := func(desc string) {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			srv.Limiter.mu.Lock()
+			active := srv.Limiter.agentGlobalConns
+			srv.Limiter.mu.Unlock()
+			if active == 0 && srv.Broker.AgentCount() == 0 {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for agent limiter slot release (%s)", desc)
+	}
+
+	// Release ag1 and wait for ReleaseAgentConn so the single IP slot frees while mnode remains bound to pub1.
+	_ = ag1.Close(websocket.StatusNormalClosure, "done")
+	waitAgentSlotsReleased("after ag1 close")
+
+	// 6. key_mismatch: attempt mnode with different Ed25519 key -> real NODE_OWNERSHIP_CONFLICT
+	pub2, priv2, _ := ed25519.GenerateKey(rand.Reader)
+	conn2, _, err := websocket.Dial(ctx, wsBase+"/ws/agent/mnode", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, chRaw, _ := conn2.Read(ctx)
+	var ch ChallengeDTO
+	_ = json.Unmarshal(chRaw, &ch)
+	reg2, _ := json.Marshal(map[string]any{
+		"type": TypeRegister,
+		"pk":   base64.RawURLEncoding.EncodeToString(pub2),
+		"sig":  base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv2, RegisterSignPayload("mnode", ch.Nonce))),
+	})
+	_ = conn2.Write(ctx, websocket.MessageText, reg2)
+	_, _, _ = conn2.Read(ctx)
+	_ = conn2.CloseNow()
+
+	// Wait for conn2 rejection metric AND defer ReleaseAgentConn to finish before dialing conn3
+	// so conn3 never trips a spurious 429 rate_limited counter under -race scheduling jitter.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && srv.agentRejections.keyMismatch.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitAgentSlotsReleased("after conn2 key_mismatch close")
+
+	// 7. capacity: fill boundKeys table to MaxBoundNodeKeys with fresh timestamps and attempt a real new node registration.
+	now := time.Now()
+	srv.Broker.mu.Lock()
+	for i := len(srv.Broker.boundKeys); i < MaxBoundNodeKeys; i++ {
+		srv.Broker.boundKeys[fmt.Sprintf("capfill-%d", i)] = &boundKeyEntry{
+			pk:          pub1,
+			lastOffline: now,
+		}
+	}
+	srv.Broker.mu.Unlock()
+
+	conn3, resp3, err := websocket.Dial(ctx, wsBase+"/ws/agent/cap-overflow", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
+	})
+	if resp3 != nil && resp3.Body != nil {
+		_ = resp3.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("failed to dial conn3 for capacity test after conn2 slot release: %v", err)
+	}
+	_, chRaw3, _ := conn3.Read(ctx)
+	var ch3 ChallengeDTO
+	_ = json.Unmarshal(chRaw3, &ch3)
+	reg3, _ := json.Marshal(map[string]any{
+		"type": TypeRegister,
+		"pk":   base64.RawURLEncoding.EncodeToString(pub2),
+		"sig":  base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv2, RegisterSignPayload("cap-overflow", ch3.Nonce))),
+	})
+	_ = conn3.Write(ctx, websocket.MessageText, reg3)
+	_, errFrame, _ := conn3.Read(ctx)
+	_ = conn3.CloseNow()
+	if !strings.Contains(string(errFrame), "REGISTRY_FULL") {
+		t.Fatalf("expected REGISTRY_FULL error frame on capacity exhaustion, got %q", string(errFrame))
+	}
+	waitAgentSlotsReleased("after conn3 capacity close")
+
+	// Re-register already-bound mnode to confirm existing bound nodes still succeed and registered_nodes=1.
+	agFinal, respF, err := websocket.Dial(ctx, wsBase+"/ws/agent/mnode", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + testStrongSecret}},
+	})
+	if respF != nil && respF.Body != nil {
+		_ = respF.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("failed to re-dial bound mnode after conn3 slot release: %v", err)
+	}
+	defer agFinal.CloseNow()
+	_, chRawF, _ := agFinal.Read(ctx)
+	var chF ChallengeDTO
+	_ = json.Unmarshal(chRawF, &chF)
+	regF, _ := json.Marshal(map[string]any{
+		"type": TypeRegister,
+		"pk":   base64.RawURLEncoding.EncodeToString(pub1),
+		"sig":  base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv1, RegisterSignPayload("mnode", chF.Nonce))),
+	})
+	_ = agFinal.Write(ctx, websocket.MessageText, regF)
+	_, ackF, err := agFinal.Read(ctx)
+	if err != nil || !strings.Contains(string(ackF), `"registered"`) {
+		t.Fatalf("expected registered ack for bound mnode, got %q err=%v", string(ackF), err)
+	}
+
+	prom := srv.ExportMetrics()
+	for _, want := range []string{
+		"webrtc_gateway_registered_nodes 1",
+		"webrtc_gateway_active_clients 0",
+		"webrtc_gateway_signaling_messages_total ",
+		"webrtc_gateway_ratelimit_rejected_total ",
+		`webrtc_gateway_agent_rejections_total{code="auth_failed"} 1`,
+		`webrtc_gateway_agent_rejections_total{code="key_mismatch"} 1`,
+		`webrtc_gateway_agent_rejections_total{code="rate_limited"} 1`,
+		`webrtc_gateway_agent_rejections_total{code="invalid_node"} 1`,
+		`webrtc_gateway_agent_rejections_total{code="capacity"} 1`,
+		`webrtc_gateway_agent_rejections_total{code="protocol_error"} 1`,
+		`webrtc_gateway_build_info{version="v5.1.0-rc\"1"} 1`,
+	} {
+		if !strings.Contains(prom, want) {
+			t.Fatalf("missing expected signal Prometheus line %q in:\n%s", want, prom)
+		}
 	}
 }

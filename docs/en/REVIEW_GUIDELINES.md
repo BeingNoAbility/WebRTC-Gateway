@@ -1,6 +1,6 @@
 # Review Guidelines
 
-> **Document Layering and Precedence**: [Constitution](./CONSTITUTION.md) > Review Guidelines (this document — first-principles engineering review framework) > [Design Boundaries and Trade-offs](./DESIGN_TRADEOFFS.md). Exact wire constants, budget watermarks, and CLI defaults live authoritatively in [Wire Protocol](./guide/protocol-specification.md), [Security](./guide/security.md), and [Configuration](./guide/agent-configuration.md).
+> **Document Layering and Precedence**: [Constitution](./CONSTITUTION.md) > Review Guidelines (this document — first-principles engineering review framework) > [Design Boundaries and Trade-offs](./DESIGN_TRADEOFFS.md). Exact wire constants, budget watermarks, and CLI defaults live authoritatively in [Wire Protocol](./guide/protocol-specification.md), [Security](./guide/security.md), and [Configuration](./guide/configuration.md).
 >
 > This framework governs both RFC Reviews and PR Reviews. Normative terms (MUST / SHOULD / MAY) follow RFC 2119.
 

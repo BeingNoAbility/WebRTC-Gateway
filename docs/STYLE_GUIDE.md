@@ -100,6 +100,6 @@ flowchart LR
 
 ### 2. 文件命名与中英文同步
 
-- 新建指南与专题文档使用小写 kebab-case（如 `agent-configuration.md`），文件名不得携带版本号后缀（RFC 目录 `docs/rfcs/` 与顶层治理文档如 `CONSTITUTION.md`、`REVIEW_GUIDELINES.md`、`DESIGN_TRADEOFFS.md` 除外）；英文镜像置于 `docs/en/` 相同相对路径（根目录 `README.md` 对应 `README_en.md`）。
+- 新建指南与专题文档使用小写 kebab-case（如 `protocol-specification.md`），文件名不得携带版本号后缀（RFC 目录 `docs/rfcs/` 与顶层治理文档如 `CONSTITUTION.md`、`REVIEW_GUIDELINES.md`、`DESIGN_TRADEOFFS.md` 除外）；英文镜像置于 `docs/en/` 相同相对路径（根目录 `README.md` 对应 `README_en.md`）。
 - 修改中文文档必须在同一 PR 中同步修改英文镜像，保持章节结构、代码块与 Mermaid 数量一致（由 `lint-docs.cjs` `E7` 强制门禁校验）。
 - 每次改动后运行 `npm --prefix docs run docs:lint`、`npm --prefix docs run docs:build` 与 `node scripts/verify-release-hygiene.mjs` 确认 0 错误、0 告警。

@@ -1,8 +1,12 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -262,5 +266,62 @@ func TestLoadYAMLFile_CommentOnlySucceeds(t *testing.T) {
 	}
 	if err := LoadYAMLFile(commentFile, &cfg); err != nil {
 		t.Fatalf("A1-07 regression: comment-only YAML file should load cleanly, got %v", err)
+	}
+}
+
+func TestConfigValidationVectors_Secrets(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "test", "fixtures", "config_validation_vectors.json"))
+	if err != nil {
+		t.Fatalf("read shared validation vectors: %v", err)
+	}
+	var vec struct {
+		Secret struct {
+			BearerValid   []string `json:"bearer_valid"`
+			BearerInvalid []string `json:"bearer_invalid"`
+			AccessValid   []string `json:"access_valid"`
+			AccessInvalid []string `json:"access_invalid"`
+		} `json:"secret"`
+	}
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		t.Fatalf("parse shared validation vectors: %v", err)
+	}
+	for _, okVal := range vec.Secret.BearerValid {
+		if err := ValidateBearerSecret("SIGNAL_SECRET", okVal, 16); err != nil {
+			t.Fatalf("bearer_valid vector %q rejected: %v", okVal, err)
+		}
+	}
+	for _, badVal := range vec.Secret.BearerInvalid {
+		if err := ValidateBearerSecret("SIGNAL_SECRET", badVal, 16); err == nil {
+			t.Fatalf("bearer_invalid vector %q unexpectedly accepted", badVal)
+		}
+	}
+	for _, okVal := range vec.Secret.AccessValid {
+		if err := ValidateSecret("ACCESS_SECRET", okVal, 0); err != nil {
+			t.Fatalf("access_valid vector %q rejected: %v", okVal, err)
+		}
+	}
+	for _, badVal := range vec.Secret.AccessInvalid {
+		if err := ValidateSecret("ACCESS_SECRET", badVal, 0); err == nil {
+			t.Fatalf("access_invalid vector %q unexpectedly accepted", badVal)
+		}
+	}
+}
+
+func TestPrintGroupedFlagUsage(t *testing.T) {
+	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
+	fs.String("addr", "127.0.0.1:8888", "Listen address")
+	fs.Bool("dev", false, "Dev mode")
+	fs.Bool("extra", false, "Uncategorized flag")
+
+	var buf bytes.Buffer
+	PrintGroupedFlagUsage(&buf, "Usage: demo [options]", fs, []FlagGroup{
+		{Title: "Core", Flags: []string{"addr"}},
+		{Title: "Modes", Flags: []string{"dev"}},
+	})
+	out := buf.String()
+	for _, want := range []string{"Usage: demo [options]", "Core:", "-addr", "Modes:", "-dev", "Other:", "-extra"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected grouped usage output to contain %q, got:\n%s", want, out)
+		}
 	}
 }

@@ -70,6 +70,6 @@ Before starting in production, run `signal -config server.yaml -check` and `agen
 ## 4. Next Steps
 
 - Understand why two origins (Portal + Sandbox) are required and plan DNS: [Production Deployment](./deployment).
-- Look up individual flags: [Agent and Signaling Configuration Reference](./agent-configuration).
+- Look up individual flags: [Agent and Signaling Configuration Reference](./configuration).
 - Diagnose symmetric NAT (TURN setup), TLS, or startup errors: [Troubleshooting and FAQ](./troubleshooting).
 - Review the security model and browser support: [Security and Cryptography](./security) / [Browser Compatibility](./browser-compatibility).

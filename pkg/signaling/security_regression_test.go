@@ -11,7 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -911,9 +911,9 @@ func TestRegression_Round3_UnmaskedAndNegativeLenWSFramesClose1002(t *testing.T)
 	{
 		var logMu sync.Mutex
 		var logBuf bytes.Buffer
-		origOut := log.Writer()
-		log.SetOutput(&syncBufWriter{mu: &logMu, buf: &logBuf})
-		defer log.SetOutput(origOut)
+		origLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&syncBufWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		defer slog.SetDefault(origLogger)
 
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -963,7 +963,7 @@ func TestRegression_Round3_UnmaskedAndNegativeLenWSFramesClose1002(t *testing.T)
 			out := logBuf.String()
 			logMu.Unlock()
 			for _, line := range strings.Split(out, "\n") {
-				if strings.Contains(line, "[Signal] Agent offline") && strings.Contains(line, "node=node-r3-steady") {
+				if strings.Contains(line, `msg="Agent offline"`) && strings.Contains(line, "node=node-r3-steady") {
 					offlineLine = line
 					break
 				}

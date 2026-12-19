@@ -61,14 +61,16 @@ type WSProxyOptions struct {
 	InsecureSkipVerify bool
 	SNI                string
 	ProxyURL           *url.URL
+	OnUpstreamError    func() // Optional lock-free hook invoked on upstream dial/upgrade errors
 }
 
 // WSProxy bridges P2PMux V8 streaming WebSocket lanes to the Agent's single configured WS backend
 // using O(1)-memory 16 KiB streaming WSText/WSBinary/WSClose frames.
 type WSProxy struct {
-	policy     *DestinationPolicy
-	client     *http.Client
-	errLogGate errorLogGate
+	policy          *DestinationPolicy
+	client          *http.Client
+	errLogGate      errorLogGate
+	onUpstreamError func()
 }
 
 func NewWSProxy(opts WSProxyOptions) (*WSProxy, error) {
@@ -107,8 +109,9 @@ func NewWSProxy(opts WSProxyOptions) (*WSProxy, error) {
 	}
 
 	return &WSProxy{
-		policy: opts.Policy,
-		client: &http.Client{Transport: targetTr, CheckRedirect: noRedirect},
+		policy:          opts.Policy,
+		client:          &http.Client{Transport: targetTr, CheckRedirect: noRedirect},
+		onUpstreamError: opts.OnUpstreamError,
 	}, nil
 }
 
@@ -171,12 +174,15 @@ func (wp *WSProxy) HandleStream(
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		if stream.Context().Err() == nil {
-			logUpstreamFailure(&wp.errLogGate, "WSProxy", wp.policy.TargetHostPort, err)
-		}
 		status := uint16(http.StatusBadGateway)
 		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode <= 599 {
 			status = uint16(resp.StatusCode)
+		}
+		if stream.Context().Err() == nil {
+			if wp.onUpstreamError != nil && (resp == nil || resp.StatusCode < 300 || resp.StatusCode >= 500) {
+				wp.onUpstreamError()
+			}
+			logUpstreamFailure(&wp.errLogGate, "WSProxy", wp.policy.TargetHostPort, err)
 		}
 		wp.writeError(stream, status, rollbackDeltas)
 		_ = stream.Close()
@@ -191,6 +197,9 @@ func (wp *WSProxy) HandleStream(
 	}
 	if len(subprotocols) == 0 {
 		if len(spVals) > 0 || conn.Subprotocol() != "" {
+			if wp.onUpstreamError != nil {
+				wp.onUpstreamError()
+			}
 			_ = conn.CloseNow()
 			wp.writeError(stream, http.StatusBadGateway, rollbackDeltas)
 			_ = stream.Close()
@@ -206,6 +215,9 @@ func (wp *WSProxy) HandleStream(
 			}
 		}
 		if len(spVals) != 1 || spVals[0] == "" || negotiated != spVals[0] || !matched {
+			if wp.onUpstreamError != nil {
+				wp.onUpstreamError()
+			}
 			_ = conn.CloseNow()
 			wp.writeError(stream, http.StatusBadGateway, rollbackDeltas)
 			_ = stream.Close()

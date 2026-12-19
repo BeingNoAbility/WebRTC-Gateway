@@ -38,9 +38,10 @@ WebRTC Gateway 以单一权威 Go 信令服务（`cmd/signal`）内嵌全部前�
    - 将反代网段加入 `-trusted-proxies`（通过 Docker `-p` 映射端口发布容器时，容器看到的来源 IP 为宿主机 Docker 网桥网关，须加入网桥 CIDR 如 `172.17.0.0/16`，`-client-ip-header` 与 `X-Forwarded-For` 才会生效，避免全部访客共用同一 IP 限流）；
    - 建议在反代开启 TLS 1.3 与混合后量子密钥交换（如 `X25519MLKEM768`），与内置 Go 1.26 TLS 保持一致的抗截获基线。
 2. **持久化密钥与绑定状态**：公网端配置 `bound_keys_file`（如 `/var/lib/webrtc-gateway/bound-keys.json`）防止重启后节点名被抢注；内网 Agent 持久化 `identity_key` 与 `state_file` 防止重启后浏览器提示密钥变更或已撤销的分享链接失效。
-3. **非特权端口、内置健康检查与密钥文件**：
+3. **非特权端口、CLI 感知健康检查、Compose Profiles 与 `deploy/` 模板**：
    - 官方容器镜像默认以 `UID 10001`、只读根文件系统与 `cap_drop: [ALL]` 运行，多节点集群推荐用 `-node-secrets-file` 给每个节点单独配密钥；
-   - 容器直出 HTTPS 时，在容器内监听 `0.0.0.0:8443` 并由宿主机映射 `443:8443`，且须通过环境变量 `ADDR=0.0.0.0:8443`、`TLS_CERT`/`TLS_KEY`（或 `TLS_AUTO=true`）传入——避免仅传 CLI 参数导致镜像内置 `HEALTHCHECK`（`/app/server -health`）与实际监听地址协议不一致；热重载换证时确保新证书对 `UID 10001` 可读。
+   - 镜像内置的 `/app/healthcheck.sh` 会自动读取 PID 1 的 `/proc/1/cmdline` 并将 `-addr`、`-tls-auto`、`-tls-cert`、`-tls-key`、`-metrics-addr`、`-config` 等 CLI 覆写参数透传给 `-health`（不再局限于环境变量；Agent 未启用 `-metrics-addr` 时自动安全回退到 `kill -0 1`）；容器直出 HTTPS 时建议在容器内监听 `0.0.0.0:8443` 并由宿主机映射 `443:8443`，热重载换证时确保新证书对 `UID 10001` 可读；
+   - 仓库根目录 `docker-compose.yml` 已按角色解耦为 `profiles: ["server"]` 与 `profiles: ["agent"]`（不再强耦合 `depends_on: server`）：公网 VPS 执行 `docker compose --profile server up -d`，内网机器执行 `docker compose --profile agent up -d`，单机同跑执行 `docker compose --profile server --profile agent up -d`（可叠加 `docker-compose.secrets.example.yml` 使用 `/run/secrets/*` 文件密钥）；裸机 Linux 运维可直接使用仓库与发版压缩包内置的 `deploy/` 硬化 `systemd` 单元及 Nginx / Caddy 模板。
 4. **上线前执行 `-check` 预检**：
 
 ```bash
@@ -58,7 +59,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access.secret \
 
 ## 3. 预编译发布包架构与从源码构建
 
-[GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) 每次发版均通过 `CGO_ENABLED=0` 自动产出零外部依赖静态单二进制压缩包（内含 `agent`、`signal` 与示例配置），覆盖主流主机及常见老旧设备、路由器与 BSD 软路由架构：
+[GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) 每次发版均通过 `CGO_ENABLED=0` 自动产出零外部依赖静态单二进制压缩包（内含 `agent`、`signal`、`configs/` 示例配置与 `deploy/` 硬化 `systemd`/Nginx/Caddy 模板），并同步附带 `SHA256SUMS.txt` 与 GitHub SLSA 构建溯源证明（可用 `gh attestation verify <archive> -R BeingNoAbility/WebRTC-Gateway` 校验），覆盖主流主机及常见老旧设备、路由器与 BSD 软路由架构：
 
 | 平台与压缩包架构后缀 | 典型适用设备与系统 |
 | :--- | :--- |

@@ -6,15 +6,19 @@
  * Zero DOM or Node.js runtime dependencies.
  */
 
-export const DEFAULT_IMAGE_TAG = 'v5.0.5'
+export const DEFAULT_IMAGE_TAG = 'v5.1.0'
 
+const DEFAULT_PAGE_BASE_URL = 'https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator'
 const NODE_ID_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/
 const HOST_ONLY_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/
 const HOST_PORT_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?$/
+const RFC7064_STUN_URI_RE = /^stuns?:(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?$/i
 const RFC7065_TURN_URI_RE = /^turns?:(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?(?:\?transport=(udp|tcp))?$/i
 const PROXY_PREFIX_RE = /^\/[^\s"'`\\;{}]*$/
 const OUTER_ASCII_WS_RE = /^[ \t\r\n]|[ \t\r\n]$/
 const ASCII_CTL_RE = /[\x00-\x1f\x7f]/
+const VALID_LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error'])
+const VALID_LOG_FORMATS = new Set(['text', 'json'])
 const PLACEHOLDER_SECRET_PATTERNS = [
   /^replace[-_ ]?with[-_ ]?/i,
   /^change[-_ ]?me$/i,
@@ -22,6 +26,67 @@ const PLACEHOLDER_SECRET_PATTERNS = [
   /^(?:example|sample|demo|test|default)[-_ ]?(?:secret|password|pass|token)$/i,
   /^(?:password|passw0rd|secret|admin|123456|12345678|qwerty)$/i,
 ]
+
+function isValidIPv4(value) {
+  const parts = String(value ?? '').split('.')
+  if (parts.length !== 4) return false
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return false
+    const n = Number(part)
+    if (n < 0 || n > 255) return false
+  }
+  return true
+}
+
+function expandIPv6Groups(value) {
+  const s = String(value ?? '').trim().toLowerCase()
+  if (!s || !s.includes(':') || !/^[0-9a-f:.]+$/.test(s)) return null
+  if (s.includes(':::')) return null
+  const halves = s.split('::')
+  if (halves.length > 2) return null
+
+  const parseSide = (side, allowIPv4Tail) => {
+    if (!side) return []
+    const tokens = side.split(':')
+    const out = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (!tok) return null
+      if (tok.includes('.')) {
+        if (!allowIPv4Tail || i !== tokens.length - 1 || !isValidIPv4(tok)) return null
+        const octets = tok.split('.').map(Number)
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3])
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+        out.push(parseInt(tok, 16))
+      }
+    }
+    return out
+  }
+
+  if (halves.length === 1) {
+    const groups = parseSide(halves[0], true)
+    if (!groups || groups.length !== 8) return null
+    return groups
+  }
+
+  const left = parseSide(halves[0], false)
+  const right = parseSide(halves[1], true)
+  if (!left || !right) return null
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  return [...left, ...new Array(missing).fill(0), ...right]
+}
+
+function isValidIPv6(value) {
+  return expandIPv6Groups(value) !== null
+}
+
+function isValidPortStr(portStr) {
+  if (!/^\d{1,5}$/.test(portStr) || portStr.startsWith('0')) return false
+  const p = Number(portStr)
+  return Number.isInteger(p) && p >= 1 && p <= 65535
+}
 
 function isValidHostnameOnly(value) {
   return HOST_ONLY_RE.test(value) && !value.includes('..')
@@ -32,10 +97,270 @@ function isValidHostPort(value) {
   const idx = value.lastIndexOf(':')
   if (idx < 0) return !value.includes('..')
   if (value.slice(0, idx).includes('..')) return false
-  const portStr = value.slice(idx + 1)
-  if (portStr.startsWith('0')) return false
-  const port = Number(portStr)
-  return Number.isInteger(port) && port >= 1 && port <= 65535
+  return isValidPortStr(value.slice(idx + 1))
+}
+
+function hasReservedSandboxLabel(host) {
+  return String(host ?? '')
+    .toLowerCase()
+    .split('.')
+    .some((label) => label.startsWith('sbx-'))
+}
+
+/**
+ * Mirrors Go `pkg/signaling/origin.go:parseConfiguredOrigin`: rejects non-domain hosts,
+ * IPv4/numeric literals, and reserved `sbx-*` DNS labels in public portal/sandbox origins.
+ */
+function isValidPublicDomainHostPort(hostPort) {
+  if (!isValidHostPort(hostPort)) return false
+  const { host } = splitHostAndPort(hostPort)
+  if (!host || !host.includes('.') || isValidIPv4(host) || /^\d+(?:\.\d+)*$/.test(host)) {
+    return false
+  }
+  if (hasReservedSandboxLabel(host)) return false
+  return true
+}
+
+function posixNormalize(filePath) {
+  const raw = String(filePath ?? '').trim()
+  if (!raw) return ''
+  const isAbs = raw.startsWith('/')
+  const parts = raw.split('/')
+  const stack = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop()
+      } else if (!isAbs) {
+        stack.push('..')
+      }
+    } else {
+      stack.push(part)
+    }
+  }
+  const joined = stack.join('/')
+  if (isAbs) return `/${joined}`
+  return joined || '.'
+}
+
+function posixDirname(filePath) {
+  const normalized = String(filePath ?? '').trim().replace(/\/+$/, '')
+  const idx = normalized.lastIndexOf('/')
+  if (idx < 0) return ''
+  const rawDir = idx === 0 ? '/' : normalized.slice(0, idx)
+  return posixNormalize(rawDir)
+}
+
+/**
+ * Mirrors Go `pkg/agent/agent.go:isLoopbackHost` and `pkg/signaling/origin.go:IsLoopbackBindAddr`.
+ * Accepts ONLY exact `localhost`, IPv4 `127.0.0.0/8`, or IPv6 `::1` (rejecting `sub.localhost`,
+ * `0.0.0.0`, `::`, and IPv4-mapped `::ffff:127.0.0.1`).
+ */
+export function isExactLoopbackHost(hostname) {
+  let h = String(hostname ?? '').trim().toLowerCase()
+  if (h.startsWith('[') && h.endsWith(']')) {
+    h = h.slice(1, -1)
+  }
+  if (!h) return false
+  if (h === 'localhost') return true
+  if (isValidIPv4(h)) {
+    return Number(h.split('.')[0]) === 127
+  }
+  if (h.includes(':') && !h.includes('.')) {
+    const groups = expandIPv6Groups(h)
+    if (!groups) return false
+    for (let i = 0; i < 7; i++) {
+      if (groups[i] !== 0) return false
+    }
+    return groups[7] === 1
+  }
+  return false
+}
+
+function parseAuthorityStrict(authority) {
+  if (!authority || authority.includes('@') || authority.endsWith(':') || /[ \t\\;'"<>/?#]/.test(authority)) {
+    return null
+  }
+  if (authority.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(.*))?$/.exec(authority)
+    if (!m) return null
+    const rawHost = m[1].toLowerCase()
+    if (!isValidIPv6(rawHost)) return null
+    const portStr = m[2]
+    if (portStr !== undefined && !isValidPortStr(portStr)) return null
+    const hostPort = portStr ? `[${rawHost}]:${portStr}` : `[${rawHost}]`
+    return { hostname: rawHost, port: portStr || '', hostPort, isIPv6: true }
+  }
+
+  const colonIdx = authority.indexOf(':')
+  if (colonIdx !== authority.lastIndexOf(':')) return null
+  const rawHost = (colonIdx >= 0 ? authority.slice(0, colonIdx) : authority).toLowerCase()
+  const portStr = colonIdx >= 0 ? authority.slice(colonIdx + 1) : undefined
+  if (!rawHost) return null
+  if (portStr !== undefined && !isValidPortStr(portStr)) return null
+
+  if (/^\d+(?:\.\d+)*$/.test(rawHost)) {
+    if (!isValidIPv4(rawHost)) return null
+  } else if (!isValidHostnameOnly(rawHost)) {
+    return null
+  }
+
+  const hostPort = portStr ? `${rawHost}:${portStr}` : rawHost
+  return { hostname: rawHost, port: portStr || '', hostPort, isIPv6: false }
+}
+
+/**
+ * Mirrors Go `cmd/agent/config.go:validatePortalURL` and `test/fixtures/config_validation_vectors.json`
+ * (`portal_url` vectors) Fail-Closed: rejects control chars, whitespace, userinfo, non-http(s) schemes,
+ * non-root paths, `?` queries, `#` fragments, trailing colons, leading-zero or out-of-range ports,
+ * and malformed IPv6 hosts; strips a single trailing `/` to return a canonical origin.
+ */
+export function parsePortalUrlStrict(raw) {
+  const rawStr = String(raw ?? '')
+  if (ASCII_CTL_RE.test(rawStr)) return { valid: false }
+  const trimmed = rawStr.trim()
+  if (!trimmed || /\s/.test(trimmed)) return { valid: false }
+  if (trimmed.includes('?') || trimmed.includes('#')) return { valid: false }
+
+  const schemeMatch = /^(https?):\/\//i.exec(trimmed)
+  if (!schemeMatch) return { valid: false }
+  const scheme = schemeMatch[1].toLowerCase()
+  const rest = trimmed.slice(schemeMatch[0].length)
+  const slashIdx = rest.indexOf('/')
+  let authority = rest
+  if (slashIdx >= 0) {
+    const pathPart = rest.slice(slashIdx)
+    if (pathPart !== '/') return { valid: false }
+    authority = rest.slice(0, slashIdx)
+  }
+
+  const auth = parseAuthorityStrict(authority)
+  if (!auth) return { valid: false }
+
+  try {
+    const parsed = new URL(`${scheme}://${auth.hostPort}`)
+    if (!parsed.hostname) return { valid: false }
+  } catch {
+    return { valid: false }
+  }
+
+  return {
+    valid: true,
+    scheme,
+    hostname: auth.hostname,
+    port: auth.port,
+    hostPort: auth.hostPort,
+    origin: `${scheme}://${auth.hostPort}`,
+  }
+}
+
+/**
+ * Mirrors Go `pkg/agent/signaling_client.go:BuildAgentSignalURL` Fail-Closed: accepts `ws:`, `wss:`,
+ * `http:`, or `https:`, normalizes to `ws://` / `wss://` with `/ws`, and flags custom non-`/ws` paths
+ * because Go always rewrites the WebSocket path to `/ws/agent/<node_id>`.
+ */
+export function parseSignalUrlOverrideStrict(raw) {
+  const rawStr = String(raw ?? '')
+  if (ASCII_CTL_RE.test(rawStr)) return { empty: false, valid: false }
+  const trimmed = rawStr.trim()
+  if (!trimmed) return { empty: true, valid: true }
+  if (/\s/.test(trimmed) || trimmed.includes('?') || trimmed.includes('#')) {
+    return { empty: false, valid: false }
+  }
+
+  const schemeMatch = /^(wss?|https?):\/\//i.exec(trimmed)
+  if (!schemeMatch) return { empty: false, valid: false }
+  const rawScheme = schemeMatch[1].toLowerCase()
+  const normScheme = rawScheme === 'https' || rawScheme === 'wss' ? 'wss' : 'ws'
+  const rest = trimmed.slice(schemeMatch[0].length)
+  const slashIdx = rest.indexOf('/')
+  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest
+  const pathPart = slashIdx >= 0 ? rest.slice(slashIdx) : ''
+
+  const auth = parseAuthorityStrict(authority)
+  if (!auth) return { empty: false, valid: false }
+
+  try {
+    const parsed = new URL(`${normScheme}://${auth.hostPort}${pathPart || '/ws'}`)
+    if (!parsed.hostname) return { empty: false, valid: false }
+  } catch {
+    return { empty: false, valid: false }
+  }
+
+  const customPathIgnored = pathPart !== '' && pathPart !== '/' && pathPart !== '/ws' && pathPart !== '/ws/'
+  return {
+    empty: false,
+    valid: true,
+    scheme: normScheme,
+    hostname: auth.hostname,
+    port: auth.port,
+    hostPort: auth.hostPort,
+    url: `${normScheme}://${auth.hostPort}/ws`,
+    customPathIgnored,
+  }
+}
+
+/**
+ * Strictly parses an optional integer input within `[min, max]`.
+ * Only `undefined`, `null`, and empty/whitespace-only strings count as omitted;
+ * rejects `0` when `min > 0`, negative numbers, floats, scientific notation, hex, and out-of-range values.
+ */
+export function parseOptionalIntInRange(raw, min, max) {
+  if (raw === undefined || raw === null) {
+    return { empty: true, valid: true, value: undefined }
+  }
+  const s = typeof raw === 'number' ? String(raw) : String(raw).trim()
+  if (s === '') {
+    return { empty: true, valid: true, value: undefined }
+  }
+  if (!/^\d+$/.test(s)) {
+    return { empty: false, valid: false, value: undefined }
+  }
+  const n = Number(s)
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    return { empty: false, valid: false, value: undefined }
+  }
+  return { empty: false, valid: true, value: n }
+}
+
+/**
+ * Mirrors Go `cmd/agent/config.go:parseSTUNServers` (RFC 7064 CSV or `none`/`off`).
+ */
+export function isValidStunServers(raw) {
+  const rawStr = String(raw ?? '')
+  if (ASCII_CTL_RE.test(rawStr)) return false
+  const trimmed = rawStr.trim()
+  if (!trimmed) return true
+  const lower = trimmed.toLowerCase()
+  if (lower === 'none' || lower === 'off') return true
+  const parts = trimmed
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+  if (parts.length === 0) return false
+  for (const s of parts) {
+    if (s.includes('//')) return false
+    const m = RFC7064_STUN_URI_RE.exec(s)
+    if (!m) return false
+    const host = m[1]
+    if (
+      !host ||
+      host.replace(/\./g, '') === '' ||
+      host.startsWith('.') ||
+      host.endsWith('.') ||
+      host.includes('..')
+    ) {
+      return false
+    }
+    if (host.startsWith('[') && host.endsWith(']')) {
+      if (!isValidIPv6(host.slice(1, -1))) return false
+    }
+    if (m[2] && !isValidPortStr(m[2])) {
+      return false
+    }
+  }
+  return true
 }
 
 function isValidTurnUrl(raw) {
@@ -54,21 +379,23 @@ function isValidTurnUrl(raw) {
     return false
   }
   if (host.startsWith('[') && host.endsWith(']')) {
-    const inner = host.slice(1, -1)
-    if (!inner.includes(':') || !/^[0-9a-fA-F:]+$/.test(inner)) return false
+    if (!isValidIPv6(host.slice(1, -1))) return false
   }
-  if (m[2]) {
-    if (m[2].startsWith('0')) return false
-    const p = Number(m[2])
-    if (!Number.isInteger(p) || p < 1 || p > 65535) return false
+  if (m[2] && !isValidPortStr(m[2])) {
+    return false
   }
   return true
 }
 
 function isValidProxyUrl(raw) {
-  const trimmed = String(raw ?? '').trim()
+  const rawStr = String(raw ?? '')
+  if (ASCII_CTL_RE.test(rawStr)) return false
+  const trimmed = rawStr.trim()
   if (!trimmed) return true
-  if (ASCII_CTL_RE.test(trimmed) || /\s/.test(trimmed)) return false
+  if (/\s/.test(trimmed)) return false
+  // Reject malformed empty trailing port like `http://proxy.example.com:` before WHATWG normalization drops `:`.
+  const authMatch = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(trimmed)
+  if (!authMatch || authMatch[1].endsWith(':')) return false
   let parsed
   try {
     parsed = new URL(trimmed)
@@ -146,6 +473,8 @@ export function isPlaceholderSecret(value) {
 }
 
 const BASE_DEFAULTS = {
+  scope: 'both',
+  profile: 'simple',
   mode: 'production',
   domainTier: 'tier1',
   portalDomain: 'portal.example.com',
@@ -156,7 +485,18 @@ const BASE_DEFAULTS = {
   cdnHeader: 'CF-Connecting-IP',
   cdnTrustedProxies: '192.0.2.0/24,198.51.100.0/24',
   serverRuntime: 'docker',
+  signalAuthMode: 'shared_secret',
+  nodeSecretsFile: '/etc/webrtc-gateway/node-secrets.yaml',
+  allowForceRekey: false,
+  maxIpConns: '',
+  maxIpMsgs: '',
+  serverLogLevel: 'info',
+  serverLogFormat: 'text',
+  maskTemplateSecrets: true,
   agentRuntime: 'docker',
+  agentPortalUrl: 'https://portal.example.com',
+  agentSignalUrlOverride: '',
+  agentSignalAuthMode: 'secret',
   agentTargetKind: 'http',
   targetUrl: 'http://127.0.0.1:8080',
   agentProxySoftware: 'nginx',
@@ -169,6 +509,8 @@ const BASE_DEFAULTS = {
   dirPath: '/srv/share',
   filePath: '/srv/share/release.tar.gz',
   fileInlineActive: false,
+  hideDotfiles: true,
+  followSymlinks: false,
   nodeId: 'my-app',
   accessMode: 'password',
   enableTurn: false,
@@ -177,6 +519,11 @@ const BASE_DEFAULTS = {
   upstreamHost: '',
   sni: '',
   proxyUrl: '',
+  maxStreams: '',
+  stunServers: '',
+  iceMdns: true,
+  agentLogLevel: 'info',
+  agentLogFormat: 'text',
   enableMetrics: false,
   crossOriginIsolated: false,
   includeShareLinkCmd: false,
@@ -186,6 +533,7 @@ const BASE_DEFAULTS = {
 export const PRESETS = {
   'tier1-dual-domain': {
     ...BASE_DEFAULTS,
+    scope: 'both',
     mode: 'production',
     domainTier: 'tier1',
     tlsMode: 'nginx',
@@ -197,6 +545,7 @@ export const PRESETS = {
   },
   'tier2-single-domain': {
     ...BASE_DEFAULTS,
+    scope: 'both',
     mode: 'production',
     domainTier: 'tier2_samesite',
     tlsMode: 'nginx',
@@ -208,6 +557,7 @@ export const PRESETS = {
   },
   'tier2-no-wildcard': {
     ...BASE_DEFAULTS,
+    scope: 'both',
     mode: 'production',
     domainTier: 'tier2_fixed',
     tlsMode: 'caddy',
@@ -219,6 +569,7 @@ export const PRESETS = {
   },
   'file-share': {
     ...BASE_DEFAULTS,
+    scope: 'both',
     mode: 'production',
     domainTier: 'tier1',
     tlsMode: 'direct_tls',
@@ -230,6 +581,7 @@ export const PRESETS = {
   },
   'local-try': {
     ...BASE_DEFAULTS,
+    scope: 'both',
     mode: 'local',
     serverRuntime: 'cli',
     agentRuntime: 'cli',
@@ -239,8 +591,85 @@ export const PRESETS = {
   },
 }
 
+export const ROLE_PRESETS = {
+  'signal-tier1': {
+    ...BASE_DEFAULTS,
+    scope: 'signal',
+    profile: 'ops',
+    mode: 'production',
+    domainTier: 'tier1',
+    tlsMode: 'nginx',
+    serverRuntime: 'docker',
+    signalAuthMode: 'shared_secret',
+  },
+  'signal-tier2-samesite': {
+    ...BASE_DEFAULTS,
+    scope: 'signal',
+    profile: 'ops',
+    mode: 'production',
+    domainTier: 'tier2_samesite',
+    tlsMode: 'nginx',
+    serverRuntime: 'docker',
+    signalAuthMode: 'shared_secret',
+  },
+  'signal-multi-node': {
+    ...BASE_DEFAULTS,
+    scope: 'signal',
+    profile: 'ops',
+    mode: 'production',
+    domainTier: 'tier1',
+    tlsMode: 'nginx',
+    serverRuntime: 'docker',
+    signalAuthMode: 'node_secrets',
+    enableMetrics: true,
+  },
+  'agent-web-app': {
+    ...BASE_DEFAULTS,
+    scope: 'agent',
+    profile: 'simple',
+    mode: 'production',
+    agentRuntime: 'docker',
+    agentTargetKind: 'http',
+    targetUrl: 'http://127.0.0.1:8080',
+    nodeId: 'my-app',
+    accessMode: 'password',
+  },
+  'agent-reverse-proxy': {
+    ...BASE_DEFAULTS,
+    scope: 'agent',
+    profile: 'simple',
+    mode: 'production',
+    agentRuntime: 'docker',
+    agentTargetKind: 'reverse_proxy',
+    agentProxySoftware: 'nginx',
+    targetUrl: 'http://127.0.0.1:18080',
+    agentProxyBackendUrl: 'http://127.0.0.1:8080',
+    nodeId: 'my-app',
+    accessMode: 'password',
+  },
+  'agent-file-share': {
+    ...BASE_DEFAULTS,
+    scope: 'agent',
+    profile: 'simple',
+    mode: 'production',
+    agentRuntime: 'docker',
+    agentTargetKind: 'dir',
+    dirPath: '/srv/share',
+    nodeId: 'team-files',
+    accessMode: 'password',
+    includeShareLinkCmd: true,
+  },
+}
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
 export function createDefaultInput(presetKey = 'tier1-dual-domain') {
-  const base = PRESETS[presetKey] || PRESETS['tier1-dual-domain']
+  const base =
+    (hasOwn(PRESETS, presetKey) && PRESETS[presetKey]) ||
+    (hasOwn(ROLE_PRESETS, presetKey) && ROLE_PRESETS[presetKey]) ||
+    PRESETS['tier1-dual-domain']
   return {
     ...base,
     // Never ship static placeholder secrets — browser UI populates high-entropy Web Crypto values on mount.
@@ -252,6 +681,107 @@ export function createDefaultInput(presetKey = 'tier1-dual-domain') {
     tlsKeyPath: '/etc/webrtc-gateway/certs/privkey.pem',
     imageTag: DEFAULT_IMAGE_TAG,
   }
+}
+
+/**
+ * Parses URL query parameters with a strict public-parameter allowlist (`preset`, `scope`, `profile`,
+ * `portal`, `signal`). Never reads or returns secrets, and validates `portal`/`signal` Fail-Closed.
+ */
+export function parseGeneratorQueryParams(search) {
+  const out = {
+    preset: undefined,
+    scope: undefined,
+    profile: undefined,
+    portal: undefined,
+    signal: undefined,
+  }
+  const raw = String(search ?? '').trim()
+  if (!raw) return out
+
+  const params = new URLSearchParams(raw.startsWith('?') ? raw.slice(1) : raw)
+
+  const preset = params.get('preset')
+  if (preset && (hasOwn(PRESETS, preset) || hasOwn(ROLE_PRESETS, preset))) {
+    out.preset = preset
+  }
+
+  const scope = params.get('scope')
+  if (scope === 'both' || scope === 'signal' || scope === 'agent') {
+    out.scope = scope
+  }
+
+  const profile = params.get('profile')
+  if (profile === 'simple' || profile === 'ops') {
+    out.profile = profile
+  }
+
+  const portalRaw = params.get('portal')
+  if (portalRaw) {
+    const parsedPortal = parsePortalUrlStrict(portalRaw)
+    if (parsedPortal.valid) {
+      out.portal = parsedPortal.origin
+    }
+  }
+
+  const signalRaw = params.get('signal')
+  if (signalRaw) {
+    const parsedSignal = parseSignalUrlOverrideStrict(signalRaw)
+    if (parsedSignal.valid && !parsedSignal.empty) {
+      out.signal = parsedSignal.url
+    }
+  }
+
+  return out
+}
+
+/**
+ * Builds a secret-free Agent handoff URL (`?scope=agent&portal=...`) for signaling server operators
+ * to share with intranet Agent maintainers. Rejects non-http(s) base URLs and invalid portal origins.
+ */
+export function buildAgentHandoffUrl({
+  pageBaseUrl = DEFAULT_PAGE_BASE_URL,
+  portalOrigin = '',
+  signalUrlOverride = '',
+  profile = '',
+} = {}) {
+  const baseRaw = String(pageBaseUrl ?? '').trim()
+  if (!baseRaw || ASCII_CTL_RE.test(baseRaw) || baseRaw.includes('\\') || !/^https?:\/\//i.test(baseRaw)) {
+    return ''
+  }
+  const afterScheme = baseRaw.replace(/^https?:\/\//i, '')
+  const rawAuthority = afterScheme.split(/[/?#]/, 1)[0]
+  if (!rawAuthority || rawAuthority.includes('@') || rawAuthority.endsWith(':') || /\s/.test(rawAuthority)) {
+    return ''
+  }
+  const portalParsed = parsePortalUrlStrict(portalOrigin)
+  if (!portalParsed.valid) {
+    return ''
+  }
+
+  let urlObj
+  try {
+    urlObj = new URL(baseRaw)
+  } catch {
+    return ''
+  }
+  if ((urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') || urlObj.username || urlObj.password) {
+    return ''
+  }
+  urlObj.search = ''
+  urlObj.hash = ''
+  urlObj.searchParams.set('scope', 'agent')
+  urlObj.searchParams.set('portal', portalParsed.origin)
+
+  if (signalUrlOverride) {
+    const sigParsed = parseSignalUrlOverrideStrict(signalUrlOverride)
+    if (sigParsed.valid && !sigParsed.empty) {
+      urlObj.searchParams.set('signal', sigParsed.url)
+    }
+  }
+  if (profile === 'simple' || profile === 'ops') {
+    urlObj.searchParams.set('profile', profile)
+  }
+  return urlObj.toString()
 }
 
 export function cleanHostInput(raw) {
@@ -311,8 +841,14 @@ export function shQuote(value) {
 
 function envValue(value) {
   const str = String(value ?? '')
-  if (/[\s#"'`$]/.test(str)) {
-    return JSON.stringify(str)
+  if (/[\s#"'`$\\]/.test(str)) {
+    // Prefer single quotes for Docker Compose `.env` so `$VAR` / `${VAR}` stays literal.
+    // Fall back to double quotes with escaped `\$` when the secret contains `'` or `\`,
+    // because Docker Compose `.env` treats `\` as an escape inside single quotes (breaking trailing `\`).
+    if (!str.includes("'") && !str.includes('\\')) {
+      return `'${str}'`
+    }
+    return JSON.stringify(str).replace(/\$/g, '\\$')
   }
   return str
 }
@@ -723,16 +1259,31 @@ function buildAgentApacheSnippet({
 
 // ---- Docker Compose & systemd Builders ----
 
-function buildServerDockerCompose({ imageTag, directTls, tlsCertPath, tlsKeyPath }) {
+function buildServerDockerCompose({
+  imageTag,
+  directTls,
+  tlsCertPath,
+  tlsKeyPath,
+  hasEnv = true,
+  useNodeSecrets = false,
+  enableMetrics = false,
+}) {
   const ports = directTls
     ? ['      # Map public 443 to non-root container port 8443 (UID 10001 + cap_drop: ALL)', '      - "443:8443"']
     : ['      # Bind loopback only so host Nginx/Caddy terminates TLS', '      - "127.0.0.1:8888:8888"']
-  const extraVolumes = directTls
-    ? [
-        `      - ${tlsCertPath}:/etc/webrtc-gateway/certs/fullchain.pem:ro`,
-        `      - ${tlsKeyPath}:/etc/webrtc-gateway/certs/privkey.pem:ro`,
-      ]
-    : []
+  if (enableMetrics) {
+    ports.push('      # Expose Prometheus /metrics & /healthz to host loopback only')
+    ports.push('      - "127.0.0.1:9090:9090"')
+  }
+  const extraVolumes = []
+  if (useNodeSecrets) {
+    extraVolumes.push('      - ./node-secrets.yaml:/etc/webrtc-gateway/node-secrets.yaml:ro')
+  }
+  if (directTls) {
+    extraVolumes.push(`      - ${tlsCertPath}:/etc/webrtc-gateway/certs/fullchain.pem:ro`)
+    extraVolumes.push(`      - ${tlsKeyPath}:/etc/webrtc-gateway/certs/privkey.pem:ro`)
+  }
+  const envFileLines = hasEnv ? ['    env_file:', '      - .env'] : []
 
   return [
     'services:',
@@ -756,8 +1307,7 @@ function buildServerDockerCompose({ imageTag, directTls, tlsCertPath, tlsKeyPath
     ...ports,
     '    environment:',
     '      - CONFIG_FILE=/etc/webrtc-gateway/server.yaml',
-    '    env_file:',
-    '      - .env',
+    ...envFileLines,
     '    volumes:',
     '      - ./server.yaml:/etc/webrtc-gateway/server.yaml:ro',
     '      - signal_state:/var/lib/webrtc-gateway',
@@ -768,7 +1318,16 @@ function buildServerDockerCompose({ imageTag, directTls, tlsCertPath, tlsKeyPath
   ].join('\n')
 }
 
-function buildAgentDockerCompose({ imageTag, nodeId, agentTargetKind, dirPath, filePath, dockerDesktopHost }) {
+function buildAgentDockerCompose({
+  imageTag,
+  nodeId,
+  agentTargetKind,
+  dirPath,
+  filePath,
+  dockerDesktopHost,
+  hasEnv = true,
+  enableMetrics = false,
+}) {
   const safeName = (nodeId || 'my-app').replace(/[^a-z0-9-]/g, '-')
   const volumes = [
     '      - ./agent.yaml:/etc/webrtc-gateway/agent.yaml:ro',
@@ -784,10 +1343,18 @@ function buildAgentDockerCompose({ imageTag, nodeId, agentTargetKind, dirPath, f
 
   const netLines = dockerDesktopHost
     ? [
+        ...(enableMetrics
+          ? [
+              '    ports:',
+              '      # Expose Prometheus /metrics & /healthz to host loopback only',
+              '      - "127.0.0.1:9091:9091"',
+            ]
+          : []),
         '    extra_hosts:',
         '      - "host.docker.internal:host-gateway"',
       ]
     : ['    network_mode: "host"']
+  const envFileLines = hasEnv ? ['    env_file:', '      - .env'] : []
 
   return [
     'services:',
@@ -810,8 +1377,7 @@ function buildAgentDockerCompose({ imageTag, nodeId, agentTargetKind, dirPath, f
     ...netLines,
     '    environment:',
     '      - CONFIG_FILE=/etc/webrtc-gateway/agent.yaml',
-    '    env_file:',
-    '      - .env',
+    ...envFileLines,
     '    volumes:',
     ...volumes,
     '',
@@ -820,7 +1386,10 @@ function buildAgentDockerCompose({ imageTag, nodeId, agentTargetKind, dirPath, f
   ].join('\n')
 }
 
-function buildServerSystemd({ bindLowPort }) {
+function buildServerSystemd({ bindLowPort, useNodeSecrets = false }) {
+  const envLines = useNodeSecrets
+    ? []
+    : ['Environment=SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret']
   const capLines = bindLowPort
     ? ['AmbientCapabilities=CAP_NET_BIND_SERVICE', 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE']
     : []
@@ -835,7 +1404,7 @@ function buildServerSystemd({ bindLowPort }) {
     'User=p2pgw',
     'Group=p2pgw',
     'ExecStart=/usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml',
-    'Environment=SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret',
+    ...envLines,
     ...capLines,
     'NoNewPrivileges=true',
     'ProtectSystem=strict',
@@ -849,10 +1418,11 @@ function buildServerSystemd({ bindLowPort }) {
   ].join('\n')
 }
 
-function buildAgentSystemd({ nodeId, accessMode, enableTurn }) {
-  const envLines = [
-    'Environment=SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret',
-  ]
+function buildAgentSystemd({ nodeId, accessMode, enableTurn, requireSignalSecret = true }) {
+  const envLines = []
+  if (requireSignalSecret) {
+    envLines.push('Environment=SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret')
+  }
   if (accessMode === 'password') {
     envLines.push(`Environment=ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-${nodeId}.secret`)
   }
@@ -883,63 +1453,87 @@ function buildAgentSystemd({ nodeId, accessMode, enableTurn }) {
   ].join('\n')
 }
 
+function validateSignalSecret(issues, signalSecret, opsOnly) {
+  const signalHygiene = validateSecretHygiene(signalSecret)
+  const extra = opsOnly ? { opsOnly: true } : {}
+  if (signalHygiene === 'empty') {
+    issues.push({ level: 'error', code: 'empty_signal_secret', ...extra })
+  } else if (signalHygiene === 'outer_whitespace') {
+    issues.push({ level: 'error', code: 'whitespace_signal_secret', ...extra })
+  } else if (signalHygiene === 'control_chars') {
+    issues.push({ level: 'error', code: 'control_signal_secret', ...extra })
+  } else if (isPlaceholderSecret(signalSecret)) {
+    issues.push({ level: 'error', code: 'placeholder_signal_secret', ...extra })
+  } else if (utf8ByteLength(signalSecret) < 16) {
+    issues.push({ level: 'error', code: 'short_signal_secret', ...extra })
+  }
+}
+
 /**
  * Generates validated, ready-to-use server + agent configurations, public & intranet
- * reverse-proxy snippets, DNS checklists, and pre-flight `-check` commands.
+ * reverse-proxy snippets, DNS checklists, secret-free Agent handoff URLs, and pre-flight `-check` commands.
  */
 export function generateConfigBundle(rawInput = {}) {
   const input = { ...createDefaultInput(), ...rawInput }
-  const isLocal = input.mode === 'local'
+  const scope = input.scope === 'signal' || input.scope === 'agent' ? input.scope : 'both'
+  const profile = input.profile === 'ops' ? 'ops' : 'simple'
+  // Enforce local mode strictly for `scope === 'both'` so switching roles from `local-try` never leaks local state.
+  const isLocal = scope === 'both' && input.mode === 'local'
   const imageTag = String(input.imageTag || DEFAULT_IMAGE_TAG).trim() || DEFAULT_IMAGE_TAG
   const localPort = normalizeLocalPort(input.localPort)
-  const nodeId = normalizeNodeId(input.nodeId) || 'my-app'
+  const rawNodeId = normalizeNodeId(input.nodeId) || 'my-app'
+  const nodeId = scope === 'signal' ? 'my-app' : rawNodeId
 
-  const issues = [] // { level: 'error' | 'warning', code: string }
+  const effectiveSignalAuthMode = isLocal
+    ? 'shared_secret'
+    : input.signalAuthMode === 'node_secrets'
+      ? 'node_secrets'
+      : 'shared_secret'
+  const effectiveAgentSignalAuthMode =
+    scope === 'agent' && input.agentSignalAuthMode === 'anonymous' ? 'anonymous' : 'secret'
+
+  const issues = [] // { level: 'error' | 'warning', code: string, opsOnly?: boolean }
   const signalSecret = String(input.signalSecret ?? '')
   const accessSecret = String(input.accessSecret ?? '')
   const turnPass = String(input.turnPass ?? '')
 
-  if (!NODE_ID_RE.test(nodeId) || nodeId.startsWith('sbx-')) {
-    issues.push({ level: 'error', code: 'invalid_node_id' })
+  // ---- Signal Secret & Node ID Validation (Scope-Aware) ----
+  const requireSignalSecret = scope !== 'agent' || effectiveAgentSignalAuthMode === 'secret'
+  if (requireSignalSecret) {
+    validateSignalSecret(issues, signalSecret, scope === 'both')
+  } else {
+    issues.push({ level: 'warning', code: 'agent_anonymous_signal_notice', opsOnly: true })
   }
 
-  // Secret Fail-Closed validation aligned with Go pkg/config/loader.go
-  // (reject empty, leading/trailing ASCII whitespace, ASCII control chars, placeholders, and short machine secrets)
-  const signalHygiene = validateSecretHygiene(signalSecret)
-  if (signalHygiene === 'empty') {
-    issues.push({ level: 'error', code: 'empty_signal_secret' })
-  } else if (signalHygiene === 'outer_whitespace') {
-    issues.push({ level: 'error', code: 'whitespace_signal_secret' })
-  } else if (signalHygiene === 'control_chars') {
-    issues.push({ level: 'error', code: 'control_signal_secret' })
-  } else if (isPlaceholderSecret(signalSecret)) {
-    issues.push({ level: 'error', code: 'placeholder_signal_secret' })
-  } else if (utf8ByteLength(signalSecret) < 16) {
-    issues.push({ level: 'error', code: 'short_signal_secret' })
-  }
-
-  if (input.accessMode === 'password') {
-    const accessHygiene = validateSecretHygiene(accessSecret)
-    if (accessHygiene === 'empty') {
-      issues.push({ level: 'error', code: 'empty_access_secret' })
-    } else if (accessHygiene === 'outer_whitespace') {
-      issues.push({ level: 'error', code: 'whitespace_access_secret' })
-    } else if (accessHygiene === 'control_chars') {
-      issues.push({ level: 'error', code: 'control_access_secret' })
-    } else if (isPlaceholderSecret(accessSecret)) {
-      issues.push({ level: 'error', code: 'placeholder_access_secret' })
-    } else if (accessSecret.length < 12) {
-      issues.push({ level: 'warning', code: 'weak_access_secret' })
+  const nodeIdValid = NODE_ID_RE.test(nodeId) && !nodeId.startsWith('sbx-') && !nodeId.includes('..')
+  if (scope !== 'signal') {
+    if (!nodeIdValid) {
+      issues.push({ level: 'error', code: 'invalid_node_id' })
+    }
+    if (input.accessMode === 'password') {
+      const accessHygiene = validateSecretHygiene(accessSecret)
+      if (accessHygiene === 'empty') {
+        issues.push({ level: 'error', code: 'empty_access_secret' })
+      } else if (accessHygiene === 'outer_whitespace') {
+        issues.push({ level: 'error', code: 'whitespace_access_secret' })
+      } else if (accessHygiene === 'control_chars') {
+        issues.push({ level: 'error', code: 'control_access_secret' })
+      } else if (isPlaceholderSecret(accessSecret)) {
+        issues.push({ level: 'error', code: 'placeholder_access_secret' })
+      } else if (accessSecret.length < 12) {
+        issues.push({ level: 'warning', code: 'weak_access_secret' })
+      }
     }
   }
 
-  // ---- Resolve origins & server parameters ----
+  // ---- Resolve Origins & Server Parameters ----
   const portalHostPort = cleanHostInput(input.portalDomain) || 'portal.example.com'
   const sandboxWildcardBase = cleanHostInput(input.sandboxBaseDomain) || 'sandbox.example.net'
   const sandboxFixedHostPort = cleanHostInput(input.sandboxFixedDomain) || 'app.example.net'
   const sameSiteBase = cleanHostInput(input.sameSiteSandboxBase) || deriveSameSiteSandboxBase(portalHostPort)
 
   let portalOrigin = `http://localhost:${localPort}`
+  let portalOriginValid = true
   let sandboxOrigin = ''
   let allowSameSiteSandbox = false
   let sandboxServerName = ''
@@ -947,70 +1541,150 @@ export function generateConfigBundle(rawInput = {}) {
   let isWildcardSandbox = true
   let dnsRecords = []
   let certRequirementCode = 'local_none'
+  let parsedAgentPortal = null
 
-  if (!isLocal) {
-    if (!isValidHostPort(portalHostPort) || !portalHostPort.includes('.')) {
-      issues.push({ level: 'error', code: 'invalid_portal_domain' })
+  if (scope !== 'agent') {
+    if (!isLocal) {
+      if (!isValidPublicDomainHostPort(portalHostPort)) {
+        issues.push({ level: 'error', code: 'invalid_portal_domain' })
+        portalOriginValid = false
+      }
+      portalOrigin = `https://${portalHostPort}`
+
+      if (input.domainTier === 'tier1') {
+        if (!isValidPublicDomainHostPort(sandboxWildcardBase)) {
+          issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
+        }
+        sandboxOrigin = `https://*.${sandboxWildcardBase}`
+        const sbxParts = splitHostAndPort(sandboxWildcardBase)
+        sandboxServerName = `*.${sbxParts.host}`
+        sandboxPort = sbxParts.port
+        isWildcardSandbox = true
+        certRequirementCode = 'tier1_wildcard'
+        if (approximateRegistrableDomain(portalHostPort) === approximateRegistrableDomain(sandboxWildcardBase)) {
+          issues.push({ level: 'error', code: 'tier1_same_root_domain' })
+        }
+        dnsRecords = [
+          { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
+          { host: `*.${sbxParts.host}`, type: 'A / AAAA', role: 'sandbox_wildcard' },
+        ]
+      } else if (input.domainTier === 'tier2_fixed') {
+        if (!isValidPublicDomainHostPort(sandboxFixedHostPort)) {
+          issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
+        }
+        sandboxOrigin = `https://${sandboxFixedHostPort}`
+        const sbxParts = splitHostAndPort(sandboxFixedHostPort)
+        sandboxServerName = sbxParts.host
+        sandboxPort = sbxParts.port
+        isWildcardSandbox = false
+        certRequirementCode = 'tier2_fixed'
+        issues.push({ level: 'warning', code: 'tier2_fixed_notice' })
+        if (approximateRegistrableDomain(portalHostPort) === approximateRegistrableDomain(sandboxFixedHostPort)) {
+          issues.push({ level: 'error', code: 'tier2_fixed_same_root_domain' })
+        }
+        dnsRecords = [
+          { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
+          { host: sbxParts.host, type: 'A / AAAA', role: 'sandbox_fixed' },
+        ]
+      } else {
+        // tier2_samesite
+        if (!isValidPublicDomainHostPort(sameSiteBase)) {
+          issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
+        } else if (
+          isValidPublicDomainHostPort(portalHostPort) &&
+          approximateRegistrableDomain(portalHostPort) !== approximateRegistrableDomain(sameSiteBase)
+        ) {
+          issues.push({ level: 'error', code: 'tier2_samesite_diff_root_domain' })
+        }
+        sandboxOrigin = `https://*.${sameSiteBase}`
+        const sbxParts = splitHostAndPort(sameSiteBase)
+        sandboxServerName = `*.${sbxParts.host}`
+        sandboxPort = sbxParts.port
+        allowSameSiteSandbox = true
+        isWildcardSandbox = true
+        certRequirementCode = 'tier2_samesite'
+        issues.push({ level: 'warning', code: 'tier2_samesite_notice' })
+        dnsRecords = [
+          { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
+          { host: `*.${sbxParts.host}`, type: 'A / AAAA', role: 'sandbox_samesite' },
+        ]
+      }
     }
-    portalOrigin = `https://${portalHostPort}`
-
-    if (input.domainTier === 'tier1') {
-      if (!isValidHostPort(sandboxWildcardBase) || !sandboxWildcardBase.includes('.')) {
-        issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
-      }
-      sandboxOrigin = `https://*.${sandboxWildcardBase}`
-      const sbxParts = splitHostAndPort(sandboxWildcardBase)
-      sandboxServerName = `*.${sbxParts.host}`
-      sandboxPort = sbxParts.port
-      isWildcardSandbox = true
-      certRequirementCode = 'tier1_wildcard'
-      if (approximateRegistrableDomain(portalHostPort) === approximateRegistrableDomain(sandboxWildcardBase)) {
-        issues.push({ level: 'error', code: 'tier1_same_root_domain' })
-      }
-      dnsRecords = [
-        { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
-        { host: `*.${sbxParts.host}`, type: 'A / AAAA', role: 'sandbox_wildcard' },
-      ]
-    } else if (input.domainTier === 'tier2_fixed') {
-      if (!isValidHostPort(sandboxFixedHostPort) || !sandboxFixedHostPort.includes('.')) {
-        issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
-      }
-      sandboxOrigin = `https://${sandboxFixedHostPort}`
-      const sbxParts = splitHostAndPort(sandboxFixedHostPort)
-      sandboxServerName = sbxParts.host
-      sandboxPort = sbxParts.port
-      isWildcardSandbox = false
-      certRequirementCode = 'tier2_fixed'
-      issues.push({ level: 'warning', code: 'tier2_fixed_notice' })
-      if (approximateRegistrableDomain(portalHostPort) === approximateRegistrableDomain(sandboxFixedHostPort)) {
-        issues.push({ level: 'error', code: 'tier2_fixed_same_root_domain' })
-      }
-      dnsRecords = [
-        { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
-        { host: sbxParts.host, type: 'A / AAAA', role: 'sandbox_fixed' },
-      ]
+  } else {
+    // scope === 'agent': derive portalOrigin strictly from agentPortalUrl
+    parsedAgentPortal = parsePortalUrlStrict(input.agentPortalUrl)
+    if (!parsedAgentPortal.valid) {
+      issues.push({ level: 'error', code: 'invalid_agent_portal_url' })
+      portalOrigin = 'https://portal.example.com'
+      portalOriginValid = false
     } else {
-      // tier2_samesite
-      if (!isValidHostPort(sameSiteBase) || !sameSiteBase.includes('.')) {
-        issues.push({ level: 'error', code: 'invalid_sandbox_domain' })
+      portalOrigin = parsedAgentPortal.origin
+      portalOriginValid = true
+    }
+    certRequirementCode = 'agent_only'
+  }
+
+  // ---- Server Ops Validation & Artifacts ----
+  const directTls = scope !== 'agent' && !isLocal && (input.tlsMode === 'direct_tls' || input.tlsMode === 'cdn')
+  const serverIsDocker = !isLocal && input.serverRuntime === 'docker'
+  const useNodeSecrets = !isLocal && effectiveSignalAuthMode === 'node_secrets'
+
+  const rawNodeSecretsFile = String(input.nodeSecretsFile ?? '')
+  const trimmedNodeSecretsFile = rawNodeSecretsFile.trim()
+  const resolvedNodeSecretsFile = trimmedNodeSecretsFile || '/etc/webrtc-gateway/node-secrets.yaml'
+  const serverYamlNodeSecretsPath = serverIsDocker
+    ? '/etc/webrtc-gateway/node-secrets.yaml'
+    : resolvedNodeSecretsFile
+
+  let maxIpConnsVal
+  let maxIpMsgsVal
+  let serverLogLevel = 'info'
+  let serverLogFormat = 'text'
+  const allowForceRekeyEnabled =
+    scope !== 'agent' && !isLocal && effectiveSignalAuthMode === 'shared_secret' && Boolean(input.allowForceRekey)
+
+  if (scope !== 'agent') {
+    if (useNodeSecrets && !serverIsDocker) {
+      if (
+        !trimmedNodeSecretsFile ||
+        ASCII_CTL_RE.test(rawNodeSecretsFile) ||
+        trimmedNodeSecretsFile.endsWith('/') ||
+        trimmedNodeSecretsFile.endsWith('\\') ||
+        /(?:^|[\\/])\.{1,2}$/.test(trimmedNodeSecretsFile) ||
+        (input.serverRuntime === 'systemd' && !trimmedNodeSecretsFile.startsWith('/'))
+      ) {
+        issues.push({ level: 'error', code: 'invalid_node_secrets_file', opsOnly: true })
       }
-      sandboxOrigin = `https://*.${sameSiteBase}`
-      const sbxParts = splitHostAndPort(sameSiteBase)
-      sandboxServerName = `*.${sbxParts.host}`
-      sandboxPort = sbxParts.port
-      allowSameSiteSandbox = true
-      isWildcardSandbox = true
-      certRequirementCode = 'tier2_samesite'
-      issues.push({ level: 'warning', code: 'tier2_samesite_notice' })
-      dnsRecords = [
-        { host: splitHostAndPort(portalHostPort).host, type: 'A / AAAA', role: 'portal' },
-        { host: `*.${sbxParts.host}`, type: 'A / AAAA', role: 'sandbox_samesite' },
-      ]
+    }
+    if (allowForceRekeyEnabled) {
+      issues.push({ level: 'warning', code: 'shared_secret_force_rekey_notice', opsOnly: true })
+    }
+    const maxConnsRes = parseOptionalIntInRange(input.maxIpConns, 1, 10000)
+    if (!maxConnsRes.valid) {
+      issues.push({ level: 'error', code: 'invalid_max_ip_conns', opsOnly: true })
+    } else if (!maxConnsRes.empty) {
+      maxIpConnsVal = maxConnsRes.value
+    }
+    const maxMsgsRes = parseOptionalIntInRange(input.maxIpMsgs, 1, 100000)
+    if (!maxMsgsRes.valid) {
+      issues.push({ level: 'error', code: 'invalid_max_ip_msgs', opsOnly: true })
+    } else if (!maxMsgsRes.empty) {
+      maxIpMsgsVal = maxMsgsRes.value
+    }
+    const rawSrvLogLevel = String(input.serverLogLevel ?? 'info').trim().toLowerCase()
+    if (!VALID_LOG_LEVELS.has(rawSrvLogLevel)) {
+      issues.push({ level: 'error', code: 'invalid_server_log_level', opsOnly: true })
+    } else {
+      serverLogLevel = rawSrvLogLevel
+    }
+    const rawSrvLogFormat = String(input.serverLogFormat ?? 'text').trim().toLowerCase()
+    if (!VALID_LOG_FORMATS.has(rawSrvLogFormat)) {
+      issues.push({ level: 'error', code: 'invalid_server_log_format', opsOnly: true })
+    } else {
+      serverLogFormat = rawSrvLogFormat
     }
   }
 
-  const directTls = !isLocal && (input.tlsMode === 'direct_tls' || input.tlsMode === 'cdn')
-  const serverIsDocker = !isLocal && input.serverRuntime === 'docker'
   const serverAddr = isLocal
     ? `127.0.0.1:${localPort}`
     : directTls
@@ -1021,6 +1695,9 @@ export function generateConfigBundle(rawInput = {}) {
         ? '0.0.0.0:8888'
         : '127.0.0.1:8888'
 
+  const serverMetricsAddrHost = isLocal && localPort === '9090' ? '127.0.0.1:9092' : '127.0.0.1:9090'
+  const serverMetricsAddrYaml = serverIsDocker ? '0.0.0.0:9090' : serverMetricsAddrHost
+
   const tlsCertPath = String(input.tlsCertPath || '/etc/webrtc-gateway/certs/fullchain.pem').trim()
   const tlsKeyPath = String(input.tlsKeyPath || '/etc/webrtc-gateway/certs/privkey.pem').trim()
   const serverYamlCertPath = serverIsDocker ? '/etc/webrtc-gateway/certs/fullchain.pem' : tlsCertPath
@@ -1028,7 +1705,7 @@ export function generateConfigBundle(rawInput = {}) {
 
   let trustedProxies = ''
   let clientIpHeader = ''
-  if (!isLocal) {
+  if (!isLocal && scope !== 'agent') {
     if (input.tlsMode === 'cdn') {
       trustedProxies = String(input.cdnTrustedProxies || '192.0.2.0/24,198.51.100.0/24').trim()
       clientIpHeader = String(input.cdnHeader || 'CF-Connecting-IP').trim()
@@ -1041,7 +1718,11 @@ export function generateConfigBundle(rawInput = {}) {
     ? [
         ['addr', serverAddr],
         ['dev', true],
-        ...(input.enableMetrics ? [['metrics_addr', '127.0.0.1:9090']] : []),
+        ...(maxIpConnsVal !== undefined ? [['max_ip_conns', maxIpConnsVal]] : []),
+        ...(maxIpMsgsVal !== undefined ? [['max_ip_msgs', maxIpMsgsVal]] : []),
+        ...(input.enableMetrics ? [['metrics_addr', serverMetricsAddrHost]] : []),
+        ...(serverLogLevel !== 'info' ? [['log_level', serverLogLevel]] : []),
+        ...(serverLogFormat === 'json' ? [['log_format', 'json']] : []),
       ]
     : [
         ['addr', serverAddr],
@@ -1049,6 +1730,8 @@ export function generateConfigBundle(rawInput = {}) {
         ['sandbox_origin', sandboxOrigin],
         ...(allowSameSiteSandbox ? [['allow_same_site_sandbox', true]] : []),
         ['bound_keys_file', '/var/lib/webrtc-gateway/bound-keys.json'],
+        ...(useNodeSecrets ? [['node_secrets_file', serverYamlNodeSecretsPath]] : []),
+        ...(allowForceRekeyEnabled ? [['allow_force_rekey', true]] : []),
         ...(directTls
           ? [
               ['tls_cert', serverYamlCertPath],
@@ -1057,23 +1740,44 @@ export function generateConfigBundle(rawInput = {}) {
           : []),
         ...(trustedProxies ? [['trusted_proxies', trustedProxies]] : []),
         ...(clientIpHeader ? [['client_ip_header', clientIpHeader]] : []),
-        ...(input.enableMetrics ? [['metrics_addr', '127.0.0.1:9090']] : []),
+        ...(maxIpConnsVal !== undefined ? [['max_ip_conns', maxIpConnsVal]] : []),
+        ...(maxIpMsgsVal !== undefined ? [['max_ip_msgs', maxIpMsgsVal]] : []),
+        ...(input.enableMetrics ? [['metrics_addr', serverMetricsAddrYaml]] : []),
+        ...(serverLogLevel !== 'info' ? [['log_level', serverLogLevel]] : []),
+        ...(serverLogFormat === 'json' ? [['log_format', 'json']] : []),
       ]
 
   const serverYaml = [
     '# WebRTC Gateway Signaling Server configuration',
-    '# Pass SIGNAL_SECRET via SIGNAL_SECRET_FILE or environment variable (never store secrets in Git).',
+    useNodeSecrets
+      ? '# Per-node admission secrets are loaded from node_secrets_file (chmod 0600, never commit to Git).'
+      : '# Pass SIGNAL_SECRET via SIGNAL_SECRET_FILE or environment variable (never store secrets in Git).',
     buildYamlLines(serverEntries),
     '',
   ].join('\n')
 
-  const serverEnv = `SIGNAL_SECRET=${envValue(signalSecret)}\n`
+  const hasServerEnv = !useNodeSecrets
+  const serverEnv = hasServerEnv ? `SIGNAL_SECRET=${envValue(signalSecret)}\n` : ''
+
+  const nodeSecretsExampleNode = scope === 'signal' || !nodeIdValid ? 'my-app' : nodeId
+  const serverNodeSecretsYaml = useNodeSecrets
+    ? [
+        '# Per-node signaling admission secrets (chmod 0600, never commit to Git)',
+        '# Each node_id maps to an independent >= 16-byte secret; add one line per intranet Agent.',
+        `${yamlQuote(nodeSecretsExampleNode)}: ${yamlQuote(signalSecret)}`,
+        '',
+      ].join('\n')
+    : ''
 
   const serverCliFlags = isLocal
     ? [
         ['-addr', serverAddr],
         '-dev',
-        ...(input.enableMetrics ? [['-metrics-addr', '127.0.0.1:9090']] : []),
+        ...(maxIpConnsVal !== undefined ? [['-max-ip-conns', String(maxIpConnsVal)]] : []),
+        ...(maxIpMsgsVal !== undefined ? [['-max-ip-msgs', String(maxIpMsgsVal)]] : []),
+        ...(input.enableMetrics ? [['-metrics-addr', serverMetricsAddrHost]] : []),
+        ...(serverLogLevel !== 'info' ? [['-log-level', serverLogLevel]] : []),
+        ...(serverLogFormat === 'json' ? [['-log-format', 'json']] : []),
       ]
     : [
         ['-addr', serverAddr],
@@ -1081,6 +1785,8 @@ export function generateConfigBundle(rawInput = {}) {
         ['-sandbox-origin', sandboxOrigin],
         ...(allowSameSiteSandbox ? ['-allow-same-site-sandbox'] : []),
         ['-bound-keys-file', '/var/lib/webrtc-gateway/bound-keys.json'],
+        ...(useNodeSecrets ? [['-node-secrets-file', resolvedNodeSecretsFile]] : []),
+        ...(allowForceRekeyEnabled ? ['-allow-force-rekey'] : []),
         ...(directTls
           ? [
               ['-tls-cert', tlsCertPath],
@@ -1089,27 +1795,79 @@ export function generateConfigBundle(rawInput = {}) {
           : []),
         ...(trustedProxies ? [['-trusted-proxies', trustedProxies]] : []),
         ...(clientIpHeader ? [['-client-ip-header', clientIpHeader]] : []),
-        ...(input.enableMetrics ? [['-metrics-addr', '127.0.0.1:9090']] : []),
+        ...(maxIpConnsVal !== undefined ? [['-max-ip-conns', String(maxIpConnsVal)]] : []),
+        ...(maxIpMsgsVal !== undefined ? [['-max-ip-msgs', String(maxIpMsgsVal)]] : []),
+        ...(input.enableMetrics ? [['-metrics-addr', serverMetricsAddrHost]] : []),
+        ...(serverLogLevel !== 'info' ? [['-log-level', serverLogLevel]] : []),
+        ...(serverLogFormat === 'json' ? [['-log-format', 'json']] : []),
       ]
 
-  const serverCli = buildCliCommand('./signal', serverCliFlags, [['SIGNAL_SECRET', signalSecret]])
+  const serverCliEnv = useNodeSecrets ? [] : [['SIGNAL_SECRET', signalSecret]]
+  const serverCli = buildCliCommand('./signal', serverCliFlags, serverCliEnv)
   const serverCheckCmd = isLocal
     ? `SIGNAL_SECRET=${shQuote(signalSecret)} ./signal -config server.yaml -check`
     : serverIsDocker
       ? 'docker compose run --rm signal -check'
-      : 'sudo -u p2pgw env SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret /usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml -check'
+      : useNodeSecrets
+        ? 'sudo -u p2pgw /usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml -check'
+        : 'sudo -u p2pgw env SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret /usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml -check'
 
-  const serverSecretSetup = [
-    'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
-    'install -d -m 0700 -o p2pgw -g p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
-    `printf '%s' ${shQuote(signalSecret)} > /etc/webrtc-gateway/signal.secret`,
-    'chown -R p2pgw:p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
-    'chmod 0600 /etc/webrtc-gateway/signal.secret',
-  ].join('\n')
+  const serverDockerStartCmd = useNodeSecrets
+    ? [
+        'sudo chown 10001:10001 ./node-secrets.yaml',
+        'sudo chmod 0600 ./node-secrets.yaml',
+        serverCheckCmd,
+        'docker compose up -d',
+      ].join('\n')
+    : hasServerEnv
+      ? `chmod 600 .env\n${serverCheckCmd}\ndocker compose up -d`
+      : `${serverCheckCmd}\ndocker compose up -d`
+
+  const nodeSecretsParentDir = posixDirname(resolvedNodeSecretsFile)
+  const needsCustomNodeSecretsDir =
+    Boolean(nodeSecretsParentDir) &&
+    ![
+      '/',
+      '.',
+      '/etc',
+      '/etc/webrtc-gateway',
+      '/var',
+      '/var/lib',
+      '/var/lib/webrtc-gateway',
+      '/tmp',
+      '/var/tmp',
+      '/run',
+      '/root',
+    ].includes(nodeSecretsParentDir)
+
+  const serverSecretSetup = useNodeSecrets
+    ? [
+        'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
+        'install -d -m 0700 -o p2pgw -g p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
+        ...(needsCustomNodeSecretsDir
+          ? [`[ -d ${shQuote(nodeSecretsParentDir)} ] || (umask 022 && install -d -m 0755 ${shQuote(nodeSecretsParentDir)})`]
+          : []),
+        `install -m 0600 /dev/null ${shQuote(resolvedNodeSecretsFile)}`,
+        `(umask 077 && cat <<'EOF' > ${shQuote(resolvedNodeSecretsFile)}`,
+        serverNodeSecretsYaml.trimEnd(),
+        'EOF',
+        ')',
+        'chown -R p2pgw:p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
+        `chown p2pgw:p2pgw ${shQuote(resolvedNodeSecretsFile)}`,
+        `chmod 0600 ${shQuote(resolvedNodeSecretsFile)}`,
+      ].join('\n')
+    : [
+        'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
+        'install -d -m 0700 -o p2pgw -g p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
+        'install -m 0600 /dev/null /etc/webrtc-gateway/signal.secret',
+        `(umask 077 && printf '%s' ${shQuote(signalSecret)} > /etc/webrtc-gateway/signal.secret)`,
+        'chown -R p2pgw:p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
+        'chmod 0600 /etc/webrtc-gateway/signal.secret',
+      ].join('\n')
 
   let reverseProxyConfig = ''
   let reverseProxyKind = ''
-  if (!isLocal && input.tlsMode === 'nginx') {
+  if (scope !== 'agent' && !isLocal && input.tlsMode === 'nginx') {
     reverseProxyKind = 'nginx'
     const portalParts = splitHostAndPort(portalHostPort)
     reverseProxyConfig = buildServerNginxSnippet({
@@ -1122,7 +1880,7 @@ export function generateConfigBundle(rawInput = {}) {
       upstreamAddr: '127.0.0.1:8888',
       separateCerts: !allowSameSiteSandbox,
     })
-  } else if (!isLocal && input.tlsMode === 'caddy') {
+  } else if (scope !== 'agent' && !isLocal && input.tlsMode === 'caddy') {
     reverseProxyKind = 'caddy'
     const portalParts = splitHostAndPort(portalHostPort)
     if (portalParts.port === '80' || sandboxPort === '80') {
@@ -1143,13 +1901,57 @@ export function generateConfigBundle(rawInput = {}) {
     directTls,
     tlsCertPath,
     tlsKeyPath,
+    hasEnv: hasServerEnv,
+    useNodeSecrets,
+    enableMetrics: Boolean(input.enableMetrics),
   })
-  const serverSystemd = buildServerSystemd({ bindLowPort: directTls })
+  const serverSystemd = buildServerSystemd({ bindLowPort: directTls, useNodeSecrets })
 
-  // ---- Resolve Agent parameters ----
-  const signalUrl = isLocal
+  // ---- Resolve Agent Signal URL & Parameters ----
+  let signalUrl = isLocal
     ? `ws://127.0.0.1:${localPort}/ws`
     : `wss://${portalHostPort}/ws`
+
+  if (scope === 'agent') {
+    const derivedScheme = parsedAgentPortal.valid && parsedAgentPortal.scheme === 'http' ? 'ws' : 'wss'
+    const derivedHostPort = parsedAgentPortal.valid ? parsedAgentPortal.hostPort : 'portal.example.com'
+    const derivedHostname = parsedAgentPortal.valid ? parsedAgentPortal.hostname : 'portal.example.com'
+    let effectiveSigScheme = derivedScheme
+    let effectiveSigHostname = derivedHostname
+    let signalFromOverride = false
+    signalUrl = `${derivedScheme}://${derivedHostPort}/ws`
+
+    const rawSigOverride = String(input.agentSignalUrlOverride ?? '')
+    const sigOverrideRes = parseSignalUrlOverrideStrict(rawSigOverride)
+    if (!sigOverrideRes.empty) {
+      signalFromOverride = true
+      if (!sigOverrideRes.valid) {
+        issues.push({ level: 'error', code: 'invalid_signal_url', opsOnly: true })
+      } else {
+        signalUrl = sigOverrideRes.url
+        effectiveSigScheme = sigOverrideRes.scheme
+        effectiveSigHostname = sigOverrideRes.hostname
+        if (sigOverrideRes.customPathIgnored) {
+          issues.push({ level: 'warning', code: 'signal_url_custom_path_ignored', opsOnly: true })
+        }
+      }
+    }
+
+    // Fail-Closed parity with pkg/agent/agent.go:279: refuse plaintext non-loopback ws:// with SIGNAL_SECRET
+    // regardless of whether ws:// came from http:// agentPortalUrl or an explicit agentSignalUrlOverride.
+    if (
+      effectiveAgentSignalAuthMode === 'secret' &&
+      effectiveSigScheme === 'ws' &&
+      (signalFromOverride ? sigOverrideRes.valid : parsedAgentPortal.valid) &&
+      !isExactLoopbackHost(effectiveSigHostname)
+    ) {
+      issues.push({
+        level: 'error',
+        code: 'insecure_signal_url_with_secret',
+        ...(signalFromOverride ? { opsOnly: true } : {}),
+      })
+    }
+  }
 
   const agentIsDocker = !isLocal && input.agentRuntime === 'docker'
   const isReverseProxyTarget = input.agentTargetKind === 'reverse_proxy'
@@ -1168,13 +1970,16 @@ export function generateConfigBundle(rawInput = {}) {
       resolvedTargetUrl = 'http://127.0.0.1:8080'
     }
   }
-  if (isTargetMode && !/^https?:\/\/\S+$/i.test(resolvedTargetUrl)) {
+  if (scope !== 'signal' && isTargetMode && !/^https?:\/\/\S+$/i.test(resolvedTargetUrl)) {
     issues.push({ level: 'error', code: 'invalid_target_url' })
   }
 
   const targetIsHttps = /^https:\/\//i.test(resolvedTargetUrl)
+  if (scope !== 'signal' && input.agentTargetKind === 'https_selfsigned' && !targetIsHttps) {
+    issues.push({ level: 'error', code: 'selfsigned_requires_https_target' })
+  }
   const insecureTarget =
-    input.agentTargetKind === 'https_selfsigned' ||
+    (input.agentTargetKind === 'https_selfsigned' && targetIsHttps) ||
     (isReverseProxyTarget && targetIsHttps && Boolean(input.agentProxyInsecureTarget))
 
   let dockerTargetUrl = resolvedTargetUrl
@@ -1198,40 +2003,95 @@ export function generateConfigBundle(rawInput = {}) {
 
   const turnUrl = input.enableTurn ? String(input.turnUrl || '').trim() : ''
   const turnUser = input.enableTurn ? String(input.turnUser || '').trim() : ''
-  if (input.enableTurn) {
+  if (scope !== 'signal' && input.enableTurn) {
     if (!isValidTurnUrl(turnUrl)) {
-      issues.push({ level: 'error', code: 'invalid_turn_url' })
+      issues.push({ level: 'error', code: 'invalid_turn_url', opsOnly: true })
     }
     const turnPassHygiene = validateSecretHygiene(turnPass)
     if (!turnUser || turnPassHygiene === 'empty') {
-      issues.push({ level: 'error', code: 'incomplete_turn_credentials' })
+      issues.push({ level: 'error', code: 'incomplete_turn_credentials', opsOnly: true })
     } else if (turnPassHygiene === 'outer_whitespace') {
-      issues.push({ level: 'error', code: 'whitespace_turn_pass' })
+      issues.push({ level: 'error', code: 'whitespace_turn_pass', opsOnly: true })
     } else if (turnPassHygiene === 'control_chars') {
-      issues.push({ level: 'error', code: 'control_turn_pass' })
+      issues.push({ level: 'error', code: 'control_turn_pass', opsOnly: true })
     } else if (isPlaceholderSecret(turnPass)) {
-      issues.push({ level: 'error', code: 'placeholder_turn_pass' })
+      issues.push({ level: 'error', code: 'placeholder_turn_pass', opsOnly: true })
     }
   }
 
   const upstreamHost = isTargetMode ? String(input.upstreamHost || '').trim() : ''
   const sni = isTargetMode && targetIsHttps ? String(input.sni || '').trim() : ''
-  const proxyUrl = isTargetMode ? String(input.proxyUrl || '').trim() : ''
+  const rawProxyUrl = isTargetMode ? String(input.proxyUrl ?? '') : ''
+  const proxyUrl = rawProxyUrl.trim()
 
-  if (upstreamHost && !isValidHostPort(upstreamHost.toLowerCase())) {
-    issues.push({ level: 'error', code: 'invalid_upstream_host' })
+  if (scope !== 'signal') {
+    const vhostOpsOnly = !isReverseProxyTarget
+    if (upstreamHost && !isValidHostPort(upstreamHost.toLowerCase())) {
+      issues.push({ level: 'error', code: 'invalid_upstream_host', ...(vhostOpsOnly ? { opsOnly: true } : {}) })
+    }
+    if (sni && !isValidHostnameOnly(sni.toLowerCase())) {
+      issues.push({ level: 'error', code: 'invalid_sni', ...(vhostOpsOnly ? { opsOnly: true } : {}) })
+    }
+    if (rawProxyUrl && !isValidProxyUrl(rawProxyUrl)) {
+      issues.push({ level: 'error', code: 'invalid_proxy_url', opsOnly: true })
+    }
   }
-  if (sni && !isValidHostnameOnly(sni.toLowerCase())) {
-    issues.push({ level: 'error', code: 'invalid_sni' })
-  }
-  if (proxyUrl && !isValidProxyUrl(proxyUrl)) {
-    issues.push({ level: 'error', code: 'invalid_proxy_url' })
+
+  // ---- Agent Ops Validation (Scope-Aware) ----
+  let maxStreamsVal
+  let normalizedStunServers = ''
+  const iceMdnsDisabled = input.iceMdns === false
+  const hideDotfilesDisabled = !isTargetMode && input.hideDotfiles === false
+  const followSymlinksEnabled = !isTargetMode && Boolean(input.followSymlinks)
+  const fileInlineActiveEnabled = !isTargetMode && Boolean(input.fileInlineActive)
+  let agentLogLevel = 'info'
+  let agentLogFormat = 'text'
+
+  if (scope !== 'signal') {
+    const maxStreamsRes = parseOptionalIntInRange(input.maxStreams, 1, 16384)
+    if (!maxStreamsRes.valid) {
+      issues.push({ level: 'error', code: 'invalid_max_streams', opsOnly: true })
+    } else if (!maxStreamsRes.empty) {
+      maxStreamsVal = maxStreamsRes.value
+    }
+
+    const rawStun = String(input.stunServers ?? '')
+    if (!isValidStunServers(rawStun)) {
+      issues.push({ level: 'error', code: 'invalid_stun_servers', opsOnly: true })
+    } else {
+      const trimmedStun = rawStun.trim()
+      if (trimmedStun) {
+        const lowerStun = trimmedStun.toLowerCase()
+        normalizedStunServers =
+          lowerStun === 'none' || lowerStun === 'off'
+            ? lowerStun
+            : trimmedStun
+                .split(',')
+                .map((s) => s.trim().toLowerCase())
+                .filter(Boolean)
+                .join(',')
+      }
+    }
+
+    const rawAgLogLevel = String(input.agentLogLevel ?? 'info').trim().toLowerCase()
+    if (!VALID_LOG_LEVELS.has(rawAgLogLevel)) {
+      issues.push({ level: 'error', code: 'invalid_agent_log_level', opsOnly: true })
+    } else {
+      agentLogLevel = rawAgLogLevel
+    }
+
+    const rawAgLogFormat = String(input.agentLogFormat ?? 'text').trim().toLowerCase()
+    if (!VALID_LOG_FORMATS.has(rawAgLogFormat)) {
+      issues.push({ level: 'error', code: 'invalid_agent_log_format', opsOnly: true })
+    } else {
+      agentLogFormat = rawAgLogFormat
+    }
   }
 
   // ---- Intranet Reverse Proxy Snippet (Nginx / Caddy / Apache) ----
   let agentReverseProxyConfig = ''
   let agentReverseProxyKind = ''
-  if (isReverseProxyTarget) {
+  if (scope !== 'signal' && isReverseProxyTarget) {
     const sw = ['nginx', 'caddy', 'apache'].includes(input.agentProxySoftware)
       ? input.agentProxySoftware
       : 'nginx'
@@ -1272,6 +2132,10 @@ export function generateConfigBundle(rawInput = {}) {
     }
   }
 
+  const agentMetricsAddrHost = isLocal && localPort === '9091' ? '127.0.0.1:9093' : '127.0.0.1:9091'
+  const agentMetricsAddrYaml =
+    agentIsDocker && Boolean(input.dockerDesktopHost) ? '0.0.0.0:9091' : agentMetricsAddrHost
+
   const agentEntries = [
     ['node_id', nodeId],
     ['signal_url', signalUrl],
@@ -1281,19 +2145,26 @@ export function generateConfigBundle(rawInput = {}) {
     ...(input.agentTargetKind === 'dir' ? [['dir_path', effectiveDirPath]] : []),
     ...(input.agentTargetKind === 'file' ? [['file_path', effectiveFilePath]] : []),
     ...(insecureTarget ? [['insecure_target', true]] : []),
-    ...(!isTargetMode && input.fileInlineActive ? [['file_inline_active', true]] : []),
+    ...(hideDotfilesDisabled ? [['hide_dotfiles', false]] : []),
+    ...(followSymlinksEnabled ? [['follow_symlinks', true]] : []),
+    ...(fileInlineActiveEnabled ? [['file_inline_active', true]] : []),
     ...(upstreamHost ? [['upstream_host', upstreamHost]] : []),
     ...(sni ? [['sni', sni]] : []),
     ...(proxyUrl ? [['proxy_url', proxyUrl]] : []),
+    ...(iceMdnsDisabled ? [['ice_mdns', false]] : []),
+    ...(normalizedStunServers ? [['stun_servers', normalizedStunServers]] : []),
     ...(input.enableTurn
       ? [
           ['turn_url', turnUrl],
           ['turn_user', turnUser],
         ]
       : []),
-    ...(input.enableMetrics ? [['metrics_addr', '127.0.0.1:9091']] : []),
+    ...(maxStreamsVal !== undefined ? [['max_streams', maxStreamsVal]] : []),
+    ...(input.enableMetrics ? [['metrics_addr', agentMetricsAddrYaml]] : []),
     ...(input.crossOriginIsolated ? [['cross_origin_isolated', true]] : []),
     ...(!isLocal ? [['portal_url', portalOrigin]] : []),
+    ...(agentLogLevel !== 'info' ? [['log_level', agentLogLevel]] : []),
+    ...(agentLogFormat === 'json' ? [['log_format', 'json']] : []),
   ]
 
   const agentYaml = [
@@ -1303,16 +2174,24 @@ export function generateConfigBundle(rawInput = {}) {
     '',
   ].join('\n')
 
-  const agentEnvLines = [`SIGNAL_SECRET=${envValue(signalSecret)}`]
+  const agentNeedsSignalSecret = effectiveAgentSignalAuthMode === 'secret'
+  const agentEnvLines = []
+  if (agentNeedsSignalSecret) {
+    agentEnvLines.push(`SIGNAL_SECRET=${envValue(signalSecret)}`)
+  }
   if (input.accessMode === 'password') {
     agentEnvLines.push(`ACCESS_SECRET=${envValue(accessSecret)}`)
   }
   if (input.enableTurn) {
     agentEnvLines.push(`TURN_PASS=${envValue(turnPass)}`)
   }
-  const agentEnv = `${agentEnvLines.join('\n')}\n`
+  const hasAgentEnv = agentEnvLines.length > 0
+  const agentEnv = hasAgentEnv ? `${agentEnvLines.join('\n')}\n` : ''
 
-  const agentCliEnv = [['SIGNAL_SECRET', signalSecret]]
+  const agentCliEnv = []
+  if (agentNeedsSignalSecret) {
+    agentCliEnv.push(['SIGNAL_SECRET', signalSecret])
+  }
   if (input.accessMode === 'password') {
     agentCliEnv.push(['ACCESS_SECRET', accessSecret])
   }
@@ -1328,55 +2207,86 @@ export function generateConfigBundle(rawInput = {}) {
     ...(input.agentTargetKind === 'file' ? [['-file', resolvedFilePath]] : []),
     ...(input.accessMode === 'public' ? ['-allow-public'] : []),
     ...(insecureTarget ? ['-insecure-target'] : []),
-    ...(!isTargetMode && input.fileInlineActive ? ['-file-inline-active'] : []),
+    ...(hideDotfilesDisabled ? ['-hide-dotfiles=false'] : []),
+    ...(followSymlinksEnabled ? ['-follow-symlinks'] : []),
+    ...(fileInlineActiveEnabled ? ['-file-inline-active'] : []),
     ...(upstreamHost ? [['-upstream-host', upstreamHost]] : []),
     ...(sni ? [['-sni', sni]] : []),
     ...(proxyUrl ? [['-proxy', proxyUrl]] : []),
     ...(identityKeyPath ? [['-identity-key', identityKeyPath]] : []),
+    ...(iceMdnsDisabled ? ['-ice-mdns=false'] : []),
+    ...(normalizedStunServers ? [['-stun-servers', normalizedStunServers]] : []),
     ...(input.enableTurn
       ? [
           ['-turn-url', turnUrl],
           ['-turn-user', turnUser],
         ]
       : []),
-    ...(input.enableMetrics ? [['-metrics-addr', '127.0.0.1:9091']] : []),
+    ...(maxStreamsVal !== undefined ? [['-max-streams', String(maxStreamsVal)]] : []),
+    ...(input.enableMetrics ? [['-metrics-addr', agentMetricsAddrHost]] : []),
     ...(input.crossOriginIsolated ? ['-cross-origin-isolated'] : []),
+    ...(!isLocal ? [['-portal-url', portalOrigin]] : []),
+    ...(agentLogLevel !== 'info' ? [['-log-level', agentLogLevel]] : []),
+    ...(agentLogFormat === 'json' ? [['-log-format', 'json']] : []),
   ]
 
   const agentCli = buildCliCommand('./agent', agentCliFlags, agentCliEnv)
 
-  const agentCheckEnv = isLocal
-    ? `SIGNAL_SECRET=${shQuote(signalSecret)}${input.accessMode === 'password' ? ` ACCESS_SECRET=${shQuote(accessSecret)}` : ''}`
+  const agentCheckEnvParts = isLocal
+    ? [
+        ...(agentNeedsSignalSecret ? [`SIGNAL_SECRET=${shQuote(signalSecret)}`] : []),
+        ...(input.accessMode === 'password' ? [`ACCESS_SECRET=${shQuote(accessSecret)}`] : []),
+        ...(input.enableTurn ? [`TURN_PASS=${shQuote(turnPass)}`] : []),
+      ]
     : [
-        'SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret',
+        ...(agentNeedsSignalSecret ? ['SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret'] : []),
         ...(input.accessMode === 'password'
           ? [`ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-${nodeId}.secret`]
           : []),
         ...(input.enableTurn ? ['TURN_PASS_FILE=/etc/webrtc-gateway/turn.secret'] : []),
-      ].join(' ')
+      ]
+  const agentCheckEnv = agentCheckEnvParts.join(' ')
   const agentCheckCfgPath = isLocal ? 'agent.yaml' : `/etc/webrtc-gateway/agent-${nodeId}.yaml`
   const agentBinPath = isLocal ? './agent' : '/usr/local/bin/agent'
   const agentCheckCmd = agentIsDocker
     ? 'docker compose run --rm agent -check'
     : isLocal
-      ? `${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
-      : `sudo -u p2pgw env ${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
+      ? agentCheckEnv
+        ? `${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
+        : `${agentBinPath} -config ${agentCheckCfgPath} -check`
+      : agentCheckEnv
+        ? `sudo -u p2pgw env ${agentCheckEnv} ${agentBinPath} -config ${agentCheckCfgPath} -check`
+        : `sudo -u p2pgw ${agentBinPath} -config ${agentCheckCfgPath} -check`
+
+  const agentDockerStartCmd = hasAgentEnv
+    ? `chmod 600 .env\n${agentCheckCmd}\ndocker compose up -d`
+    : `${agentCheckCmd}\ndocker compose up -d`
 
   const agentSecretSetupLines = [
     'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
     'install -d -m 0700 -o p2pgw -g p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
-    `printf '%s' ${shQuote(signalSecret)} > /etc/webrtc-gateway/signal.secret`,
   ]
+  const agentSecretFiles = []
+  if (agentNeedsSignalSecret) {
+    agentSecretSetupLines.push('install -m 0600 /dev/null /etc/webrtc-gateway/signal.secret')
+    agentSecretSetupLines.push(`(umask 077 && printf '%s' ${shQuote(signalSecret)} > /etc/webrtc-gateway/signal.secret)`)
+    agentSecretFiles.push('/etc/webrtc-gateway/signal.secret')
+  }
   if (input.accessMode === 'password') {
-    agentSecretSetupLines.push(
-      `printf '%s' ${shQuote(accessSecret)} > /etc/webrtc-gateway/access-${nodeId}.secret`,
-    )
+    const accessSecretPath = `/etc/webrtc-gateway/access-${nodeId}.secret`
+    agentSecretSetupLines.push(`install -m 0600 /dev/null ${shQuote(accessSecretPath)}`)
+    agentSecretSetupLines.push(`(umask 077 && printf '%s' ${shQuote(accessSecret)} > ${shQuote(accessSecretPath)})`)
+    agentSecretFiles.push(accessSecretPath)
   }
   if (input.enableTurn) {
-    agentSecretSetupLines.push(`printf '%s' ${shQuote(turnPass)} > /etc/webrtc-gateway/turn.secret`)
+    agentSecretSetupLines.push('install -m 0600 /dev/null /etc/webrtc-gateway/turn.secret')
+    agentSecretSetupLines.push(`(umask 077 && printf '%s' ${shQuote(turnPass)} > /etc/webrtc-gateway/turn.secret)`)
+    agentSecretFiles.push('/etc/webrtc-gateway/turn.secret')
   }
   agentSecretSetupLines.push('chown -R p2pgw:p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway')
-  agentSecretSetupLines.push('chmod 0600 /etc/webrtc-gateway/*.secret')
+  if (agentSecretFiles.length > 0) {
+    agentSecretSetupLines.push(`chmod 0600 ${agentSecretFiles.map(shQuote).join(' ')}`)
+  }
   const agentSecretSetup = agentSecretSetupLines.join('\n')
 
   const agentDockerCompose = buildAgentDockerCompose({
@@ -1386,20 +2296,24 @@ export function generateConfigBundle(rawInput = {}) {
     dirPath: resolvedDirPath,
     filePath: resolvedFilePath,
     dockerDesktopHost: Boolean(input.dockerDesktopHost),
+    hasEnv: hasAgentEnv,
+    enableMetrics: Boolean(input.enableMetrics),
   })
   const agentSystemd = buildAgentSystemd({
     nodeId,
     accessMode: input.accessMode,
     enableTurn: Boolean(input.enableTurn),
+    requireSignalSecret: agentNeedsSignalSecret,
   })
 
+  const agentIsSystemd = !isLocal && input.agentRuntime === 'systemd'
   const shareLinkCmd = agentIsDocker
     ? [
         'docker compose run --rm agent \\',
         '  -mint-link 24h \\',
         '  -mint-readonly',
       ].join('\n')
-    : buildCliCommand(agentBinPath, [
+    : buildCliCommand(agentIsSystemd ? `sudo -u p2pgw ${agentBinPath}` : agentBinPath, [
         ['-id', nodeId],
         ...(identityKeyPath ? [['-identity-key', identityKeyPath]] : []),
         ['-portal-url', portalOrigin],
@@ -1409,8 +2323,85 @@ export function generateConfigBundle(rawInput = {}) {
 
   const visitorUrl = `${portalOrigin}/#${nodeId}`
 
+  // ---- Secret-Free Agent Handoff URL & Redacted Generic Agent Template (Signal Role) ----
+  const agentHandoffUrl =
+    !isLocal && portalOriginValid
+      ? buildAgentHandoffUrl({
+          pageBaseUrl: input.pageBaseUrl || DEFAULT_PAGE_BASE_URL,
+          portalOrigin,
+        })
+      : ''
+
+  const templateMasked = useNodeSecrets ? true : input.maskTemplateSecrets !== false
+  const templateSignalSecret = templateMasked
+    ? useNodeSecrets
+      ? '<per-node-secret-from-node-secrets.yaml>'
+      : '<ask-server-ops-for-SIGNAL_SECRET>'
+    : signalSecret
+  const templateAccessSecretPlaceholder = '<set-your-own-strong-visitor-password>'
+  const templateNodeId = 'my-app'
+  const templateSignalUrl = isLocal ? signalUrl : `wss://${portalHostPort}/ws`
+  const templatePortalOrigin = isLocal ? portalOrigin : `https://${portalHostPort}`
+
+  const agentTemplateYaml = [
+    '# Generic Intranet Agent Template (paired with this Signaling Server)',
+    '# Replace node_id and target_url (or switch to dir_path / file_path) for each intranet service.',
+    '# Pass SIGNAL_SECRET and ACCESS_SECRET via .env or *_FILE — never commit secrets to Git.',
+    buildYamlLines([
+      ['node_id', templateNodeId],
+      ['signal_url', templateSignalUrl],
+      ['identity_key', `/var/lib/webrtc-gateway/${templateNodeId}.ed25519.key`],
+      ['target_url', 'http://127.0.0.1:8080'],
+      ['portal_url', templatePortalOrigin],
+    ]),
+    '',
+  ].join('\n')
+
+  const agentTemplateEnv = [
+    `SIGNAL_SECRET=${templateMasked ? templateSignalSecret : envValue(templateSignalSecret)}`,
+    `ACCESS_SECRET=${templateAccessSecretPlaceholder}`,
+    '',
+  ].join('\n')
+
+  const agentTemplateDockerCompose = buildAgentDockerCompose({
+    imageTag,
+    nodeId: templateNodeId,
+    agentTargetKind: 'http',
+    dirPath: '/srv/share',
+    filePath: '/srv/share/release.tar.gz',
+    dockerDesktopHost: false,
+    hasEnv: true,
+    enableMetrics: false,
+  })
+
+  const agentTemplateCli = buildCliCommand(
+    './agent',
+    [
+      ['-id', templateNodeId],
+      ['-signal', templateSignalUrl],
+      ['-target', 'http://127.0.0.1:8080'],
+      ['-identity-key', `/var/lib/webrtc-gateway/${templateNodeId}.ed25519.key`],
+      ['-portal-url', templatePortalOrigin],
+    ],
+    [
+      ['SIGNAL_SECRET', templateSignalSecret],
+      ['ACCESS_SECRET', templateAccessSecretPlaceholder],
+    ],
+  )
+
+  const agentTemplate = {
+    yaml: agentTemplateYaml,
+    env: agentTemplateEnv,
+    dockerCompose: agentTemplateDockerCompose,
+    cli: agentTemplateCli,
+    handoffUrl: agentHandoffUrl,
+    masked: templateMasked,
+  }
+
   return {
     meta: {
+      scope,
+      profile,
       isLocal,
       portalOrigin,
       sandboxOrigin,
@@ -1422,13 +2413,20 @@ export function generateConfigBundle(rawInput = {}) {
       agentReverseProxyKind,
       directTls,
       targetIsHttps,
+      signalAuthMode: effectiveSignalAuthMode,
+      agentSignalAuthMode: effectiveAgentSignalAuthMode,
+      hasServerEnv,
+      hasAgentEnv,
+      agentHandoffUrl,
     },
     issues,
     dnsRecords,
     server: {
       yaml: serverYaml,
       env: serverEnv,
+      nodeSecretsYaml: serverNodeSecretsYaml,
       dockerCompose: serverDockerCompose,
+      dockerStartCmd: serverDockerStartCmd,
       systemd: serverSystemd,
       secretSetup: serverSecretSetup,
       cli: serverCli,
@@ -1439,6 +2437,7 @@ export function generateConfigBundle(rawInput = {}) {
       yaml: agentYaml,
       env: agentEnv,
       dockerCompose: agentDockerCompose,
+      dockerStartCmd: agentDockerStartCmd,
       systemd: agentSystemd,
       secretSetup: agentSecretSetup,
       cli: agentCli,
@@ -1446,5 +2445,6 @@ export function generateConfigBundle(rawInput = {}) {
       shareLinkCmd,
       reverseProxyConfig: agentReverseProxyConfig,
     },
+    agentTemplate,
   }
 }

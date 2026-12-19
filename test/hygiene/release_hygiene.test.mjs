@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -54,6 +54,7 @@ function runGate(args = [], envExtra = {}) {
 test('Release hygiene gate: live workspace passes version parity and --check-tag', () => {
   const ver = fs.readFileSync(path.join(rootDir, 'VERSION'), 'utf8').trim();
   const output = runGate(['--check-tag', `v${ver}`]);
+  assert.ok(output.includes('PASS: No secrets/ or *.secret files are tracked or unignored'));
   assert.ok(output.includes('All release hygiene and version parity checks PASSED'));
 });
 
@@ -134,6 +135,184 @@ test('Release hygiene gate: rejects forbidden .env file', () => {
     );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Release hygiene gate: rejects secrets/ and *.secret in workspace scan and git ls-files guard', () => {
+  // 1. Non-git workspace scan (HYGIENE_ROOT_DIR) must reject secrets/ and *.secret
+  //    (including binary extensions, *.local.secret, nested sub/secrets, and unreadable 0000 files)
+  const tmpNonGit = createIsolatedFixtureRoot();
+  const nonGitUnreadable = path.join(tmpNonGit, 'secrets', 'unreadable.secret');
+  try {
+    fs.mkdirSync(path.join(tmpNonGit, 'secrets'), { recursive: true });
+    fs.writeFileSync(path.join(tmpNonGit, 'secrets', 'signal.secret'), 'dummy-secret-value\n');
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpNonGit }),
+      (err) =>
+        ((err.stdout || '') + (err.stderr || '')).includes(
+          'Forbidden secret file detected in repository workspace: secrets/signal.secret'
+        )
+    );
+    fs.unlinkSync(path.join(tmpNonGit, 'secrets', 'signal.secret'));
+
+    // Unreadable 0000 secret file (simulating UID 10001 0600) must fail closed without EACCES crash
+    fs.writeFileSync(nonGitUnreadable, 'dummy-secret-value\n', { mode: 0o600 });
+    fs.chmodSync(nonGitUnreadable, 0o000);
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpNonGit }),
+      (err) =>
+        ((err.stdout || '') + (err.stderr || '')).includes(
+          'Forbidden secret file detected in repository workspace: secrets/unreadable.secret'
+        )
+    );
+    fs.chmodSync(nonGitUnreadable, 0o600);
+    fs.unlinkSync(nonGitUnreadable);
+
+    // Binary extension inside secrets/ must not bypass via BINARY_OR_GENERATED_EXTS
+    fs.writeFileSync(path.join(tmpNonGit, 'secrets', 'cert.bin'), 'dummy-binary-secret');
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpNonGit }),
+      (err) =>
+        ((err.stdout || '') + (err.stderr || '')).includes(
+          'Forbidden secret file detected in repository workspace: secrets/cert.bin'
+        )
+    );
+    fs.rmSync(path.join(tmpNonGit, 'secrets'), { recursive: true, force: true });
+
+    // Root *.secret and *.local.secret must not bypass via .local. filter
+    for (const secretName of ['local.secret', 'foo.local.secret']) {
+      const secretPath = path.join(tmpNonGit, secretName);
+      fs.writeFileSync(secretPath, 'dummy-secret-value\n');
+      assert.throws(
+        () => runGate([], { HYGIENE_ROOT_DIR: tmpNonGit }),
+        (err) =>
+          ((err.stdout || '') + (err.stderr || '')).includes(
+            `Forbidden secret file detected in repository workspace: ${secretName}`
+          )
+      );
+      fs.unlinkSync(secretPath);
+    }
+
+    // Nested sub/secrets/ directory (binary) and regular file sub/secrets must both be rejected
+    fs.mkdirSync(path.join(tmpNonGit, 'sub', 'secrets'), { recursive: true });
+    fs.writeFileSync(path.join(tmpNonGit, 'sub', 'secrets', 'bundle.tar.gz'), 'dummy-tar-secret');
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpNonGit }),
+      (err) =>
+        ((err.stdout || '') + (err.stderr || '')).includes(
+          'Forbidden secret file detected in repository workspace: sub/secrets/bundle.tar.gz'
+        )
+    );
+    fs.rmSync(path.join(tmpNonGit, 'sub'), { recursive: true, force: true });
+
+    fs.mkdirSync(path.join(tmpNonGit, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(tmpNonGit, 'sub', 'secrets'), 'dummy-file-named-secrets\n');
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpNonGit }),
+      (err) =>
+        ((err.stdout || '') + (err.stderr || '')).includes(
+          'Forbidden secret file detected in repository workspace: sub/secrets'
+        )
+    );
+  } finally {
+    if (fs.existsSync(nonGitUnreadable)) {
+      fs.chmodSync(nonGitUnreadable, 0o600);
+    }
+    fs.rmSync(tmpNonGit, { recursive: true, force: true });
+  }
+
+  // 2. Real git repo with real .gitignore + real verify-release-hygiene.mjs
+  const tmpGit = createIsolatedFixtureRoot();
+  const gitUnreadableSecret = path.join(tmpGit, 'secrets', 'unreadable.secret');
+  try {
+    const tmpScript = path.join(tmpGit, 'scripts', 'verify-release-hygiene.mjs');
+    fs.mkdirSync(path.dirname(tmpScript), { recursive: true });
+    fs.copyFileSync(gateScript, tmpScript);
+    fs.copyFileSync(path.join(rootDir, '.gitignore'), path.join(tmpGit, '.gitignore'));
+    fs.copyFileSync(
+      path.join(rootDir, 'docker-compose.secrets.example.yml'),
+      path.join(tmpGit, 'docker-compose.secrets.example.yml')
+    );
+
+    execFileSync('git', ['init', '-q'], { cwd: tmpGit, stdio: 'pipe' });
+    // Isolate from developer host global core.excludesFile so emptied-.gitignore checks stay deterministic
+    execFileSync('git', ['config', 'core.excludesFile', os.devNull], { cwd: tmpGit, stdio: 'pipe' });
+
+    const runGitGate = () => {
+      const env = { ...process.env };
+      delete env.HYGIENE_ROOT_DIR;
+      return execFileSync('node', [tmpScript], {
+        cwd: tmpGit,
+        env,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+    };
+
+    // Properly gitignored ./secrets/*.secret (including unreadable 0000 simulating UID 10001 0600)
+    // and ./*.secret must pass alongside docker-compose.secrets.example.yml
+    fs.mkdirSync(path.join(tmpGit, 'secrets'), { recursive: true });
+    fs.writeFileSync(path.join(tmpGit, 'secrets', 'signal.secret'), 'dummy-signal-secret\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(tmpGit, 'secrets', 'access.secret'), 'dummy-access-secret\n', { mode: 0o600 });
+    fs.writeFileSync(gitUnreadableSecret, 'dummy-uid10001-secret\n', { mode: 0o600 });
+    fs.chmodSync(gitUnreadableSecret, 0o000);
+    fs.writeFileSync(path.join(tmpGit, 'stray.secret'), 'dummy-stray-secret\n', { mode: 0o600 });
+
+    const cleanOut = runGitGate();
+    assert.ok(cleanOut.includes('PASS: No secrets/ or *.secret files are tracked or unignored'));
+    fs.chmodSync(gitUnreadableSecret, 0o600);
+    fs.unlinkSync(gitUnreadableSecret);
+
+    // Force-tracking root secrets/, nested sub/secrets/ (including binary ext), nested *.secret,
+    // and non-ASCII UTF-8 secret filenames MUST fail closed in Section 4's git ls-files guard
+    fs.mkdirSync(path.join(tmpGit, 'sub', 'secrets'), { recursive: true });
+    fs.writeFileSync(path.join(tmpGit, 'sub', 'secrets', 'bundle.bin'), 'dummy-binary-secret');
+    fs.writeFileSync(path.join(tmpGit, 'sub', 'secrets', 'foo.txt'), 'dummy-nested-secret\n');
+    fs.writeFileSync(path.join(tmpGit, 'sub', 'nested.secret'), 'dummy-nested-ext-secret\n');
+    fs.writeFileSync(path.join(tmpGit, 'secrets', '密钥.secret'), 'dummy-utf8-secret\n');
+
+    for (const relSecret of [
+      'secrets/signal.secret',
+      'stray.secret',
+      'sub/secrets/bundle.bin',
+      'sub/secrets/foo.txt',
+      'sub/nested.secret',
+      'secrets/密钥.secret',
+    ]) {
+      execFileSync('git', ['add', '-f', relSecret], { cwd: tmpGit, stdio: 'pipe' });
+      assert.throws(
+        () => runGitGate(),
+        (err) => {
+          const combined = (err.stdout || '') + (err.stderr || '');
+          return (
+            combined.includes('FAIL: No secrets/ or *.secret files are tracked or unignored') &&
+            combined.includes(relSecret)
+          );
+        },
+        `force-tracking ${relSecret} must fail Section 4 git ls-files guard with unquoted path`
+      );
+      execFileSync('git', ['rm', '--cached', '-q', relSecret], { cwd: tmpGit, stdio: 'pipe' });
+    }
+
+    // Removing secrets/ and *.secret from .gitignore leaves them unignored -> MUST fail closed
+    fs.writeFileSync(path.join(tmpGit, '.gitignore'), '# empty gitignore\n');
+    assert.throws(
+      () => runGitGate(),
+      (err) => {
+        const combined = (err.stdout || '') + (err.stderr || '');
+        return (
+          combined.includes('FAIL: No secrets/ or *.secret files are tracked or unignored') &&
+          combined.includes('secrets/signal.secret') &&
+          combined.includes('stray.secret') &&
+          combined.includes('sub/secrets/bundle.bin')
+        );
+      }
+    );
+  } finally {
+    if (fs.existsSync(gitUnreadableSecret)) {
+      fs.chmodSync(gitUnreadableSecret, 0o600);
+    }
+    fs.rmSync(tmpGit, { recursive: true, force: true });
   }
 });
 
@@ -372,5 +551,571 @@ test('CI workflow hygiene (A5-04): docker-build-check keeps cache-from and gates
       /^\s+cache-to:\s+\$\{\{\s*github\.event_name\s*!=\s*'pull_request'\s*&&\s*format\('type=gha,mode=max,scope=ci-\{0\}',\s*matrix\.service\)\s*\|\|\s*''\s*\}\}\s*$/,
       `A5-04 regression: cache-to must gate format(...) with "&&" off pull_request and "|| ''" fallback so pull_request evaluates to empty string (never literal 'false'), got: ${line.trim()}`
     );
+  }
+});
+
+test('TD-OPS-01: scripts/docker-healthcheck.sh handles PID 1 CLI overrides, spaces, fallbacks & Fail-Closed errors', () => {
+  const healthcheckScript = path.join(rootDir, 'scripts', 'docker-healthcheck.sh');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webrtc-hc-'));
+  try {
+    const captureLog = path.join(tmpDir, 'args.log');
+    const mockBin = path.join(tmpDir, 'mock-bin.sh');
+    fs.writeFileSync(
+      mockBin,
+      [
+        '#!/bin/sh',
+        'printf "%s\\n" "$@" > "$MOCK_CAPTURE_FILE"',
+        'exit "${MOCK_EXIT_CODE:-0}"',
+      ].join('\n') + '\n',
+      { mode: 0o755 }
+    );
+
+    const writeCmdline = (name, argv) => {
+      const p = path.join(tmpDir, name);
+      fs.writeFileSync(p, Buffer.from(argv.join('\0') + '\0', 'utf8'));
+      return p;
+    };
+
+    const runHC = (mode, cmdlinePath, extraEnv = {}) => {
+      fs.rmSync(captureLog, { force: true });
+      const cleanEnv = {
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        HEALTHCHECK_CMDLINE_FILE: cmdlinePath,
+        HEALTHCHECK_SERVER_BIN: mockBin,
+        HEALTHCHECK_AGENT_BIN: mockBin,
+        HEALTHCHECK_LIVENESS_PID: String(process.pid),
+        MOCK_CAPTURE_FILE: captureLog,
+        MOCK_EXIT_CODE: '0',
+        ...extraEnv,
+      };
+      return execFileSync('/bin/sh', [healthcheckScript, mode], {
+        cwd: rootDir,
+        env: cleanEnv,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+    };
+
+    // 1. Server with -addr :9443 -tls-auto (plus unrelated secret flags that MUST NOT be forwarded)
+    const srvCmd1 = writeCmdline('srv1', [
+      '/app/server',
+      '-signal-secret',
+      'should-not-forward',
+      '-addr',
+      ':9443',
+      '-tls-auto',
+    ]);
+    runHC('server', srvCmd1);
+    assert.deepEqual(
+      fs.readFileSync(captureLog, 'utf8').trim().split('\n'),
+      ['-health', '-addr', ':9443', '-tls-auto']
+    );
+
+    // 2. Server with --flag=val and path containing spaces
+    const srvCmd2 = writeCmdline('srv2', [
+      '/app/server',
+      '--addr=:8443',
+      '--config',
+      '/etc/my config/server.yaml',
+      '--tls-auto=false',
+    ]);
+    runHC('server', srvCmd2);
+    assert.deepEqual(
+      fs.readFileSync(captureLog, 'utf8').trim().split('\n'),
+      ['-health', '-addr=:8443', '-config', '/etc/my config/server.yaml', '-tls-auto=false']
+    );
+
+    // 3. Agent with -metrics-addr=127.0.0.1:9099 (no env vars set)
+    const agCmd1 = writeCmdline('ag1', ['/app/agent', '-id', 'nas', '-metrics-addr=127.0.0.1:9099']);
+    runHC('agent', agCmd1);
+    assert.deepEqual(
+      fs.readFileSync(captureLog, 'utf8').trim().split('\n'),
+      ['-health', '-metrics-addr=127.0.0.1:9099']
+    );
+
+    // 4. Agent with -config where metrics are disabled (exit 2) falls back to kill -0 -> exit 0
+    const agCmd2 = writeCmdline('ag2', ['/app/agent', '-config', '/etc/p2pgw/agent.yaml']);
+    runHC('agent', agCmd2, { MOCK_EXIT_CODE: '2' });
+    assert.deepEqual(
+      fs.readFileSync(captureLog, 'utf8').trim().split('\n'),
+      ['-health', '-config', '/etc/p2pgw/agent.yaml']
+    );
+
+    // 5. Agent probe failure (exit 1) MUST fail closed (never masked by kill -0 fallback)
+    assert.throws(
+      () => runHC('agent', agCmd2, { MOCK_EXIT_CODE: '1' }),
+      (err) => err.status === 1
+    );
+
+    // 6. Agent plain defaults (no CLI flags, no env vars): skips binary and checks liveness directly
+    const agCmdPlain = writeCmdline('ag-plain', ['/app/agent', '-id', 'nas', '-target', 'http://127.0.0.1:8080']);
+    runHC('agent', agCmdPlain);
+    assert.equal(fs.existsSync(captureLog), false, 'plain agent without metrics/config must use liveness check only');
+
+    // 7. Unreadable /proc/1/cmdline (e.g. hidepid=2) MUST NOT fall through to `tr < cmdline` or emit stderr
+    const missingCmdline = path.join(tmpDir, 'nonexistent-cmdline');
+    const agentMissingRes = spawnSync('/bin/sh', [healthcheckScript, 'agent'], {
+      cwd: rootDir,
+      env: {
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        HEALTHCHECK_CMDLINE_FILE: missingCmdline,
+        HEALTHCHECK_AGENT_BIN: mockBin,
+        HEALTHCHECK_LIVENESS_PID: String(process.pid),
+        MOCK_CAPTURE_FILE: captureLog,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(agentMissingRes.status, 0, `agent unreadable cmdline exit: ${agentMissingRes.stderr}`);
+    assert.equal(agentMissingRes.stderr, '', 'agent unreadable cmdline must emit zero stderr');
+    assert.equal(fs.existsSync(captureLog), false, 'agent unreadable cmdline must not invoke binary');
+
+    runHC('server', missingCmdline);
+    assert.deepEqual(fs.readFileSync(captureLog, 'utf8').trim().split('\n'), ['-health']);
+
+    // 8. Non-boolean flag values matching healthcheck flag names MUST NOT poison forwarding
+    const srvPoison = writeCmdline('srv-poison', ['/app/server', '-signal-secret', '-addr', '-dev']);
+    runHC('server', srvPoison);
+    assert.deepEqual(fs.readFileSync(captureLog, 'utf8').trim().split('\n'), ['-health']);
+
+    const agPoison = writeCmdline('ag-poison', [
+      '/app/agent',
+      '-signal-secret',
+      '-metrics-addr',
+      '-target',
+      'http://127.0.0.1:8080',
+    ]);
+    runHC('agent', agPoison);
+    assert.equal(fs.existsSync(captureLog), false, 'value of -signal-secret must not trigger -metrics-addr forwarding');
+
+    // 9. `--` stops flag scanning
+    const agAfterDash = writeCmdline('ag-dash', ['/app/agent', '--', '-metrics-addr', '127.0.0.1:9999']);
+    runHC('agent', agAfterDash);
+    assert.equal(fs.existsSync(captureLog), false, 'flags after -- must be ignored');
+
+    // 10. Invalid mode exits 2 (Fail-Closed)
+    assert.throws(
+      () => runHC('bogus', agCmdPlain),
+      (err) => err.status === 2
+    );
+
+    // 11. If BusyBox ash is installed, also verify POSIX compatibility under BusyBox ash directly
+    const bbProbe = spawnSync('busybox', ['sh', '-c', 'echo ok'], { encoding: 'utf8' });
+    if (bbProbe.status === 0) {
+      const bbRes = spawnSync('busybox', ['sh', healthcheckScript, 'server'], {
+        cwd: rootDir,
+        env: {
+          PATH: process.env.PATH || '/usr/bin:/bin',
+          HEALTHCHECK_CMDLINE_FILE: srvCmd2,
+          HEALTHCHECK_SERVER_BIN: mockBin,
+          MOCK_CAPTURE_FILE: captureLog,
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(bbRes.status, 0, `busybox ash failed: ${bbRes.stderr}`);
+      assert.deepEqual(
+        fs.readFileSync(captureLog, 'utf8').trim().split('\n'),
+        ['-health', '-addr=:8443', '-config', '/etc/my config/server.yaml', '-tls-auto=false']
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('TD-OPS-01: CI workflows deduplicate tag gates, bundle deploy/, pin attest-build-provenance & decouple Compose', () => {
+  const releaseYml = fs.readFileSync(path.join(rootDir, '.github', 'workflows', 'release.yml'), 'utf8');
+  const dockerYml = fs.readFileSync(path.join(rootDir, '.github', 'workflows', 'docker.yml'), 'utf8');
+  const composeYml = fs.readFileSync(path.join(rootDir, 'docker-compose.yml'), 'utf8');
+  const dockerignore = fs.readFileSync(path.join(rootDir, '.dockerignore'), 'utf8');
+  const dfServer = fs.readFileSync(path.join(rootDir, 'Dockerfile.server'), 'utf8');
+  const dfAgent = fs.readFileSync(path.join(rootDir, 'Dockerfile.agent'), 'utf8');
+
+  // release.yml assertions
+  assert.ok(releaseYml.includes('cp -r deploy "${STAGE_DIR}/deploy"'), 'release.yml must bundle deploy/ templates');
+  assert.match(releaseYml, /^\s*build-docker:\s*$/m, 'release.yml must contain build-docker job');
+  assert.ok(
+    releaseYml.includes('actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'),
+    'release.yml must pin actions/attest-build-provenance by commit SHA'
+  );
+  assert.ok(releaseYml.includes('id-token: write') && releaseYml.includes('attestations: write'));
+
+  // docker.yml assertions: workflow_dispatch-only (no duplicate push: tags: v*)
+  assert.ok(!/push:\s*\n\s*tags:/m.test(dockerYml), 'docker.yml must not duplicate tag-push trigger');
+  assert.ok(/on:\s*\n\s*workflow_dispatch:/m.test(dockerYml), 'docker.yml must remain workflow_dispatch-only');
+
+  // docker-compose.yml & secrets overlay assertions
+  assert.ok(composeYml.includes('profiles: ["server"]'), 'server service must declare server profile');
+  assert.ok(composeYml.includes('profiles: ["agent"]'), 'agent service must declare agent profile');
+  assert.ok(!/^\s*depends_on:/m.test(composeYml), 'agent service must not hard-depend on server');
+  assert.ok(fs.existsSync(path.join(rootDir, 'docker-compose.secrets.example.yml')));
+
+  // Dockerfiles, .gitignore & .dockerignore assertions
+  const gitignore = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
+  assert.match(gitignore, /^secrets\/\s*$/m, '.gitignore must exclude secrets/');
+  assert.match(gitignore, /^\*\.secret\s*$/m, '.gitignore must exclude *.secret');
+  assert.match(dockerignore, /^secrets\s*$/m, '.dockerignore must exclude secrets');
+  assert.match(dockerignore, /^\*\*\/secrets\s*$/m, '.dockerignore must exclude **/secrets');
+  assert.match(dockerignore, /^\*\.secret\s*$/m, '.dockerignore must exclude *.secret');
+  assert.match(dockerignore, /^\*\*\/\*\.secret\s*$/m, '.dockerignore must exclude **/*.secret');
+  if (fs.existsSync(path.join(rootDir, '.git'))) {
+    const ignoredPaths = [
+      'secrets/signal.secret',
+      'secrets/nested/token.txt',
+      'sub/secrets/token.txt',
+      'local.secret',
+      'sub/nested.secret',
+    ];
+    const checkIgnoreOut = execFileSync(
+      'git',
+      ['-c', `core.excludesFile=${os.devNull}`, 'check-ignore', '--no-index', ...ignoredPaths],
+      {
+        cwd: rootDir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      }
+    )
+      .trim()
+      .split(/\r?\n/);
+    assert.deepEqual(checkIgnoreOut, ignoredPaths, '.gitignore must actively ignore secrets/ and *.secret paths');
+
+    const exampleCheck = spawnSync(
+      'git',
+      ['-c', `core.excludesFile=${os.devNull}`, 'check-ignore', '--no-index', 'docker-compose.secrets.example.yml'],
+      {
+        cwd: rootDir,
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(exampleCheck.status, 1, '.gitignore must NOT ignore docker-compose.secrets.example.yml');
+  }
+  assert.ok(dockerignore.includes('!scripts/docker-healthcheck.sh'), '.dockerignore must include scripts/docker-healthcheck.sh');
+  assert.ok(dfServer.includes('scripts/docker-healthcheck.sh /app/healthcheck.sh'));
+  assert.ok(dfAgent.includes('scripts/docker-healthcheck.sh /app/healthcheck.sh'));
+});
+
+test('TD-OPS-01: docker-compose profiles isolate server and agent without cross-profile mandatory interpolation guards', () => {
+  const composeFiles = ['docker-compose.yml', 'docker-compose.secrets.example.yml'];
+  const mandatoryInterpRe = /\$\{[A-Za-z_][A-Za-z0-9_]*:?\?/;
+  assert.equal(mandatoryInterpRe.test('${SIGNAL_SECRET:?required}'), true);
+  assert.equal(mandatoryInterpRe.test('${SIGNAL_SECRET?required}'), true);
+  assert.equal(mandatoryInterpRe.test('${TURN_URL:-turn:host:3478?transport=udp}'), false);
+  for (const rel of composeFiles) {
+    const content = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    assert.ok(
+      !mandatoryInterpRe.test(content),
+      `${rel} must not use mandatory interpolation guards (\${VAR?err} / \${VAR:?err}) because compose-go evaluates them across all profiles`
+    );
+  }
+
+  const stripYamlInlineComment = (raw) => {
+    let quote = null;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (quote === '"') {
+        if (ch === '\\' && i + 1 < raw.length) {
+          i++;
+        } else if (ch === '"') {
+          quote = null;
+        }
+      } else if (quote === "'") {
+        if (ch === "'" && raw[i + 1] === "'") {
+          i++;
+        } else if (ch === "'") {
+          quote = null;
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+        return raw.slice(0, i);
+      }
+    }
+    return raw;
+  };
+  const unwrapYamlScalar = (s) => {
+    if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+      return { value: s.slice(1, -1), quoted: true };
+    }
+    return { value: s, quoted: false };
+  };
+  const findNonEmptyStaticOnlyDefaults = (yamlText) => {
+    const offending = [];
+    for (const rawLine of yamlText.split(/\r?\n/)) {
+      const line = stripYamlInlineComment(rawLine).trim();
+      if (!line) continue;
+      let key = null;
+      let val = null;
+      if (/^-\s+/.test(line)) {
+        // In YAML sequence `environment: [ - KEY=VAL ]`, YAML only strips quotes wrapping the
+        // entire list item, never quotes after `=` (e.g. `- FOLLOW_SYMLINKS=""` renders literal `""`).
+        const { value: item, quoted } = unwrapYamlScalar(line.replace(/^-\s+/, '').trim());
+        const eq = /^(FOLLOW_SYMLINKS|HIDE_DOTFILES|FILE_INLINE_ACTIVE)=(.*)$/.exec(item);
+        if (eq) {
+          key = eq[1];
+          val = quoted ? eq[2] : eq[2].trim();
+        }
+      } else {
+        const map =
+          /^(?:(['"])(FOLLOW_SYMLINKS|HIDE_DOTFILES|FILE_INLINE_ACTIVE)\1|(FOLLOW_SYMLINKS|HIDE_DOTFILES|FILE_INLINE_ACTIVE))\s*:(.*)$/.exec(
+            line
+          );
+        if (map) {
+          key = map[2] || map[3];
+          const rawVal = map[4].trim();
+          const { value: unwrapped, quoted } = unwrapYamlScalar(rawVal);
+          val = !quoted && (rawVal === 'null' || rawVal === '~') ? '' : unwrapped;
+        }
+      }
+      if (key !== null && val !== '' && !/^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-|-)?\}$/.test(val)) {
+        offending.push(rawLine.trim());
+      }
+    }
+    return offending;
+  };
+
+  // Guard self-checks: reject :-val, -val, :+val, literal =false/=true/=""/='', quoted mapping keys,
+  // multiline block scalars; allow empty defaults only
+  assert.deepEqual(
+    findNonEmptyStaticOnlyDefaults(
+      [
+        '      - FOLLOW_SYMLINKS=${FOLLOW_SYMLINKS:-}',
+        '      - HIDE_DOTFILES=${HIDE_DOTFILES-}',
+        '      - FILE_INLINE_ACTIVE=',
+        '      - "FOLLOW_SYMLINKS="',
+        '      FOLLOW_SYMLINKS: ""',
+        '      HIDE_DOTFILES: "${HIDE_DOTFILES:-}"',
+        '      FILE_INLINE_ACTIVE: null',
+        '      # - FOLLOW_SYMLINKS=true',
+      ].join('\n')
+    ),
+    []
+  );
+  const badSamples = [
+    '      - FOLLOW_SYMLINKS=${FOLLOW_SYMLINKS:-false}',
+    '      - HIDE_DOTFILES=${HIDE_DOTFILES-true}',
+    '      - FILE_INLINE_ACTIVE=false',
+    '      - FOLLOW_SYMLINKS=true',
+    '      - FOLLOW_SYMLINKS=""',
+    "      - HIDE_DOTFILES=''",
+    '      - "FOLLOW_SYMLINKS= "',
+    '      - FOLLOW_SYMLINKS=${FOLLOW_SYMLINKS:+1}',
+    '      HIDE_DOTFILES: false',
+    '      "FOLLOW_SYMLINKS": true',
+    "      'FILE_INLINE_ACTIVE': \"false\"",
+    '      FOLLOW_SYMLINKS: >',
+  ];
+  assert.equal(findNonEmptyStaticOnlyDefaults(badSamples.join('\n')).length, badSamples.length);
+
+  for (const rel of composeFiles) {
+    const content = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    const badStaticDefaults = findNonEmptyStaticOnlyDefaults(content);
+    assert.deepEqual(
+      badStaticDefaults,
+      [],
+      `${rel} must not assign non-empty defaults to static-only env vars alongside default TARGET_URL (cmd/agent fails closed when set in -target mode): ${badStaticDefaults.join('; ')}`
+    );
+  }
+
+  const dcProbe = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' });
+  if (dcProbe.status !== 0) {
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webrtc-compose-'));
+  try {
+    const emptyEnvFile = path.join(tmpDir, 'empty.env');
+    fs.writeFileSync(emptyEnvFile, '', 'utf8');
+
+    const makeRoleEnv = (roleVars) => {
+      const env = { ...process.env };
+      for (const key of Object.keys(env)) {
+        if (key.startsWith('COMPOSE_')) {
+          delete env[key];
+        }
+      }
+      for (const key of [
+        'PORTAL_ORIGIN',
+        'SANDBOX_ORIGIN',
+        'SIGNAL_URL',
+        'SIGNAL_SECRET',
+        'ACCESS_SECRET',
+        'NODE_ID',
+        'TARGET_URL',
+        'FOLLOW_SYMLINKS',
+        'HIDE_DOTFILES',
+        'FILE_INLINE_ACTIVE',
+        'ALLOW_PUBLIC',
+        'ALLOW_FORCE_REKEY',
+        'ALLOW_ANONYMOUS_AGENTS',
+        'ALLOW_SAME_SITE_SANDBOX',
+        'TLS_AUTO',
+        'INSECURE_TARGET',
+      ]) {
+        delete env[key];
+      }
+      return { ...env, ...roleVars };
+    };
+
+    const parseComposeServices = (yamlText) => {
+      const lines = yamlText.split(/\r?\n/);
+      const services = [];
+      let inServices = false;
+      let serviceIndent = null;
+      for (const line of lines) {
+        if (!inServices) {
+          if (line === 'services:') inServices = true;
+          continue;
+        }
+        if (!line.trim() || line.trim().startsWith('#')) continue;
+        if (/^\S/.test(line)) break;
+        const m = /^(\s+)([a-zA-Z0-9_.-]+):\s*$/.exec(line);
+        if (!m) continue;
+        if (serviceIndent === null) serviceIndent = m[1].length;
+        if (m[1].length === serviceIndent) {
+          services.push(m[2]);
+        }
+      }
+      return services;
+    };
+
+    const runComposeConfig = (extraArgs, roleVars) =>
+      spawnSync('docker', ['compose', '--env-file', emptyEnvFile, ...extraArgs, 'config'], {
+        cwd: rootDir,
+        env: makeRoleEnv(roleVars),
+        encoding: 'utf8',
+      });
+
+    const assertRenderedStaticOnlyEmpty = (renderedYaml, label) => {
+      const badMatch = /^\s+(?:FOLLOW_SYMLINKS|HIDE_DOTFILES|FILE_INLINE_ACTIVE):\s+(?!""\s*$|null\s*$).+/m.exec(
+        renderedYaml
+      );
+      assert.equal(
+        badMatch,
+        null,
+        `${label} must not render any non-empty static-only env default, got: ${badMatch ? badMatch[0].trim() : ''}`
+      );
+    };
+
+    // 1. --profile server with ONLY server env vars (no SIGNAL_URL)
+    const serverRes = runComposeConfig(['--profile', 'server'], {
+      PORTAL_ORIGIN: 'https://portal.example.com',
+      SANDBOX_ORIGIN: 'https://*.sandbox.example.net',
+      SIGNAL_SECRET: 'test-signal-secret-0123456789',
+    });
+    assert.equal(serverRes.status, 0, `--profile server config failed: ${serverRes.stderr}`);
+    assert.deepEqual(
+      parseComposeServices(serverRes.stdout),
+      ['server'],
+      `--profile server config must define only server service, got:\n${serverRes.stdout}`
+    );
+    assert.ok(
+      serverRes.stdout.includes('PORTAL_ORIGIN: https://portal.example.com') &&
+        serverRes.stdout.includes('SANDBOX_ORIGIN: https://*.sandbox.example.net'),
+      'server profile must interpolate PORTAL_ORIGIN and SANDBOX_ORIGIN'
+    );
+
+    // 2. --profile agent with ONLY agent env vars (no PORTAL_ORIGIN / SANDBOX_ORIGIN)
+    const agentRes = runComposeConfig(['--profile', 'agent'], {
+      SIGNAL_URL: 'wss://portal.example.com/ws',
+      SIGNAL_SECRET: 'test-signal-secret-0123456789',
+      ACCESS_SECRET: 'test-access-secret-0123456789',
+    });
+    assert.equal(agentRes.status, 0, `--profile agent config failed: ${agentRes.stderr}`);
+    assert.deepEqual(
+      parseComposeServices(agentRes.stdout),
+      ['agent'],
+      `--profile agent config must define only agent service, got:\n${agentRes.stdout}`
+    );
+    assert.ok(
+      agentRes.stdout.includes('SIGNAL_URL: wss://portal.example.com/ws'),
+      'agent profile must interpolate SIGNAL_URL'
+    );
+    assert.ok(
+      agentRes.stdout.includes('FOLLOW_SYMLINKS: ""'),
+      'agent profile must leave FOLLOW_SYMLINKS empty by default so -target mode passes cmd/agent Fail-Closed checks'
+    );
+    assertRenderedStaticOnlyEmpty(agentRes.stdout, 'agent profile');
+
+    // 3. Secrets overlay + --profile server with polluted host SIGNAL_SECRET (must be cleared to "")
+    const pollutedSignalSecret = 'polluted-host-signal-secret-must-be-cleared';
+    const pollutedAccessSecret = 'polluted-host-access-secret-must-be-cleared';
+    const serverSecretsRes = runComposeConfig(
+      ['-f', 'docker-compose.yml', '-f', 'docker-compose.secrets.example.yml', '--profile', 'server'],
+      {
+        PORTAL_ORIGIN: 'https://portal.example.com',
+        SANDBOX_ORIGIN: 'https://*.sandbox.example.net',
+        SIGNAL_SECRET: pollutedSignalSecret,
+      }
+    );
+    assert.equal(
+      serverSecretsRes.status,
+      0,
+      `secrets overlay --profile server config failed: ${serverSecretsRes.stderr}`
+    );
+    assert.deepEqual(
+      parseComposeServices(serverSecretsRes.stdout),
+      ['server'],
+      `secrets overlay --profile server config must define only server service, got:\n${serverSecretsRes.stdout}`
+    );
+    assert.ok(
+      serverSecretsRes.stdout.includes('SIGNAL_SECRET: ""') &&
+        !serverSecretsRes.stdout.includes(pollutedSignalSecret) &&
+        serverSecretsRes.stdout.includes('SIGNAL_SECRET_FILE: /run/secrets/signal_secret'),
+      'secrets overlay server must clear host SIGNAL_SECRET to "" and wire SIGNAL_SECRET_FILE'
+    );
+
+    // 4. Secrets overlay + --profile agent with polluted host SIGNAL_SECRET & ACCESS_SECRET (both must be cleared to "")
+    const agentSecretsRes = runComposeConfig(
+      ['-f', 'docker-compose.yml', '-f', 'docker-compose.secrets.example.yml', '--profile', 'agent'],
+      {
+        SIGNAL_URL: 'wss://portal.example.com/ws',
+        SIGNAL_SECRET: pollutedSignalSecret,
+        ACCESS_SECRET: pollutedAccessSecret,
+      }
+    );
+    assert.equal(
+      agentSecretsRes.status,
+      0,
+      `secrets overlay --profile agent config failed: ${agentSecretsRes.stderr}`
+    );
+    assert.deepEqual(
+      parseComposeServices(agentSecretsRes.stdout),
+      ['agent'],
+      `secrets overlay --profile agent config must define only agent service, got:\n${agentSecretsRes.stdout}`
+    );
+    assert.ok(
+      agentSecretsRes.stdout.includes('SIGNAL_SECRET: ""') &&
+        agentSecretsRes.stdout.includes('ACCESS_SECRET: ""') &&
+        !agentSecretsRes.stdout.includes(pollutedSignalSecret) &&
+        !agentSecretsRes.stdout.includes(pollutedAccessSecret) &&
+        agentSecretsRes.stdout.includes('SIGNAL_SECRET_FILE: /run/secrets/signal_secret') &&
+        agentSecretsRes.stdout.includes('ACCESS_SECRET_FILE: /run/secrets/access_secret') &&
+        agentSecretsRes.stdout.includes('FOLLOW_SYMLINKS: ""'),
+      'secrets overlay agent must clear host env secrets to "", wire *_FILE secrets, and keep FOLLOW_SYMLINKS empty'
+    );
+    assertRenderedStaticOnlyEmpty(agentSecretsRes.stdout, 'secrets overlay agent');
+
+    // 5. Combined single-host mode (--profile server --profile agent with production wss:// SIGNAL_URL)
+    // Production server enforces Host == portal.example.com (returns 421 on raw loopback 127.0.0.1:8888).
+    const combinedRes = runComposeConfig(['--profile', 'server', '--profile', 'agent'], {
+      PORTAL_ORIGIN: 'https://portal.example.com',
+      SANDBOX_ORIGIN: 'https://*.sandbox.example.net',
+      SIGNAL_URL: 'wss://portal.example.com/ws',
+      SIGNAL_SECRET: 'test-signal-secret-0123456789',
+      ACCESS_SECRET: 'test-access-secret-0123456789',
+    });
+    assert.equal(combinedRes.status, 0, `combined --profile server --profile agent config failed: ${combinedRes.stderr}`);
+    assert.deepEqual(
+      parseComposeServices(combinedRes.stdout).sort(),
+      ['agent', 'server'],
+      `combined profile config must define both agent and server, got:\n${combinedRes.stdout}`
+    );
+    assert.ok(
+      combinedRes.stdout.includes('SIGNAL_URL: wss://portal.example.com/ws') &&
+        combinedRes.stdout.includes('FOLLOW_SYMLINKS: ""'),
+      'combined profile must interpolate SIGNAL_URL and keep FOLLOW_SYMLINKS empty'
+    );
+    assertRenderedStaticOnlyEmpty(combinedRes.stdout, 'combined profile');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

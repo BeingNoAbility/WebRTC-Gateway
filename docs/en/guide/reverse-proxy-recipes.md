@@ -192,6 +192,30 @@ http://127.0.0.1:18082 {
 }
 ```
 
+### 3.3 Normalizing Echoed Sandbox Cookie Domains with Nginx `proxy_cookie_domain`
+
+Some self-hosted apps (for example `code-server`, whose login form submits the browser's `location.href` instead of relying on the `Host` header) emit `Set-Cookie: ...; Domain=<sandboxHost>` on login. Because WebRTC Gateway preserves a strict pure-pipe boundary and `ProxyCookieJar` rejects `Domain` attributes that do not match the configured target host, rewrite the echoed sandbox domain to the Agent's target host in a local loopback Nginx sidecar:
+
+```nginx
+# /etc/nginx/conf.d/p2p-cookie-domain.conf
+server {
+    listen 127.0.0.1:18085;
+    server_name _;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        # Rewrite upstream-echoed sandbox hostnames to the Agent target host so ProxyCookieJar accepts the session cookie
+        proxy_cookie_domain ~\.sandbox\.example\.net$ 127.0.0.1;
+        proxy_cookie_domain ~\.localhost$ 127.0.0.1;
+    }
+}
+```
+
 > [!WARNING]
 > Always include `proxy_set_header Accept-Encoding "";` when using Nginx `sub_filter`, or compressed upstream `gzip` / `br` bodies will silently skip substitution. Disabling loopback compression does not waste WAN bandwidth — Agent automatically applies end-to-end streaming `gzip` compression over the P2P tunnel.
 

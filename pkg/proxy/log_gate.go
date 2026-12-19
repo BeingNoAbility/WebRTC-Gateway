@@ -5,7 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"log"
+	"log/slog"
 	"net"
 	"net/url"
 	"strings"
@@ -129,9 +129,10 @@ func logUpstreamFailure(gate *errorLogGate, component, targetHostPort string, er
 		return
 	}
 	summary := summarizeUpstreamError(err)
+	target := sanitizeProxyLogText(targetHostPort, 128)
 	if sup > 0 {
-		log.Printf("[%s] target=%s %s (suppressed=%d)", component, sanitizeProxyLogText(targetHostPort, 128), summary, sup)
+		slog.Warn("Upstream request failed", "component", component, "target", target, "reason", summary, "suppressed", sup)
 		return
 	}
-	log.Printf("[%s] target=%s %s", component, sanitizeProxyLogText(targetHostPort, 128), summary)
+	slog.Warn("Upstream request failed", "component", component, "target", target, "reason", summary)
 }

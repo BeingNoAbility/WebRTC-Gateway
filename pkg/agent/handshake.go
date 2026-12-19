@@ -4,7 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"net/netip"
 	"strings"
@@ -93,7 +93,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 	case a.offerSem <- struct{}{}:
 	default:
 		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] Offer rejected code=AGENT_BUSY session=%s (suppressed=%d)", sanitizeLogField(msg.SessionID), sup)
+			slog.Warn("Offer rejected", "component", "agent", "code", "AGENT_BUSY", "session", sanitizeLogField(msg.SessionID), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "AGENT_BUSY", "too many concurrent offers")
 		return "", nil, false
@@ -108,7 +108,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 
 	if msg.SessionID == "" || msg.Desc == nil || msg.Desc.Validate(true) != nil || len(msg.Nonce) < 16 || len(msg.Nonce) > 128 {
 		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] Offer rejected code=INVALID_OFFER session=%s (suppressed=%d)", sanitizeLogField(msg.SessionID), sup)
+			slog.Warn("Offer rejected", "component", "agent", "code", "INVALID_OFFER", "session", sanitizeLogField(msg.SessionID), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "INVALID_OFFER", "invalid offer descriptor or nonce")
 		return "", nil, false
@@ -120,7 +120,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 			retrySec = 1
 		}
 		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] Offer rejected code=RATE_LIMITED ip=%s retry_after=%ds (suppressed=%d)", sanitizeLogField(clientIP), retrySec, sup)
+			slog.Warn("Offer rejected", "component", "agent", "code", "RATE_LIMITED", "ip", sanitizeLogField(clientIP), "retry_after", fmt.Sprintf("%ds", retrySec), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "RATE_LIMITED", fmt.Sprintf("too many failed authentication attempts (retry after %ds)", retrySec))
 		return "", nil, false
@@ -129,7 +129,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 	offerSDP, err := SynthesizeSDP(msg.Desc, true)
 	if err != nil {
 		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] Offer rejected code=INVALID_OFFER session=%s (suppressed=%d)", sanitizeLogField(msg.SessionID), sup)
+			slog.Warn("Offer rejected", "component", "agent", "code", "INVALID_OFFER", "session", sanitizeLogField(msg.SessionID), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "INVALID_OFFER", err.Error())
 		return "", nil, false
@@ -138,7 +138,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 	sess, err := a.createHandshakingSession(msg.SessionID, clientIP, msg.Desc.FP, msg.Nonce)
 	if err != nil {
 		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] Offer rejected code=AGENT_BUSY ip=%s reason=%s (suppressed=%d)", sanitizeLogField(clientIP), sanitizeLogMessage(err.Error(), 80), sup)
+			slog.Warn("Offer rejected", "component", "agent", "code", "AGENT_BUSY", "ip", sanitizeLogField(clientIP), "reason", sanitizeLogMessage(err.Error(), 80), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "AGENT_BUSY", err.Error())
 		return "", nil, false
@@ -163,15 +163,16 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 		MaxGlobalStreams:    a.cfg.MaxGlobalStream,
 		GlobalBudget:        a.globalMem,
 		GlobalActiveStreams: &a.activeStreams,
+		TxBytes:             &a.metrics.TxBytesTotal,
 		RequireAuth:         true,
 		OnControlFrame: func(f *protocol.Frame) {
 			a.handleControlFrame(sess, f)
 		},
 		OnGoAway: func(code protocol.ErrorCode) {
-			log.Printf("[Agent] Received GOAWAY(%s) from session %s", code, sanitizeLogField(msg.SessionID))
+			slog.Info("Received GOAWAY", "component", "agent", "code", code.String(), "session", sanitizeLogField(msg.SessionID))
 		},
 		OnProtocolError: func(perr error) {
-			log.Printf("[Agent] Protocol error on session %s (%s); closing", sanitizeLogField(msg.SessionID), sanitizeLogMessage(perr.Error(), 120))
+			slog.Warn("Protocol error; closing session", "component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(perr.Error(), 120))
 			go a.closeSession(sess)
 		},
 	})
@@ -210,6 +211,7 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 		}
 		m.AttachLaneDC(laneIdx, dc)
 		dc.OnMessage(func(dm webrtc.DataChannelMessage) {
+			a.metrics.RxBytesTotal.Add(uint64(len(dm.Data)))
 			// Hard gate: drop and terminate immediately on any pre-auth frame over data lanes.
 			if !sess.authDone.Load() {
 				go a.closeSession(sess)
@@ -242,6 +244,7 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 	sess.mu.Unlock()
 
 	ctrlDC.OnMessage(func(dm webrtc.DataChannelMessage) {
+		a.metrics.RxBytesTotal.Add(uint64(len(dm.Data)))
 		m.HandleControlMessage(dm.Data)
 	})
 	ctrlDC.OnOpen(func() {
@@ -253,7 +256,8 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
 			if a.cfg.ICEMDNS && emittedCands.Load() == 0 && droppedMDNSHosts.Load() > 0 {
-				log.Printf("[Agent] WARNING: ICE gathering produced 0 usable candidates (%d non-.local host candidate(s) filtered by -ice-mdns=true); in pure LAN/Docker/offline environments without working mDNS, set -ice-mdns=false or configure -turn-url", droppedMDNSHosts.Load())
+				slog.Warn("ICE gathering produced 0 usable candidates (non-.local host candidates filtered by -ice-mdns=true); in pure LAN/Docker/offline environments without working mDNS, set -ice-mdns=false or configure -turn-url",
+					"component", "agent", "filtered_hosts", droppedMDNSHosts.Load())
 			}
 			return
 		}
@@ -304,17 +308,18 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 			if sess.state != StateClosed && sess.discTimer == nil {
 				sess.discTimer = time.AfterFunc(DisconnectGraceTimeout, func() {
 					if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-						log.Printf("[Agent] PeerConnection disconnected grace timeout (%v) session=%s (suppressed=%d)",
-							DisconnectGraceTimeout, sanitizeLogField(sess.signalSessionID), sup)
+						slog.Warn("PeerConnection disconnected grace timeout",
+							"component", "agent", "timeout", DisconnectGraceTimeout.String(), "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
 					}
 					a.closeSession(sess)
 				})
 			}
 			sess.mu.Unlock()
 		case webrtc.PeerConnectionStateFailed:
+			a.metrics.ICEFailedTotal.Add(1)
 			if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-				log.Printf("[Agent] PeerConnection ICE/DTLS failed session=%s (if behind symmetric NAT, configure -turn-url; suppressed=%d)",
-					sanitizeLogField(sess.signalSessionID), sup)
+				slog.Warn("PeerConnection ICE/DTLS failed (if behind symmetric NAT, configure -turn-url)",
+					"component", "agent", "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
 			}
 			a.closeSession(sess)
 		case webrtc.PeerConnectionStateClosed:
@@ -324,8 +329,8 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offerSDP}); err != nil {
 		if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] SetRemoteDescription failed session=%s err=%s (suppressed=%d)",
-				sanitizeLogField(msg.SessionID), sanitizeLogMessage(err.Error(), 120), sup)
+			slog.Warn("SetRemoteDescription failed",
+				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
 		}
 		a.closeSession(sess)
 		a.sendSignalError(msg.SessionID, "INVALID_OFFER", "SetRemoteDescription failed")
@@ -335,8 +340,8 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
 		if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] CreateAnswer failed session=%s err=%s (suppressed=%d)",
-				sanitizeLogField(msg.SessionID), sanitizeLogMessage(err.Error(), 120), sup)
+			slog.Warn("CreateAnswer failed",
+				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
 		}
 		a.closeSession(sess)
 		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "CreateAnswer failed")
@@ -344,8 +349,8 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 	}
 	if err := pc.SetLocalDescription(answer); err != nil {
 		if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-			log.Printf("[Agent] SetLocalDescription failed session=%s err=%s (suppressed=%d)",
-				sanitizeLogField(msg.SessionID), sanitizeLogMessage(err.Error(), 120), sup)
+			slog.Warn("SetLocalDescription failed",
+				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
 		}
 		a.closeSession(sess)
 		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "SetLocalDescription failed")
@@ -391,7 +396,7 @@ func (a *Agent) onControlChannelOpen(sess *VisitorSession, pc *webrtc.PeerConnec
 	// Fail-Closed DTLS verification: SCTP and DTLS transports must be present and verified.
 	sctpTr := pc.SCTP()
 	if sctpTr == nil {
-		log.Printf("[Agent] Rejecting session %s: missing SCTP transport", sanitizeLogField(sess.signalSessionID))
+		slog.Warn("Rejecting session: missing SCTP transport", "component", "agent", "session", sanitizeLogField(sess.signalSessionID))
 		a.closeSession(sess)
 		return
 	}
@@ -400,7 +405,7 @@ func (a *Agent) onControlChannelOpen(sess *VisitorSession, pc *webrtc.PeerConnec
 	}
 	dtlsTr := sctpTr.Transport()
 	if dtlsTr == nil {
-		log.Printf("[Agent] Rejecting session %s: missing DTLS transport", sanitizeLogField(sess.signalSessionID))
+		slog.Warn("Rejecting session: missing DTLS transport", "component", "agent", "session", sanitizeLogField(sess.signalSessionID))
 		a.closeSession(sess)
 		return
 	}
@@ -409,7 +414,7 @@ func (a *Agent) onControlChannelOpen(sess *VisitorSession, pc *webrtc.PeerConnec
 	expectedFP := sess.visitorFP
 	sess.mu.Unlock()
 	if err := VerifyRemoteCertFingerprint(certDER, expectedFP); err != nil {
-		log.Printf("[Agent] Rejecting session %s: %s", sanitizeLogField(sess.signalSessionID), sanitizeLogMessage(err.Error(), 120))
+		slog.Warn("Rejecting session: DTLS certificate fingerprint mismatch", "component", "agent", "session", sanitizeLogField(sess.signalSessionID), "err", sanitizeLogMessage(err.Error(), 120))
 		a.closeSession(sess)
 		return
 	}
@@ -557,7 +562,7 @@ func (a *Agent) completeOfferAndDrainCandidates(sess *VisitorSession) {
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("[Agent] Recovered panic in candidate worker: %v", rec)
+				slog.Error("Recovered panic in candidate worker", "component", "agent", "panic", fmt.Sprint(rec))
 			}
 		}()
 		for _, cand := range queued {
@@ -638,8 +643,8 @@ func (a *Agent) createHandshakingSession(signalSessionID, clientIP, visitorFP, v
 			// VisitorAuthLimiter.globalRing (prevents global lockout DoS from spoofed Offers).
 			// Per-IP handshake flooding is already bounded by MaxHandshakingPerIP & MaxHandshakingSessions.
 			if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-				log.Printf("[Agent] Handshake/auth timed out (%v) session=%s (check ICE/NAT or -turn-url; suppressed=%d)",
-					UnauthSessionTimeout, sanitizeLogField(sess.signalSessionID), sup)
+				slog.Warn("Handshake/auth timed out (check ICE/NAT or -turn-url)",
+					"component", "agent", "timeout", UnauthSessionTimeout.String(), "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
 			}
 			a.closeSession(sess)
 		}

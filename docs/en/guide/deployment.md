@@ -38,9 +38,10 @@ Whether running binaries directly or in standalone containers (export exact file
    - Add your proxy subnet to `-trusted-proxies` — when publishing a container with Docker `-p`, the container sees the Docker bridge gateway IP as the peer address, so include that bridge CIDR (such as `172.17.0.0/16`) for `-client-ip-header` and `X-Forwarded-For` to work cleanly.
    - Enable TLS 1.3 with hybrid post-quantum key exchange (such as `X25519MLKEM768`) on the reverse proxy to match the built-in Go 1.26 TLS HNDL baseline.
 2. **Persist node bindings and identities**: Configure `bound_keys_file` (e.g. `/var/lib/webrtc-gateway/bound-keys.json`) on Signal so restarts preserve node ownership, and persist `identity_key` and `state_file` on each Agent so browser key pins and share-link revocations survive restarts.
-3. **Unprivileged ports, built-in `HEALTHCHECK`, and secret files**:
+3. **Unprivileged ports, CLI-aware `HEALTHCHECK`, Compose profiles, and `deploy/` templates**:
    - Official container images run as `UID 10001` with `read_only: true` and `cap_drop: [ALL]`; use `-node-secrets-file` to isolate per-node secrets in multi-node setups.
-   - For direct TLS inside Docker, listen on `0.0.0.0:8443` and map `443:8443` on the host, passing `ADDR=0.0.0.0:8443` and `TLS_CERT`/`TLS_KEY` (or `TLS_AUTO=true`) via environment variables rather than CLI flags alone so the built-in `HEALTHCHECK` (`/app/server -health`) matches the active address and scheme; keep rotated certificate files readable by `UID 10001`.
+   - The built-in `/app/healthcheck.sh` inspects PID 1's `/proc/1/cmdline` and forwards CLI overrides (`-addr`, `-tls-auto`, `-tls-cert`, `-tls-key`, `-metrics-addr`, `-config`) to `-health` (falling back to `kill -0 1` when Agent metrics are disabled). For direct TLS inside Docker, listen on `0.0.0.0:8443`, map `443:8443` on the host, and keep rotated certificate files readable by `UID 10001`.
+   - The root `docker-compose.yml` decouples roles via `profiles: ["server"]` and `profiles: ["agent"]` (with no hard `depends_on: server`): run `docker compose --profile server up -d` on your VPS, `docker compose --profile agent up -d` on your intranet host, or `docker compose --profile server --profile agent up -d` on a single host (optionally layering `docker-compose.secrets.example.yml` for `/run/secrets/*` file secrets). Bare-metal Linux hosts can use the versioned `deploy/` hardened `systemd` units and Nginx/Caddy templates shipped in the repo and every release archive.
 4. **Run `-check` pre-flight validation**:
 
 ```bash
@@ -58,7 +59,7 @@ ACCESS_SECRET_FILE=/etc/webrtc-gateway/access.secret \
 
 ## 3. Prebuilt Release Architectures and Building from Source
 
-Every [GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) tag publishes zero-dependency static archives (`CGO_ENABLED=0`, bundling `agent`, `signal`, and example configs) covering standard hosts as well as legacy hardware, routers, and BSD firewall appliances:
+Every [GitHub Releases](https://github.com/BeingNoAbility/WebRTC-Gateway/releases) tag publishes zero-dependency static archives (`CGO_ENABLED=0`, bundling `agent`, `signal`, `configs/` examples, and `deploy/` hardened `systemd`/Nginx/Caddy templates) alongside `SHA256SUMS.txt` and GitHub SLSA build provenance attestations (verifiable via `gh attestation verify <archive> -R BeingNoAbility/WebRTC-Gateway`), covering standard hosts as well as legacy hardware, routers, and BSD firewall appliances:
 
 | Platform & Archive Suffix | Typical Devices and Systems |
 | :--- | :--- |

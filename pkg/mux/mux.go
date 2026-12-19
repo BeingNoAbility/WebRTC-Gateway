@@ -58,6 +58,7 @@ type Config struct {
 	SessionBudget         *MemoryBudget
 	GlobalBudget          *MemoryBudget
 	GlobalActiveStreams   *atomic.Int64
+	TxBytes               *atomic.Uint64 // Optional lock-free wire TX byte counter (control + data DCs)
 	HeaderAssemblyTimeout time.Duration
 	StreamIdleTimeout     time.Duration
 	SCTPWriteTimeout      time.Duration
@@ -70,10 +71,11 @@ type Config struct {
 type dataLane struct {
 	id int
 
-	openMu sync.Mutex // serializes local StreamID allocation + initial HEADERS send on this ordered lane
-	sendMu sync.Mutex
-	dc     DataChannel
-	lowCh  chan struct{}
+	openMu  sync.Mutex // serializes local StreamID allocation + initial HEADERS send on this ordered lane
+	sendMu  sync.Mutex
+	dc      DataChannel
+	txBytes *atomic.Uint64
+	lowCh   chan struct{}
 
 	mu               sync.Mutex
 	closed           bool
@@ -97,6 +99,9 @@ func (l *dataLane) sendRaw(packet []byte) error {
 	}
 	err := dc.Send(packet)
 	l.sendMu.Unlock()
+	if err == nil && l.txBytes != nil {
+		l.txBytes.Add(uint64(len(packet)))
+	}
 	return err
 }
 
@@ -133,6 +138,7 @@ type Mux struct {
 	sessionBudget *MemoryBudget
 	globalBudget  *MemoryBudget
 	globalStreams *atomic.Int64
+	txBytes       *atomic.Uint64
 
 	chunkSize     atomic.Int32
 	authenticated atomic.Bool
@@ -186,6 +192,7 @@ func New(cfg Config) *Mux {
 		sessionBudget: sessBudget,
 		globalBudget:  cfg.GlobalBudget,
 		globalStreams: cfg.GlobalActiveStreams,
+		txBytes:       cfg.TxBytes,
 		lanes:         make([]*dataLane, cfg.PoolSize),
 		acceptCh:      make(chan *Stream, acceptQueueSize),
 		closedCh:      make(chan struct{}),
@@ -194,6 +201,7 @@ func New(cfg Config) *Mux {
 	for i := 0; i < cfg.PoolSize; i++ {
 		m.lanes[i] = &dataLane{
 			id:      i,
+			txBytes: cfg.TxBytes,
 			lowCh:   make(chan struct{}, 1),
 			streams: make(map[uint32]*Stream),
 		}
@@ -308,7 +316,13 @@ func (m *Mux) SendControlFrame(frameType uint8, payload []byte) error {
 		if err != nil {
 			return err
 		}
-		return m.ctrlDC.Send(pkt)
+		if err := m.ctrlDC.Send(pkt); err != nil {
+			return err
+		}
+		if m.txBytes != nil {
+			m.txBytes.Add(uint64(len(pkt)))
+		}
+		return nil
 	}
 
 	for off := 0; off < len(payload); off += cs {
@@ -324,6 +338,9 @@ func (m *Mux) SendControlFrame(frameType uint8, payload []byte) error {
 		}
 		if err := m.ctrlDC.Send(pkt); err != nil {
 			return err
+		}
+		if m.txBytes != nil {
+			m.txBytes.Add(uint64(len(pkt)))
 		}
 	}
 	return nil

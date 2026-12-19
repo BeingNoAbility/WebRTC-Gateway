@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "WebWorker"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true
+  },
+  "include": [
+    "src/env.d.ts",
+    "src/patch/worker_esm_patch.ts",
+    "src/patch/worker_fetch_patch.ts",
+    "src/shared/url_rewrite.ts",
+    "src/shared/upload_progress.ts"
+  ]
+}

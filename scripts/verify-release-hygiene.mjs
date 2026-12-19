@@ -151,7 +151,7 @@ if (fs.existsSync(generatorPath)) {
   );
 }
 
-// 4. Verify web/dist is NOT tracked in Git and no .env file is tracked/unignored
+// 4. Verify web/dist is NOT tracked in Git and no .env or secrets files are tracked/unignored
 const hasGitDir = fs.existsSync(path.join(rootDir, '.git'));
 if (!process.env.HYGIENE_ROOT_DIR && hasGitDir) {
   const trackedDist = execFileSync('git', ['ls-files', 'web/dist'], { cwd: rootDir })
@@ -169,6 +169,33 @@ if (!process.env.HYGIENE_ROOT_DIR && hasGitDir) {
     .map((s) => s.trim())
     .filter((s) => s && s !== '.env.example');
   check(trackedEnv.length === 0, 'No .env secret files are tracked or unignored');
+
+  const trackedSecrets = execFileSync(
+    'git',
+    [
+      'ls-files',
+      '-z',
+      '--cached',
+      '--others',
+      '--exclude-standard',
+      '--',
+      'secrets',
+      'secrets/**',
+      '**/secrets',
+      '**/secrets/**',
+      '*.secret',
+    ],
+    { cwd: rootDir }
+  )
+    .toString('utf8')
+    .split('\0')
+    .filter(Boolean);
+  check(
+    trackedSecrets.length === 0,
+    trackedSecrets.length === 0
+      ? 'No secrets/ or *.secret files are tracked or unignored'
+      : `No secrets/ or *.secret files are tracked or unignored (found: ${trackedSecrets.join(', ')})`
+  );
 
   const trackedLocalDenylist = execFileSync(
     'git',
@@ -218,6 +245,16 @@ const SELF_EXEMPT = new Set([
   'test/hygiene/release_hygiene.test.mjs',
 ]);
 
+function isForbiddenSecretPath(relFile) {
+  const baseName = path.basename(relFile);
+  return (
+    baseName === 'secrets' ||
+    relFile.startsWith('secrets/') ||
+    relFile.includes('/secrets/') ||
+    baseName.endsWith('.secret')
+  );
+}
+
 function walkFiles(dir) {
   let results = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -225,9 +262,7 @@ function walkFiles(dir) {
       entry.name === '.git' ||
       entry.name === 'node_modules' ||
       entry.name === 'dist' ||
-      entry.name === 'bin' ||
-      entry.name.includes('.local.') ||
-      entry.name.endsWith('.local')
+      entry.name === 'bin'
     ) {
       continue;
     }
@@ -235,9 +270,14 @@ function walkFiles(dir) {
       continue;
     }
     const full = path.join(dir, entry.name);
+    const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+    const forbiddenSecret = isForbiddenSecretPath(rel);
+    if (!forbiddenSecret && (entry.name.includes('.local.') || entry.name.endsWith('.local'))) {
+      continue;
+    }
     if (entry.isDirectory()) {
       results = results.concat(walkFiles(full));
-    } else if (entry.isFile() && !BINARY_OR_GENERATED_EXTS.test(entry.name)) {
+    } else if (entry.isFile() && (forbiddenSecret || !BINARY_OR_GENERATED_EXTS.test(entry.name))) {
       results.push(full);
     }
   }
@@ -257,7 +297,8 @@ function getAuditFiles() {
   );
   const files = [];
   for (const rel of out.toString('utf8').split('\0').filter(Boolean)) {
-    if (SELF_EXEMPT.has(rel) || BINARY_OR_GENERATED_EXTS.test(rel)) continue;
+    if (SELF_EXEMPT.has(rel)) continue;
+    if (BINARY_OR_GENERATED_EXTS.test(rel) && !isForbiddenSecretPath(rel)) continue;
     const full = path.join(rootDir, rel);
     let st;
     try {
@@ -279,6 +320,11 @@ for (const fullPath of auditFiles) {
   const baseName = path.basename(relFile);
   if ((baseName === '.env' || baseName.startsWith('.env.')) && baseName !== '.env.example') {
     errors.push(`Forbidden .env file detected in repository workspace: ${relFile}`);
+    leakCount++;
+    continue;
+  }
+  if (isForbiddenSecretPath(relFile)) {
+    errors.push(`Forbidden secret file detected in repository workspace: ${relFile}`);
     leakCount++;
     continue;
   }

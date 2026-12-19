@@ -1,6 +1,6 @@
 {
   "name": "webrtc-gateway-docs",
-  "version": "5.0.5",
+  "version": "5.1.0",
   "private": true,
   "description": "Official documentation site for Zero-Client WebRTC P2P Gateway",
   "scripts": {

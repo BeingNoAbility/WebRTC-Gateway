@@ -45,6 +45,7 @@ RUN apk add --no-cache ca-certificates tzdata && \
 
 WORKDIR /app
 COPY --from=server-builder --chown=root:root --chmod=0555 /build/server /app/server
+COPY --chown=root:root --chmod=0555 scripts/docker-healthcheck.sh /app/healthcheck.sh
 
 # No default ENV values are baked into the image so YAML -config files and
 # cmd/signal's Fail-Closed defaults (including allow_force_rekey=false under shared
@@ -55,6 +56,6 @@ EXPOSE 8888
 USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD /app/server -health || exit 1
+    CMD ["/app/healthcheck.sh", "server"]
 
 ENTRYPOINT ["/app/server"]

@@ -4,7 +4,7 @@ aside: false
 
 # Interactive Config Generator
 
-Answer a few plain-language questions about your domains, HTTPS setup, and intranet target to generate linked, minimal configurations for both the **public signaling server** and the **intranet Agent**, along with matching reverse-proxy snippets and `-check` pre-flight commands. Random secrets are generated locally in your browser and never leave this page.
+Choose your **deployment role** (Deploy Both Sides / Public Signaling Only / Intranet Agent Only) and **view depth** (Guided Wizard / Full Ops View) to export minimal config files, reverse-proxy snippets, a redacted generic Agent template, and `-check` pre-flight commands. Random secrets are generated locally in your browser and never leave this page; handoff links never carry secrets.
 
 <ConfigGenerator />
 
@@ -12,8 +12,8 @@ Answer a few plain-language questions about your domains, HTTPS setup, and intra
 
 ## How to Use the Generated Files
 
-1. **Set up DNS and TLS first**: Add the DNS records listed under the Public Signaling Server tab and prepare the matching HTTPS certificates.
-2. **Run `-check` before starting**: Execute the generated `-check` command on each host to verify YAML keys, origin policy, and certificate paths before going live.
-3. **Start both sides**: Launch `signal` on your public server and `agent` on your intranet host (such as a NAS or LAN machine), then open the visitor URL shown above.
+- **Deploy Both Sides (full setup or local trial)**: Configure the DNS records and TLS certificates listed under the Public Signaling Server tab, run `-check` on both hosts, start `signal` and `agent`, then open the visitor URL shown above.
+- **Public Signaling Only (`signal`)**: Complete DNS, TLS, and `-check` validation on your public VPS; once running, share the **secret-free Agent handoff link** (or the Generic Agent Template tab) with intranet operators and deliver `SIGNAL_SECRET` separately over a secure channel.
+- **Intranet Agent Only (`agent`)**: Enter the existing portal URL and the `SIGNAL_SECRET` provided by your server operator, pick your intranet service, local reverse proxy, or read-only files, run `-check`, and start `agent` to connect via the visitor URL above.
 
-For individual flag definitions, see the [Agent and Signaling Configuration Reference](./agent-configuration); if a connection fails, see [Troubleshooting and FAQ](./troubleshooting).
+For individual flag definitions, see the [Agent and Signaling Configuration Reference](./configuration); if a connection fails, see [Troubleshooting and FAQ](./troubleshooting).

@@ -16,7 +16,12 @@
  *   and uses a single root `pagehide` dispatcher + `WeakRef` pruning for zero listener or realm leaks.
  */
 
-import { isNonHttpScheme, rewriteBackendUrl } from '../shared/url_rewrite';
+import {
+  extractRawSearch,
+  hasUrlCredentials,
+  isNonHttpScheme,
+  rewriteBackendUrl,
+} from '../shared/url_rewrite';
 import type { AttachedCookieWindowHandle, CookieBridgeState } from './cookie_patch';
 import { installEventSourcePatch } from './eventsource_patch';
 import {
@@ -24,6 +29,7 @@ import {
   rebuildPatchedRequest,
 } from './fetch_xhr_patch';
 import {
+  PATCHED_WORKER_SYM,
   makeRewriteCtxForWindow,
   resolveEffectiveBaseHref,
   type PrivateSWHandle,
@@ -295,6 +301,209 @@ function installChildXhrBridge(childWin: Window, parentWin: Window): () => void 
   };
 }
 
+interface ChildWorkerBridgeHandle {
+  cleanup: () => void;
+  restore: () => void;
+}
+
+function installChildWorkerBridge(
+  cfg: RuntimePatchConfig,
+  childWin: Window,
+  parentWin: Window,
+  swHandle: PrivateSWHandle | null
+): ChildWorkerBridgeHandle {
+  const parentOrigin =
+    typeof parentWin.origin === 'string' && parentWin.origin
+      ? parentWin.origin
+      : parentWin.location?.origin || '';
+  const childWinRef = typeof WeakRef === 'function' ? new WeakRef(childWin) : null;
+  const restorers: Array<() => void> = [];
+  const delegatedWorkers = new Set<WeakRef<Worker> | Worker>();
+
+  const pruneDeadDelegatedWorkers = (): void => {
+    if (typeof WeakRef !== 'function' || delegatedWorkers.size === 0) return;
+    for (const ref of delegatedWorkers) {
+      if (ref instanceof WeakRef && !ref.deref()) {
+        delegatedWorkers.delete(ref);
+      }
+    }
+  };
+
+  const terminateDelegatedWorkers = (): void => {
+    for (const ref of delegatedWorkers) {
+      const w = typeof WeakRef === 'function' && ref instanceof WeakRef ? ref.deref() : (ref as Worker);
+      if (w && typeof w.terminate === 'function') {
+        try {
+          w.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    delegatedWorkers.clear();
+  };
+
+  const wrapWorkerCtor = (prop: 'Worker' | 'SharedWorker') => {
+    const childRec = childWin as unknown as Record<string, unknown>;
+    const OrigCtor = childRec[prop] as
+      | (new (scriptURL: string | URL, options?: unknown) => unknown)
+      | undefined;
+    if (typeof OrigCtor !== 'function') return;
+
+    // Delegate through parentWin's SW-controlled constructor when available (just like fetch/XHR):
+    // on Chromium, `about:blank` iframes have `navigator.serviceWorker.controller === null`, so
+    // calling childWin's own Worker/SharedWorker hits the SW with an unbound clientId -> 403
+    // AND leaves any parent-posted `SW_REGISTER_MODULE_WORKER` hint unconsumed (poisoning
+    // subsequent Classic Workers at the same URL). Delegated Workers are terminated on cleanup().
+    const parentRec = parentWin as unknown as Record<string, unknown>;
+    const ParentCtor = parentRec[prop] as
+      | (new (scriptURL: string | URL, options?: unknown) => unknown)
+      | undefined;
+    const usingParentCtor = typeof ParentCtor === 'function';
+    const DelegateCtor = usingParentCtor ? ParentCtor : OrigCtor;
+    const origDesc = captureOwnDescriptor(childWin, prop);
+
+    const PatchedCtor = function (
+      this: unknown,
+      scriptURL: string | URL,
+      options?: unknown
+    ): unknown {
+      if (!new.target) {
+        throw new TypeError(
+          `Failed to construct '${prop}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`
+        );
+      }
+      if (arguments.length === 0) {
+        return Reflect.construct(DelegateCtor, [], new.target);
+      }
+      const raw = String(scriptURL);
+      const trimmedRaw = raw.trim();
+      const parentHandlesHints =
+        usingParentCtor &&
+        Boolean((DelegateCtor as unknown as Record<symbol, unknown>)[PATCHED_WORKER_SYM]);
+
+      const constructTarget = (arg: string | URL): unknown => {
+        const args = arguments.length < 2 ? [arg] : [arg, options];
+        const instance = Reflect.construct(DelegateCtor, args, new.target!);
+        if (prop === 'Worker' && usingParentCtor && instance && typeof instance === 'object') {
+          pruneDeadDelegatedWorkers();
+          delegatedWorkers.add(
+            typeof WeakRef === 'function' ? new WeakRef(instance as Worker) : (instance as Worker)
+          );
+        }
+        return instance;
+      };
+
+      if (parentOrigin && trimmedRaw.startsWith(`blob:${parentOrigin}/`)) {
+        const instance = constructTarget(scriptURL);
+        if (swHandle && !parentHandlesHints) {
+          try {
+            swHandle.getController()?.postMessage({
+              type: 'SW_REGISTER_BLOB_WORKER',
+              blobUrl: trimmedRaw,
+            });
+          } catch {
+            // ignore
+          }
+        }
+        return instance;
+      }
+      const fallbackHref = parentWin.document?.baseURI || parentWin.location?.href || '';
+      const win = childWinRef ? childWinRef.deref() : childWin;
+      const baseHref = win ? resolveEffectiveBaseHref(win, fallbackHref) : fallbackHref;
+      const effectiveBase = baseHref || (parentOrigin ? `${parentOrigin}/` : '');
+      const hasCredentials = hasUrlCredentials(raw, effectiveBase);
+      const ctx = {
+        currentOrigin: parentOrigin,
+        portalOrigin: cfg.portalOrigin,
+        nodeId: cfg.nodeId,
+        targetOrigin: cfg.backendOrigin,
+        pinnedPk: cfg.pinnedPk,
+        baseHref,
+      };
+      let rewritten = hasCredentials ? raw : rewriteBackendUrl(raw, ctx);
+      const trimmedRewritten = rewritten.trim();
+      if (usingParentCtor && effectiveBase && !isNonHttpScheme(trimmedRewritten)) {
+        try {
+          const parsed = new URL(trimmedRewritten, effectiveBase);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            rewritten = parsed.href;
+          }
+        } catch {
+          // ignore malformed URL; let DelegateCtor throw standard SyntaxError/SecurityError
+        }
+      }
+      const nextArg = rewritten !== raw ? rewritten : scriptURL;
+      const instance = constructTarget(nextArg);
+      if (swHandle && !parentHandlesHints && !hasCredentials) {
+        try {
+          if (
+            options &&
+            typeof options === 'object' &&
+            (options as WorkerOptions).type === 'module'
+          ) {
+            const parsed = effectiveBase ? new URL(rewritten, effectiveBase) : new URL(rewritten);
+            if (
+              (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+              Boolean(parentOrigin) &&
+              parsed.origin === parentOrigin &&
+              !parsed.username &&
+              !parsed.password &&
+              !parsed.pathname.startsWith('/__p2p_gw__/')
+            ) {
+              swHandle.getController()?.postMessage({
+                type: 'SW_REGISTER_MODULE_WORKER',
+                target: `${parsed.pathname}${extractRawSearch(parsed)}`,
+              });
+            }
+          }
+        } catch {
+          // ignore malformed URL
+        }
+      }
+      return instance;
+    };
+
+    PatchedCtor.prototype = DelegateCtor.prototype;
+    try {
+      Object.setPrototypeOf(PatchedCtor, DelegateCtor);
+    } catch {
+      // ignore
+    }
+    try {
+      Object.defineProperty(childWin, prop, {
+        configurable: true,
+        writable: true,
+        value: PatchedCtor,
+      });
+    } catch {
+      try {
+        childRec[prop] = PatchedCtor;
+      } catch {
+        // ignore
+      }
+    }
+    restorers.push(() => {
+      const w = childWinRef ? childWinRef.deref() : childWin;
+      if (w) {
+        restoreOwnDescriptor(w, prop, origDesc);
+      }
+    });
+  };
+
+  wrapWorkerCtor('Worker');
+  wrapWorkerCtor('SharedWorker');
+
+  return {
+    cleanup: terminateDelegatedWorkers,
+    restore: () => {
+      for (const restoreFn of restorers) {
+        restoreFn();
+      }
+    },
+  };
+}
+
 export function installChildIframePatch(
   cfg: RuntimePatchConfig,
   deps: ChildIframePatchDeps
@@ -483,6 +692,7 @@ export function installChildIframePatch(
     let restoreSw: (() => void) | null = null;
     let restoreFetch: (() => void) | null = null;
     let restoreXhr: (() => void) | null = null;
+    let workerHandle: ChildWorkerBridgeHandle | null = null;
     let restoreDocOpen: (() => void) | null = null;
     let restoreProto: (() => void) | null = null;
     let origEsDesc: SavedDescriptor | null = null;
@@ -514,6 +724,11 @@ export function installChildIframePatch(
       }
       try {
         wsHandle?.closeAll();
+      } catch {
+        // ignore
+      }
+      try {
+        workerHandle?.cleanup();
       } catch {
         // ignore
       }
@@ -669,6 +884,11 @@ export function installChildIframePatch(
       } catch {
         // ignore
       }
+      try {
+        workerHandle?.restore();
+      } catch {
+        // ignore
+      }
       if (w && origEsDesc) {
         restoreOwnDescriptor(w, 'EventSource', origEsDesc);
       }
@@ -722,6 +942,7 @@ export function installChildIframePatch(
 
     restoreFetch = installChildFetchBridge(cfg, childWin, rootWin);
     restoreXhr = installChildXhrBridge(childWin, rootWin);
+    workerHandle = installChildWorkerBridge(cfg, childWin, rootWin, deps.swHandle);
 
     origEsDesc = captureOwnDescriptor(childWin, 'EventSource');
     installEventSourcePatch(cfg, {

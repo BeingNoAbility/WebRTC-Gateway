@@ -12,14 +12,15 @@ const testStrongSecret = "test-signal-secret-0123456789"
 
 func testDistFS() fstest.MapFS {
 	return fstest.MapFS{
-		"dist/index.html":                  &fstest.MapFile{Data: []byte("<!doctype html><html><head><title>Portal</title></head><body>ok</body></html>")},
-		"dist/favicon.svg":                 &fstest.MapFile{Data: []byte("<svg/>")},
-		"dist/__p2p_gw__/portal.js":        &fstest.MapFile{Data: []byte("console.log('portal');")},
-		"dist/__p2p_gw__/portal.css":       &fstest.MapFile{Data: []byte("body{margin:0}")},
-		"dist/__p2p_gw__/sw.js":            &fstest.MapFile{Data: []byte("console.log('sw');")},
-		"dist/__p2p_gw__/bridge.html":      &fstest.MapFile{Data: []byte("<!doctype html><html><head></head><body><script src=\"/__p2p_gw__/assets/bridge.js\"></script></body></html>")},
-		"dist/__p2p_gw__/assets/bridge.js": &fstest.MapFile{Data: []byte("console.log('bridge');")},
-		"dist/__p2p_gw__/assets/patch.js":  &fstest.MapFile{Data: []byte("console.log('patch');")},
+		"dist/index.html":                            &fstest.MapFile{Data: []byte("<!doctype html><html><head><title>Portal</title></head><body>ok</body></html>")},
+		"dist/favicon.svg":                           &fstest.MapFile{Data: []byte("<svg/>")},
+		"dist/__p2p_gw__/portal.js":                  &fstest.MapFile{Data: []byte("console.log('portal');")},
+		"dist/__p2p_gw__/portal.css":                 &fstest.MapFile{Data: []byte("body{margin:0}")},
+		"dist/__p2p_gw__/sw.js":                      &fstest.MapFile{Data: []byte("console.log('sw');")},
+		"dist/__p2p_gw__/bridge.html":                &fstest.MapFile{Data: []byte("<!doctype html><html><head></head><body><script src=\"/__p2p_gw__/assets/bridge.js\"></script></body></html>")},
+		"dist/__p2p_gw__/assets/bridge.js":           &fstest.MapFile{Data: []byte("console.log('bridge');")},
+		"dist/__p2p_gw__/assets/patch.js":            &fstest.MapFile{Data: []byte("console.log('patch');")},
+		"dist/__p2p_gw__/assets/worker_esm_patch.js": &fstest.MapFile{Data: []byte("export const p=1;")},
 	}
 }
 
@@ -76,7 +77,7 @@ func TestSignal_FailClosedStartupAndOriginPolicies(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected whitespace-only SIGNAL_SECRET to fail closed")
 	}
-	// Tier 2 fixed sandbox: same eTLD+1 must always fail.
+	// Tier 2 fixed sandbox: same eTLD+1 must always fail, AND -allow-same-site-sandbox on fixed/dev/tier1 must fail closed.
 	if _, err := NewSignalServer(ServerOptions{
 		Addr:                 "0.0.0.0:8888",
 		SignalSecret:         testStrongSecret,
@@ -85,6 +86,32 @@ func TestSignal_FailClosedStartupAndOriginPolicies(t *testing.T) {
 		AllowSameSiteSandbox: true,
 	}); err == nil {
 		t.Fatal("expected fixed sandbox with same eTLD+1 to fail closed")
+	}
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:                 "127.0.0.1:8888",
+		DevMode:              true,
+		SignalSecret:         testStrongSecret,
+		AllowSameSiteSandbox: true,
+	}); err == nil {
+		t.Fatal("expected -allow-same-site-sandbox in -dev mode to fail closed")
+	}
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:                 "0.0.0.0:8888",
+		SignalSecret:         testStrongSecret,
+		PortalOrigin:         "https://portal.example.com",
+		SandboxOrigin:        "https://app.example.net",
+		AllowSameSiteSandbox: true,
+	}); err == nil {
+		t.Fatal("expected -allow-same-site-sandbox on Tier 2 fixed sandbox to fail closed")
+	}
+	if _, err := NewSignalServer(ServerOptions{
+		Addr:                 "0.0.0.0:8888",
+		SignalSecret:         testStrongSecret,
+		PortalOrigin:         "https://portal.example.com",
+		SandboxOrigin:        "https://*.sandbox.example.net",
+		AllowSameSiteSandbox: true,
+	}); err == nil {
+		t.Fatal("expected -allow-same-site-sandbox on Tier 1 cross-site wildcard sandbox to fail closed")
 	}
 
 	// Tier 2 restricted fixed sandbox with distinct eTLD+1 succeeds and sets RestrictedSandbox=true.
@@ -373,9 +400,13 @@ func TestHostPortCSPInjectionBlocked(t *testing.T) {
 		}
 	}
 
-	// Service-Worker: script and Sec-Fetch-Dest: serviceworker must be rejected (403) on bridge.js and patch.js,
-	// and responses MUST emit Vary: Service-Worker, Sec-Fetch-Dest.
-	for _, p := range []string{"/__p2p_gw__/assets/bridge.js", "/__p2p_gw__/assets/patch.js"} {
+	// Service-Worker: script and Sec-Fetch-Dest: serviceworker must be rejected (403) on bridge.js,
+	// patch.js, and worker_esm_patch.js, while Sec-Fetch-Dest: script receives 200 with Vary.
+	for _, p := range []string{
+		"/__p2p_gw__/assets/bridge.js",
+		"/__p2p_gw__/assets/patch.js",
+		"/__p2p_gw__/assets/worker_esm_patch.js",
+	} {
 		req := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net"+p, nil)
 		req.Host = "sbx-1.sandbox.example.net"
 		req.Header.Set("Service-Worker", "script")
@@ -399,11 +430,38 @@ func TestHostPortCSPInjectionBlocked(t *testing.T) {
 
 		reqOK := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net"+p, nil)
 		reqOK.Host = "sbx-1.sandbox.example.net"
+		reqOK.Header.Set("Sec-Fetch-Dest", "script")
 		recOK := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(recOK, reqOK)
 		if recOK.Code != http.StatusOK || !strings.Contains(recOK.Header().Get("Vary"), "Service-Worker") {
 			t.Fatalf("expected 200 with Vary: Service-Worker on %s, got %d vary=%q", p, recOK.Code, recOK.Header().Get("Vary"))
 		}
+	}
+
+	// Verify worker_esm_patch.js sets CORP: same-origin and allows HTML §10.2.5 worker/sharedworker destinations.
+	for _, dest := range []string{"worker", "sharedworker"} {
+		reqW := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net/__p2p_gw__/assets/worker_esm_patch.js", nil)
+		reqW.Host = "sbx-1.sandbox.example.net"
+		reqW.Header.Set("Sec-Fetch-Dest", dest)
+		recW := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recW, reqW)
+		if recW.Code != http.StatusOK || recW.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" {
+			t.Fatalf("expected 200 + CORP: same-origin for worker_esm_patch.js dest=%s, got code=%d corp=%q", dest, recW.Code, recW.Header().Get("Cross-Origin-Resource-Policy"))
+		}
+	}
+
+	// Verify rendered sw.js injects self.__P2P_GW_WORKER_ESM_PATCH_URL__ alongside patch URL.
+	reqSW := httptest.NewRequest("GET", "https://sbx-1.sandbox.example.net/__p2p_gw__/sw.js", nil)
+	reqSW.Host = "sbx-1.sandbox.example.net"
+	reqSW.Header.Set("Service-Worker", "script")
+	reqSW.Header.Set("Sec-Fetch-Dest", "serviceworker")
+	recSW := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSW, reqSW)
+	if recSW.Code != http.StatusOK {
+		t.Fatalf("expected 200 for sw.js, got %d", recSW.Code)
+	}
+	if !strings.Contains(recSW.Body.String(), `self.__P2P_GW_WORKER_ESM_PATCH_URL__="/__p2p_gw__/assets/worker_esm_patch.js";`) {
+		t.Fatalf("expected sw.js to inject __P2P_GW_WORKER_ESM_PATCH_URL__, got: %q", recSW.Body.String())
 	}
 }
 

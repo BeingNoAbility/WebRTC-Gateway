@@ -22,13 +22,13 @@ target_url: "http://127.0.0.1:8080"
 # ==============================================================================
 
 # --- Self-Signed HTTPS / Virtual-Host Backend (valid with target_url only) ---
-# insecure_target: true                     # Skip TLS verification for self-signed LAN HTTPS (TrueNAS/PVE/router)
+# insecure_target: true                     # Skip TLS verification for self-signed LAN HTTPS (https:// target_url only)
 # upstream_host: "app.internal.example"     # RFC 9110 host[:port] override for local Nginx/Caddy vhosts
-# sni: "app.internal.example"               # TLS SNI override for HTTPS target_url
+# sni: "app.internal.example"               # TLS SNI override (https:// target_url only)
 # proxy_url: "socks5://127.0.0.1:1080"      # Outbound HTTP/HTTPS/SOCKS5 proxy for target_url
 
 # --- Access Control & Identity ---
-# signal_secret: ""                         # Prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env
+# signal_secret: ""                         # Prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env (>= 16 bytes)
 # access_secret: ""                         # Prefer ACCESS_SECRET_FILE or ACCESS_SECRET env
 # allow_public: false                       # Passwordless visitor access (mutually exclusive with access_secret)
 # state_file: "/var/lib/webrtc-gateway/homeserver.state.json"
@@ -48,8 +48,11 @@ target_url: "http://127.0.0.1:8080"
 # turn_user: "relay-user"
 # turn_pass: ""                             # Prefer TURN_PASS_FILE or TURN_PASS env
 
-# --- Limits, Monitoring, Browser Isolation & Share Links ---
+# --- Limits, Monitoring, Logging, Browser Isolation & Share Links ---
 # cross_origin_isolated: false              # Request Portal COOP+COEP for SharedArrayBuffer / threaded WASM apps
 # max_streams: 512
 # metrics_addr: "127.0.0.1:9091"
+# ready_file: "/run/webrtc-gateway/agent.ready.json"  # Atomic 0600 JSON readiness file (removed on graceful exit)
+# log_level: "info"                         # debug | info | warn | error
+# log_format: "text"                        # text | json (stdlib log/slog)
 # portal_url: "https://portal.example.com"  # Used when minting offline links with `-mint-link`

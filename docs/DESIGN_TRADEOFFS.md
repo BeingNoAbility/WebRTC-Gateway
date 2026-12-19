@@ -89,7 +89,7 @@
 
 ### 4. 浏览器合成执行与标准代理的语义落差
 
-- **通用机理**：Service Worker 构造的合成响应失去浏览器部分默认处理——不会自动解压、遇到空体响应启动解压会抛异常、Fetch `Headers` 严格要求 ByteString、按文本块替换 HTML 会截断多字节 UTF-8 或把 `<meta charset>` 挤出预扫描窗口、在 `<!DOCTYPE>` 前插入标签会触发 Quirks Mode、ESM Worker 的静态 `import` 提升会早于前置内联补丁执行（待 `TD-FE-07` 以静态 `import` 打包产物收敛）；对未知结果的非幂等请求自动重试还会引发重复写入。
+- **通用机理**：Service Worker 构造的合成响应失去浏览器部分默认处理——不会自动解压、遇到空体响应启动解压会抛异常、Fetch `Headers` 严格要求 ByteString、按文本块替换 HTML 会截断多字节 UTF-8 或把 `<meta charset>` 挤出预扫描窗口、在 `<!DOCTYPE>` 前插入标签会触发 Quirks Mode、ESM Worker 的静态 `import` 提升会早于前置内联补丁执行（须通过静态 `import` 独立打包资产前置加载以保留原 `import.meta.url`）；对未知结果的非幂等请求自动重试还会引发重复写入。
 - **防御原则**：按 W3C / IETF 规范显式处理空载荷、编码协商、RFC 5987 文件名净化与字节级 HTML5 状态机分词；自动重试严格限定于无体幂等请求；对携带 `Range` 的上游请求强制发送 `Accept-Encoding: identity` 使字节范围留在明文空间，若顽固上游仍返回完整范围 `206 + Content-Encoding` 则解压后剥离压缩态 `Content-Range`、弱化强 `ETag` 并归一化为 `200 OK`（RFC 9110 §14.4），对其余 SSE、非零偏移 `206` 与透传强 `ETag` 保持透明旁路。
 
 ### 5. 同源/同站权限混淆与不可信租户污染

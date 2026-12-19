@@ -2,7 +2,7 @@
 
 > Audience: users and operators diagnosing connection timeouts, auth errors, symmetric NATs, or browser issues by symptom.
 
-See [Production Deployment](./deployment) for DNS/proxy planning, [Agent & Server Configuration](./agent-configuration) for all flags, and [Security & Cryptography](./security) for trust boundaries.
+See [Production Deployment](./deployment) for DNS/proxy planning, [Agent & Server Configuration](./configuration) for all flags, and [Security & Cryptography](./security) for trust boundaries.
 
 ---
 

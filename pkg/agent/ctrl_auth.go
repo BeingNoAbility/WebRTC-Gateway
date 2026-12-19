@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -134,7 +134,7 @@ func (a *Agent) handleControlFrame(sess *VisitorSession, f *protocol.Frame) {
 		go func() {
 			defer func() {
 				if rec := recover(); rec != nil {
-					log.Printf("[Agent] Recovered panic in auth handler: %v", rec)
+					slog.Error("Recovered panic in auth handler", "component", "agent", "panic", fmt.Sprint(rec))
 					a.closeSession(sess)
 				}
 			}()
@@ -150,7 +150,7 @@ func (a *Agent) handleControlFrame(sess *VisitorSession, f *protocol.Frame) {
 			defer sess.capInFlight.Add(-1)
 			defer func() {
 				if rec := recover(); rec != nil {
-					log.Printf("[Agent] Recovered panic in cap RPC handler: %v", rec)
+					slog.Error("Recovered panic in cap RPC handler", "component", "agent", "panic", fmt.Sprint(rec))
 				}
 			}()
 			a.handleCapabilityRPC(sess, payload)
@@ -360,11 +360,20 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 	a.metrics.ActiveSessions.Add(1)
 	a.metrics.AuthSuccessTotal.Add(1)
 	if capJTI != "" {
-		log.Printf("[Agent] Visitor connected session=%s remote=%s role=%s jti=%s",
-			sanitizeLogField(sigID), sanitizeLogField(clientIP), role, sanitizeLogField(capJTI)) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		slog.Info("Visitor connected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+			"component", "agent",
+			"session", sanitizeLogField(sigID),
+			"remote", sanitizeLogField(clientIP),
+			"role", role,
+			"jti", sanitizeLogField(capJTI),
+		)
 	} else {
-		log.Printf("[Agent] Visitor connected session=%s remote=%s role=%s",
-			sanitizeLogField(sigID), sanitizeLogField(clientIP), role) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		slog.Info("Visitor connected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+			"component", "agent",
+			"session", sanitizeLogField(sigID),
+			"remote", sanitizeLogField(clientIP),
+			"role", role,
+		)
 	}
 
 	pol := a.cfg.HTTPProxy.Policy()
@@ -396,8 +405,12 @@ func (a *Agent) rejectDTLSAuth(sess *VisitorSession, code, msg string, retryAfte
 	clientIP := sess.clientIP
 	m := sess.mux
 	sess.mu.Unlock()
-	log.Printf("[Agent] Visitor auth rejected session=%s remote=%s code=%s",
-		sanitizeLogField(sigID), sanitizeLogField(clientIP), sanitizeLogField(code)) // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+	slog.Warn("Visitor auth rejected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		"component", "agent",
+		"session", sanitizeLogField(sigID),
+		"remote", sanitizeLogField(clientIP),
+		"code", sanitizeLogField(code),
+	)
 	if m != nil {
 		resPayload, _ := json.Marshal(map[string]any{
 			"ok":              false,

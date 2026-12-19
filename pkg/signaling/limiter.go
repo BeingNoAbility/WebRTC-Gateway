@@ -280,7 +280,7 @@ func (l *IPRateLimiter) LockAuthScope(ip, scope string) func() {
 }
 
 func (l *IPRateLimiter) IsAuthLockedScoped(ip, scope string) bool {
-	allowed, _ := l.authLockout.Allow(AuthScopeKey(ip, scope), time.Now())
+	allowed, _ := l.authLockout.AllowKey(AuthScopeKey(ip, scope), time.Now())
 	if !allowed {
 		l.rejections.Add(1)
 		return true
@@ -289,7 +289,7 @@ func (l *IPRateLimiter) IsAuthLockedScoped(ip, scope string) bool {
 }
 
 func (l *IPRateLimiter) RecordFailedAuthScoped(ip, scope string) bool {
-	locked := l.authLockout.RecordFailure(AuthScopeKey(ip, scope), time.Now())
+	locked := l.authLockout.RecordFailureKey(AuthScopeKey(ip, scope), time.Now())
 	if locked {
 		l.rejections.Add(1)
 	}
@@ -297,7 +297,7 @@ func (l *IPRateLimiter) RecordFailedAuthScoped(ip, scope string) bool {
 }
 
 func (l *IPRateLimiter) ResetFailedAuthScoped(ip, scope string) {
-	l.authLockout.Reset(AuthScopeKey(ip, scope))
+	l.authLockout.ResetKey(AuthScopeKey(ip, scope))
 }
 
 func (l *IPRateLimiter) IsAuthLocked(ip string) bool {

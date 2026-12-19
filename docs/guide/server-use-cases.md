@@ -1,9 +1,9 @@
 # 服务端典型用例与部署模板 (Server Use Cases)
 
 > [!TIP]
-> **不想手动套模板？** 直接在 [交互式配置生成器](./config-generator) 点选你的域名与反代方式，一键导出 `server.yaml`、独立公网端 `docker-compose.yml`、Nginx / Caddy 片段与 `-check` 校验命令（快捷起点：[双域名 + 泛域证书](./config-generator?preset=tier1-dual-domain) · [单域名 + 泛域证书](./config-generator?preset=tier2-single-domain) · [双普通域名](./config-generator?preset=tier2-no-wildcard)）。
+> **不想手动套模板？** 直接在 [交互式配置生成器（只配公网信令）](./config-generator?scope=signal) 点选你的域名、鉴权与反代方式，一键导出 `server.yaml`、独立公网端 `docker-compose.yml`、Nginx / Caddy 片段、通用 Agent 模板与 `-check` 校验命令（快捷起点：[只配公网信令](./config-generator?scope=signal) · [多节点独立密钥 + 监控](./config-generator?scope=signal&preset=signal-multi-node) · [双域名两端一起部署](./config-generator?preset=tier1-dual-domain) · [单域名 + 泛域证书](./config-generator?preset=tier2-single-domain)）。
 
-本页保留各运维拓扑的完整静态参考模板与安全边界（含逐节点密钥、CDN 回源与 `-static` 覆盖等进阶用法）。基础域名规划见 [生产部署指南](./deployment)，完整参数表见 [Agent 与服务端配置](./agent-configuration)。
+本页保留各运维拓扑的完整静态参考模板与安全边界（含逐节点密钥、CDN 回源与 `-static` 覆盖等进阶用法）。基础域名规划见 [生产部署指南](./deployment)，完整参数表见 [Agent 与服务端配置](./configuration)。
 
 ---
 
@@ -283,7 +283,7 @@ docker run -d \
   -e IDENTITY_KEY=/var/lib/webrtc-gateway/nas-media.ed25519.key \
   -e STATE_FILE=/var/lib/webrtc-gateway/nas-media.state.json \
   -e TARGET_URL=http://127.0.0.1:8096 \
-  ghcr.io/beingnoability/webrtc-p2p-agent:v5.0.5
+  ghcr.io/beingnoability/webrtc-p2p-agent:v5.1.0
 ```
 
 > [!TIP]

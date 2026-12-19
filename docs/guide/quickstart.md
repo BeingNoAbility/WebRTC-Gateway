@@ -70,6 +70,6 @@ ACCESS_SECRET=change-me \
 ## 4. 下一步
 
 - 搞懂为什么需要“门户域名 + 沙箱域名”与 DNS 配置：[生产部署与域名规划](./deployment)。
-- 查看单个参数说明：[Agent 与信令服务端配置参考](./agent-configuration)。
+- 查看单个参数说明：[Agent 与信令服务端配置参考](./configuration)。
 - 遇到无法连接（对称 NAT / TURN）、证书报错或启动失败：[故障排查与常见问题](./troubleshooting)。
 - 了解安全边界与浏览器支持：[安全机制与密码学边界](./security) / [浏览器兼容性矩阵](./browser-compatibility)。

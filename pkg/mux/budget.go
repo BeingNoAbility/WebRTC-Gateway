@@ -1,7 +1,7 @@
 package mux
 
 import (
-	"log"
+	"log/slog"
 	"sync/atomic"
 )
 
@@ -47,7 +47,7 @@ func (b *MemoryBudget) Release(n int64) {
 		cur := b.used.Load()
 		next := cur - n
 		if next < 0 {
-			log.Printf("[Mux] WARNING: MemoryBudget underflow (cur=%d release=%d)", cur, n)
+			slog.Warn("MemoryBudget underflow", "component", "mux", "cur", cur, "release", n)
 			next = 0
 		}
 		if b.used.CompareAndSwap(cur, next) {

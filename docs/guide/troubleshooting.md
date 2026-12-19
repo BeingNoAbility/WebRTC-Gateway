@@ -2,7 +2,7 @@
 
 > 适合：连接失败、认证被拒、对称 NAT 连不上或页面异常时，按症状直接找原因与做法。
 
-部署规划见 [生产部署指南](./deployment)，参数全集见 [Agent 与服务端配置](./agent-configuration)，安全边界见 [安全机制](./security)。
+部署规划见 [生产部署指南](./deployment)，参数全集见 [Agent 与服务端配置](./configuration)，安全边界见 [安全机制](./security)。
 
 ---
 

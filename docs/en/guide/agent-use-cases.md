@@ -1,9 +1,9 @@
 # Agent Use Cases & Recipes
 
 > [!TIP]
-> **Exposing a single app, local reverse proxy, or folder?** Use the [Interactive Config Generator](./config-generator) to pick your target type (HTTP, self-signed HTTPS, local Nginx/Caddy/Apache proxy, or read-only files) and export a minimal `agent.yaml`, standalone `docker-compose.yml`, proxy snippet, and `-check` command (starting points: [2 Domains + Wildcard](./config-generator?preset=tier1-dual-domain) · [1 Domain + Wildcard](./config-generator?preset=tier2-single-domain) · [Read-Only File / Folder Share](./config-generator?preset=file-share)).
+> **Already have a signaling portal and only need to expose an intranet app, local reverse proxy, or folder?** Open the [Interactive Config Generator (Intranet Agent Only)](./config-generator?scope=agent), enter your portal URL and admission secret, and export a minimal `agent.yaml`, standalone `docker-compose.yml`, proxy snippet, and `-check` command (starting points: [Intranet Agent Only](./config-generator?scope=agent) · [Behind Local Reverse Proxy](./config-generator?scope=agent&preset=agent-reverse-proxy) · [Read-Only File / Folder Share](./config-generator?scope=agent&preset=agent-file-share)).
 
-This page provides static reference recipes and advanced operational patterns (multi-Agent systemd templates, `-upstream-host` virtual hosts, capability revocation, TURN/proxy egress, and key rotation). See [Agent & Server Configuration](./agent-configuration) for the full parameter reference, [Read-Only Static Adapter](./file-server) for `os.Root` details, and [Security & Cryptography](./security) for threat models.
+This page provides static reference recipes and advanced operational patterns (multi-Agent systemd templates, `-upstream-host` virtual hosts, capability revocation, TURN/proxy egress, and key rotation). See [Agent & Server Configuration](./configuration) for the full parameter reference, [Read-Only Static Adapter](./file-server) for `os.Root` details, and [Security & Cryptography](./security) for threat models.
 
 ---
 
