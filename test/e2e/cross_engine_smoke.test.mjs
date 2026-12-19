@@ -20,6 +20,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -33,6 +34,7 @@ import {
   spawnLoggedProcess,
   waitFor,
 } from './cdp_harness.mjs';
+import { encodeServerWsFrame } from './e2e_fixtures.mjs';
 
 const require = createRequire(import.meta.url);
 const REQUIRE_CROSS_ENGINE = process.env.REQUIRE_CROSS_ENGINE === '1';
@@ -203,6 +205,8 @@ function startCrossEngineBackend() {
   return new Promise((resolve, reject) => {
     let backendOrigin = '';
     const seenPaths = new Set();
+    const bin2mBuf = crypto.randomBytes(2 * 1024 * 1024);
+    const bin2mSha256 = crypto.createHash('sha256').update(bin2mBuf).digest('hex');
 
     const server = http.createServer((req, res) => {
       const u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -474,6 +478,16 @@ onconnect = async (ev) => {
         return;
       }
 
+      if (u.pathname === '/bin/2m') {
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(bin2mBuf.length),
+          'Cache-Control': 'no-store',
+        });
+        res.end(bin2mBuf);
+        return;
+      }
+
       if (u.pathname === '/obj/ok.svg') {
         res.writeHead(200, {
           'Content-Type': 'image/svg+xml',
@@ -488,6 +502,95 @@ onconnect = async (ev) => {
       res.end('not found');
     });
 
+    server.on('upgrade', (req, socket) => {
+      if (req.url !== '/ws-echo') {
+        socket.destroy();
+        return;
+      }
+      const key = req.headers['sec-websocket-key'];
+      if (!key) {
+        socket.destroy();
+        return;
+      }
+      const accept = crypto
+        .createHash('sha1')
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+      );
+
+      let buf = Buffer.alloc(0);
+      let msgOpcode = 0;
+      let msgParts = [];
+      let closed = false;
+      const safeWrite = (data) => {
+        if (!closed && !socket.destroyed && !socket.writableEnded) {
+          socket.write(data);
+        }
+      };
+      socket.on('error', () => {
+        closed = true;
+      });
+      socket.on('close', () => {
+        closed = true;
+      });
+      socket.on('data', (chunk) => {
+        if (closed) return;
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const fin = (buf[0] & 0x80) !== 0;
+          const opcode = buf[0] & 0x0f;
+          const masked = (buf[1] & 0x80) !== 0;
+          let len = buf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          } else if (len === 127) {
+            if (buf.length < 10) return;
+            len = Number(buf.readBigUInt64BE(2));
+            off = 10;
+          }
+          const maskLen = masked ? 4 : 0;
+          if (buf.length < off + maskLen + len) return;
+          const mask = masked ? buf.subarray(off, off + 4) : null;
+          const raw = Buffer.from(buf.subarray(off + maskLen, off + maskLen + len));
+          if (mask) {
+            for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i % 4];
+          }
+          buf = buf.subarray(off + maskLen + len);
+          if (opcode === 8) {
+            safeWrite(encodeServerWsFrame(8, raw.subarray(0, Math.min(raw.length, 125))));
+            closed = true;
+            if (!socket.destroyed) socket.end();
+            return;
+          }
+          if (opcode === 9) {
+            safeWrite(encodeServerWsFrame(10, raw));
+            continue;
+          }
+          if (opcode === 1 || opcode === 2) {
+            msgOpcode = opcode;
+            msgParts = [raw];
+          } else if (opcode === 0) {
+            msgParts.push(raw);
+          }
+          if (fin && (msgOpcode === 1 || msgOpcode === 2)) {
+            const full = Buffer.concat(msgParts);
+            const op = msgOpcode;
+            msgOpcode = 0;
+            msgParts = [];
+            safeWrite(encodeServerWsFrame(op, full));
+          }
+        }
+      });
+    });
+
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
@@ -497,6 +600,8 @@ onconnect = async (ev) => {
         port,
         origin: backendOrigin,
         seenPaths,
+        bin2mBytes: bin2mBuf.length,
+        bin2mSha256,
         close: () =>
           new Promise((r) => {
             server.closeAllConnections?.();
@@ -526,6 +631,7 @@ async function openAuthenticatedAppFrame(page, portalUrl, password) {
         const u = new URL(resp.url());
         if (
           u.pathname.startsWith('/api/') ||
+          u.pathname === '/bin/2m' ||
           u.pathname === '/concurrent-worker.js' ||
           u.pathname === '/esm-worker.mjs' ||
           u.pathname === '/dep.mjs' ||
@@ -1421,7 +1527,7 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
     });
 
     // ---- 3. WebKit (WebKitGTK) ----
-    await t.test('WebKit: SPAKE2+, Classic + Hoisted ESM Worker & 4x Concurrent Identical-URL Workers (B2-F02)', async (st) => {
+    await t.test('WebKit: SPAKE2+, Classic + Hoisted ESM Worker, 4x Concurrent Workers (B2-F02) & 2 MiB HTTP / 2.5 MiB WS Streaming Guard (TD-COMPAT-03)', async (st) => {
       if (!hasWebkit) {
         st.skip('WebKit Playwright binary not installed');
         return;
@@ -1490,6 +1596,95 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
           leakedProxyHits,
           [],
           `B2-F02: WebKit concurrent workers leaked directly to signaling: ${JSON.stringify(leakedProxyHits)}`
+        );
+
+        // TD-COMPAT-03 regression guard: 2 MiB incompressible HTTP binary download + 2.5 MiB binary WS echo
+        // verify exact SHA-256 byte integrity and bounded latency (<5000ms) guarding against SCTP stall cliffs.
+        const httpStreamRes = await appFrame.evaluate(async () => {
+          const toHex = (ab) =>
+            Array.from(new Uint8Array(ab))
+              .map((b) => b.toString(16).padStart(2, '0'))
+              .join('');
+          const t0 = performance.now();
+          const resp = await fetch('/bin/2m');
+          const buf = await resp.arrayBuffer();
+          const elapsedMs = performance.now() - t0;
+          const digest = await crypto.subtle.digest('SHA-256', buf);
+          return {
+            status: resp.status,
+            byteLength: buf.byteLength,
+            sha256Hex: toHex(digest),
+            elapsedMs: Math.round(elapsedMs),
+          };
+        });
+        assert.equal(httpStreamRes.status, 200);
+        assert.equal(httpStreamRes.byteLength, backend.bin2mBytes);
+        assert.equal(httpStreamRes.sha256Hex, backend.bin2mSha256);
+        assert.ok(
+          httpStreamRes.elapsedMs < 5_000,
+          `TD-COMPAT-03: WebKit 2 MiB HTTP download regressed latency (${httpStreamRes.elapsedMs} ms >= 5000 ms)`
+        );
+
+        const wsStreamRes = await appFrame.evaluate(async () => {
+          const toHex = (ab) =>
+            Array.from(new Uint8Array(ab))
+              .map((b) => b.toString(16).padStart(2, '0'))
+              .join('');
+          const size = Math.floor(2.5 * 1024 * 1024);
+          const payload = new Uint8Array(size);
+          let seed = 0x9e3779b9;
+          for (let i = 0; i < size; i++) {
+            seed ^= seed << 13;
+            seed ^= seed >>> 17;
+            seed ^= seed << 5;
+            payload[i] = seed & 0xff;
+          }
+          const expectedSha256 = toHex(await crypto.subtle.digest('SHA-256', payload));
+          const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+          return new Promise((resolve, reject) => {
+            const ws = new WebSocket(`${wsProto}${location.host}/ws-echo`);
+            ws.binaryType = 'arraybuffer';
+            let t0 = 0;
+            const timer = setTimeout(() => {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+              reject(new Error('WebKit 2.5 MiB WS echo timed out'));
+            }, 15_000);
+            ws.onopen = () => {
+              t0 = performance.now();
+              ws.send(payload.buffer);
+            };
+            ws.onmessage = async (ev) => {
+              clearTimeout(timer);
+              const elapsedMs = performance.now() - t0;
+              const recv = ev.data;
+              const actualSha256 = toHex(await crypto.subtle.digest('SHA-256', recv));
+              try {
+                ws.close(1000, 'done');
+              } catch {
+                // ignore
+              }
+              resolve({
+                byteLength: recv.byteLength,
+                expectedSha256,
+                actualSha256,
+                elapsedMs: Math.round(elapsedMs),
+              });
+            };
+            ws.onerror = () => {
+              clearTimeout(timer);
+              reject(new Error('WebKit 2.5 MiB WS echo error'));
+            };
+          });
+        });
+        assert.equal(wsStreamRes.byteLength, Math.floor(2.5 * 1024 * 1024));
+        assert.equal(wsStreamRes.actualSha256, wsStreamRes.expectedSha256);
+        assert.ok(
+          wsStreamRes.elapsedMs < 5_000,
+          `TD-COMPAT-03: WebKit 2.5 MiB WS binary echo regressed latency (${wsStreamRes.elapsedMs} ms >= 5000 ms)`
         );
 
         assert.deepEqual(pageErrors, [], `WebKit page errors: ${pageErrors.join('; ')}`);
