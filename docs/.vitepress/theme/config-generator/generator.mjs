@@ -1845,7 +1845,7 @@ export function generateConfigBundle(rawInput = {}) {
         'id -u p2pgw >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin p2pgw',
         'install -d -m 0700 -o p2pgw -g p2pgw /etc/webrtc-gateway /var/lib/webrtc-gateway',
         ...(needsCustomNodeSecretsDir
-          ? [`[ -d ${shQuote(nodeSecretsParentDir)} ] || install -d -m 0755 ${shQuote(nodeSecretsParentDir)}`]
+          ? [`[ -d ${shQuote(nodeSecretsParentDir)} ] || (umask 022 && install -d -m 0755 ${shQuote(nodeSecretsParentDir)})`]
           : []),
         `install -m 0600 /dev/null ${shQuote(resolvedNodeSecretsFile)}`,
         `(umask 077 && cat <<'EOF' > ${shQuote(resolvedNodeSecretsFile)}`,

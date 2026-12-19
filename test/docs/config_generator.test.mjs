@@ -1722,7 +1722,7 @@ test('ConfigGenerator decoupling: Go vector parity (portal_url), loopback/ws Fai
   assert.doesNotMatch(systemdCustomNodeSecrets.server.secretSetup, /mkdir -p/)
   assert.match(
     systemdCustomNodeSecrets.server.secretSetup,
-    /\[ -d \/opt\/p2pgw\/secrets \] \|\| install -d -m 0755 \/opt\/p2pgw\/secrets\n/,
+    /\[ -d \/opt\/p2pgw\/secrets \] \|\| \(umask 022 && install -d -m 0755 \/opt\/p2pgw\/secrets\)\n/,
   )
   assert.match(
     systemdCustomNodeSecrets.server.secretSetup,
