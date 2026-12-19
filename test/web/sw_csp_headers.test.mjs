@@ -665,6 +665,10 @@ test('Round 7 regressions: WebDAV Destination, User-Agent synthesis, Firefox/Web
       addEventListener() {},
       removeEventListener() {},
       querySelector: (sel) => (sel === 'base[target]' && mockBaseTarget ? { getAttribute: () => mockBaseTarget } : null),
+      querySelectorAll: (sel) =>
+        sel.includes('iframe') && mockBaseTarget === 'sink'
+          ? [{ getAttribute: (k) => (k === 'name' ? 'sink' : null), contentWindow: { name: 'sink' } }]
+          : [],
     };
     try {
       globalThis.window = fakeWin;
@@ -2337,4 +2341,299 @@ test('TD-FE-01: least-privilege backendOrigin/path CSP source rewriting (HTTP/HT
     { swOrigin, backendOrigin: 'https://intranet.internal' }
   );
   assert.equal(wholeOriginObj.policy, "object-src 'self' blob:");
+});
+
+test('v5.1 Sweep F-V51-01: Gecko-only least-privilege /__p2p_gw__/sw.js CSP allowance (path-scoped Fetch, mixed nonce, default-src none boot.js, HTTP vs HTTPS scheme, forWorker & Fail-Closed guards)', async () => {
+  const swHttps = 'https://sbx-gecko.sandbox.example';
+  const swHttp = 'http://sbx-gecko.localhost:8888';
+  const backend = 'http://192.0.2.55:3000';
+  const geckoHttpsSw = `${swHttps}/__p2p_gw__/sw.js`;
+  const geckoHttpSw = `${swHttp}/__p2p_gw__/sw.js`;
+
+  // 1. normalizeGeckoSwScriptUrl strict Fail-Closed validation
+  assert.equal(fetchMod.normalizeGeckoSwScriptUrl(geckoHttpsSw, swHttps), geckoHttpsSw);
+  assert.equal(
+    fetchMod.normalizeGeckoSwScriptUrl('HTTPS://SBX-GECKO.SANDBOX.EXAMPLE:443/__p2p_gw__/sw.js', swHttps),
+    geckoHttpsSw
+  );
+  for (const bad of [
+    undefined,
+    '',
+    'https://evil.example/__p2p_gw__/sw.js',
+    `${swHttps}/__p2p_gw__/other.js`,
+    `${swHttps}/__p2p_gw__/SW.JS`,
+    `${swHttps}/__p2p_gw__/sw.js?x=1`,
+    `${swHttps}/__p2p_gw__/sw.js#h`,
+    `${swHttps}/a/../__p2p_gw__/sw.js`,
+    `wss://sbx-gecko.sandbox.example/__p2p_gw__/sw.js`,
+    `${swHttps}/__p2p_gw__/sw.js; script-src *`,
+    `https://user@sbx-gecko.sandbox.example/__p2p_gw__/sw.js`,
+  ]) {
+    assert.equal(
+      fetchMod.normalizeGeckoSwScriptUrl(bad, swHttps),
+      '',
+      `forged geckoSwScriptUrl must fail closed: ${JSON.stringify(bad)}`
+    );
+  }
+
+  // 2. Non-Gecko (Blink / WebKit — geckoSwScriptUrl omitted): ZERO sw.js tokens anywhere!
+  const blinkPath = fetchMod.rewriteUpstreamCsp(
+    `default-src 'none'; script-src ${backend}/js/ 'nonce-n1'; style-src ${backend}/css/; connect-src ${backend}/api/`,
+    { swOrigin: swHttps, backendOrigin: backend }
+  );
+  assert.equal(blinkPath.policy.includes('/__p2p_gw__/sw.js'), false, `non-Gecko must stay untouched: ${blinkPath.policy}`);
+  const blinkNone = fetchMod.rewriteUpstreamCsp("default-src 'none'", { swOrigin: swHttps, backendOrigin: backend });
+  assert.equal(blinkNone.policy.includes('/__p2p_gw__/sw.js'), false, `non-Gecko default-src none must stay untouched: ${blinkNone.policy}`);
+
+  // 3. Gecko: path-scoped Fetch directives + mixed nonce + path-scoped default-src synthesis
+  const geckoMixed = fetchMod.rewriteUpstreamCsp(
+    `default-src 'none'; script-src ${backend}/js/ 'nonce-n1'; style-src ${backend}/css/; connect-src ${backend}/api/; img-src ${backend}/img/`,
+    { swOrigin: swHttps, backendOrigin: backend, geckoSwScriptUrl: geckoHttpsSw }
+  );
+  assert.equal(geckoMixed.scriptNonce, 'n1');
+  assert.ok(
+    geckoMixed.policy.includes(`script-src ${swHttps}/js/ 'nonce-n1' ${geckoHttpsSw}`),
+    `Gecko mixed nonce+path script-src must include sw.js: ${geckoMixed.policy}`
+  );
+  assert.ok(
+    geckoMixed.policy.includes(`style-src ${swHttps}/css/ ${geckoHttpsSw}`),
+    `Gecko path-scoped style-src must include sw.js: ${geckoMixed.policy}`
+  );
+  assert.ok(
+    geckoMixed.policy.includes(`connect-src ${swHttps}/api/ ${geckoHttpsSw}`),
+    `Gecko path-scoped connect-src must include sw.js: ${geckoMixed.policy}`
+  );
+  assert.ok(
+    geckoMixed.policy.includes(`img-src ${swHttps}/img/ ${geckoHttpsSw}`),
+    `Gecko path-scoped img-src must include sw.js: ${geckoMixed.policy}`
+  );
+
+  // Path-scoped default-src synthesizes script-src-elem with sw.js (deduped) and NEVER widens object-src to blob:
+  const geckoPathDefault = fetchMod.rewriteUpstreamCsp(`default-src ${backend}/assets/`, {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.ok(
+    geckoPathDefault.policy.includes(`default-src ${swHttps}/assets/ ${geckoHttpsSw}`),
+    `Gecko path-scoped default-src must include sw.js: ${geckoPathDefault.policy}`
+  );
+  const synthElemMatch = geckoPathDefault.policy.match(/script-src-elem ([^;]+)/);
+  assert.ok(synthElemMatch, `expected synthesized script-src-elem: ${geckoPathDefault.policy}`);
+  assert.equal(
+    synthElemMatch[1].split(geckoHttpsSw).length - 1,
+    1,
+    `synthesized script-src-elem must include sw.js exactly once: ${synthElemMatch[1]}`
+  );
+  assert.equal(geckoPathDefault.policy.includes('object-src'), false, 'path-scoped default-src must not synthesize object-src blob:');
+
+  // 4. Gecko non-nonce default-src 'none' & script-src https://cdn.example: boot.js needs sw.js in gatewayScriptSources!
+  const geckoDefNone = fetchMod.rewriteUpstreamCsp("default-src 'none'", {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.ok(geckoDefNone.policy.includes("default-src 'none';"), `default-src 'none' must remain intact: ${geckoDefNone.policy}`);
+  assert.ok(
+    geckoDefNone.policy.includes(`script-src-elem ${swHttps}/__p2p_gw__/boot.js`) &&
+      geckoDefNone.policy.includes(geckoHttpsSw),
+    `Gecko default-src 'none' must include sw.js alongside boot.js: ${geckoDefNone.policy}`
+  );
+  const geckoCdn = fetchMod.rewriteUpstreamCsp('script-src https://cdn.example', {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.ok(
+    geckoCdn.policy.includes(`${swHttps}/__p2p_gw__/boot.js`) && geckoCdn.policy.includes(geckoHttpsSw),
+    `Gecko external-only script-src must include sw.js alongside boot.js: ${geckoCdn.policy}`
+  );
+
+  // 5. HTTP vs HTTPS scheme coverage (W3C CSP3 §6.7.2.4: https: does NOT cover http:!)
+  const httpWithHttpsScheme = fetchMod.rewriteUpstreamCsp(`style-src https: ${backend}/css/`, {
+    swOrigin: swHttp,
+    backendOrigin: backend,
+    geckoSwScriptUrl: geckoHttpSw,
+  });
+  assert.ok(
+    httpWithHttpsScheme.policy.includes(geckoHttpSw),
+    `HTTP sandbox with https: token MUST still append http://.../sw.js: ${httpWithHttpsScheme.policy}`
+  );
+  const httpsWithHttpsScheme = fetchMod.rewriteUpstreamCsp(`style-src https: ${backend}/css/`, {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.equal(
+    httpsWithHttpsScheme.policy.includes(geckoHttpsSw),
+    false,
+    `HTTPS sandbox with https: token is already covered: ${httpsWithHttpsScheme.policy}`
+  );
+  const httpWithHttpScheme = fetchMod.rewriteUpstreamCsp(`style-src http: ${backend}/css/`, {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.equal(
+    httpWithHttpScheme.policy.includes(geckoHttpsSw),
+    false,
+    `http: covers both http and https sandboxes: ${httpWithHttpScheme.policy}`
+  );
+
+  // 6. forWorker vs HTML with 'strict-dynamic'
+  const workerStrictDyn = fetchMod.rewriteUpstreamCsp(`script-src 'strict-dynamic' ${backend}/js/`, {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    forWorker: true,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.ok(
+    workerStrictDyn.policy.includes(geckoHttpsSw),
+    `forWorker: true must not suppress sw.js on 'strict-dynamic' path directive: ${workerStrictDyn.policy}`
+  );
+  const htmlStrictDyn = fetchMod.rewriteUpstreamCsp(`script-src 'strict-dynamic' ${backend}/js/`, {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    forWorker: false,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.equal(
+    htmlStrictDyn.policy.includes(geckoHttpsSw),
+    false,
+    `HTML script-src 'strict-dynamic' uses nonce and must not append sw.js: ${htmlStrictDyn.policy}`
+  );
+  // W3C CSP3 §6.7.2.1: `'strict-dynamic'` has NO effect on non-script Fetch directives or on
+  // `default-src` when serving as fallback for style-src / connect-src / img-src; Gecko MUST still
+  // append sw.js to `default-src` and non-script Fetch directives carrying `'strict-dynamic'`!
+  const htmlDefaultStrictDyn = fetchMod.rewriteUpstreamCsp(
+    `default-src ${backend}/ok/ 'strict-dynamic' 'nonce-n1'`,
+    {
+      swOrigin: swHttps,
+      backendOrigin: backend,
+      forWorker: false,
+      geckoSwScriptUrl: geckoHttpsSw,
+    }
+  );
+  assert.ok(
+    htmlDefaultStrictDyn.policy.includes(`default-src ${swHttps}/ok/ 'strict-dynamic' 'nonce-n1' ${geckoHttpsSw}`),
+    `HTML path-scoped default-src with 'strict-dynamic' must still append sw.js for style/connect fallback: ${htmlDefaultStrictDyn.policy}`
+  );
+  const htmlStyleStrictDyn = fetchMod.rewriteUpstreamCsp(`style-src ${backend}/css/ 'strict-dynamic'`, {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    forWorker: false,
+    geckoSwScriptUrl: geckoHttpsSw,
+  });
+  assert.ok(
+    htmlStyleStrictDyn.policy.includes(`style-src ${swHttps}/css/ 'strict-dynamic' ${geckoHttpsSw}`),
+    `non-script Fetch directive with 'strict-dynamic' must still append sw.js: ${htmlStyleStrictDyn.policy}`
+  );
+
+  // 7. Negative: excluded directives, broader sources, foreign paths, and forged geckoSwScriptUrl NEVER emit sw.js!
+  const excludedDirs = fetchMod.rewriteUpstreamCsp(
+    `object-src ${backend}/pdfs/; form-action ${backend}/submit; base-uri ${backend}/app/`,
+    { swOrigin: swHttps, backendOrigin: backend, geckoSwScriptUrl: geckoHttpsSw }
+  );
+  assert.equal(excludedDirs.policy.includes(geckoHttpsSw), false, `excluded directives must NEVER gain sw.js: ${excludedDirs.policy}`);
+  assert.equal(excludedDirs.policy.includes('blob:'), false, `path-scoped object-src must NEVER gain blob:: ${excludedDirs.policy}`);
+
+  for (const coveredPolicy of [
+    `style-src 'self' ${backend}/css/`,
+    `style-src * ${backend}/css/`,
+    `style-src ${swHttps} ${backend}/css/`,
+    `style-src ${swHttps}/ ${backend}/css/`,
+    'style-src https://cdn.example/css/',
+  ]) {
+    const res = fetchMod.rewriteUpstreamCsp(coveredPolicy, {
+      swOrigin: swHttps,
+      backendOrigin: backend,
+      geckoSwScriptUrl: geckoHttpsSw,
+    });
+    assert.equal(
+      res.policy.includes(geckoHttpsSw),
+      false,
+      `covered/foreign directive must not append sw.js (${coveredPolicy}) -> ${res.policy}`
+    );
+  }
+
+  const forgedRes = fetchMod.rewriteUpstreamCsp(`style-src ${backend}/css/`, {
+    swOrigin: swHttps,
+    backendOrigin: backend,
+    geckoSwScriptUrl: 'https://evil.example/__p2p_gw__/sw.js',
+  });
+  assert.equal(forgedRes.policy.includes('sw.js'), false, `forged geckoSwScriptUrl must be rejected: ${forgedRes.policy}`);
+
+  // 8. isGeckoSwScope & handleFetchEvent end-to-end wiring (Gecko vs Chrome vs WebKit)
+  assert.equal(
+    fetchMod.isGeckoSwScope({ navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0' } }),
+    true
+  );
+  assert.equal(
+    fetchMod.isGeckoSwScope({ navigator: { userAgent: 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36' } }),
+    false
+  );
+  assert.equal(
+    fetchMod.isGeckoSwScope({ navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15' } }),
+    false
+  );
+
+  for (const [label, ua, wantSwJs] of [
+    ['Firefox', 'Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0', true],
+    ['Chrome', 'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36', false],
+    ['WebKit', 'Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15', false],
+  ]) {
+    const reg = new sessionRegMod.SessionRegistry(new Set(['https://portal.example']));
+    const ch = new MessageChannel();
+    try {
+      ch.port2.onmessage = (ev) => {
+        if (ev.data?.type !== 'TUNNEL_FETCH_REQUEST') return;
+        const respPort = ev.ports[0];
+        respPort.postMessage({ type: 'TUNNEL_FETCH_ACK' });
+        respPort.postMessage({
+          type: 'RESP_START',
+          status: 200,
+          respFlags: 0,
+          headers: [
+            { name: 'content-type', value: 'text/html; charset=utf-8' },
+            { name: 'content-security-policy', value: `default-src 'none'; style-src ${backend}/css/` },
+          ],
+          cookieDeltas: [],
+        });
+        respPort.postMessage({ type: 'RESP_CHUNK', data: new TextEncoder().encode('<!doctype html><html><body>ok</body></html>') });
+        respPort.postMessage({ type: 'RESP_END' });
+      };
+      reg.attachPort('tab-ua', 'https://portal.example', { nodeId: 'n51', backendOrigin: backend }, ch.port1);
+      reg.bindClient('cid-root', 'tab-ua', true);
+      const swScope = {
+        location: { origin: swHttps },
+        navigator: { userAgent: ua },
+        clients: { get: async () => undefined, matchAll: async () => [] },
+      };
+      const resp = await fetchMod.handleFetchEvent(swScope, reg, {
+        request: {
+          url: `${swHttps}/page`,
+          method: 'GET',
+          mode: 'navigate',
+          destination: 'iframe',
+          referrer: `${swHttps}/`,
+          headers: new Headers(),
+          body: null,
+        },
+        clientId: 'cid-root',
+        resultingClientId: 'cid-root-2',
+        replacesClientId: 'cid-root',
+        waitUntil() {},
+      });
+      await resp.text();
+      const csp = resp.headers.get('content-security-policy') || '';
+      assert.equal(
+        csp.includes(geckoHttpsSw),
+        wantSwJs,
+        `${label} handleFetchEvent CSP sw.js expectation mismatch: ${csp}`
+      );
+    } finally {
+      ch.port1.close();
+      ch.port2.close();
+    }
+  }
 });

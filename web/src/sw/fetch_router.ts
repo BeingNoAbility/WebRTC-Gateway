@@ -68,6 +68,7 @@ export {
 export {
   analyzeSandboxCsp,
   hasSandboxCspDirective,
+  normalizeGeckoSwScriptUrl,
   rewriteBackendCspToken,
   rewriteUpstreamCsp,
   type SandboxCspAnalysis,
@@ -229,10 +230,18 @@ export async function handleBootScriptRequest(
   });
 }
 
+export function isGeckoSwScope(
+  swScope: Pick<ServiceWorkerGlobalScope, 'navigator'> | null | undefined
+): boolean {
+  const ua = typeof swScope?.navigator?.userAgent === 'string' ? swScope.navigator.userAgent : '';
+  return /\bGecko\/\d/i.test(ua) && !/\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\b/i.test(ua);
+}
+
 export async function handleFetchEvent(
   swScope: ServiceWorkerGlobalScope,
   registry: SessionRegistry,
-  event: FetchEvent
+  event: FetchEvent,
+  opts?: { isGecko?: boolean }
 ): Promise<Response> {
   const req = event.request;
   const reqUrl = new URL(req.url);
@@ -405,6 +414,11 @@ export async function handleFetchEvent(
         isJavaScriptContentType(contentType);
 
       const willMutateBody = isNavigateHtml || isWorkerScript;
+      const isGecko = opts?.isGecko ?? isGeckoSwScope(swScope);
+      const geckoSwScriptUrl =
+        isGecko && swScope.location?.origin
+          ? `${swScope.location.origin}/__p2p_gw__/sw.js`
+          : undefined;
       const { headers, scriptNonce } = buildSafeResponseHeaders(tunnelResp.headers, {
         // Agent strips Content-Length whenever upstream sent Content-Encoding, and preserves it
         // ONLY when transparently gzipping an originally uncompressed body — keep exact plaintext
@@ -421,6 +435,7 @@ export async function handleFetchEvent(
         originAgentCluster: Boolean(activeSession.meta.sameSiteMode),
         swOrigin: swScope.location.origin,
         backendOrigin: activeSession.meta.backendOrigin,
+        geckoSwScriptUrl,
       });
 
       // Attach gateway-only transient outage marker AFTER buildSafeResponseHeaders (which strips

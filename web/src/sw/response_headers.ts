@@ -501,6 +501,7 @@ export function buildSafeResponseHeaders(
     originAgentCluster?: boolean;
     swOrigin?: string;
     backendOrigin?: string;
+    geckoSwScriptUrl?: string;
   }
 ): {
   headers: Headers;
@@ -569,6 +570,7 @@ export function buildSafeResponseHeaders(
           preferredNonce: scriptNonce,
           forWorker: opts.forWorker,
           allowObjectBlobSynthesis,
+          geckoSwScriptUrl: opts.geckoSwScriptUrl,
         });
         if (rewritten.scriptNonce && !scriptNonce) {
           scriptNonce = rewritten.scriptNonce;

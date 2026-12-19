@@ -30,7 +30,6 @@ import {
   buildV7Binaries,
   createTempWorkdir,
   findBrowserBinary,
-  getFreePort,
   spawnLoggedProcess,
   waitFor,
 } from './cdp_harness.mjs';
@@ -98,7 +97,7 @@ function startLocalhostProxy() {
         return;
       }
       let pathPart = req.url || '/';
-      if (/^https?:\/\//i.test(pathPart)) {
+      if (/^(?:https?|wss?):\/\//i.test(pathPart)) {
         try {
           const u = new URL(pathPart);
           pathPart = `${u.pathname}${u.search}`;
@@ -141,7 +140,7 @@ function startLocalhostProxy() {
         return;
       }
       let pathPart = req.url || '/';
-      if (/^https?:\/\//i.test(pathPart)) {
+      if (/^(?:https?|wss?):\/\//i.test(pathPart)) {
         try {
           const u = new URL(pathPart);
           pathPart = `${u.pathname}${u.search}`;
@@ -201,10 +200,150 @@ function startLocalhostProxy() {
   });
 }
 
+/**
+ * Transparent HTTP + WebSocket reverse-proxy Spy wrapping `signal` (`sigPort -> sigInternalPort`)
+ * so Chromium, Firefox, AND WebKit main-page & popup traffic all pass through a single observation
+ * point for unconditional Zero-Leak assertions.
+ */
+function startSignalReverseProxySpy(upstreamPort) {
+  return new Promise((resolve, reject) => {
+    const requests = [];
+
+    const server = http.createServer((req, res) => {
+      const host = req.headers.host || '';
+      const rawPath = req.url || '/';
+      const entry = { method: req.method || 'GET', host, path: rawPath, status: 0 };
+      requests.push(entry);
+      const headers = { ...req.headers };
+      const upReq = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: upstreamPort,
+          method: req.method,
+          path: rawPath,
+          headers,
+        },
+        (upRes) => {
+          const status = upRes.statusCode || 502;
+          entry.status = status;
+          res.writeHead(status, upRes.statusMessage, upRes.headers);
+          upRes.pipe(res);
+        }
+      );
+      upReq.on('error', (err) => {
+        entry.status = 502;
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'text/plain' });
+        }
+        res.end(String(err));
+      });
+      req.pipe(upReq);
+    });
+
+    server.on('upgrade', (req, clientSock, head) => {
+      const host = req.headers.host || '';
+      const rawPath = req.url || '/';
+      requests.push({ method: 'UPGRADE', host, path: rawPath, status: 101 });
+      const upSock = net.connect(upstreamPort, '127.0.0.1', () => {
+        let raw = `${req.method} ${rawPath} HTTP/1.1\r\n`;
+        for (let i = 0; i < req.rawHeaders.length; i += 2) {
+          raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+        }
+        raw += '\r\n';
+        upSock.write(raw);
+        if (head && head.length > 0) upSock.write(head);
+        clientSock.pipe(upSock);
+        upSock.pipe(clientSock);
+      });
+      upSock.on('error', () => clientSock.destroy());
+      clientSock.on('error', () => upSock.destroy());
+    });
+
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolve({
+        port,
+        requests,
+        close: () =>
+          new Promise((r) => {
+            server.closeAllConnections?.();
+            server.close(() => r());
+          }),
+      });
+    });
+  });
+}
+
+function assertZeroSignalLeaks(spyRequests, fromIdx, engineLabel, allowedExactPaths = []) {
+  const allowedSet = new Set(allowedExactPaths);
+  const leaks = spyRequests.slice(fromIdx).filter((entry) => {
+    const rawPath = entry.path || '/';
+    let pathname = rawPath.split('?', 1)[0];
+    let hasQuery = rawPath.includes('?');
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)) {
+      try {
+        const u = new URL(rawPath);
+        pathname = u.pathname;
+        hasQuery = u.search.length > 0;
+      } catch {
+        // keep raw pathname so malformed URLs fail closed
+      }
+    }
+    const hostLower = (entry.host || '').toLowerCase();
+    const isSandboxHost = hostLower.startsWith('sbx-');
+    const methodUpper = (entry.method || 'GET').toUpperCase();
+    const status = typeof entry.status === 'number' ? entry.status : 0;
+
+    // Only allow real signal-served gateway paths returning non-error statuses (< 400).
+    // SW-only virtual routes (`/__p2p_gw__/enter`, `/__p2p_gw__/boot.js`, `/__p2p_gw__/download`)
+    // and any `/__p2p_gw__/` returning status >= 400 MUST fail as leaks!
+    const isSignalServedGatewayPath =
+      pathname === '/__p2p_gw__/sw.js' ||
+      pathname === '/__p2p_gw__/bridge.html' ||
+      pathname === '/__p2p_gw__/favicon.svg' ||
+      pathname.startsWith('/__p2p_gw__/assets/') ||
+      (!isSandboxHost && /^\/__p2p_gw__\/portal(?:\.[0-9a-f]+)?\.(?:js|css)$/i.test(pathname));
+    if (
+      isSignalServedGatewayPath &&
+      (methodUpper === 'GET' || methodUpper === 'HEAD') &&
+      status >= 200 &&
+      status < 400
+    ) {
+      return false;
+    }
+    if (!isSandboxHost && (pathname === '/favicon.svg' || pathname === '/favicon.ico')) {
+      return false;
+    }
+    if (
+      !isSandboxHost &&
+      (pathname === '/ws' ||
+        pathname.startsWith('/ws/') ||
+        pathname === '/healthz' ||
+        ((pathname === '/' || pathname === '/index.html') &&
+          (methodUpper === 'GET' || methodUpper === 'HEAD') &&
+          !hasQuery))
+    ) {
+      return false;
+    }
+    if (allowedSet.has(pathname) && methodUpper === 'GET') {
+      return false;
+    }
+    return true;
+  });
+  assert.deepEqual(
+    leaks,
+    [],
+    `${engineLabel}: business path(s) leaked directly to signaling server: ${JSON.stringify(leaks)}`
+  );
+}
+
 function startCrossEngineBackend() {
   return new Promise((resolve, reject) => {
     let backendOrigin = '';
     const seenPaths = new Set();
+    let wsOpenCount = 0;
     const bin2mBuf = crypto.randomBytes(2 * 1024 * 1024);
     const bin2mSha256 = crypto.createHash('sha256').update(bin2mBuf).digest('hex');
 
@@ -498,6 +637,309 @@ onconnect = async (ev) => {
         return;
       }
 
+      // --- F-V51-03: Form new-context / attachment download & popup endpoints ---
+      if (u.pathname === '/form-sandbox') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Form Sandbox</title></head>
+<body>
+  <h1 id="form-sandbox-ready">FORM-READY</h1>
+  <form id="f-post-click" method="post" action="/dl-post" target="_blank" rel="noopener noreferrer">
+    <input type="hidden" name="token" value="click-csrf">
+    <button id="btn-post-click" type="submit">Download Click</button>
+  </form>
+  <form id="f-post-prog" method="post" action="/dl-post" target="_blank" rel="noopener noreferrer">
+    <input type="hidden" name="token" value="prog-csrf">
+  </form>
+  <form id="f-get-blank" method="get" action="/form-get-target#sec1" target="_blank">
+    <input type="hidden" name="q" value="hello-blank">
+    <button id="btn-get-blank" type="submit">GET Blank</button>
+  </form>
+  <form id="f-get-named" method="get" action="/form-get-target#sec2" target="exportWin">
+    <input type="hidden" name="q" value="hello-named">
+    <button id="btn-get-named" type="submit">GET Named</button>
+  </form>
+  <a id="link-empty-href-blank" href="" target="_blank">Empty Href Blank</a>
+  <a id="link-mod-nav" href="/form-get-target?from=modlink#m1">Mod Nav Link</a>
+  <iframe name="renamedPane" src="/renamed-pane"></iframe>
+  <a id="link-renamed-pane" href="/form-get-target?from=renamed" target="renamedPane">Renamed Pane Link</a>
+  <iframe name="liveTargetPane" src="about:blank"></iframe>
+  <svg width="20" height="20"><iframe name="svgFakeFrame"></iframe></svg>
+  <a id="link-svg-fake" href="/form-get-target?from=svgfake" target="svgFakeFrame">SVG Fake Frame</a>
+  <div id="open-shadow-host"></div>
+  <div id="closed-shadow-host"></div>
+  <div id="dsd-host"><template shadowrootmode="open"><form id="f-dsd-post" method="post" action="/dl-post" target="_blank" rel="noopener noreferrer"><input type="hidden" name="token" value="dsd-open"><button id="btn-dsd-post" type="submit">DSD Post</button></form></template></div>
+  <form id="f-mod-get" method="get" action="/form-get-target#modget">
+    <input type="hidden" name="q" value="ctrl-get">
+    <button id="btn-mod-get" type="submit">Mod GET</button>
+  </form>
+  <form id="f-mod-post" method="post" action="/dl-post">
+    <input type="hidden" name="token" value="mod-post-btn">
+    <button id="btn-mod-post" type="submit">Mod POST</button>
+  </form>
+  <form id="f-mod-img" method="post" action="/dl-post">
+    <input type="hidden" name="token" value="mod-post-img">
+    <input id="img-mod-post" type="image" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="ImgSubmit" width="24" height="24">
+  </form>
+  <form id="f-mod-nosub" method="post" action="/dl-post">
+    <input id="inp-mod-nosub" type="text" name="token" value="mod-post-nosub">
+  </form>
+  <map name="e2e-map"><area id="area-nonbubble" shape="rect" coords="0,0,20,20" href="/form-get-target?from=area-nb#a1" target="_blank"></map>
+  <img usemap="#e2e-map" width="20" height="20" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+  <div id="open-spa-host"></div>
+  <div id="closed-nested-dsd-host"></div>
+  <script>
+    (() => {
+      const openSr = document.getElementById('open-shadow-host').attachShadow({ mode: 'open' });
+      openSr.innerHTML = '<form id="f-open-shadow-post" method="post" action="/dl-post" target="_blank" rel="noopener noreferrer"><input type="hidden" name="token" value="open-shadow"><button id="btn-open-shadow-post" type="submit">Open Shadow Post</button></form>';
+
+      const openSpaHost = document.getElementById('open-spa-host');
+      const openSpaSr = openSpaHost.attachShadow({ mode: 'open' });
+      openSpaSr.innerHTML = '<a id="link-open-spa" href="/form-get-target?from=open-spa" target="_blank">Open SPA Link</a>';
+      window.__OPEN_SPA_PREVENTED__ = 0;
+      openSpaHost.addEventListener('click', (e) => {
+        e.preventDefault();
+        window.__OPEN_SPA_PREVENTED__++;
+      });
+
+      const closedSr = document.getElementById('closed-shadow-host').attachShadow({ mode: 'closed' });
+      closedSr.innerHTML = '<form id="f-closed-shadow-post" method="post" action="/dl-post" target="_blank" rel="noopener noreferrer"><input type="hidden" name="token" value="closed-shadow"><button id="btn-closed-shadow-post" type="submit">Closed Shadow Post</button></form><a id="link-closed-shadow" href="/form-get-target?from=closed-shadow#cs" target="_blank">Closed Shadow Link</a>';
+
+      let nestedDsdBtn = null;
+      const closedNestedSr = document.getElementById('closed-nested-dsd-host').attachShadow({ mode: 'closed' });
+      if (typeof closedNestedSr.setHTMLUnsafe === 'function') {
+        closedNestedSr.setHTMLUnsafe('<div><template shadowrootmode="open"><form id="f-nested-dsd-post" method="post" action="/dl-post" target="_blank" rel="noopener noreferrer"><input type="hidden" name="token" value="nested-dsd"><button id="btn-nested-dsd-post" type="submit">Nested DSD Post</button></form></template></div>');
+        nestedDsdBtn = closedNestedSr.firstElementChild?.shadowRoot?.getElementById('btn-nested-dsd-post') || null;
+      }
+      window.__CLOSED_SHADOW_REFS__ = {
+        btn: closedSr.getElementById('btn-closed-shadow-post'),
+        link: closedSr.getElementById('link-closed-shadow'),
+        nestedDsdBtn,
+      };
+    })();
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      if (u.pathname === '/renamed-pane') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end('<!doctype html><html><body><script>window.name = "mutatedPane"; window.__RENAMED_DONE__ = true;</script>renamed</body></html>');
+        return;
+      }
+
+      if (u.pathname === '/dl-post' && req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          const payload = Buffer.from(`POST-DL:${body}`, 'utf8');
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': 'attachment; filename="post-export.bin"',
+            'Content-Length': String(payload.length),
+            'Cache-Control': 'no-store',
+          });
+          res.end(payload);
+        });
+        return;
+      }
+
+      if (u.pathname === '/form-get-target') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>GET Target</title></head>
+<body><h1 id="get-target-ready">GET-OK</h1></body>
+</html>`);
+        return;
+      }
+
+      // --- F-V51-01: Path-scoped CSP & non-nonce default-src 'none' endpoints ---
+      if (u.pathname === '/path-csp') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': `default-src 'none'; script-src ${backendOrigin}/csp-ok/ 'nonce-n1'; style-src ${backendOrigin}/csp-ok/; connect-src ${backendOrigin}/csp-ok/`,
+        });
+        res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Path CSP</title>
+  <link rel="stylesheet" href="/csp-ok/ok.css">
+</head>
+<body>
+  <div id="styled">PATH-CSP</div>
+  <script src="/csp-ok/ok.js"></script>
+  <script src="/csp-blocked/evil.js"></script>
+  <script nonce="n1">
+    (async () => {
+      let okFetch = null;
+      try {
+        const r = await fetch('/csp-ok/data');
+        okFetch = await r.json();
+      } catch (e) {
+        okFetch = { ok: false, error: String(e) };
+      }
+      let blockedFetchRejected = false;
+      try {
+        const rb = await fetch('/csp-blocked/data');
+        blockedFetchRejected = !rb.ok;
+      } catch {
+        blockedFetchRejected = true;
+      }
+      const color = getComputedStyle(document.getElementById('styled')).color;
+      window.__PATH_CSP_RESULT__ = {
+        okJs: window.__CSP_OK_JS__ === true,
+        evilJs: window.__CSP_EVIL_JS__ === true,
+        okCssColor: color,
+        okFetch,
+        blockedFetchRejected,
+      };
+    })();
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      if (u.pathname === '/csp-ok/ok.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('window.__CSP_OK_JS__ = true;\n');
+        return;
+      }
+
+      if (u.pathname === '/csp-ok/ok.css') {
+        res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('#styled { color: rgb(1, 2, 3); }\n');
+        return;
+      }
+
+      if (u.pathname === '/csp-ok/data') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, scope: 'allowed' }));
+        return;
+      }
+
+      if (u.pathname === '/csp-blocked/evil.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('window.__CSP_EVIL_JS__ = true;\n');
+        return;
+      }
+
+      if (u.pathname === '/csp-blocked/data') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, scope: 'blocked' }));
+        return;
+      }
+
+      if (u.pathname === '/csp-none-boot') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': "default-src 'none'",
+        });
+        res.end('<!doctype html><html><head><meta charset="utf-8"><title>None Boot</title></head><body><h1 id="none-boot-status">NONE-BOOT</h1></body></html>');
+        return;
+      }
+
+      if (u.pathname === '/path-csp-strict-default') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy': `default-src ${backendOrigin}/csp-ok/ 'strict-dynamic' 'nonce-n1'`,
+        });
+        res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Strict Default Path CSP</title>
+  <link rel="stylesheet" href="/csp-ok/ok.css">
+</head>
+<body>
+  <div id="styled">STRICT-DEFAULT-CSP</div>
+  <script nonce="n1">
+    (async () => {
+      let okFetch = null;
+      try {
+        const r = await fetch('/csp-ok/data');
+        okFetch = await r.json();
+      } catch (e) {
+        okFetch = { ok: false, error: String(e) };
+      }
+      let blockedFetchRejected = false;
+      try {
+        const rb = await fetch('/csp-blocked/data');
+        blockedFetchRejected = !rb.ok;
+      } catch {
+        blockedFetchRejected = true;
+      }
+      const color = getComputedStyle(document.getElementById('styled')).color;
+      window.__STRICT_DEFAULT_CSP_RESULT__ = {
+        okCssColor: color,
+        okFetch,
+        blockedFetchRejected,
+      };
+    })();
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      // --- F-V51-04: WebSocket pagehide silent unload endpoints ---
+      if (u.pathname === '/ws-unload-page') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>WS Unload</title></head>
+<body>
+  <div id="ws-ready">CONNECTING</div>
+  <script>
+    sessionStorage.removeItem('p2p_ws_unload_close');
+    sessionStorage.removeItem('p2p_ws_unload_err');
+    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    const ws = new WebSocket(proto + location.host + '/ws-echo');
+    window.__UNLOAD_WS__ = ws;
+    ws.onopen = () => {
+      document.getElementById('ws-ready').textContent = 'WS-OPEN';
+    };
+    ws.onclose = (ev) => {
+      sessionStorage.setItem('p2p_ws_unload_close', JSON.stringify({ code: ev.code, reason: ev.reason, wasClean: ev.wasClean }));
+    };
+    ws.onerror = () => {
+      sessionStorage.setItem('p2p_ws_unload_err', '1');
+    };
+  </script>
+</body>
+</html>`);
+        return;
+      }
+
+      if (u.pathname === '/ws-unload-done') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end('<!doctype html><html><head><meta charset="utf-8"><title>WS Done</title></head><body><div id="ws-done">WS-DONE</div></body></html>');
+        return;
+      }
+
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('not found');
     });
@@ -527,6 +969,14 @@ onconnect = async (ev) => {
       let msgOpcode = 0;
       let msgParts = [];
       let closed = false;
+      let decremented = false;
+      wsOpenCount++;
+      const decrementOpen = () => {
+        if (!decremented) {
+          decremented = true;
+          wsOpenCount = Math.max(0, wsOpenCount - 1);
+        }
+      };
       const safeWrite = (data) => {
         if (!closed && !socket.destroyed && !socket.writableEnded) {
           socket.write(data);
@@ -534,9 +984,11 @@ onconnect = async (ev) => {
       };
       socket.on('error', () => {
         closed = true;
+        decrementOpen();
       });
       socket.on('close', () => {
         closed = true;
+        decrementOpen();
       });
       socket.on('data', (chunk) => {
         if (closed) return;
@@ -600,6 +1052,7 @@ onconnect = async (ev) => {
         port,
         origin: backendOrigin,
         seenPaths,
+        getWsOpenCount: () => wsOpenCount,
         bin2mBytes: bin2mBuf.length,
         bin2mSha256,
         close: () =>
@@ -1203,6 +1656,587 @@ try {
   }
 }
 
+async function runV51SweepChecks({
+  engineLabel,
+  context,
+  page,
+  findAppFrame,
+  portalOrigin,
+  backend,
+  signalSpy,
+}) {
+  const spyStart = signalSpy.requests.length;
+  const popupUrls = [];
+  const onPage = (p) => {
+    popupUrls.push(p);
+  };
+  context.on('page', onPage);
+
+  try {
+    // --- 1. F-V51-03: POST target="_blank" rel="noopener noreferrer" (click + programmatic form.submit()),
+    //        rootClientId survival, GET target="_blank" & unmatched target="exportWin" Portal popups ---
+    const startFrame = findAppFrame();
+    assert.ok(startFrame, `${engineLabel}: appFrame missing before F-V51-03`);
+    await startFrame.evaluate(() => {
+      window.location.assign('/form-sandbox');
+    });
+    const formFrame = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        const ready = await f
+          .evaluate(() => document.getElementById('form-sandbox-ready')?.textContent === 'FORM-READY')
+          .catch(() => false);
+        return ready ? f : null;
+      },
+      15_000,
+      `${engineLabel} /form-sandbox ready`
+    );
+
+    // 1a. Submit button click on <form method="post" target="_blank" rel="noopener noreferrer">
+    const dlClickPromise = page.waitForEvent('download', { timeout: 15_000 });
+    await formFrame.locator('#btn-post-click').click();
+    const dlClick = await dlClickPromise;
+    assert.equal(dlClick.suggestedFilename(), 'post-export.bin');
+    const dlClickPath = await dlClick.path();
+    assert.ok(dlClickPath, `${engineLabel}: POST click download path missing`);
+    assert.equal(fs.readFileSync(dlClickPath, 'utf8'), 'POST-DL:token=click-csrf');
+
+    // Verify guarded macrotask restored target & rel + rootClientId still alive!
+    await waitFor(
+      () =>
+        formFrame.evaluate(() => {
+          const f = document.getElementById('f-post-click');
+          return f?.getAttribute('target') === '_blank' && f?.getAttribute('rel') === 'noopener noreferrer';
+        }),
+      5_000,
+      `${engineLabel} POST click form target/rel restored`
+    );
+    const echoAfterClick = await formFrame.evaluate(() =>
+      fetch('/api/echo?from=after-post-click').then((r) => r.json())
+    );
+    assert.equal(echoAfterClick.ok, true);
+    assert.equal(echoAfterClick.from, 'after-post-click');
+
+    // 1b. Programmatic form.submit() on <form method="post" target="_blank" rel="noopener noreferrer">
+    const dlProgPromise = page.waitForEvent('download', { timeout: 15_000 });
+    await formFrame.evaluate(() => {
+      document.getElementById('f-post-prog').submit();
+    });
+    const dlProg = await dlProgPromise;
+    assert.equal(dlProg.suggestedFilename(), 'post-export.bin');
+    const dlProgPath = await dlProg.path();
+    assert.ok(dlProgPath, `${engineLabel}: programmatic POST download path missing`);
+    assert.equal(fs.readFileSync(dlProgPath, 'utf8'), 'POST-DL:token=prog-csrf');
+
+    await waitFor(
+      () =>
+        formFrame.evaluate(() => {
+          const f = document.getElementById('f-post-prog');
+          return f?.getAttribute('target') === '_blank' && f?.getAttribute('rel') === 'noopener noreferrer';
+        }),
+      5_000,
+      `${engineLabel} programmatic POST form target/rel restored`
+    );
+    // Verify ZERO popup pages opened for either POST form!
+    assert.equal(popupUrls.length, 0, `${engineLabel}: POST target=_blank must not open bare sandbox popup`);
+
+    // Verify rootClientId survived via a full same-origin root navigation and back!
+    await formFrame.evaluate(() => {
+      window.location.assign('/hash-page#post-survived');
+    });
+    const survivedFrame = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        const ok = await f
+          .evaluate(
+            () =>
+              document.getElementById('hash-page-status')?.textContent === 'HASH-READY' &&
+              location.hash === '#post-survived'
+          )
+          .catch(() => false);
+        return ok ? f : null;
+      },
+      15_000,
+      `${engineLabel} root navigation after POST download`
+    );
+    await survivedFrame.evaluate(() => {
+      window.location.assign('/form-sandbox');
+    });
+    const formFrame2 = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        const ready = await f
+          .evaluate(() => document.getElementById('form-sandbox-ready')?.textContent === 'FORM-READY')
+          .catch(() => false);
+        return ready ? f : null;
+      },
+      15_000,
+      `${engineLabel} /form-sandbox reload for GET popups`
+    );
+
+    // 1c & 1d. <form method="GET" target="_blank"> & unmatched target="exportWin" -> Portal #hash popup (NEVER bare sbx-*)
+    // Work around Playwright WebKitGTK inspector bug (`_WKPage._onTargetCreated`: `assert(!this._provisionalPage)`)
+    // when a cross-origin iframe opens a popup whose response triggers a COOP `same-origin` process swap:
+    // strip COOP ONLY on `portalOrigin/` navigation during popup checks (still fetching real `signal`
+    // through `signalSpy`, and never touching `sbx-*` so any sandbox leak hits `signalSpy` directly!).
+    let webkitPopupRoute = null;
+    if (engineLabel === 'WebKit') {
+      webkitPopupRoute = async (route) => {
+        const req = route.request();
+        if (req.isNavigationRequest() && req.url().startsWith(`${portalOrigin}/`)) {
+          const resp = await route.fetch();
+          const headers = { ...resp.headers() };
+          delete headers['cross-origin-opener-policy'];
+          await route.fulfill({ response: resp, headers });
+          return;
+        }
+        await route.continue();
+      };
+      await context.route(`${portalOrigin}/`, webkitPopupRoute);
+    }
+
+    const assertPortalPopup = async (label, triggerFn, expectedSubPath) => {
+      const popupPromise = context.waitForEvent('page', { timeout: 15_000 });
+      await triggerFn();
+      const popup = await popupPromise;
+      const popupUrl = await waitFor(
+        () => {
+          const u = popup.url();
+          return u && u !== 'about:blank' ? u : null;
+        },
+        10_000,
+        `${engineLabel} ${label} popup URL`
+      );
+      assert.ok(
+        popupUrl.startsWith(`${portalOrigin}/#cross?`),
+        `${engineLabel}: ${label} must land on portalOrigin/#cross, got: ${popupUrl}`
+      );
+      assert.ok(
+        decodeURIComponent(popupUrl).includes(expectedSubPath),
+        `${engineLabel}: ${label} missing expected path ${expectedSubPath}: ${popupUrl}`
+      );
+      assert.equal(popupUrl.includes('sbx-'), false, `${engineLabel}: ${label} must never land on bare sbx-*`);
+      await popup.close();
+    };
+
+    try {
+      await assertPortalPopup(
+        'GET target=_blank',
+        () => formFrame2.locator('#btn-get-blank').click(),
+        '/form-get-target?q=hello-blank#sec1'
+      );
+      await assertPortalPopup(
+        'GET unmatched named target',
+        () => formFrame2.locator('#btn-get-named').click(),
+        '/form-get-target?q=hello-named#sec2'
+      );
+      // 1e. <a href="" target="_blank"> -> Portal #hash popup (must not bypass nav_patch on empty href="")
+      await assertPortalPopup(
+        'empty href="" target=_blank',
+        () => formFrame2.locator('#link-empty-href-blank').click(),
+        '/form-sandbox'
+      );
+
+      // 1f. <a target="renamedPane"> after child iframe mutated `window.name = "mutatedPane"` -> Portal popup (ZERO bare sbx-* leak!)
+      await waitFor(
+        () =>
+          formFrame2.evaluate(() => {
+            const ifr = document.querySelector('iframe[name="renamedPane"]');
+            return Boolean(ifr && ifr.contentWindow && ifr.contentWindow.name === 'mutatedPane');
+          }),
+        10_000,
+        `${engineLabel} renamedPane mutated window.name`
+      );
+      await assertPortalPopup(
+        'renamedPane stale target',
+        () => formFrame2.locator('#link-renamed-pane').click(),
+        '/form-get-target?from=renamed'
+      );
+
+      // 1g. [P2-5] Middle-click (auxclick) & Shift+Click on <a> -> Portal #hash popup across all 3 engines
+      await assertPortalPopup(
+        'middle-click (auxclick) on <a>',
+        () => formFrame2.locator('#link-mod-nav').click({ button: 'middle' }),
+        '/form-get-target?from=modlink#m1'
+      );
+      await assertPortalPopup(
+        'Shift+Click on <a>',
+        () => formFrame2.locator('#link-mod-nav').click({ modifiers: ['Shift'] }),
+        '/form-get-target?from=modlink#m1'
+      );
+
+      // 1h. [P1-3] <svg><iframe name="svgFakeFrame"> -> Fail-Closed to Portal popup across all 3 engines
+      await assertPortalPopup(
+        'SVG fake <iframe name> target',
+        () => formFrame2.locator('#link-svg-fake').click(),
+        '/form-get-target?from=svgfake'
+      );
+
+      // 1i. [P2-1] window.open(..., { toString: () => 'noopener' }) on live named iframe -> Portal popup
+      await assertPortalPopup(
+        'window.open noopener object features coercion',
+        () =>
+          formFrame2.evaluate(() => {
+            window.open('/form-get-target?from=featobj', 'liveTargetPane', {
+              toString() {
+                return 'noopener';
+              },
+            });
+          }),
+        '/form-get-target?from=featobj'
+      );
+
+      // 1j. [P2-2] Detached a/svg:a & connected area non-bubbling dispatchEvent -> Portal popup,
+      //     AND cancelable non-bubbling a.dispatchEvent respects a's own preventDefault() listener!
+      await assertPortalPopup(
+        'detached a.dispatchEvent(MouseEvent click)',
+        () =>
+          formFrame2.evaluate(() => {
+            const a = document.createElement('a');
+            a.href = '/form-get-target?from=det-dispatch#d1';
+            a.target = '_blank';
+            a.dispatchEvent(new MouseEvent('click'));
+          }),
+        '/form-get-target?from=det-dispatch#d1'
+      );
+      await assertPortalPopup(
+        'detached <svg><a>.dispatchEvent(MouseEvent click)',
+        () =>
+          formFrame2.evaluate(() => {
+            const a = document.createElementNS('http://www.w3.org/2000/svg', 'a');
+            a.setAttribute('href', '/form-get-target?from=det-svga#s1');
+            a.setAttribute('target', '_blank');
+            a.dispatchEvent(new MouseEvent('click'));
+          }),
+        '/form-get-target?from=det-svga#s1'
+      );
+      await assertPortalPopup(
+        'connected <area>.dispatchEvent(non-bubbling non-cancelable click)',
+        () =>
+          formFrame2.evaluate(() => {
+            document.getElementById('area-nonbubble').dispatchEvent(
+              new MouseEvent('click', { bubbles: false, cancelable: false })
+            );
+          }),
+        '/form-get-target?from=area-nb#a1'
+      );
+      const popupsBeforeCancelableNb = popupUrls.length;
+      const cancelableNbRes = await formFrame2.evaluate(() => {
+        const a = document.createElement('a');
+        a.href = '/form-get-target?from=cancelable-nb';
+        a.target = '_blank';
+        let fired = 0;
+        a.addEventListener('click', (e) => {
+          fired++;
+          e.preventDefault();
+        });
+        document.body.appendChild(a);
+        const ret = a.dispatchEvent(new MouseEvent('click', { bubbles: false, cancelable: true }));
+        a.remove();
+        return { fired, ret };
+      });
+      assert.equal(cancelableNbRes.fired, 1, `${engineLabel}: cancelable non-bubbling dispatchEvent must invoke link listener`);
+      assert.equal(cancelableNbRes.ret, false);
+      assert.equal(
+        popupUrls.length,
+        popupsBeforeCancelableNb,
+        `${engineLabel}: cancelable non-bubbling preventDefault() must NOT open Portal popup`
+      );
+
+      // 1k. [P1-1] Open Shadow DOM <form> + SPA host preventDefault, Closed Shadow DOM <form> + <a>,
+      //     Open Declarative Shadow DOM <form>, AND Open DSD nested INSIDE a Closed ShadowRoot!
+      const popupsBeforeOpenSpa = popupUrls.length;
+      await formFrame2.locator('#link-open-spa').click();
+      const openSpaPrevented = await formFrame2.evaluate(() => window.__OPEN_SPA_PREVENTED__);
+      assert.equal(openSpaPrevented, 1, `${engineLabel}: open Shadow DOM host SPA click handler must run`);
+      assert.equal(
+        popupUrls.length,
+        popupsBeforeOpenSpa,
+        `${engineLabel}: open Shadow DOM click prevented by host SPA listener must NOT open Portal popup`
+      );
+
+      const popupsBeforeShadowDl = popupUrls.length;
+      const dlOpenShadowP = page.waitForEvent('download', { timeout: 15_000 });
+      await formFrame2.locator('#btn-open-shadow-post').click();
+      const dlOpenShadow = await dlOpenShadowP;
+      assert.equal(fs.readFileSync(await dlOpenShadow.path(), 'utf8'), 'POST-DL:token=open-shadow');
+
+      const appFrameBox = await page.locator('iframe.p2p-app-frame').boundingBox();
+      assert.ok(appFrameBox, `${engineLabel}: appFrame boundingBox missing`);
+      const clickClosedRef = async (refKey) => {
+        const rect = await formFrame2.evaluate((k) => {
+          const el = window.__CLOSED_SHADOW_REFS__[k];
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          const r = el.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        }, refKey);
+        await page.mouse.click(appFrameBox.x + rect.x, appFrameBox.y + rect.y);
+      };
+
+      const dlClosedShadowP = page.waitForEvent('download', { timeout: 15_000 });
+      await clickClosedRef('btn');
+      const dlClosedShadow = await dlClosedShadowP;
+      assert.equal(fs.readFileSync(await dlClosedShadow.path(), 'utf8'), 'POST-DL:token=closed-shadow');
+
+      const dlDsdP = page.waitForEvent('download', { timeout: 15_000 });
+      await formFrame2.locator('#btn-dsd-post').click();
+      const dlDsd = await dlDsdP;
+      assert.equal(fs.readFileSync(await dlDsd.path(), 'utf8'), 'POST-DL:token=dsd-open');
+
+      const hasNestedDsd = await formFrame2.evaluate(() => Boolean(window.__CLOSED_SHADOW_REFS__?.nestedDsdBtn));
+      assert.equal(hasNestedDsd, true, `${engineLabel}: nested open DSD inside closed ShadowRoot fixture missing`);
+      const dlNestedDsdP = page.waitForEvent('download', { timeout: 15_000 });
+      await clickClosedRef('nestedDsdBtn');
+      const dlNestedDsd = await dlNestedDsdP;
+      assert.equal(fs.readFileSync(await dlNestedDsd.path(), 'utf8'), 'POST-DL:token=nested-dsd');
+
+      assert.equal(
+        popupUrls.length,
+        popupsBeforeShadowDl,
+        `${engineLabel}: Shadow DOM / DSD / nested-DSD POST target=_blank forms must NOT open bare sandbox popups`
+      );
+
+      await assertPortalPopup(
+        'closed Shadow DOM <a> click',
+        () => clickClosedRef('link'),
+        '/form-get-target?from=closed-shadow#cs'
+      );
+
+      // 1l. [P1-2] Chromium modifier-triggered form submissions (Ctrl/Shift+Click on <button>/<input type="image"> + Shift+Enter)
+      if (engineLabel === 'Chromium') {
+        await assertPortalPopup(
+          'Chromium Ctrl+Click on GET <button type="submit">',
+          () => formFrame2.locator('#btn-mod-get').click({ modifiers: ['Control'] }),
+          '/form-get-target?q=ctrl-get#modget'
+        );
+        await assertPortalPopup(
+          'Chromium Shift+Enter on focused GET <button type="submit">',
+          async () => {
+            await formFrame2.locator('#btn-mod-get').focus();
+            await page.keyboard.press('Shift+Enter');
+          },
+          '/form-get-target?q=ctrl-get#modget'
+        );
+
+        const popupsBeforeModPost = popupUrls.length;
+        const dlModPostBtnP = page.waitForEvent('download', { timeout: 15_000 });
+        await formFrame2.locator('#btn-mod-post').click({ modifiers: ['Shift'] });
+        const dlModPostBtn = await dlModPostBtnP;
+        assert.equal(fs.readFileSync(await dlModPostBtn.path(), 'utf8'), 'POST-DL:token=mod-post-btn');
+
+        const dlModPostImgP = page.waitForEvent('download', { timeout: 15_000 });
+        await formFrame2.locator('#img-mod-post').click({ modifiers: ['Shift'] });
+        const dlModPostImg = await dlModPostImgP;
+        const imgPostBody = fs.readFileSync(await dlModPostImg.path(), 'utf8');
+        assert.ok(
+          imgPostBody.startsWith('POST-DL:token=mod-post-img') &&
+            imgPostBody.includes('x=') &&
+            imgPostBody.includes('y='),
+          `Chromium Shift+Click on <input type="image"> must submit in-frame with image coords, got: ${imgPostBody}`
+        );
+
+        const dlModShiftEnterP = page.waitForEvent('download', { timeout: 15_000 });
+        await formFrame2.locator('#btn-mod-post').focus();
+        await page.keyboard.press('Shift+Enter');
+        const dlModShiftEnter = await dlModShiftEnterP;
+        assert.equal(fs.readFileSync(await dlModShiftEnter.path(), 'utf8'), 'POST-DL:token=mod-post-btn');
+
+        const dlModNoSubP = page.waitForEvent('download', { timeout: 15_000 });
+        await formFrame2.locator('#inp-mod-nosub').focus();
+        await page.keyboard.press('Shift+Enter');
+        const dlModNoSub = await dlModNoSubP;
+        assert.equal(fs.readFileSync(await dlModNoSub.path(), 'utf8'), 'POST-DL:token=mod-post-nosub');
+
+        assert.equal(
+          popupUrls.length,
+          popupsBeforeModPost,
+          'Chromium modifier POST submissions must stay in-frame and never open bare sbx-* popups'
+        );
+      }
+    } finally {
+      if (webkitPopupRoute) {
+        await context.unroute(`${portalOrigin}/`, webkitPopupRoute);
+      }
+    }
+
+    // --- 2. F-V51-01: Path-scoped CSP (allowed vs blocked) & non-nonce default-src 'none' boot.js ---
+    await formFrame2.evaluate(() => {
+      window.location.assign('/path-csp');
+    });
+    const cspResult = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        return f.evaluate(() => window.__PATH_CSP_RESULT__ || null).catch(() => null);
+      },
+      15_000,
+      `${engineLabel} /path-csp result`
+    );
+    assert.equal(cspResult.okJs, true, `${engineLabel}: un-nonced /csp-ok/ok.js must execute: ${JSON.stringify(cspResult)}`);
+    assert.equal(cspResult.okCssColor, 'rgb(1, 2, 3)', `${engineLabel}: /csp-ok/ok.css must apply: ${JSON.stringify(cspResult)}`);
+    assert.equal(cspResult.okFetch?.ok, true, `${engineLabel}: fetch(/csp-ok/data) must succeed: ${JSON.stringify(cspResult)}`);
+    assert.equal(cspResult.okFetch?.scope, 'allowed');
+    assert.equal(cspResult.evilJs, false, `${engineLabel}: /csp-blocked/evil.js MUST remain blocked by CSP`);
+    assert.equal(cspResult.blockedFetchRejected, true, `${engineLabel}: fetch(/csp-blocked/data) MUST remain blocked by CSP`);
+
+    const cspFrameNow = findAppFrame();
+    assert.ok(cspFrameNow);
+    await cspFrameNow.evaluate(() => {
+      window.location.assign('/csp-none-boot');
+    });
+    const noneBootReady = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        return f
+          .evaluate(() => ({
+            ready: document.getElementById('none-boot-status')?.textContent === 'NONE-BOOT',
+            patched: window.__P2P_GW_PATCH_INSTALLED__ === true,
+          }))
+          .then((st) => (st.ready ? st : null))
+          .catch(() => null);
+      },
+      15_000,
+      `${engineLabel} /csp-none-boot ready`
+    );
+    assert.equal(
+      noneBootReady.patched,
+      true,
+      `${engineLabel}: /__p2p_gw__/boot.js must load and bootstrap patches under default-src 'none'`
+    );
+
+    // 2b. F-V51-01: default-src <backend>/csp-ok/ 'strict-dynamic' 'nonce-n1' (style-src/connect-src fallback on Gecko!)
+    const beforeStrictDefaultFrame = findAppFrame();
+    assert.ok(beforeStrictDefaultFrame);
+    await beforeStrictDefaultFrame.evaluate(() => {
+      window.location.assign('/path-csp-strict-default');
+    });
+    const strictDefaultRes = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        return f.evaluate(() => window.__STRICT_DEFAULT_CSP_RESULT__ || null).catch(() => null);
+      },
+      15_000,
+      `${engineLabel} /path-csp-strict-default result`
+    );
+    assert.equal(
+      strictDefaultRes.okCssColor,
+      'rgb(1, 2, 3)',
+      `${engineLabel}: /csp-ok/ok.css must apply under default-src path + 'strict-dynamic': ${JSON.stringify(strictDefaultRes)}`
+    );
+    assert.equal(
+      strictDefaultRes.okFetch?.ok,
+      true,
+      `${engineLabel}: fetch(/csp-ok/data) must succeed under default-src path + 'strict-dynamic': ${JSON.stringify(strictDefaultRes)}`
+    );
+    assert.equal(strictDefaultRes.okFetch?.scope, 'allowed');
+    assert.equal(
+      strictDefaultRes.blockedFetchRejected,
+      true,
+      `${engineLabel}: fetch(/csp-blocked/data) MUST stay blocked under default-src path + 'strict-dynamic'`
+    );
+
+    // --- 3. F-V51-04: VirtualWebSocket silent pagehide unload (zero sync onclose + backend wsOpenCount -> 0) ---
+    const noneBootFrame = findAppFrame();
+    assert.ok(noneBootFrame);
+    await noneBootFrame.evaluate(() => {
+      window.location.assign('/ws-unload-page');
+    });
+    const wsPageFrame = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        const ok = await f
+          .evaluate(() => document.getElementById('ws-ready')?.textContent === 'WS-OPEN')
+          .catch(() => false);
+        return ok ? f : null;
+      },
+      15_000,
+      `${engineLabel} /ws-unload-page WS-OPEN`
+    );
+    await waitFor(
+      () => backend.getWsOpenCount() >= 1,
+      5_000,
+      `${engineLabel} backend wsOpenCount >= 1`
+    );
+
+    await wsPageFrame.evaluate(() => {
+      window.location.assign('/ws-unload-done');
+    });
+    const wsUnloadState = await waitFor(
+      async () => {
+        const f = findAppFrame();
+        if (!f) return null;
+        return f
+          .evaluate(() => {
+            if (document.getElementById('ws-done')?.textContent !== 'WS-DONE') return null;
+            return {
+              unloadClose: sessionStorage.getItem('p2p_ws_unload_close'),
+              unloadErr: sessionStorage.getItem('p2p_ws_unload_err'),
+            };
+          })
+          .catch(() => null);
+      },
+      15_000,
+      `${engineLabel} /ws-unload-done ready`
+    );
+    assert.equal(
+      wsUnloadState.unloadClose,
+      null,
+      `${engineLabel}: F-V51-04 pagehide must not synchronously dispatch WS onclose, got: ${wsUnloadState.unloadClose}`
+    );
+    assert.equal(
+      wsUnloadState.unloadErr,
+      null,
+      `${engineLabel}: F-V51-04 pagehide must not synchronously dispatch WS onerror`
+    );
+    await waitFor(
+      () => backend.getWsOpenCount() === 0,
+      10_000,
+      `${engineLabel} backend wsOpenCount drops to 0 after unload`
+    );
+
+    // Hard Zero-Leak assertion on the engine-agnostic signal reverse-proxy Spy!
+    assertZeroSignalLeaks(signalSpy.requests, spyStart, `${engineLabel} (F-V51-03/01/04)`);
+  } finally {
+    context.off('page', onPage);
+  }
+}
+
+test('Signal Spy allowlist fails closed on SW-only virtual routes and >= 400 gateway responses', () => {
+  // Real signal-served gateway paths with < 400 status pass:
+  assert.doesNotThrow(() =>
+    assertZeroSignalLeaks(
+      [
+        { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/sw.js', status: 200 },
+        { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/bridge.html', status: 200 },
+        { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/assets/patch.deadbeef.js', status: 200 },
+        { method: 'GET', host: 'localhost:8888', path: '/__p2p_gw__/portal.deadbeef.js', status: 200 },
+        { method: 'GET', host: 'localhost:8888', path: '/__p2p_gw__/portal.deadbeef.css', status: 304 },
+        { method: 'GET', host: 'localhost:8888', path: '/__p2p_gw__/favicon.svg', status: 200 },
+      ],
+      0,
+      'SpySelfTest'
+    )
+  );
+  // SW-only virtual routes and >= 400 gateway responses MUST fail:
+  for (const leaked of [
+    { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/enter?tab=1', status: 404 },
+    { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/boot.js', status: 200 },
+    { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/download?token=abc', status: 404 },
+    { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/sw.js', status: 403 },
+    { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/sw.js', status: 0 },
+    { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/__p2p_gw__/assets/missing.js', status: 404 },
+    { method: 'GET', host: 'sbx-1234.localhost:8888', path: '/favicon.ico', status: 404 },
+  ]) {
+    assert.throws(() => assertZeroSignalLeaks([leaked], 0, 'SpySelfTest'), /leaked directly/);
+  }
+});
+
 test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async (t) => {
   const pw = loadPlaywrightCore();
   if (!pw) {
@@ -1246,22 +2280,45 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
   const workDir = createTempWorkdir('p2p-cross-engine-');
   let backend = null;
   let localhostProxy = null;
+  let signalSpy = null;
   let signalProc = null;
   let agentProc = null;
 
   try {
     const { signalBin, agentBin } = buildV7Binaries(workDir);
-    const sigPort = await getFreePort();
     const sigSecret = 'cross-engine-sig-secret-16b';
     const ownerPass = 'cross-engine-owner-pass';
+    const sigReadyFile = path.join(workDir, 'signal.ready.json');
     backend = await startCrossEngineBackend();
     localhostProxy = await startLocalhostProxy();
 
+    // Start signal on an ephemeral internal port (:0) so LocalPort is empty and all 3 browser engines
+    // unconditionally flow through our reverse-proxy Spy (sigPort -> sigInternalPort) preserving Host.
     signalProc = spawnLoggedProcess(signalBin, [
-      '-addr', `127.0.0.1:${sigPort}`,
+      '-addr', '127.0.0.1:0',
       '-dev',
       '-signal-secret', sigSecret,
+      '-ready-file', sigReadyFile,
     ]);
+    const sigReady = await waitFor(
+      () => {
+        if (!fs.existsSync(sigReadyFile)) return null;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(sigReadyFile, 'utf8'));
+          return parsed && typeof parsed.addr === 'string' && parsed.addr ? parsed : null;
+        } catch {
+          return null;
+        }
+      },
+      10_000,
+      'signal ready file'
+    );
+    const sigInternalPort = Number(sigReady.addr.slice(sigReady.addr.lastIndexOf(':') + 1));
+    assert.ok(Number.isInteger(sigInternalPort) && sigInternalPort > 0, `invalid signal addr: ${sigReady.addr}`);
+
+    signalSpy = await startSignalReverseProxySpy(sigInternalPort);
+    const sigPort = signalSpy.port;
+
     await waitFor(
       async () => {
         const r = await fetch(`http://localhost:${sigPort}/healthz`);
@@ -1269,12 +2326,12 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
         return r.ok;
       },
       10_000,
-      'signal /healthz'
+      'signal /healthz via Spy'
     );
 
     agentProc = spawnLoggedProcess(agentBin, [
       '-id', 'cross',
-      '-signal', `ws://127.0.0.1:${sigPort}/ws`,
+      '-signal', `ws://127.0.0.1:${sigInternalPort}/ws`,
       '-signal-secret', sigSecret,
       '-access-secret', ownerPass,
       '-identity-key', path.join(workDir, 'cross.ed25519.key'),
@@ -1287,7 +2344,8 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
       'agent cross registration'
     );
 
-    const portalUrl = `http://localhost:${sigPort}/#cross`;
+    const portalOrigin = `http://localhost:${sigPort}`;
+    const portalUrl = `${portalOrigin}/#cross`;
 
     // ---- 1. Chromium (Blink) ----
     await t.test('Chromium: SPAKE2+, Classic + Hoisted ESM Worker, <object> Fail-Closed (A3-03) & Cookie CTL (A3-02)', async (st) => {
@@ -1300,10 +2358,11 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
         executablePath: chromeBin,
         args: ['--no-sandbox', '--disable-dev-shm-usage', '--host-resolver-rules=MAP *.localhost 127.0.0.1'],
       });
+      const spyStart = signalSpy.requests.length;
       try {
-        const context = await browser.newContext();
+        const context = await browser.newContext({ acceptDownloads: true });
         const page = await context.newPage();
-        const { appFrame, pageErrors, leaked404s } = await openAuthenticatedAppFrame(
+        const { appFrame, findAppFrame, pageErrors, leaked404s } = await openAuthenticatedAppFrame(
           page,
           portalUrl,
           ownerPass
@@ -1398,6 +2457,17 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
           `A3-02: CTL cookie must be rejected: ${cookieEcho.cookie}`
         );
 
+        await runV51SweepChecks({
+          engineLabel: 'Chromium',
+          context,
+          page,
+          findAppFrame,
+          portalOrigin,
+          backend,
+          signalSpy,
+        });
+
+        assertZeroSignalLeaks(signalSpy.requests, spyStart, 'Chromium');
         assert.deepEqual(pageErrors, [], `Chromium page errors: ${pageErrors.join('; ')}`);
         assert.deepEqual(leaked404s, [], `Chromium leaked 404s: ${leaked404s.join(', ')}`);
       } finally {
@@ -1417,8 +2487,9 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
           'media.peerconnection.ice.loopback': true,
         },
       });
+      const spyStart = signalSpy.requests.length;
       try {
-        const context = await browser.newContext();
+        const context = await browser.newContext({ acceptDownloads: true });
         const page = await context.newPage();
         const { appFrame, sbxOrigin, findAppFrame, consoleErrors, pageErrors, leaked404s } =
           await openAuthenticatedAppFrame(page, portalUrl, ownerPass);
@@ -1463,8 +2534,22 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
         assert.equal(postRes.directResp?.body, 'gecko-direct-body', 'A4-03 direct Gecko POST Request body lost');
         assert.equal(postRes.childResp?.body, 'gecko-child-body', 'A4-03 child about:blank POST Request body lost');
 
+        await runV51SweepChecks({
+          engineLabel: 'Firefox',
+          context,
+          page,
+          findAppFrame,
+          portalOrigin,
+          backend,
+          signalSpy,
+        });
+        assertZeroSignalLeaks(signalSpy.requests, spyStart, 'Firefox (pre-reload)');
+
         // B2-F03: location.reload(true) #hash-preserving recovery on Firefox.
-        await appFrame.evaluate(() => {
+        const beforeReloadSpy = signalSpy.requests.length;
+        const preReloadFrame = findAppFrame();
+        assert.ok(preReloadFrame, 'Firefox appFrame missing before B2-F03');
+        await preReloadFrame.evaluate(() => {
           window.location.assign('/hash-page#keep-me-123');
         });
         const hashFrame = await waitFor(
@@ -1518,6 +2603,8 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
           `B2-F03: Firefox reload(true) must preserve #hash, got ${JSON.stringify(recovered)}`
         );
 
+        // During B2-F03, Firefox intentionally bypasses SW once for GET /hash-page on location.reload(true).
+        assertZeroSignalLeaks(signalSpy.requests, beforeReloadSpy, 'Firefox (B2-F03)', ['/hash-page']);
         assert.deepEqual(pageErrors, [], `Firefox page errors: ${pageErrors.join('; ')}`);
         assert.deepEqual(leaked404s, [], `Firefox leaked 404s: ${leaked404s.join(', ')}`);
         assert.ok(sbxOrigin.startsWith('http://sbx-'));
@@ -1536,10 +2623,11 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
         headless: true,
         proxy: { server: `http://127.0.0.1:${localhostProxy.port}` },
       });
+      const spyStart = signalSpy.requests.length;
       try {
-        const context = await browser.newContext();
+        const context = await browser.newContext({ acceptDownloads: true });
         const page = await context.newPage();
-        const { appFrame, pageErrors, leaked404s } = await openAuthenticatedAppFrame(
+        const { appFrame, findAppFrame, pageErrors, leaked404s } = await openAuthenticatedAppFrame(
           page,
           portalUrl,
           ownerPass
@@ -1687,6 +2775,17 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
           `TD-COMPAT-03: WebKit 2.5 MiB WS binary echo regressed latency (${wsStreamRes.elapsedMs} ms >= 5000 ms)`
         );
 
+        await runV51SweepChecks({
+          engineLabel: 'WebKit',
+          context,
+          page,
+          findAppFrame,
+          portalOrigin,
+          backend,
+          signalSpy,
+        });
+
+        assertZeroSignalLeaks(signalSpy.requests, spyStart, 'WebKit');
         assert.deepEqual(pageErrors, [], `WebKit page errors: ${pageErrors.join('; ')}`);
         assert.deepEqual(leaked404s, [], `WebKit leaked 404s: ${leaked404s.join(', ')}`);
       } finally {
@@ -1696,6 +2795,7 @@ test('Cross-Engine Playwright Smoke Suite (Chromium + Firefox + WebKit)', async 
   } finally {
     await agentProc?.stop?.().catch(() => {});
     await signalProc?.stop?.().catch(() => {});
+    await signalSpy?.close?.().catch(() => {});
     await localhostProxy?.close?.().catch(() => {});
     await backend?.close?.().catch(() => {});
     fs.rmSync(workDir, { recursive: true, force: true });

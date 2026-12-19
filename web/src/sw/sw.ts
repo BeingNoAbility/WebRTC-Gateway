@@ -22,6 +22,7 @@ import {
   handleBootScriptRequest,
   handleDownloadRequest,
   handleFetchEvent,
+  isGeckoSwScope,
   shouldBypassGatewayRequest,
 } from './fetch_router';
 import { BRIDGE_PING_TIMEOUT_MS, SessionRegistry } from './session_registry';
@@ -68,8 +69,7 @@ export function createServiceWorkerRuntime(
   let wsSeq = 0;
 
   function isGeckoSw(): boolean {
-    const ua = typeof swScope.navigator?.userAgent === 'string' ? swScope.navigator.userAgent : '';
-    return /\bGecko\/\d/i.test(ua) && !/\b(?:Chrome|Chromium|Edg|Safari|AppleWebKit)\b/i.test(ua);
+    return isGeckoSwScope(swScope);
   }
 
   function isBridgeWindowSource(source: ExtendableMessageEvent['source']): boolean {
@@ -424,7 +424,7 @@ export function createServiceWorkerRuntime(
     if (bypassCheck(reqUrl, swScope.location.origin)) {
       return;
     }
-    event.respondWith(fetchHandler(swScope, registry, event));
+    event.respondWith(fetchHandler(swScope, registry, event, { isGecko: isGeckoSw() }));
   }
 
   function attach(): void {

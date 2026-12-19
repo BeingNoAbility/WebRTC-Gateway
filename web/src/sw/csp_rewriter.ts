@@ -38,6 +38,27 @@ const CSP_SOURCE_DIRECTIVES = new Set([
   'manifest-src',
 ]);
 
+// Fetch directives subject to Gecko's secondary CSP check against the Service Worker script URL
+// on SW-synthesized `new Response(...)` bodies. Explicitly excludes `object-src`, `form-action`,
+// and `base-uri`.
+const GECKO_SYNTHETIC_FETCH_CSP_DIRECTIVES = new Set([
+  'default-src',
+  'script-src',
+  'script-src-elem',
+  'style-src',
+  'style-src-elem',
+  'img-src',
+  'font-src',
+  'connect-src',
+  'media-src',
+  'worker-src',
+  'manifest-src',
+  'frame-src',
+  'child-src',
+]);
+
+const GECKO_SW_SCRIPT_PATH = '/__p2p_gw__/sw.js';
+
 const NON_FETCH_SOURCE_KEYWORDS = new Set([
   "'unsafe-inline'",
   "'unsafe-eval'",
@@ -339,7 +360,67 @@ function generateGatewayCspNonce(): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function gatewayScriptSources(swOrigin?: string, forWorker = false): string[] {
+/**
+ * Strictly validates and canonicalizes a Gecko Service Worker script URL token so only exact
+ * `${canonicalSwOrigin}/__p2p_gw__/sw.js` (HTTP/HTTPS, zero query/fragment/userinfo/traversal)
+ * can ever be emitted into a CSP directive (Fail-Closed).
+ */
+export function normalizeGeckoSwScriptUrl(
+  raw: string | undefined,
+  canonicalSwOrigin: string
+): string {
+  if (!raw || !canonicalSwOrigin) return '';
+  const parsed = parseStrictCspUrlToken(raw);
+  if (!parsed) return '';
+  if (parsed.url.protocol !== 'http:' && parsed.url.protocol !== 'https:') return '';
+  if (parsed.parsedOrigin !== canonicalSwOrigin) return '';
+  if (parsed.rawPath !== GECKO_SW_SCRIPT_PATH) return '';
+  return `${parsed.parsedOrigin}${parsed.rawPath}`;
+}
+
+function shouldAppendGeckoSwScript(
+  directiveName: string,
+  tokens: string[],
+  canonicalSwOrigin: string,
+  swIsHttps: boolean,
+  forWorker: boolean
+): boolean {
+  // W3C CSP3 §6.7.2.1: `'strict-dynamic'` applies ONLY to non-Worker script directives
+  // (`script-src` / `script-src-elem`); it has NO effect on non-script Fetch directives or on
+  // `default-src` when serving as fallback for `style-src` / `connect-src` / `img-src`.
+  const suppressForStrictDynamic =
+    !forWorker && (directiveName === 'script-src' || directiveName === 'script-src-elem');
+  let hasSameOriginHttpPath = false;
+  for (const tok of tokens) {
+    const low = toAsciiLower(tok);
+    if (
+      low === "'self'" ||
+      low === '*' ||
+      low === 'http:' ||
+      (swIsHttps && low === 'https:') ||
+      (suppressForStrictDynamic && low === "'strict-dynamic'")
+    ) {
+      return false;
+    }
+    const parsed = parseStrictCspUrlToken(tok);
+    if (!parsed) continue;
+    if (parsed.url.protocol !== 'http:' && parsed.url.protocol !== 'https:') continue;
+    if (parsed.parsedOrigin !== canonicalSwOrigin) continue;
+    if (parsed.rawPath === '' || parsed.rawPath === '/') {
+      return false;
+    }
+    if (parsed.rawPath.length > 1) {
+      hasSameOriginHttpPath = true;
+    }
+  }
+  return hasSameOriginHttpPath;
+}
+
+function gatewayScriptSources(
+  swOrigin?: string,
+  forWorker = false,
+  validatedGeckoSwScriptUrl = ''
+): string[] {
   const safeOrigin = (swOrigin || '').replace(/\/+$/, '');
   if (!safeOrigin) return [];
   if (forWorker) {
@@ -348,7 +429,14 @@ function gatewayScriptSources(swOrigin?: string, forWorker = false): string[] {
       `${safeOrigin}${resolvePatchAssetUrl()}`,
     ];
   }
-  return [`${safeOrigin}${GATEWAY_BOOT_SCRIPT_PATH}`, `${safeOrigin}${resolvePatchAssetUrl()}`];
+  const sources = [
+    `${safeOrigin}${GATEWAY_BOOT_SCRIPT_PATH}`,
+    `${safeOrigin}${resolvePatchAssetUrl()}`,
+  ];
+  if (validatedGeckoSwScriptUrl) {
+    sources.push(validatedGeckoSwScriptUrl);
+  }
+  return sources;
 }
 
 export function extractPreferredCspNonce(cspValues: string[], forWorker = false): string | undefined {
@@ -571,6 +659,7 @@ export function rewriteUpstreamCsp(
     preferredNonce?: string;
     forWorker?: boolean;
     allowObjectBlobSynthesis?: boolean;
+    geckoSwScriptUrl?: string;
   } = {}
 ): { policy: string; scriptNonce?: string } {
   const { httpOrigin: backendOrigin, wsOrigin: backendWsOrigin } = normalizeHttpOrigin(
@@ -579,7 +668,9 @@ export function rewriteUpstreamCsp(
   const { httpOrigin: swOrigin, wsOrigin: swWsOrigin } = normalizeHttpOrigin(opts.swOrigin);
   const effectiveSwOrigin = swOrigin || opts.swOrigin;
   const isHttpSw = Boolean(effectiveSwOrigin && toAsciiLower(effectiveSwOrigin).startsWith('http://'));
+  const swIsHttps = swOrigin.startsWith('https://');
   const forWorker = Boolean(opts.forWorker);
+  const validatedGeckoSwScriptUrl = normalizeGeckoSwScriptUrl(opts.geckoSwScriptUrl, swOrigin);
   const canSynthesizeObjectBlob =
     !forWorker &&
     opts.allowObjectBlobSynthesis !== false &&
@@ -589,7 +680,7 @@ export function rewriteUpstreamCsp(
     });
   const state = {
     detectedNonce: opts.preferredNonce ?? extractPreferredCspNonce([rawValue], forWorker),
-    gwSources: gatewayScriptSources(effectiveSwOrigin, forWorker),
+    gwSources: gatewayScriptSources(effectiveSwOrigin, forWorker, validatedGeckoSwScriptUrl),
     forWorker,
   };
 
@@ -613,6 +704,22 @@ export function rewriteUpstreamCsp(
         dir.tokens = dir.tokens.map((tok) =>
           rewriteBackendCspToken(tok, dir.name, backendOrigin, backendWsOrigin, swOrigin, swWsOrigin)
         );
+      }
+    }
+
+    // Gecko-only least-privilege allowance: Gecko checks SW-synthesized `new Response(...)`
+    // subresources against the SW script URL (`/__p2p_gw__/sw.js`). Append the exact canonical
+    // SW script URL BEFORE `rewriteScriptDirectiveTokens()` ONLY on Fetch directives that already
+    // carry a same-origin path-scoped HTTP(S) token and are not already covered by a broader source.
+    if (validatedGeckoSwScriptUrl) {
+      for (const dir of directives) {
+        if (
+          GECKO_SYNTHETIC_FETCH_CSP_DIRECTIVES.has(dir.name) &&
+          shouldAppendGeckoSwScript(dir.name, dir.tokens, swOrigin, swIsHttps, forWorker) &&
+          !dir.tokens.includes(validatedGeckoSwScriptUrl)
+        ) {
+          dir.tokens = [...dir.tokens, validatedGeckoSwScriptUrl];
+        }
       }
     }
 

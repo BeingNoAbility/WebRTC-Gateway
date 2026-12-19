@@ -257,6 +257,14 @@ export function installVirtualWebSocket(
       };
 
       const dispatchToSW = (sw: ServiceWorker | null) => {
+        if (this.closeQueued || this.readyState !== VirtualWebSocket.CONNECTING) {
+          try {
+            ch.port2.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         if (!sw) {
           ch.port2.close();
           queueMicrotask(() => this.dispatchErrorAndClose('Service Worker controller unavailable'));
@@ -430,7 +438,9 @@ export function installVirtualWebSocket(
       } catch {
         // ignore
       }
-      this.finalizeClose(1001, 'page unloading', false);
+      // WHATWG HTML §7.1.6: page unload tears down network transports silently without
+      // dispatching a synchronous CloseEvent to page scripts during `pagehide`.
+      this.finalizeClose(1001, 'page unloading', false, false, true);
     }
 
     private dispatchErrorAndClose(msg: string): void {
@@ -491,7 +501,8 @@ export function installVirtualWebSocket(
       code: number,
       reason: string,
       wasClean: boolean,
-      emitError = false
+      emitError = false,
+      suppressEvents = false
     ): void {
       if (this.readyState === VirtualWebSocket.CLOSED) return;
       this.readyState = VirtualWebSocket.CLOSED;
@@ -511,6 +522,7 @@ export function installVirtualWebSocket(
         }
         this.port = null;
       }
+      if (suppressEvents) return;
       // WHATWG WebSockets: readyState MUST already be CLOSED before dispatching `error`,
       // and abnormal closure (1006, !wasClean) dispatches `error` followed by `close` (A4-09).
       if (emitError || (code === 1006 && !wasClean)) {
