@@ -6,7 +6,7 @@
  * Zero DOM or Node.js runtime dependencies.
  */
 
-export const DEFAULT_IMAGE_TAG = 'v5.0.5'
+export const DEFAULT_IMAGE_TAG = 'v5.1.0'
 
 const DEFAULT_PAGE_BASE_URL = 'https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator'
 const NODE_ID_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/
