@@ -89,7 +89,7 @@ Use this map to avoid missing cross-layer files that CI enforces:
 | Change Category | Files / Suites That MUST Stay in Sync |
 | :--- | :--- |
 | **Wire protocol / mux** (`pkg/protocol`, `pkg/mux`) | `web/src/protocol/`, `test/fixtures/` golden vectors, `docs/guide/protocol-specification.md` (+ `docs/en/`), `scripts/gate.sh --full` |
-| **CLI flags / YAML schema** (`pkg/config`, `cmd/*`) | `configs/*.example.yaml`, `docs/guide/agent-configuration.md` (+ `docs/en/`), `docs/.vitepress/theme/config-generator/` (`test/docs/config_generator.test.mjs`) |
+| **CLI flags / YAML schema** (`pkg/config`, `cmd/*`) | `configs/*.example.yaml`, `docs/guide/configuration.md` (+ `docs/en/`), `docs/.vitepress/theme/config-generator/` (`test/docs/config_generator.test.mjs`) |
 | **Agent auth / proxy / state** (`pkg/agent`, `pkg/proxy`, `pkg/state`) | Obey Go lock ordering in [Architecture](docs/en/guide/architecture.md), add deterministic negative tests, `scripts/gate.sh --full` |
 | **Signaling broker / HTTP routes** (`pkg/signaling`) | `test/conformance/signaling_conformance.test.mjs`, `docs/guide/deployment.md` / `security.md` (+ `docs/en/`), `scripts/gate.sh --full` |
 | **Browser runtime** (`web/src/*`) | `test/web/*.test.mjs`, `test/e2e/browser_suite.test.mjs`, never track `web/dist/`, `scripts/gate.sh --full` |

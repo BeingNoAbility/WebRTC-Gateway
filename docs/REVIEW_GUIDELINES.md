@@ -1,6 +1,6 @@
 # 审查清单 (Review Guidelines)
 
-> **文档分层与优先级**：[核心原则](./CONSTITUTION.md) > 审查清单（本文，第一性工程评审框架）> [设计边界与架构权衡](./DESIGN_TRADEOFFS.md)。具体线协议常量、预算水位与默认参数以 [协议规范](./guide/protocol-specification.md)、[安全机制](./guide/security.md) 与 [配置参考](./guide/agent-configuration.md) 为单一事实源。
+> **文档分层与优先级**：[核心原则](./CONSTITUTION.md) > 审查清单（本文，第一性工程评审框架）> [设计边界与架构权衡](./DESIGN_TRADEOFFS.md)。具体线协议常量、预算水位与默认参数以 [协议规范](./guide/protocol-specification.md)、[安全机制](./guide/security.md) 与 [配置参考](./guide/configuration.md) 为单一事实源。
 >
 > 本文用于架构提案评审（RFC Review）与代码合并审查（PR Review）。规范用语“必须 / 应当 / 可以”对应 RFC 2119 的 MUST / SHOULD / MAY。
 

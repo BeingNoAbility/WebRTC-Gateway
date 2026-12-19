@@ -100,6 +100,6 @@ flowchart LR
 
 ### 2. Naming and Bilingual Synchronization
 
-- Use lowercase kebab-case for new guides and technical references (`agent-configuration.md`) without version suffixes (except `docs/rfcs/` and established top-level governance files such as `CONSTITUTION.md`, `REVIEW_GUIDELINES.md`, and `DESIGN_TRADEOFFS.md`); mirror English pages at the identical path under `docs/en/` (`README.md` ↔ `README_en.md`).
+- Use lowercase kebab-case for new guides and technical references (`protocol-specification.md`) without version suffixes (except `docs/rfcs/` and established top-level governance files such as `CONSTITUTION.md`, `REVIEW_GUIDELINES.md`, and `DESIGN_TRADEOFFS.md`); mirror English pages at the identical path under `docs/en/` (`README.md` ↔ `README_en.md`).
 - Update both Chinese and English mirrors in the same PR with matching heading, code-block, and Mermaid counts (enforced fatally by `lint-docs.cjs` `E7`).
 - Run `npm --prefix docs run docs:lint`, `npm --prefix docs run docs:build`, and `node scripts/verify-release-hygiene.mjs` to confirm 0 errors and 0 warnings.

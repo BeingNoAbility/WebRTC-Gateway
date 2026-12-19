@@ -1,6 +1,6 @@
 [Unit]
 Description=WebRTC Gateway Intranet Agent
-Documentation=https://beingnoability.github.io/WebRTC-Gateway/guide/agent-configuration
+Documentation=https://beingnoability.github.io/WebRTC-Gateway/guide/configuration
 After=network-online.target
 Wants=network-online.target
 

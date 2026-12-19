@@ -41,7 +41,7 @@ Documentation is organized into five sections matching the top navigation bar an
 
 | Guide | Summary | Audience |
 | :--- | :--- | :--- |
-| **[Agent & Server Configuration](./agent-configuration)** | Complete CLI, environment variable, `*_FILE`, and YAML reference split into core and advanced sections. | Flag Lookup |
+| **[Agent & Server Configuration](./configuration)** | Complete CLI, environment variable, `*_FILE`, and YAML reference split into core and advanced sections. | Flag Lookup |
 | **[Browser Compatibility](./browser-compatibility)** | CI-tested Chrome / Edge matrix plus Safari / Firefox constraints and suspension recovery notes. | Frontend / Mobile Users |
 | **[Troubleshooting & FAQ](./troubleshooting)** | Symmetric NAT and TURN, secure context and explicit origin configs, roaming recovery, TOFU key rotation, and common errors. | Operators / Troubleshooting |
 
