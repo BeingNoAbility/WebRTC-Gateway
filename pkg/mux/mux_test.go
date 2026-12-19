@@ -179,7 +179,9 @@ func TestV8Mux_TinySSEStreamNoFlowControlKill_C5(t *testing.T) {
 	const events = 10000
 	const chunkStr = "data: token\n\n" // 13 bytes
 
+	srvDone := make(chan struct{})
 	go func() {
+		defer close(srvDone)
 		st, err := srv.AcceptStream(context.Background())
 		if err != nil {
 			return
@@ -222,6 +224,8 @@ func TestV8Mux_TinySSEStreamNoFlowControlKill_C5(t *testing.T) {
 	if len(all) != wantBytes {
 		t.Fatalf("C-5 regression: got %d bytes, want %d bytes", len(all), wantBytes)
 	}
+	_ = cs.Close()
+	<-srvDone
 	if cli.SessionMemUsed() != 0 || srv.SessionMemUsed() != 0 {
 		t.Fatalf("memory budget leak after stream finish: cli=%d srv=%d", cli.SessionMemUsed(), srv.SessionMemUsed())
 	}
