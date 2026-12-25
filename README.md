@@ -17,6 +17,7 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions)](https://github.com/BeingNoAbility/WebRTC-Gateway/actions/workflows/ci.yml)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E7%88%B1%E5%8F%91%E7%94%B5-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/beingnoability)
 
 > [!IMPORTANT]
 > **版本状态**：当前为 **v5.1.0** 正式稳定版本（GA）。版本亮点见 [发布说明](docs/RELEASE_NOTES.md)，完整变更记录见 [CHANGELOG](CHANGELOG.md)。
@@ -168,7 +169,7 @@ ACCESS_SECRET=change-me \
 
 ## 赞助与支持
 
-如果这个项目帮到了你，欢迎点个 Star，或通过 [爱发电 (Afdian)](https://afdian.com/a/BeingNoAbility) 赞助支持项目的持续维护与演进。
+如果这个项目帮到了你，欢迎点个 Star，或通过 [爱发电 (Afdian)](https://afdian.com/a/BeingNoAbility) / [Ko-fi](https://ko-fi.com/beingnoability) 赞助支持项目的持续维护与演进。
 
 ---
 

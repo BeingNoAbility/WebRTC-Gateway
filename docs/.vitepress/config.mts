@@ -91,6 +91,11 @@ export default withMermaid(
           lastUpdated: {
             text: '最后更新于',
           },
+
+          footer: {
+            message: '遵循 MIT License 开源 · 赞助支持：<a href="https://afdian.com/a/BeingNoAbility" target="_blank" rel="noopener noreferrer">爱发电</a> / <a href="https://ko-fi.com/beingnoability" target="_blank" rel="noopener noreferrer">Ko-fi</a>',
+            copyright: 'Copyright © 2026 Zero-Client P2P WebRTC Gateway Authors',
+          },
         },
       },
 
@@ -119,6 +124,11 @@ export default withMermaid(
 
           lastUpdated: {
             text: 'Last updated',
+          },
+
+          footer: {
+            message: 'Released under the MIT License · Sponsor via <a href="https://ko-fi.com/beingnoability" target="_blank" rel="noopener noreferrer">Ko-fi</a> or <a href="https://afdian.com/a/BeingNoAbility" target="_blank" rel="noopener noreferrer">Afdian</a>',
+            copyright: 'Copyright © 2026 Zero-Client P2P WebRTC Gateway Authors',
           },
         },
       },

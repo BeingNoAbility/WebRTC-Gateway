@@ -17,6 +17,7 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions)](https://github.com/BeingNoAbility/WebRTC-Gateway/actions/workflows/ci.yml)
 [![Sponsor](https://img.shields.io/badge/Sponsor-Afdian-946CE6?logo=githubsponsors&logoColor=white)](https://afdian.com/a/BeingNoAbility)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/beingnoability)
 
 > [!IMPORTANT]
 > **Release Status**: Current stable release is **v5.1.0** (GA). See [Release Notes](docs/RELEASE_NOTES.md) for highlights and [CHANGELOG](CHANGELOG.md) for full history.
@@ -168,7 +169,7 @@ Open `http://localhost:8888/#homeserver` in your browser and enter `change-me` t
 
 ## Sponsor
 
-If you find this project helpful, feel free to star the repo or support ongoing maintenance via [Afdian](https://afdian.com/a/BeingNoAbility).
+If you find this project helpful, feel free to star the repo or support ongoing maintenance via [Ko-fi](https://ko-fi.com/beingnoability) or [Afdian](https://afdian.com/a/BeingNoAbility).
 
 ---
 
