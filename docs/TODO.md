@@ -16,7 +16,6 @@
 
 ### 1. 强制 `< v5.2.0` 棘轮清零拆解
 
-- **`TD-DOCS-01`（`< v5.2.0` 棘轮清零）拆解配置生成器 `docs/.vitepress/theme/config-generator/generator.mjs`（2,203 SLOC）与 `ConfigGenerator.vue`（2,311 SLOC）**：将 892 SLOC / Cog 463 的 `generateConfigBundle` 按关注点拆分为校验、YAML/CLI 渲染、反向代理模板与 Compose/systemd 生成模块，并将 `ConfigGenerator.vue` 拆出独立子组件。
 - **`TD-FE-02`（`< v5.2.0` 棘轮清零）拆解 `web/src/sw/session_registry.ts`（1,732 SLOC）**：抽离 `enter_nonce_store.ts`、`download_token_store.ts`、`child_nav_queue.ts` 与 `client_pruner.ts`，统一泛型有界 TTL 集合淘汰逻辑。
 - **`TD-FE-03`（`< v5.2.0` 棘轮清零）拆解补丁单文件（`object_embed_patch.ts`、`cookie_patch.ts`、`nav_patch.ts`，含 `child_iframe_patch.ts` 超限函数）与 8 个超 2,000 SLOC 历史 JS 测试文件**：按关注点拆出子模块（MIME/CSP 白名单、W3C CookieStore Polyfill、`ChildRealmBridge` 类与下载/表单/Worker 子补丁）并同步将巨型测试文件按领域拆清。
 - **`TD-FE-04`（`< v5.2.0` 棘轮清零）拆解 `portal/core/bridge.ts`、`portal/portal_controller.ts`、`protocol/mux.ts`（对齐 Go `stream.ts` + `mux.ts`）与超限 SW/Portal 巨石函数**：将 `bridge.ts`、`portal_controller.ts`、`protocol/mux.ts` 及 `.code-ratchet.json` 中登记的剩余前端超限函数压降至 `<= 900` SLOC / `<= 150` SLOC / `Cog <= 45`。

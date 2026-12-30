@@ -8,8 +8,8 @@ Only the latest release line receives security fixes:
 
 | Version | Supported |
 | :--- | :--- |
-| `5.0.x` (including `5.0.0-rc.*` pre-releases) | Yes |
-| `< 5.0.0` | No |
+| `5.1.x` | Yes |
+| `< 5.1.0` | No |
 
 ## Reporting a Vulnerability
 

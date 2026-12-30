@@ -25,7 +25,7 @@ go test -list . ./...
 
 # Go 全量并发竞态测试（含内嵌前端）与逐目标模糊冒烟测试
 go test -race -count=1 -tags embedweb ./...
-for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling; do
+for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling ./pkg/agent; do
   for ft in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz'); do
     go test -run='^$' -fuzz="^${ft}\$" -fuzztime=20000x "$pkg"
   done

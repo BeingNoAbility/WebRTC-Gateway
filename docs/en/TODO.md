@@ -16,7 +16,6 @@
 
 ### 1. Mandatory `< v5.2.0` Ratchet Burn-Down Decomposition
 
-- **`TD-DOCS-01` (`< v5.2.0` Ratchet Burn-Down) Decompose Config Generator `docs/.vitepress/theme/config-generator/generator.mjs` (2,203 SLOC) and `ConfigGenerator.vue` (2,311 SLOC)**: Split the 892 SLOC / Cog 463 `generateConfigBundle` into validation, YAML/CLI rendering, reverse-proxy templates, and Compose/systemd builders, and extract focused child components from `ConfigGenerator.vue`.
 - **`TD-FE-02` (`< v5.2.0` Ratchet Burn-Down) Decompose `web/src/sw/session_registry.ts` (1,732 SLOC)**: Extract `enter_nonce_store.ts`, `download_token_store.ts`, `child_nav_queue.ts`, and `client_pruner.ts` with a shared bounded TTL eviction helper.
 - **`TD-FE-03` (`< v5.2.0` Ratchet Burn-Down) Decompose patch files (`object_embed_patch.ts`, `cookie_patch.ts`, `nav_patch.ts`, plus over-limit functions in `child_iframe_patch.ts`) and 8 legacy `> 2,000` SLOC JS test files**: Extract focused sub-modules (MIME/CSP allowlist, W3C CookieStore polyfill, `ChildRealmBridge` class, and download/form/worker sub-patches) and split the legacy giant test files by domain.
 - **`TD-FE-04` (`< v5.2.0` Ratchet Burn-Down) Decompose `portal/core/bridge.ts`, `portal/portal_controller.ts`, `protocol/mux.ts` (mirroring Go `stream.ts` + `mux.ts`), and over-limit SW/Portal functions**: Bring `bridge.ts`, `portal_controller.ts`, `protocol/mux.ts`, and remaining `.code-ratchet.json` frontend functions within `<= 900` SLOC / `<= 150` SLOC / `Cog <= 45`.

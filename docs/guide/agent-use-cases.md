@@ -88,13 +88,26 @@ Wants=network-online.target
 Type=simple
 User=p2pgw
 Group=p2pgw
+StateDirectory=webrtc-gateway
+StateDirectoryMode=0700
 ExecStart=/usr/local/bin/agent -config /etc/webrtc-gateway/agent-%i.yaml
 Environment=SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret
 Environment=ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-%i.secret
-Restart=always
-RestartSec=3
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=/etc/webrtc-gateway
 ReadWritePaths=/var/lib/webrtc-gateway
 
 [Install]
