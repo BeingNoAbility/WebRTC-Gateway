@@ -218,6 +218,52 @@ function isAsciiOws(ch: string): boolean {
   return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f';
 }
 
+function skipAsciiOws(s: string, start: number): number {
+  let i = start;
+  while (i < s.length && isAsciiOws(s[i])) {
+    i++;
+  }
+  return i;
+}
+
+function skipToNextDispositionParam(cd: string, start: number): number {
+  const n = cd.length;
+  let i = start;
+  let inQuote = false;
+  let escaped = false;
+  while (i < n) {
+    const ch = cd[i];
+    if (inQuote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inQuote = false;
+    } else if (ch === '"') {
+      inQuote = true;
+    } else if (ch === ';') {
+      break;
+    }
+    i++;
+  }
+  return i;
+}
+
+function readQuotedDispositionValue(cd: string, start: number): { value: string; nextIndex: number } {
+  const n = cd.length;
+  let i = start + 1; // consume opening '"'
+  let value = '';
+  while (i < n) {
+    const ch = cd[i++];
+    if (ch === '\\') {
+      value += i < n ? cd[i++] : '\\';
+    } else if (ch === '"') {
+      break;
+    } else {
+      value += ch;
+    }
+  }
+  return { value, nextIndex: skipToNextDispositionParam(cd, i) };
+}
+
 /**
  * Quote-aware RFC 6266 / RFC 9110 `;`-delimited Content-Disposition parameter parser.
  * Ignores `; filename=` / `; filename*=` substrings embedded inside another parameter's
@@ -229,88 +275,27 @@ export function parseContentDispositionParams(cd: string): ContentDispositionPar
   let i = 0;
 
   while (i < n) {
-    if (cd[i] === ';') {
-      i++;
-    }
-    while (i < n && isAsciiOws(cd[i])) {
-      i++;
-    }
+    if (cd[i] === ';') i++;
+    i = skipAsciiOws(cd, i);
     const nameStart = i;
     while (i < n && cd[i] !== ';' && cd[i] !== '=' && cd[i] !== '"' && !isAsciiOws(cd[i])) {
       i++;
     }
     const rawName = cd.slice(nameStart, i);
-    while (i < n && isAsciiOws(cd[i])) {
-      i++;
-    }
+    i = skipAsciiOws(cd, i);
     if (i >= n || cd[i] !== '=') {
-      let inQuote = false;
-      let escaped = false;
-      while (i < n) {
-        const ch = cd[i];
-        if (inQuote) {
-          if (escaped) escaped = false;
-          else if (ch === '\\') escaped = true;
-          else if (ch === '"') inQuote = false;
-        } else if (ch === '"') {
-          inQuote = true;
-        } else if (ch === ';') {
-          break;
-        }
-        i++;
-      }
+      i = skipToNextDispositionParam(cd, i);
       continue;
     }
-    i++; // consume '='
-    while (i < n && isAsciiOws(cd[i])) {
-      i++;
-    }
+    i = skipAsciiOws(cd, i + 1); // consume '='
     const valStart = i;
-    let value = '';
+    let value: string;
     if (i < n && cd[i] === '"') {
-      i++; // consume opening '"'
-      while (i < n) {
-        const ch = cd[i++];
-        if (ch === '\\') {
-          if (i < n) value += cd[i++];
-          else value += '\\';
-        } else if (ch === '"') {
-          break;
-        } else {
-          value += ch;
-        }
-      }
-      let inQuote = false;
-      let escaped = false;
-      while (i < n) {
-        const ch = cd[i];
-        if (inQuote) {
-          if (escaped) escaped = false;
-          else if (ch === '\\') escaped = true;
-          else if (ch === '"') inQuote = false;
-        } else if (ch === '"') {
-          inQuote = true;
-        } else if (ch === ';') {
-          break;
-        }
-        i++;
-      }
+      const parsed = readQuotedDispositionValue(cd, i);
+      value = parsed.value;
+      i = parsed.nextIndex;
     } else {
-      let inQuote = false;
-      let escaped = false;
-      while (i < n) {
-        const ch = cd[i];
-        if (inQuote) {
-          if (escaped) escaped = false;
-          else if (ch === '\\') escaped = true;
-          else if (ch === '"') inQuote = false;
-        } else if (ch === '"') {
-          inQuote = true;
-        } else if (ch === ';') {
-          break;
-        }
-        i++;
-      }
+      i = skipToNextDispositionParam(cd, i);
       value = trimAscii(cd.slice(valStart, i));
     }
     const end = i;
@@ -532,32 +517,28 @@ export function sanitizeResponseHeaderValue(name: string, value: string): string
   return out;
 }
 
-export function buildSafeResponseHeaders(
-  fields: HeaderField[],
-  opts: {
-    stripContentLength: boolean;
-    stripContentEncoding?: boolean;
-    stripEtag?: boolean;
-    stripXFrameOptions?: boolean;
-    rewriteCsp?: boolean;
-    forWorker?: boolean;
-    frameAncestorsOrigin?: string;
-    originAgentCluster?: boolean;
-    swOrigin?: string;
-    backendOrigin?: string;
-    geckoSwScriptUrl?: string;
-  }
-): {
-  headers: Headers;
-  preserveFileSandboxCSP: boolean;
-  blocksSubframes: boolean;
-  scriptNonce?: string;
+interface SafeResponseHeadersOpts {
+  stripContentLength: boolean;
+  stripContentEncoding?: boolean;
+  stripEtag?: boolean;
+  stripXFrameOptions?: boolean;
+  rewriteCsp?: boolean;
+  forWorker?: boolean;
+  frameAncestorsOrigin?: string;
+  originAgentCluster?: boolean;
+  swOrigin?: string;
+  backendOrigin?: string;
+  geckoSwScriptUrl?: string;
+}
+
+function collectSpecialResponseHeaders(fields: HeaderField[]): {
+  cspValues: string[];
+  contentTypeValues: string[];
+  contentDispositionValues: string[];
 } {
-  const headers = new Headers();
   const cspValues: string[] = [];
   const contentTypeValues: string[] = [];
   const contentDispositionValues: string[] = [];
-
   for (const f of fields) {
     const k = f.name.toLowerCase();
     if (k === 'content-security-policy') {
@@ -568,68 +549,117 @@ export function buildSafeResponseHeaders(
       contentDispositionValues.push(f.value);
     }
   }
+  return { cspValues, contentTypeValues, contentDispositionValues };
+}
+
+function shouldSkipAppResponseHeader(
+  lowerName: string,
+  stripContentLength: boolean,
+  stripXfo: boolean,
+  stripCE: boolean,
+  stripEtag: boolean
+): boolean {
+  if (STRIPPED_FOR_APP_HEADERS.has(lowerName)) return true;
+  if (stripXfo && lowerName === 'x-frame-options') return true;
+  if (stripContentLength && lowerName === 'content-length') return true;
+  if (stripCE && lowerName === 'content-encoding') return true;
+  if (stripEtag && lowerName === 'etag') return true;
+  return false;
+}
+
+function appendProcessedCspHeader(
+  headers: Headers,
+  rawValue: string,
+  opts: SafeResponseHeadersOpts,
+  ctx: {
+    shouldRewriteCsp: boolean;
+    preserveFileSandboxCSP: boolean;
+    isHttpSw: boolean;
+    allowObjectBlobSynthesis: boolean;
+    scriptNonce: string | undefined;
+  }
+): void {
+  const cleanCsp = stripHeaderControlChars(rawValue);
+  if (!ctx.shouldRewriteCsp) {
+    headers.append('content-security-policy', sanitizeResponseHeaderValue('content-security-policy', cleanCsp));
+    return;
+  }
+  if (ctx.preserveFileSandboxCSP) {
+    const stripped = stripFrameAncestorsFromSandboxCsp(cleanCsp, ctx.isHttpSw);
+    if (stripped) {
+      headers.append('content-security-policy', sanitizeResponseHeaderValue('content-security-policy', stripped));
+    }
+    return;
+  }
+  const rewritten = rewriteUpstreamCsp(cleanCsp, {
+    swOrigin: opts.swOrigin,
+    backendOrigin: opts.backendOrigin,
+    preferredNonce: ctx.scriptNonce,
+    forWorker: opts.forWorker,
+    allowObjectBlobSynthesis: ctx.allowObjectBlobSynthesis,
+    geckoSwScriptUrl: opts.geckoSwScriptUrl,
+  });
+  if (rewritten.scriptNonce && !ctx.scriptNonce) {
+    ctx.scriptNonce = rewritten.scriptNonce;
+  }
+  if (rewritten.policy) {
+    headers.append(
+      'content-security-policy',
+      sanitizeResponseHeaderValue('content-security-policy', rewritten.policy)
+    );
+  }
+}
+
+export function buildSafeResponseHeaders(
+  fields: HeaderField[],
+  opts: SafeResponseHeadersOpts
+): {
+  headers: Headers;
+  preserveFileSandboxCSP: boolean;
+  blocksSubframes: boolean;
+  scriptNonce?: string;
+} {
+  const headers = new Headers();
+  const { cspValues, contentTypeValues, contentDispositionValues } =
+    collectSpecialResponseHeaders(fields);
   const sandboxInfo = analyzeSandboxCsp(cspValues);
   const preserveFileSandboxCSP = sandboxInfo.blocksSameOriginScripts;
-  const isHttpSw = Boolean(opts.swOrigin && opts.swOrigin.startsWith('http://'));
-
+  const shouldRewriteCsp = opts.rewriteCsp !== false;
   const stripCE = opts.stripContentEncoding ?? opts.stripContentLength;
   const stripEtag = opts.stripEtag ?? opts.stripContentLength;
   const stripXfo = opts.stripXFrameOptions ?? Boolean(opts.frameAncestorsOrigin);
-  const shouldRewriteCsp = opts.rewriteCsp !== false;
+
   // Pre-scan all upstream CSP headers for an existing reusable script nonce so multi-header
   // policies are completely order-independent, and suppress object-src/frame-src blob:
   // synthesis across all policies whenever any sibling policy blocks same-origin objects.
-  let scriptNonce: string | undefined =
-    shouldRewriteCsp && !preserveFileSandboxCSP
-      ? extractPreferredCspNonce(cspValues, Boolean(opts.forWorker))
-      : undefined;
-  const allowObjectBlobSynthesis =
-    !opts.forWorker &&
-    !anyPolicyBlocksSameOriginObjects(cspValues, {
-      swOrigin: opts.swOrigin,
-      backendOrigin: opts.backendOrigin,
-    });
+  const cspCtx = {
+    shouldRewriteCsp,
+    preserveFileSandboxCSP,
+    isHttpSw: Boolean(opts.swOrigin && opts.swOrigin.startsWith('http://')),
+    allowObjectBlobSynthesis:
+      !opts.forWorker &&
+      !anyPolicyBlocksSameOriginObjects(cspValues, {
+        swOrigin: opts.swOrigin,
+        backendOrigin: opts.backendOrigin,
+      }),
+    scriptNonce:
+      shouldRewriteCsp && !preserveFileSandboxCSP
+        ? extractPreferredCspNonce(cspValues, Boolean(opts.forWorker))
+        : undefined,
+  };
 
   for (const f of fields) {
     const k = f.name.toLowerCase();
-    if (STRIPPED_FOR_APP_HEADERS.has(k)) continue;
-    if (stripXfo && k === 'x-frame-options') continue;
-    if (opts.stripContentLength && k === 'content-length') continue;
-    if (stripCE && k === 'content-encoding') continue;
-    if (stripEtag && k === 'etag') continue;
-
-    if (k === 'content-security-policy') {
-      const cleanCsp = stripHeaderControlChars(f.value);
-      if (!shouldRewriteCsp) {
-        headers.append(k, sanitizeResponseHeaderValue(k, cleanCsp));
-      } else if (preserveFileSandboxCSP) {
-        const stripped = stripFrameAncestorsFromSandboxCsp(cleanCsp, isHttpSw);
-        if (stripped) {
-          headers.append(k, sanitizeResponseHeaderValue(k, stripped));
-        }
-      } else {
-        const rewritten = rewriteUpstreamCsp(cleanCsp, {
-          swOrigin: opts.swOrigin,
-          backendOrigin: opts.backendOrigin,
-          preferredNonce: scriptNonce,
-          forWorker: opts.forWorker,
-          allowObjectBlobSynthesis,
-          geckoSwScriptUrl: opts.geckoSwScriptUrl,
-        });
-        if (rewritten.scriptNonce && !scriptNonce) {
-          scriptNonce = rewritten.scriptNonce;
-        }
-        if (rewritten.policy) {
-          headers.append(k, sanitizeResponseHeaderValue(k, rewritten.policy));
-        }
-      }
+    if (shouldSkipAppResponseHeader(k, opts.stripContentLength, stripXfo, stripCE, stripEtag)) {
       continue;
     }
-
+    if (k === 'content-security-policy') {
+      appendProcessedCspHeader(headers, f.value, opts, cspCtx);
+      continue;
+    }
     if (k === 'content-type' || k === 'content-disposition') {
       continue;
     }
-
     const safeVal = sanitizeResponseHeaderValue(k, f.value);
     if (SINGLE_VALUE_RESPONSE_HEADERS.has(k)) {
       headers.set(k, safeVal);
@@ -669,7 +699,7 @@ export function buildSafeResponseHeaders(
     headers,
     preserveFileSandboxCSP,
     blocksSubframes: sandboxInfo.blocksSubframes,
-    scriptNonce,
+    scriptNonce: cspCtx.scriptNonce,
   };
 }
 

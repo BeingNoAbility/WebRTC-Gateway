@@ -91,44 +91,212 @@ export function createServiceWorkerRuntime(
     event.waitUntil(swScope.clients.claim());
   }
 
+  function postAndClosePort(port: MessagePort | undefined, payload: unknown): void {
+    if (!port) return;
+    try {
+      port.postMessage(payload);
+    } catch {
+      // ignore
+    }
+    try {
+      port.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function notifyEvictedClientIfLive(clientId: string): Promise<boolean> {
+    if (!clientId) return false;
+    const liveCaller = await registry.isLiveNestedAppClient(swScope, clientId);
+    if (!liveCaller) return false;
+    try {
+      liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+
+  function handleAttachPortMessage(
+    event: ExtendableMessageEvent,
+    data: Record<string, unknown>
+  ): void {
+    const port = event.ports?.[0];
+    const ackPort = event.ports?.[1];
+    if (
+      !isBridgeWindowSource(event.source) ||
+      !port ||
+      typeof data.tabId !== 'string' ||
+      !data.tabId ||
+      typeof data.portalOrigin !== 'string' ||
+      !data.portalOrigin ||
+      !isBackendMeta(data.meta)
+    ) {
+      port?.close();
+      postAndClosePort(ackPort, { type: 'SW_ATTACH_ACK', ok: false });
+      return;
+    }
+    const attached = registry.attachPort(data.tabId, data.portalOrigin, data.meta, port);
+    postAndClosePort(ackPort, { type: 'SW_ATTACH_ACK', ok: attached });
+    if (attached) {
+      event.waitUntil(registry.pruneDeadSessions(swScope, data.tabId).catch(() => {}));
+    }
+  }
+
+  function handleWsOpenMessage(
+    event: ExtendableMessageEvent,
+    data: Record<string, unknown>,
+    clientId: string
+  ): void {
+    const wsPort = event.ports?.[0];
+    if (!wsPort) return;
+    const target = typeof data.target === 'string' ? data.target : '';
+    const protocols = Array.isArray(data.protocols)
+      ? data.protocols.filter((p): p is string => typeof p === 'string').slice(0, 16)
+      : [];
+    const inlineMutations = Array.isArray(data.mutations)
+      ? data.mutations.filter(isClientCookieMutation)
+      : [];
+    const inlineSeq =
+      typeof data.seq === 'number' && Number.isFinite(data.seq) ? data.seq : undefined;
+
+    if (!target || !target.startsWith('/')) {
+      postAndClosePort(wsPort, { type: 'WS_ERROR', message: 'Invalid WebSocket target' });
+      return;
+    }
+
+    event.waitUntil(
+      (async () => {
+        await registry.pruneDeadClientWebSockets(swScope);
+        const bound = registry.getBoundSession(clientId, '');
+        if (!bound) {
+          await notifyEvictedClientIfLive(clientId);
+          postAndClosePort(wsPort, {
+            type: 'WS_ERROR',
+            message: 'Forbidden: unbound WebSocket client',
+          });
+          return;
+        }
+
+        if (!bound.port || !(await registry.pingBridgePort(bound, BRIDGE_PING_TIMEOUT_MS))) {
+          registry.evictDeadPort(bound.tabId, bound.port);
+          await notifyEvictedClientIfLive(clientId);
+          postAndClosePort(wsPort, {
+            type: 'WS_ERROR',
+            message: 'P2P Gateway session unavailable',
+          });
+          return;
+        }
+
+        const cookieBatch = bound.cookieMirror.prepareOutboundBatch(inlineMutations);
+        const wsId = `ws_${Date.now().toString(36)}_${(++wsSeq).toString(36)}`;
+        registry.registerClientWebSocket(bound, clientId, wsId);
+
+        try {
+          bound.port.postMessage(
+            {
+              type: 'TUNNEL_WS_OPEN',
+              wsId,
+              tabId: bound.tabId,
+              target,
+              protocols,
+              fetchCtx: FetchCtxFlag.SAME_ORIGIN_CLIENT,
+              cookieMutations: cookieBatch.mutations,
+            },
+            [wsPort]
+          );
+        } catch {
+          registry.unregisterClientWebSocket(bound, wsId);
+          registry.evictDeadPort(bound.tabId, bound.port);
+          postAndClosePort(wsPort, { type: 'WS_ERROR', message: 'Bridge port closed' });
+          return;
+        }
+        const inlineDeltas = cookieBatch.commit({ clientId, seq: inlineSeq });
+        if (inlineDeltas.length > 0) {
+          await broadcastCookieDeltas(swScope, bound, clientId, inlineDeltas).catch(() => {});
+        }
+      })()
+    );
+  }
+
+  function handlePrepareDownloadMessage(
+    event: ExtendableMessageEvent,
+    data: Record<string, unknown>,
+    clientId: string
+  ): void {
+    const replyPort = event.ports?.[0];
+    const target = typeof data.target === 'string' ? data.target : '';
+    const filename = typeof data.filename === 'string' ? data.filename : '';
+    const session = clientId ? registry.getBoundSession(clientId, '') : null;
+    if (session) {
+      const token = registry.registerDownloadToken(session.tabId, target, filename);
+      postAndClosePort(replyPort, token ? { ok: true, token } : { ok: false });
+      return;
+    }
+    event.waitUntil(
+      (async () => {
+        const evicted =
+          registry.getActiveSessionCount() === 0
+            ? await notifyEvictedClientIfLive(clientId)
+            : false;
+        postAndClosePort(replyPort, { ok: false, evicted });
+      })()
+    );
+  }
+
+  function handleCookieMutateMessage(
+    event: ExtendableMessageEvent,
+    data: Record<string, unknown>,
+    clientId: string
+  ): void {
+    const rawMuts = Array.isArray(data.mutations)
+      ? data.mutations.filter(isClientCookieMutation)
+      : [];
+    const seq = typeof data.seq === 'number' ? data.seq : undefined;
+    const ackPort = event.ports?.[0];
+
+    event.waitUntil(
+      (async () => {
+        const session = registry.getBoundSession(clientId, '');
+        if (!session) {
+          try {
+            ackPort?.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        let applied = true;
+        if (rawMuts.length > 0) {
+          if (
+            clientId &&
+            typeof seq === 'number' &&
+            seq > 0 &&
+            session.cookieMirror.isStaleClientSeq(clientId, seq)
+          ) {
+            applied = false;
+          } else {
+            const deltas = session.cookieMirror.applyClientMutations(rawMuts, {
+              clientId,
+              seq,
+              queueForUpstream: true,
+            });
+            if (deltas.length > 0) {
+              await broadcastCookieDeltas(swScope, session, clientId, deltas);
+            }
+          }
+        }
+        postAndClosePort(ackPort, { type: 'COOKIE_MUTATE_ACK', seq, applied });
+      })()
+    );
+  }
+
   function handleMessage(event: ExtendableMessageEvent): void {
     const data = event.data;
     if (!isRecord(data) || typeof data.type !== 'string') return;
 
     if (data.type === 'SW_ATTACH_PORT') {
-      const port = event.ports?.[0];
-      const ackPort = event.ports?.[1];
-      const sendAck = (ok: boolean) => {
-        if (!ackPort) return;
-        try {
-          ackPort.postMessage({ type: 'SW_ATTACH_ACK', ok });
-        } catch {
-          // ignore
-        }
-        try {
-          ackPort.close();
-        } catch {
-          // ignore
-        }
-      };
-      if (
-        !isBridgeWindowSource(event.source) ||
-        !port ||
-        typeof data.tabId !== 'string' ||
-        !data.tabId ||
-        typeof data.portalOrigin !== 'string' ||
-        !data.portalOrigin ||
-        !isBackendMeta(data.meta)
-      ) {
-        port?.close();
-        sendAck(false);
-        return;
-      }
-      const attached = registry.attachPort(data.tabId, data.portalOrigin, data.meta, port);
-      sendAck(attached);
-      if (attached) {
-        event.waitUntil(registry.pruneDeadSessions(swScope, data.tabId).catch(() => {}));
-      }
+      handleAttachPortMessage(event, data);
       return;
     }
 
@@ -137,256 +305,63 @@ export function createServiceWorkerRuntime(
         ? (event.source as Client).id
         : '';
 
-    if (data.type === 'SW_WS_OPEN') {
-      const wsPort = event.ports?.[0];
-      if (!wsPort) return;
-      const target = typeof data.target === 'string' ? data.target : '';
-      const protocols = Array.isArray(data.protocols)
-        ? data.protocols.filter((p): p is string => typeof p === 'string').slice(0, 16)
-        : [];
-      const inlineMutations = Array.isArray(data.mutations)
-        ? data.mutations.filter(isClientCookieMutation)
-        : [];
-      const inlineSeq =
-        typeof data.seq === 'number' && Number.isFinite(data.seq) ? data.seq : undefined;
+    switch (data.type) {
+      case 'SW_WS_OPEN':
+        handleWsOpenMessage(event, data, clientId);
+        return;
 
-      if (!target || !target.startsWith('/')) {
-        try {
-          wsPort.postMessage({ type: 'WS_ERROR', message: 'Invalid WebSocket target' });
-        } catch {
-          // ignore
+      case 'P2P_SW_KEEPALIVE':
+        // Standard ExtendableMessageEvent resets the browser's ~30s idle SW termination timer
+        // while WebSocket-driven SPAs run without HTTP fetches. Never emit P2P_SW_EVICTED here
+        // so an active page reading cached state / direct WS isn't prematurely torn down.
+        if (clientId && registry.isBoundClient(clientId)) {
+          event.waitUntil(Promise.resolve());
         }
-        wsPort.close();
+        return;
+
+      case 'P2P_EXPECT_NAV':
+        registry.markExpectedRootNav(clientId);
+        return;
+
+      case 'P2P_NAV_SETTLED':
+        registry.clearExpectedRootNav(clientId);
+        return;
+
+      case 'SW_PREPARE_DOWNLOAD':
+        handlePrepareDownloadMessage(event, data, clientId);
+        return;
+
+      case 'SW_EXPECT_CHILD_NAV': {
+        const target = typeof data.target === 'string' ? data.target : '';
+        const method = typeof data.method === 'string' ? data.method : 'GET';
+        const ok = registry.registerChildNavExpectation(
+          clientId,
+          target,
+          method,
+          data.sameFrame === true
+        );
+        postAndClosePort(event.ports?.[0], { ok });
         return;
       }
 
-      event.waitUntil(
-        (async () => {
-          await registry.pruneDeadClientWebSockets(swScope);
-          const bound = registry.getBoundSession(clientId, '');
-          if (!bound) {
-            if (clientId) {
-              const liveCaller = await registry.isLiveNestedAppClient(swScope, clientId);
-              if (liveCaller) {
-                try {
-                  liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
-                } catch {
-                  // ignore
-                }
-              }
-            }
-            try {
-              wsPort.postMessage({
-                type: 'WS_ERROR',
-                message: 'Forbidden: unbound WebSocket client',
-              });
-            } catch {
-              // ignore
-            }
-            wsPort.close();
-            return;
-          }
-
-          if (!bound.port || !(await registry.pingBridgePort(bound, BRIDGE_PING_TIMEOUT_MS))) {
-            registry.evictDeadPort(bound.tabId, bound.port);
-            const liveCaller = await registry.isLiveNestedAppClient(swScope, clientId);
-            if (liveCaller) {
-              try {
-                liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
-              } catch {
-                // ignore
-              }
-            }
-            try {
-              wsPort.postMessage({
-                type: 'WS_ERROR',
-                message: 'P2P Gateway session unavailable',
-              });
-            } catch {
-              // ignore
-            }
-            wsPort.close();
-            return;
-          }
-
-          const cookieBatch = bound.cookieMirror.prepareOutboundBatch(inlineMutations);
-          const wsId = `ws_${Date.now().toString(36)}_${(++wsSeq).toString(36)}`;
-          registry.registerClientWebSocket(bound, clientId, wsId);
-
-          try {
-            bound.port.postMessage(
-              {
-                type: 'TUNNEL_WS_OPEN',
-                wsId,
-                tabId: bound.tabId,
-                target,
-                protocols,
-                fetchCtx: FetchCtxFlag.SAME_ORIGIN_CLIENT,
-                cookieMutations: cookieBatch.mutations,
-              },
-              [wsPort]
-            );
-          } catch {
-            registry.unregisterClientWebSocket(bound, wsId);
-            registry.evictDeadPort(bound.tabId, bound.port);
-            try {
-              wsPort.postMessage({ type: 'WS_ERROR', message: 'Bridge port closed' });
-            } catch {
-              // ignore
-            }
-            wsPort.close();
-            return;
-          }
-          const inlineDeltas = cookieBatch.commit({ clientId, seq: inlineSeq });
-          if (inlineDeltas.length > 0) {
-            await broadcastCookieDeltas(swScope, bound, clientId, inlineDeltas).catch(() => {});
-          }
-        })()
-      );
-      return;
-    }
-
-    if (data.type === 'P2P_SW_KEEPALIVE') {
-      // Standard ExtendableMessageEvent resets the browser's ~30s idle SW termination timer
-      // while WebSocket-driven SPAs run without HTTP fetches. Never emit P2P_SW_EVICTED here
-      // so an active page reading cached state / direct WS isn't prematurely torn down.
-      if (clientId && registry.isBoundClient(clientId)) {
-        event.waitUntil(Promise.resolve());
-      }
-      return;
-    }
-
-    if (data.type === 'P2P_EXPECT_NAV') {
-      registry.markExpectedRootNav(clientId);
-      return;
-    }
-
-    if (data.type === 'P2P_NAV_SETTLED') {
-      registry.clearExpectedRootNav(clientId);
-      return;
-    }
-
-    if (data.type === 'SW_PREPARE_DOWNLOAD') {
-      const replyPort = event.ports?.[0];
-      const target = typeof data.target === 'string' ? data.target : '';
-      const filename = typeof data.filename === 'string' ? data.filename : '';
-      const session = clientId ? registry.getBoundSession(clientId, '') : null;
-      if (session) {
-        const token = registry.registerDownloadToken(session.tabId, target, filename);
-        if (replyPort) {
-          try {
-            replyPort.postMessage(token ? { ok: true, token } : { ok: false });
-            replyPort.close();
-          } catch {
-            // ignore
-          }
-        }
+      case 'SW_REGISTER_BLOB_WORKER':
+        registry.registerBlobWorker(
+          clientId,
+          typeof data.blobUrl === 'string' ? data.blobUrl : '',
+          swScope.location.origin
+        );
         return;
-      }
-      event.waitUntil(
-        (async () => {
-          let evicted = false;
-          if (clientId && registry.getActiveSessionCount() === 0) {
-            const liveCaller = await registry.isLiveNestedAppClient(swScope, clientId);
-            if (liveCaller) {
-              evicted = true;
-              try {
-                liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
-              } catch {
-                // ignore
-              }
-            }
-          }
-          if (replyPort) {
-            try {
-              replyPort.postMessage({ ok: false, evicted });
-              replyPort.close();
-            } catch {
-              // ignore
-            }
-          }
-        })()
-      );
-      return;
-    }
 
-    if (data.type === 'SW_EXPECT_CHILD_NAV') {
-      const replyPort = event.ports?.[0];
-      const target = typeof data.target === 'string' ? data.target : '';
-      const method = typeof data.method === 'string' ? data.method : 'GET';
-      const sameFrame = data.sameFrame === true;
-      const ok = registry.registerChildNavExpectation(clientId, target, method, sameFrame);
-      if (replyPort) {
-        try {
-          replyPort.postMessage({ ok });
-          replyPort.close();
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
+      case 'SW_REGISTER_MODULE_WORKER':
+        registry.registerModuleWorkerHint(
+          clientId,
+          typeof data.target === 'string' ? data.target : ''
+        );
+        return;
 
-    if (data.type === 'SW_REGISTER_BLOB_WORKER') {
-      const blobUrl = typeof data.blobUrl === 'string' ? data.blobUrl : '';
-      registry.registerBlobWorker(clientId, blobUrl, swScope.location.origin);
-      return;
-    }
-
-    if (data.type === 'SW_REGISTER_MODULE_WORKER') {
-      const target = typeof data.target === 'string' ? data.target : '';
-      registry.registerModuleWorkerHint(clientId, target);
-      return;
-    }
-
-    if (data.type === 'SW_COOKIE_MUTATE') {
-      const rawMuts = Array.isArray(data.mutations)
-        ? data.mutations.filter(isClientCookieMutation)
-        : [];
-      const seq = typeof data.seq === 'number' ? data.seq : undefined;
-      const ackPort = event.ports?.[0];
-
-      event.waitUntil(
-        (async () => {
-          const session = registry.getBoundSession(clientId, '');
-          if (!session) {
-            try {
-              ackPort?.close();
-            } catch {
-              // ignore
-            }
-            return;
-          }
-          let applied = true;
-          if (rawMuts.length > 0) {
-            if (
-              clientId &&
-              typeof seq === 'number' &&
-              seq > 0 &&
-              session.cookieMirror.isStaleClientSeq(clientId, seq)
-            ) {
-              applied = false;
-            } else {
-              const deltas = session.cookieMirror.applyClientMutations(rawMuts, {
-                clientId,
-                seq,
-                queueForUpstream: true,
-              });
-              if (deltas.length > 0) {
-                await broadcastCookieDeltas(swScope, session, clientId, deltas);
-              }
-            }
-          }
-          if (ackPort) {
-            try {
-              ackPort.postMessage({ type: 'COOKIE_MUTATE_ACK', seq, applied });
-              ackPort.close();
-            } catch {
-              // ignore
-            }
-          }
-        })()
-      );
+      case 'SW_COOKIE_MUTATE':
+        handleCookieMutateMessage(event, data, clientId);
+        return;
     }
   }
 

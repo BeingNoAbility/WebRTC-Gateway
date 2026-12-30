@@ -337,6 +337,130 @@ export function pipeThroughBoundedDecompression(
     })();
   };
 
+  const ensureDecompressorStarted = async (
+    controller: ReadableStreamDefaultController<Uint8Array>
+  ): Promise<'ready' | 'done'> => {
+    started = true;
+    srcReader = source.getReader();
+    // Peek until first non-empty chunk or clean 0-byte EOF (never feeds 0 bytes to DecompressionStream!).
+    try {
+      while (!cancelled && srcReader) {
+        const { done, value } = await srcReader.read();
+        if (done) {
+          try {
+            srcReader.releaseLock();
+          } catch {
+            // ignore
+          }
+          srcReader = null;
+          controller.close();
+          return 'done';
+        }
+        if (value && value.byteLength > 0) {
+          initDecompressorWithFirstChunk(value);
+          return 'ready';
+        }
+      }
+      return 'ready';
+    } catch (err) {
+      abortAll(err);
+      controller.error(err);
+      return 'done';
+    }
+  };
+
+  const handleDecompReadError = async (
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    err: unknown
+  ): Promise<'retry' | 'done'> => {
+    if (pumpPromise) await pumpPromise.catch(() => {});
+    if (tryStartSyncFlushFallback()) {
+      return 'retry';
+    }
+    const finalErr = hasPumpError ? pumpError : (syncFlushCloseErr ?? err);
+    abortAll(finalErr);
+    controller.error(finalErr);
+    return 'done';
+  };
+
+  const handleDecompEof = async (
+    controller: ReadableStreamDefaultController<Uint8Array>
+  ): Promise<'retry' | 'done'> => {
+    if (pumpPromise) await pumpPromise.catch(() => {});
+    if (hasPumpError) {
+      const err = pumpError;
+      abortAll(err);
+      controller.error(err);
+      return 'done';
+    }
+    if (tryStartSyncFlushFallback()) {
+      return 'retry';
+    }
+    if (syncFlushCloseFailed) {
+      const err = syncFlushCloseErr ?? new Error('truncated gzip stream');
+      abortAll(err);
+      controller.error(err);
+      return 'done';
+    }
+    if (syncFlushFallbackActive && skipFallbackBytes > 0) {
+      const err = new Error('sync-flush gzip replay produced fewer bytes than already emitted');
+      abortAll(err);
+      controller.error(err);
+      return 'done';
+    }
+    if (pendingFallbackChunk) {
+      const lastChunk = pendingFallbackChunk;
+      pendingFallbackChunk = null;
+      controller.enqueue(lastChunk);
+    }
+    replayChunks = null;
+    replayBytes = 0;
+    controller.close();
+    return 'done';
+  };
+
+  const processDecompChunk = (
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    value: Uint8Array
+  ): boolean => {
+    let emitChunk = value;
+    if (syncFlushFallbackActive && skipFallbackBytes > 0) {
+      if (emitChunk.byteLength <= skipFallbackBytes) {
+        skipFallbackBytes -= emitChunk.byteLength;
+        return false;
+      }
+      emitChunk = emitChunk.subarray(skipFallbackBytes);
+      skipFallbackBytes = 0;
+    }
+    totalOut += emitChunk.byteLength;
+    if (totalOut > maxOut) {
+      const err = new Error('decompressed response exceeded maximum allowed size');
+      abortAll(err);
+      controller.error(err);
+      return true;
+    }
+    if (totalOut >= minOut && totalIn > 0 && totalOut / totalIn > maxRatio) {
+      const err = new Error('decompression bomb detected (expansion ratio exceeded)');
+      abortAll(err);
+      controller.error(err);
+      return true;
+    }
+    if (syncFlushFallbackActive) {
+      // Hold back 1 chunk during deflate-raw verification so forged bad-CRC32 streams with
+      // trailing 00 00 ff ff ISIZE fail on ERR_TRAILING_JUNK_AFTER_STREAM_END with 0 bytes leaked.
+      if (pendingFallbackChunk === null) {
+        pendingFallbackChunk = emitChunk;
+        return false;
+      }
+      const readyChunk = pendingFallbackChunk;
+      pendingFallbackChunk = emitChunk;
+      controller.enqueue(readyChunk);
+      return true;
+    }
+    controller.enqueue(emitChunk);
+    return true;
+  };
+
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (hasPumpError) {
@@ -349,35 +473,9 @@ export function pipeThroughBoundedDecompression(
         controller.close();
         return;
       }
-      if (!started) {
-        started = true;
-        srcReader = source.getReader();
-        // Peek until first non-empty chunk or clean 0-byte EOF (never feeds 0 bytes to DecompressionStream!).
-        try {
-          while (!cancelled && srcReader) {
-            const { done, value } = await srcReader.read();
-            if (done) {
-              try {
-                srcReader.releaseLock();
-              } catch {
-                // ignore
-              }
-              srcReader = null;
-              controller.close();
-              return;
-            }
-            if (value && value.byteLength > 0) {
-              initDecompressorWithFirstChunk(value);
-              break;
-            }
-          }
-        } catch (err) {
-          abortAll(err);
-          controller.error(err);
-          return;
-        }
+      if (!started && (await ensureDecompressorStarted(controller)) !== 'ready') {
+        return;
       }
-
       if (hasPumpError) {
         const err = pumpError;
         abortAll(err);
@@ -394,88 +492,15 @@ export function pipeThroughBoundedDecompression(
         try {
           readRes = await decompReader.read();
         } catch (err) {
-          if (pumpPromise) await pumpPromise.catch(() => {});
-          if (tryStartSyncFlushFallback()) {
-            continue;
-          }
-          const finalErr = hasPumpError ? pumpError : (syncFlushCloseErr ?? err);
-          abortAll(finalErr);
-          controller.error(finalErr);
+          if ((await handleDecompReadError(controller, err)) === 'retry') continue;
           return;
         }
-        const { done, value } = readRes;
-        if (done) {
-          if (pumpPromise) await pumpPromise.catch(() => {});
-          if (hasPumpError) {
-            const err = pumpError;
-            abortAll(err);
-            controller.error(err);
-            return;
-          }
-          if (tryStartSyncFlushFallback()) {
-            continue;
-          }
-          if (syncFlushCloseFailed) {
-            const err = syncFlushCloseErr ?? new Error('truncated gzip stream');
-            abortAll(err);
-            controller.error(err);
-            return;
-          }
-          if (syncFlushFallbackActive && skipFallbackBytes > 0) {
-            const err = new Error('sync-flush gzip replay produced fewer bytes than already emitted');
-            abortAll(err);
-            controller.error(err);
-            return;
-          }
-          if (pendingFallbackChunk) {
-            const lastChunk = pendingFallbackChunk;
-            pendingFallbackChunk = null;
-            controller.enqueue(lastChunk);
-          }
-          replayChunks = null;
-          replayBytes = 0;
-          controller.close();
+        if (readRes.done) {
+          if ((await handleDecompEof(controller)) === 'retry') continue;
           return;
         }
-        if (!value || value.byteLength === 0) {
-          continue;
-        }
-        let emitChunk = value;
-        if (syncFlushFallbackActive && skipFallbackBytes > 0) {
-          if (emitChunk.byteLength <= skipFallbackBytes) {
-            skipFallbackBytes -= emitChunk.byteLength;
-            continue;
-          }
-          emitChunk = emitChunk.subarray(skipFallbackBytes);
-          skipFallbackBytes = 0;
-        }
-        totalOut += emitChunk.byteLength;
-        if (totalOut > maxOut) {
-          const err = new Error('decompressed response exceeded maximum allowed size');
-          abortAll(err);
-          controller.error(err);
-          return;
-        }
-        if (totalOut >= minOut && totalIn > 0 && totalOut / totalIn > maxRatio) {
-          const err = new Error('decompression bomb detected (expansion ratio exceeded)');
-          abortAll(err);
-          controller.error(err);
-          return;
-        }
-        if (syncFlushFallbackActive) {
-          // Hold back 1 chunk during deflate-raw verification so forged bad-CRC32 streams with
-          // trailing 00 00 ff ff ISIZE fail on ERR_TRAILING_JUNK_AFTER_STREAM_END with 0 bytes leaked.
-          if (pendingFallbackChunk === null) {
-            pendingFallbackChunk = emitChunk;
-            continue;
-          }
-          const readyChunk = pendingFallbackChunk;
-          pendingFallbackChunk = emitChunk;
-          controller.enqueue(readyChunk);
-          return;
-        }
-        controller.enqueue(emitChunk);
-        return;
+        if (!readRes.value || readRes.value.byteLength === 0) continue;
+        if (processDecompChunk(controller, readRes.value)) return;
       }
     },
     cancel(reason) {

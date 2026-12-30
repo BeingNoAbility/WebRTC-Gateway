@@ -53,13 +53,56 @@ export function toAsciiLower(s: string): string {
  *   and prevents fallback to later `charset` params or earlier `Content-Type` headers, whereas
  *   bare unquoted empty `charset=;` does not latch.
  */
+function skipParamDelims(raw: string, start: number): number {
+  let i = start;
+  while (i < raw.length && (raw[i] === ';' || ASCII_WS_CHAR_RE.test(raw[i]))) {
+    i++;
+  }
+  return i;
+}
+
+function skipAsciiWs(raw: string, start: number): number {
+  let i = start;
+  while (i < raw.length && ASCII_WS_CHAR_RE.test(raw[i])) {
+    i++;
+  }
+  return i;
+}
+
+function readQuotedParamValue(raw: string, start: number): { value: string; nextIndex: number } {
+  const n = raw.length;
+  let i = start + 1; // consume opening '"'
+  let value = '';
+  while (i < n) {
+    const ch = raw[i++];
+    if (ch === '\\') {
+      value += i < n ? raw[i++] : '\\';
+    } else if (ch === '"') {
+      break;
+    } else {
+      value += ch;
+    }
+  }
+  while (i < n && raw[i] !== ';') {
+    i++;
+  }
+  return { value, nextIndex: i };
+}
+
+function readUnquotedParamValue(raw: string, start: number): { value: string; nextIndex: number } {
+  const n = raw.length;
+  let i = start;
+  while (i < n && raw[i] !== ';') {
+    i++;
+  }
+  return { value: trimAscii(raw.slice(start, i)), nextIndex: i };
+}
+
 function parseCharsetParam(rawParams: string): { latched: boolean; value: string } {
   let i = 0;
   const n = rawParams.length;
   while (i < n) {
-    while (i < n && (rawParams[i] === ';' || ASCII_WS_CHAR_RE.test(rawParams[i]))) {
-      i++;
-    }
+    i = skipParamDelims(rawParams, i);
     if (i >= n) break;
     const nameStart = i;
     while (i < n && rawParams[i] !== '=' && rawParams[i] !== ';') {
@@ -69,47 +112,21 @@ function parseCharsetParam(rawParams: string): { latched: boolean; value: string
     if (i >= n || rawParams[i] === ';') {
       continue;
     }
-    i++; // consume '='
-    while (i < n && ASCII_WS_CHAR_RE.test(rawParams[i])) {
-      i++;
+    i = skipAsciiWs(rawParams, i + 1); // consume '=' and optional whitespace
+    const wasQuoted = i < n && rawParams[i] === '"';
+    const parsed = wasQuoted
+      ? readQuotedParamValue(rawParams, i)
+      : readUnquotedParamValue(rawParams, i);
+    i = parsed.nextIndex;
+    if (name !== 'charset') {
+      continue;
     }
-    let value = '';
-    let wasQuoted = false;
-    if (i < n && rawParams[i] === '"') {
-      wasQuoted = true;
-      i++; // consume opening '"'
-      while (i < n) {
-        const ch = rawParams[i++];
-        if (ch === '\\') {
-          if (i < n) {
-            value += rawParams[i++];
-          } else {
-            value += '\\';
-          }
-        } else if (ch === '"') {
-          break;
-        } else {
-          value += ch;
-        }
-      }
-      while (i < n && rawParams[i] !== ';') {
-        i++;
-      }
-    } else {
-      const valStart = i;
-      while (i < n && rawParams[i] !== ';') {
-        i++;
-      }
-      value = trimAscii(rawParams.slice(valStart, i));
-    }
-    if (name === 'charset') {
-      const trimmedVal = trimAscii(value);
-      if (wasQuoted || trimmedVal !== '') {
-        return {
-          latched: true,
-          value: trimmedVal && MIME_TOKEN_RE.test(trimmedVal) ? trimmedVal : '',
-        };
-      }
+    const trimmedVal = trimAscii(parsed.value);
+    if (wasQuoted || trimmedVal !== '') {
+      return {
+        latched: true,
+        value: trimmedVal && MIME_TOKEN_RE.test(trimmedVal) ? trimmedVal : '',
+      };
     }
   }
   return { latched: false, value: '' };
@@ -153,6 +170,97 @@ export function splitHeaderOutsideQuotes(raw: string): { parts: string[]; balanc
   return { parts, balanced: !inQuote };
 }
 
+interface ParsedMimeSegment {
+  essence: string;
+  rawParams: string;
+  parsedCs: { latched: boolean; value: string };
+}
+
+function parseConcreteMimeSegment(rawPart: string, partBalanced: boolean): ParsedMimeSegment | null {
+  const seg = trimAscii(rawPart);
+  if (!seg) return null;
+  const semi = seg.indexOf(';');
+  const essenceRaw = trimAscii(semi >= 0 ? seg.slice(0, semi) : seg);
+  const slash = essenceRaw.indexOf('/');
+  if (slash <= 0 || slash !== essenceRaw.lastIndexOf('/')) return null;
+  const type = essenceRaw.slice(0, slash);
+  const subtype = essenceRaw.slice(slash + 1);
+  if (!MIME_TOKEN_RE.test(type) || !MIME_TOKEN_RE.test(subtype)) return null;
+  const essence = `${type.toLowerCase()}/${subtype.toLowerCase()}`;
+  // WHATWG Fetch §4.6: skip `*/*` when extracting effective MIME type.
+  if (essence === '*/*') return null;
+  const charsetParams = semi >= 0 ? seg.slice(semi) : '';
+  return {
+    essence,
+    rawParams: semi >= 0 && partBalanced ? seg.slice(semi) : '',
+    parsedCs: charsetParams ? parseCharsetParam(charsetParams) : { latched: false, value: '' },
+  };
+}
+
+function resolveInheritedCharset(
+  parsedCs: { latched: boolean; value: string },
+  essence: string,
+  prev: { essence: string; charset: string } | null
+): { charset: string; inherited: boolean } {
+  if (!parsedCs.latched && !parsedCs.value && prev && prev.essence === essence && prev.charset) {
+    return { charset: prev.charset, inherited: true };
+  }
+  return { charset: parsedCs.value, inherited: false };
+}
+
+function formatMimeWithParams(
+  essence: string,
+  rawParams: string,
+  charset: string,
+  inherited: boolean,
+  blobSafe: boolean
+): string {
+  if (essence === 'text/html') {
+    return charset ? `text/html; charset=${charset}` : 'text/html';
+  }
+  let preservedRawParams = false;
+  let formatted = essence;
+  if (rawParams) {
+    const candidate = blobSafe ? rawParams.replace(/\t+/g, ' ') : rawParams;
+    if (!blobSafe || BLOB_SAFE_ASCII_RE.test(candidate)) {
+      formatted = `${essence}${candidate}`;
+      preservedRawParams = true;
+    }
+  }
+  if (inherited) {
+    return formatted.endsWith(';')
+      ? `${formatted} charset=${charset}`
+      : `${formatted}; charset=${charset}`;
+  }
+  if (!preservedRawParams && charset) {
+    return `${essence}; charset=${charset}`;
+  }
+  return formatted;
+}
+
+function parseLastValidMimePart(
+  parts: string[],
+  balanced: boolean,
+  blobSafe: boolean
+): { essence: string; formatted: string; charset: string } | null {
+  let lastValid: { essence: string; formatted: string; charset: string } | null = null;
+  for (let i = 0; i < parts.length; i++) {
+    const partBalanced = balanced || i < parts.length - 1;
+    const seg = parseConcreteMimeSegment(parts[i], partBalanced);
+    if (!seg) continue;
+    const { charset, inherited } = resolveInheritedCharset(seg.parsedCs, seg.essence, lastValid);
+    const formatted = formatMimeWithParams(
+      seg.essence,
+      seg.rawParams,
+      charset,
+      inherited,
+      blobSafe
+    );
+    lastValid = { essence: seg.essence, formatted, charset };
+  }
+  return lastValid;
+}
+
 /**
  * Extracts the effective single MIME type from a (possibly comma-joined) `Content-Type` string
  * under WHATWG Fetch §4.6 / MIME Sniffing §4.4 rules:
@@ -170,77 +278,13 @@ export function parseEffectiveMime(raw: string | null | undefined): {
 } {
   if (!raw) return { valid: false, essence: '', normalized: '', balanced: true };
   const split = splitHeaderOutsideQuotes(raw);
-  let lastValid: {
-    valid: true;
-    essence: string;
-    normalized: string;
-    charset: string;
-    balanced: boolean;
-  } | null = null;
-  for (let i = 0; i < split.parts.length; i++) {
-    const partBalanced = split.balanced || i < split.parts.length - 1;
-    const seg = trimAscii(split.parts[i]);
-    if (!seg) continue;
-    const semi = seg.indexOf(';');
-    const essenceRaw = trimAscii(semi >= 0 ? seg.slice(0, semi) : seg);
-    const slash = essenceRaw.indexOf('/');
-    if (slash <= 0 || slash !== essenceRaw.lastIndexOf('/')) continue;
-    const type = essenceRaw.slice(0, slash);
-    const subtype = essenceRaw.slice(slash + 1);
-    if (!MIME_TOKEN_RE.test(type) || !MIME_TOKEN_RE.test(subtype)) continue;
-    const essence = `${type.toLowerCase()}/${subtype.toLowerCase()}`;
-    // WHATWG Fetch §4.6: skip `*/*` when extracting effective MIME type.
-    if (essence === '*/*') continue;
-    const rawParams = semi >= 0 && partBalanced ? seg.slice(semi) : '';
-    const charsetParams = semi >= 0 ? seg.slice(semi) : '';
-    const parsedCs = charsetParams
-      ? parseCharsetParam(charsetParams)
-      : { latched: false, value: '' };
-    let charset = parsedCs.value;
-    let normalized = essence;
-    if (essence === 'text/html') {
-      if (
-        !parsedCs.latched &&
-        !charset &&
-        lastValid &&
-        lastValid.essence === essence &&
-        lastValid.charset
-      ) {
-        charset = lastValid.charset;
-      }
-      normalized = charset ? `text/html; charset=${charset}` : 'text/html';
-    } else {
-      let preservedRawParams = false;
-      if (rawParams) {
-        const blobParams = rawParams.replace(/\t+/g, ' ');
-        if (BLOB_SAFE_ASCII_RE.test(blobParams)) {
-          normalized = `${essence}${blobParams}`;
-          preservedRawParams = true;
-        }
-      }
-      if (
-        !parsedCs.latched &&
-        !charset &&
-        lastValid &&
-        lastValid.essence === essence &&
-        lastValid.charset
-      ) {
-        charset = lastValid.charset;
-        normalized = normalized.endsWith(';')
-          ? `${normalized} charset=${charset}`
-          : `${normalized}; charset=${charset}`;
-      } else if (!preservedRawParams && charset) {
-        normalized = `${essence}; charset=${charset}`;
-      }
-    }
-    lastValid = { valid: true, essence, normalized, charset, balanced: split.balanced };
-  }
+  const lastValid = parseLastValidMimePart(split.parts, split.balanced, true);
   if (lastValid) {
     return {
       valid: true,
       essence: lastValid.essence,
-      normalized: lastValid.normalized,
-      balanced: lastValid.balanced,
+      normalized: lastValid.formatted,
+      balanced: split.balanced,
     };
   }
   return { valid: false, essence: '', normalized: '', balanced: split.balanced };
@@ -266,60 +310,9 @@ export function resolveEffectiveContentType(values: string[]): string | null {
   if (values.length === 0) return null;
   const combined = values.join(', ');
   const split = splitHeaderOutsideQuotes(combined);
-  let lastValid: { essence: string; value: string; charset: string } | null = null;
-
-  for (let i = 0; i < split.parts.length; i++) {
-    const partBalanced = split.balanced || i < split.parts.length - 1;
-    const seg = trimAscii(split.parts[i]);
-    if (!seg) continue;
-    const semi = seg.indexOf(';');
-    const essenceRaw = trimAscii(semi >= 0 ? seg.slice(0, semi) : seg);
-    const slash = essenceRaw.indexOf('/');
-    if (slash <= 0 || slash !== essenceRaw.lastIndexOf('/')) continue;
-    const type = essenceRaw.slice(0, slash);
-    const subtype = essenceRaw.slice(slash + 1);
-    if (!MIME_TOKEN_RE.test(type) || !MIME_TOKEN_RE.test(subtype)) continue;
-    const essence = `${type.toLowerCase()}/${subtype.toLowerCase()}`;
-    // WHATWG Fetch §4.6: skip `*/*` when extracting effective MIME type.
-    if (essence === '*/*') continue;
-    const rawParams = semi >= 0 && partBalanced ? seg.slice(semi) : '';
-    const charsetParams = semi >= 0 ? seg.slice(semi) : '';
-    const parsedCs = charsetParams
-      ? parseCharsetParam(charsetParams)
-      : { latched: false, value: '' };
-    let charset = parsedCs.value;
-    let value: string;
-    if (essence === 'text/html') {
-      if (
-        !parsedCs.latched &&
-        !charset &&
-        lastValid &&
-        lastValid.essence === essence &&
-        lastValid.charset
-      ) {
-        charset = lastValid.charset;
-      }
-      value = charset ? `text/html; charset=${charset}` : 'text/html';
-    } else {
-      value = rawParams ? `${essence}${rawParams}` : essence;
-      if (
-        !parsedCs.latched &&
-        !charset &&
-        lastValid &&
-        lastValid.essence === essence &&
-        lastValid.charset
-      ) {
-        charset = lastValid.charset;
-        value = value.endsWith(';') ? `${value} charset=${charset}` : `${value}; charset=${charset}`;
-      } else if (!rawParams && charset) {
-        value = `${essence}; charset=${charset}`;
-      }
-    }
-    lastValid = { essence, value, charset };
-  }
-
+  const lastValid = parseLastValidMimePart(split.parts, split.balanced, false);
   if (lastValid) {
-    return lastValid.value;
+    return lastValid.formatted;
   }
   return split.balanced && !combined.includes(',') ? combined : '';
 }
