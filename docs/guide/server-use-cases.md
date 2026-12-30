@@ -96,16 +96,28 @@ Wants=network-online.target
 Type=simple
 User=p2pgw
 Group=p2pgw
+StateDirectory=webrtc-gateway
+StateDirectoryMode=0700
 ExecStart=/usr/local/bin/signal -config /etc/webrtc-gateway/server.yaml
 Environment=SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+LimitNOFILE=65536
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 ReadOnlyPaths=/etc/webrtc-gateway
 ReadWritePaths=/var/lib/webrtc-gateway
-Restart=always
-RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -138,7 +150,9 @@ map $http_upgrade $connection_upgrade {
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
     server_name portal.example.com *.sandbox.example.net;
 
     ssl_certificate     /etc/nginx/certs/fullchain.pem;
@@ -250,18 +264,17 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ### 6.1 公网 VPS 仅启动信令容器
 
 ```bash
-# 若宿主机反代使用自定义 Docker Compose 网桥子网，请将 172.17.0.0/16 替换为实际网桥 CIDR
+# 172.16.0.0/12 覆盖 Docker 默认 Compose 网桥池；若同网桥存在非受信容器，请用 docker network inspect
+# 收窄为精确网桥网关 IP；若定制了 Docker default-address-pools（如 10.x/192.168.x），请改为对应网段
 cat <<'EOF' > .env
 PORTAL_ORIGIN=https://portal.example.com
 SANDBOX_ORIGIN=https://*.sandbox.example.net
-SIGNAL_URL=wss://portal.example.com/ws
 SIGNAL_SECRET=replace-with-random-cluster-secret
-ACCESS_SECRET=unused-on-server-only-host
-TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16
+TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.16.0.0/12
 EOF
 
-docker compose up -d server
-docker compose ps server
+docker compose --profile server up -d
+docker compose --profile server ps
 ```
 
 ### 6.2 内网宿主机独立启动 Agent 容器
@@ -283,7 +296,7 @@ docker run -d \
   -e IDENTITY_KEY=/var/lib/webrtc-gateway/nas-media.ed25519.key \
   -e STATE_FILE=/var/lib/webrtc-gateway/nas-media.state.json \
   -e TARGET_URL=http://127.0.0.1:8096 \
-  ghcr.io/beingnoability/webrtc-p2p-agent:v5.1.0
+  ghcr.io/beingnoability/webrtc-p2p-agent:v5.1.1
 ```
 
 > [!TIP]

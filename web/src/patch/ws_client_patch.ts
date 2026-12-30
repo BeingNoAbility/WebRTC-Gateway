@@ -36,6 +36,43 @@ function canonicalizeWebSocketUrl(rawUrl: string, baseHref: string): string {
   }
 }
 
+function throwWebSocketSyntaxError(
+  DOMExceptionCtor: typeof DOMException | undefined,
+  message: string
+): never {
+  if (typeof DOMExceptionCtor === 'function') {
+    throw new DOMExceptionCtor(message, 'SyntaxError');
+  }
+  throw new SyntaxError(message);
+}
+
+function createWebSocketDomError(
+  DOMExceptionCtor: typeof DOMException | undefined,
+  message: string,
+  name: string
+): Error {
+  if (typeof DOMExceptionCtor === 'function') {
+    return new DOMExceptionCtor(message, name);
+  }
+  const err = new Error(message);
+  err.name = name;
+  return err;
+}
+
+/**
+ * Checks whether a WebSocket input/resolved URL contains a `#fragment` identifier
+ * (including a bare trailing `#`), which WHATWG WebSockets §4 requires rejecting with SyntaxError.
+ */
+export function hasWebSocketUrlFragment(rawUrl: string, baseHref: string): boolean {
+  if (rawUrl.includes('#')) return true;
+  try {
+    const parsed = new URL(rawUrl, baseHref);
+    return parsed.hash.length > 0 || parsed.href.includes('#');
+  } catch {
+    return false;
+  }
+}
+
 const WS_SUBPROTO_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /**
@@ -96,7 +133,8 @@ export function installVirtualWebSocket(
   const EventCtor = realm.Event || Event;
   const MessageEventCtor = realm.MessageEvent || MessageEvent;
   const CloseEventCtor = realm.CloseEvent || CloseEvent;
-  const DOMExceptionCtor = realm.DOMException || DOMException;
+  const DOMExceptionCtor =
+    realm.DOMException || (typeof DOMException === 'function' ? DOMException : undefined);
   const BlobCtor = realm.Blob || Blob;
   const ArrayBufferCtor = realm.ArrayBuffer || ArrayBuffer;
 
@@ -148,7 +186,7 @@ export function installVirtualWebSocket(
     readonly CLOSED = 3;
 
     // Support `ws instanceof window.WebSocket` for BOTH virtual and pass-through native WebSockets.
-    static [Symbol.hasInstance](instance: unknown): boolean {
+    static override [Symbol.hasInstance](instance: unknown): boolean {
       if (instance === null || typeof instance !== 'object') return false;
       return (
         Object.prototype.isPrototypeOf.call(VirtualWebSocket.prototype, instance) ||
@@ -225,12 +263,21 @@ export function installVirtualWebSocket(
       super();
       const urlStr = String(rawUrl);
       const ctx = makeRewriteCtxForWindow(cfg, win);
+      const baseHref = ctx.baseHref || location.href;
+      // WHATWG WebSockets §4: URLs with a `#fragment` MUST fail with SyntaxError BEFORE
+      // opening a virtual tunnel or delegating to NativeWS.
+      if (hasWebSocketUrlFragment(urlStr, baseHref)) {
+        throwWebSocketSyntaxError(
+          DOMExceptionCtor,
+          `Failed to construct 'WebSocket': The URL contains a fragment identifier ('${urlStr}').`
+        );
+      }
       const target = rewriteWebSocketTarget(urlStr, ctx);
       if (!target) {
-        return new NativeWS(rawUrl, protocols) as unknown as VirtualWebSocket;
+        return new NativeWS(urlStr, protocols) as unknown as VirtualWebSocket;
       }
 
-      this.url = canonicalizeWebSocketUrl(urlStr, ctx.baseHref || location.href);
+      this.url = canonicalizeWebSocketUrl(urlStr, baseHref);
       const protoList = Array.isArray(protocols)
         ? protocols.map(String)
         : protocols !== undefined
@@ -292,7 +339,8 @@ export function installVirtualWebSocket(
 
     send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
       if (this.readyState === VirtualWebSocket.CONNECTING) {
-        throw new DOMExceptionCtor(
+        throw createWebSocketDomError(
+          DOMExceptionCtor,
           "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.",
           'InvalidStateError'
         );
@@ -370,7 +418,8 @@ export function installVirtualWebSocket(
     close(code?: number, reason = ''): void {
       if (code !== undefined) {
         if (!Number.isInteger(code) || (code !== 1000 && (code < 3000 || code > 4999))) {
-          throw new DOMExceptionCtor(
+          throw createWebSocketDomError(
+            DOMExceptionCtor,
             `Failed to execute 'close' on 'WebSocket': The code must be either 1000, or between 3000 and 4999. ${code} is neither.`,
             'InvalidAccessError'
           );
@@ -382,9 +431,9 @@ export function installVirtualWebSocket(
       const reasonStr = String(reason);
       const safeCode = code !== undefined ? code : reasonStr.length > 0 ? 1000 : 1005;
       if (textEncoder.encode(reasonStr).byteLength > 123) {
-        throw new DOMExceptionCtor(
-          "Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes.",
-          'SyntaxError'
+        throwWebSocketSyntaxError(
+          DOMExceptionCtor,
+          "Failed to execute 'close' on 'WebSocket': The message must not be greater than 123 bytes."
         );
       }
 

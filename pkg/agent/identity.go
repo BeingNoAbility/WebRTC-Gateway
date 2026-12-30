@@ -24,10 +24,7 @@ import (
 )
 
 func decodeStrictBase64URL(s string) ([]byte, error) {
-	if strings.ContainsAny(s, "\r\n") {
-		return nil, errors.New("invalid base64url characters")
-	}
-	return base64.RawURLEncoding.Strict().DecodeString(s)
+	return signaling.DecodeStrictBase64URL(s)
 }
 
 const (
@@ -59,7 +56,7 @@ func loadIdentityFromFile(cleanPath, origPath string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if runtime.GOOS != "windows" {
 		if fi, serr := f.Stat(); serr == nil && fi.Mode().Perm()&0077 != 0 {
 			slog.Warn("Identity key has overly broad permissions; recommend chmod 0600",
@@ -170,7 +167,7 @@ func (id *Identity) SignAnswerTranscript(nodeID, visitorNonce string, offer, ans
 // VerifyAnswerTranscript verifies an Agent's Pure Ed25519 structured Offer/Answer transcript signature.
 func VerifyAnswerTranscript(pkB64, nodeID, visitorNonce string, offer, answer *signaling.SessionDescriptor, sigB64 string) (ed25519.PublicKey, error) {
 	pkBytes, err := decodeStrictBase64URL(pkB64)
-	if err != nil || len(pkBytes) != ed25519.PublicKeySize {
+	if err != nil || len(pkBytes) != ed25519.PublicKeySize || signaling.IsSmallOrderEd25519PublicKey(pkBytes) {
 		return nil, errors.New("invalid Ed25519 public key")
 	}
 	sigBytes, err := decodeStrictBase64URL(sigB64)
@@ -332,6 +329,9 @@ func (id *Identity) MintCapability(p CapabilityPayload) (string, error) {
 
 // VerifyCapability verifies an Ed25519 capability token against this Agent's public key.
 func (id *Identity) VerifyCapability(token, expectedNode string, now time.Time) (*CapabilityPayload, error) {
+	if len(id.PublicKey) != ed25519.PublicKeySize || signaling.IsSmallOrderEd25519PublicKey(id.PublicKey) {
+		return nil, errors.New("invalid Ed25519 public key")
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
 		return nil, errors.New("malformed capability token")

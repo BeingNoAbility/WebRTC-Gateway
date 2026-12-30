@@ -9,12 +9,21 @@
  *   upload is in flight, and cleans up unconditionally on abort/error/timeout/loadend/re-open.
  */
 
-import { randomHex } from '../shared/crypto';
 import {
   UPLOAD_PROGRESS_CHANNEL,
   isUploadProgressMsg,
   type UploadProgressMsg,
 } from '../shared/upload_progress';
+
+function randomUploadIdHex(numBytes = 12): string {
+  const bytes = new Uint8Array(numBytes);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
 
 const textEncoder = new TextEncoder();
 
@@ -65,8 +74,10 @@ function estimateFormDataByteLength(fd: unknown): number {
   return total;
 }
 
+export type XhrUploadBody = Parameters<XMLHttpRequest['send']>[0] | BodyInit;
+
 export function computeXhrBodyByteLength(
-  body: Document | BodyInit | XMLHttpRequestBodyInit | null | undefined
+  body: XhrUploadBody | null | undefined
 ): BodySizeResult {
   if (body === null || body === undefined) {
     return { hasBody: false, exactTotal: null, total: 0 };
@@ -189,7 +200,7 @@ export class XhrUploadProgressTracker {
 
   track(
     xhr: XMLHttpRequest,
-    body: Document | XMLHttpRequestBodyInit | null | undefined
+    body: Parameters<XMLHttpRequest['send']>[0]
   ): string | null {
     this.reset(xhr);
     const upload = xhr.upload;
@@ -201,7 +212,7 @@ export class XhrUploadProgressTracker {
     const ch = this.ensureChannel();
     if (!ch) return null;
 
-    const id = `u_${randomHex(12)}`;
+    const id = `u_${randomUploadIdHex(12)}`;
     const onNativeProgress = (ev: Event) => {
       if (ev.isTrusted) {
         entry.sawNativeProgress = true;

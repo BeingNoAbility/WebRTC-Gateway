@@ -92,6 +92,286 @@ func NewHTTPProxy(opts HTTPProxyOptions) (*HTTPProxy, error) {
 
 func (p *HTTPProxy) Policy() *DestinationPolicy { return p.policy }
 
+type httpRequestMeta struct {
+	clientAcceptsGzip  bool
+	clientAcceptsSSE   bool
+	hasRangeHeader     bool
+	sawContentLen      bool
+	declaredContentLen int64
+}
+
+func inspectHTTPRequestHeaders(headers []protocol.HeaderField, fetchCtx uint8) (httpRequestMeta, string) {
+	meta := httpRequestMeta{
+		clientAcceptsGzip:  (fetchCtx & protocol.FetchCtxClientDecompressGzip) != 0,
+		declaredContentLen: -1,
+	}
+	for _, f := range headers {
+		switch strings.ToLower(f.Name) {
+		case "accept":
+			if strings.Contains(strings.ToLower(f.Value), "text/event-stream") {
+				meta.clientAcceptsSSE = true
+			}
+		case "range":
+			if strings.TrimSpace(f.Value) != "" {
+				meta.hasRangeHeader = true
+			}
+		case "content-length":
+			n, perr := parseStrictContentLength(f.Value)
+			if perr != nil {
+				return meta, "invalid Content-Length header"
+			}
+			if meta.sawContentLen && n != meta.declaredContentLen {
+				// Reject conflicting duplicate Content-Length (RFC 9112 §6.3 request smuggling defense).
+				return meta, "conflicting Content-Length headers"
+			}
+			meta.sawContentLen = true
+			meta.declaredContentLen = n
+		}
+	}
+	return meta, ""
+}
+
+func (p *HTTPProxy) buildUpstreamHTTPRequest(
+	stream *mux.Stream,
+	method string,
+	isHead bool,
+	dest *ResolvedDestination,
+	reqHdr *protocol.RequestHeaders,
+	meta httpRequestMeta,
+	clientIP string,
+	jar *ProxyCookieJar,
+	capScope *CapabilityScope,
+	credentialsOmit bool,
+) (*http.Request, []CookieDelta, string) {
+	var rollbackDeltas []CookieDelta
+	if jar != nil && !credentialsOmit && len(reqHdr.CookieMutations) > 0 {
+		rollbackDeltas = jar.ApplyClientMutations(p.policy.CookieURL(dest.URL), cookieEntriesToMutations(reqHdr.CookieMutations))
+	}
+	readonly := capScope != nil && capScope.Readonly
+	upstreamHeaders := p.policy.SanitizeRequestHeaders(
+		reqHdr.Headers, reqHdr.FetchCtx, method, dest, clientIP, jar, false, readonly,
+	)
+	if meta.hasRangeHeader {
+		// RFC 9110 §14.2/§14.4: force identity representation so byte ranges stay in
+		// plaintext space instead of colliding with Content-Encoding decompression.
+		upstreamHeaders.Set("Accept-Encoding", "identity")
+	} else if meta.clientAcceptsGzip && !meta.clientAcceptsSSE && !isHead && upstreamHeaders.Get("Accept-Encoding") == "" {
+		upstreamHeaders.Set("Accept-Encoding", "gzip")
+	}
+
+	// Step 3: Gate request body strictly on stream.HasRequestBody() (!headersHadFin).
+	var bodyReader io.Reader
+	if method == http.MethodGet || isHead {
+		upstreamHeaders.Del("Content-Length")
+	} else if meta.declaredContentLen == 0 {
+		upstreamHeaders.Del("Content-Length")
+	} else if stream.HasRequestBody() {
+		upstreamHeaders.Del("Content-Length")
+		bodyReader = io.NopCloser(stream)
+	} else if meta.declaredContentLen > 0 {
+		// M-15: Non-GET/HEAD with Content-Length > 0 and no request body is 400 Bad Request, not 502.
+		return nil, rollbackDeltas, "missing request body for declared Content-Length"
+	}
+
+	reqCtx := stream.Context()
+	if capScope != nil && capScope.PathPrefix != "" {
+		reqCtx = WithStaticPathPrefix(reqCtx, capScope.PathPrefix)
+	}
+	httpReq, err := http.NewRequestWithContext(reqCtx, method, dest.URL.String(), bodyReader)
+	if err != nil {
+		return nil, rollbackDeltas, "invalid request"
+	}
+	httpReq.Header = upstreamHeaders
+	httpReq.Host = p.policy.EffectiveHost()
+	if method != http.MethodGet && !isHead && meta.sawContentLen {
+		httpReq.ContentLength = meta.declaredContentLen
+	}
+	return httpReq, rollbackDeltas, ""
+}
+
+type responseEncodingPlan struct {
+	bodySrc              io.Reader
+	decompCloser         io.Closer
+	decompEmpty          bool
+	compressGzip         bool
+	swDecompressGzip     bool
+	agentDecompressed    bool
+	decompressedPartial  bool
+	stripContentEncoding bool
+	stripContentLength   bool
+}
+
+func (p *HTTPProxy) planResponseEncoding(
+	ctx context.Context,
+	resp *http.Response,
+	isNullBody, clientAcceptsGzip bool,
+) (plan responseEncodingPlan, errMsg string, canceled bool) {
+	ceTokens := parseContentEncodingTokens(resp.Header.Values("Content-Encoding"))
+	isPartial := resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != ""
+	noTransform := hasNoTransformCacheControl(resp.Header.Values("Cache-Control"))
+
+	// Native browser DecompressionStream('gzip') pipeline (zero double-transcoding, zero strong ETag loss!)
+	// plus bounded Agent-side streaming decompression for non-negotiated or stacked Content-Encoding
+	// (`br`, `deflate`, `zstd`, `gzip, gzip`, or `gzip`/`x-gzip` when the browser lacks DecompressionStream),
+	// since synthetic Service Worker Responses are never auto-decoded by browsers per WHATWG Fetch.
+	// For 206 Partial Content carrying Content-Encoding, only a single complete representation
+	// (`Content-Range: bytes 0-(N-1)/N`) contains a complete compressed stream that can be
+	// decoded without corrupting truncated byte-range slices (RFC 9110 §14.2 / §14.4).
+	crVals := resp.Header.Values("Content-Range")
+	canDecompressUpstream := !isNullBody && resp.ContentLength != 0 &&
+		(!isPartial || (len(crVals) == 1 && contentRangeIsCompleteRepresentation(crVals[0])))
+
+	passthroughGzip := canDecompressUpstream && clientAcceptsGzip &&
+		len(ceTokens) == 1 && (ceTokens[0] == "gzip" || ceTokens[0] == "x-gzip")
+
+	agentDecompressEncs, tooManyLayers := selectAgentDecompressEncodings(canDecompressUpstream, passthroughGzip, ceTokens)
+	if tooManyLayers {
+		return plan, "upstream response has too many Content-Encoding layers", false
+	}
+
+	plan.bodySrc = resp.Body
+	if len(agentDecompressEncs) > 0 {
+		plan.agentDecompressed = true
+		decompReader, isEmpty, derr := NewUpstreamDecompressChain(resp.Body, agentDecompressEncs)
+		if derr != nil {
+			if ctx.Err() != nil {
+				return plan, "", true
+			}
+			return plan, "upstream compressed response invalid", false
+		}
+		if isEmpty {
+			plan.decompEmpty = true
+		} else {
+			plan.bodySrc = decompReader
+			plan.decompCloser = decompReader
+		}
+	}
+
+	// Compress ONLY if uncompressed (or decoded by Agent), non-empty, non-partial, no `Cache-Control: no-transform`, compressible MIME!
+	if !isNullBody && !isPartial && !noTransform && clientAcceptsGzip && !plan.decompEmpty {
+		if len(ceTokens) == 0 && resp.ContentLength != 0 && ShouldCompressContentType(resp.Header.Get("Content-Type"), resp.ContentLength) {
+			plan.compressGzip = true
+		} else if plan.agentDecompressed && ShouldCompressContentType(resp.Header.Get("Content-Type"), -1) {
+			plan.compressGzip = true
+		}
+	}
+	plan.swDecompressGzip = passthroughGzip || plan.compressGzip
+	plan.decompressedPartial = isPartial && (passthroughGzip || plan.agentDecompressed)
+	plan.stripContentEncoding = plan.swDecompressGzip || plan.agentDecompressed
+	// Upstream Content-Length represents compressed bytes when upstream sent Content-Encoding
+	// (passthroughGzip or agentDecompressEncs), so it MUST be stripped. When Agent applies
+	// transparent tunnel gzip to an originally uncompressed response (compressGzip with
+	// len(ceTokens) == 0), upstream's Content-Length IS the exact decompressed plaintext length
+	// delivered by the Service Worker — preserve it so XHR.lengthComputable & download progress work.
+	plan.stripContentLength = passthroughGzip || plan.agentDecompressed
+	return plan, "", false
+}
+
+func selectAgentDecompressEncodings(canDecompressUpstream, passthroughGzip bool, ceTokens []string) ([]string, bool) {
+	if !canDecompressUpstream || passthroughGzip || len(ceTokens) == 0 {
+		return nil, false
+	}
+	for _, tok := range ceTokens {
+		if !IsSupportedDecompressEncoding(tok) {
+			return nil, false
+		}
+	}
+	if len(ceTokens) > maxStackedContentEncodings {
+		return nil, true
+	}
+	return ceTokens, false
+}
+
+func (p *HTTPProxy) buildResponseHeaderFields(
+	resp *http.Response,
+	dest *ResolvedDestination,
+	plan responseEncodingPlan,
+) []protocol.HeaderField {
+	dropSet := StripResponseHopByHop(resp.Header)
+	var outFields []protocol.HeaderField
+	for k, vals := range resp.Header {
+		lk := strings.ToLower(k)
+		if dropSet[lk] || lk == "set-cookie" {
+			continue
+		}
+		if plan.stripContentEncoding && lk == "content-encoding" {
+			continue
+		}
+		if plan.stripContentLength && lk == "content-length" {
+			continue
+		}
+		if plan.decompressedPartial && lk == "content-range" {
+			// RFC 9110 §14.4: compressed-space Content-Range is invalid once decoded to plaintext.
+			continue
+		}
+		for _, v := range vals {
+			if lk == "location" {
+				v = p.policy.RewriteLocationHeader(v, dest)
+			} else if lk == "etag" && (plan.agentDecompressed || plan.decompressedPartial) {
+				// RFC 9110 §8.8.3.3 / §13.1.5: weaken strong ETag when Agent permanently removes
+				// non-negotiated Content-Encoding or normalizes a decompressed complete-range 206,
+				// so If-None-Match 304 still works while preventing If-Range + 206 byte-range splicing
+				// of compressed bytes onto decoded plaintext.
+				trimmed := strings.TrimSpace(v)
+				if strings.HasPrefix(trimmed, "\"") {
+					v = "W/" + trimmed
+				}
+			}
+			// Preserve strong ETag on transparent hop-by-hop tunnel gzip (`passthroughGzip` / `compressGzip`);
+			// SW decompresses back to exact original representation bytes before returning to the app.
+			outFields = append(outFields, protocol.HeaderField{
+				Name:  lk,
+				Value: protocol.SanitizeHeaderValue(v),
+			})
+		}
+	}
+	return outFields
+}
+
+func isNullHTTPResponseBody(method string, statusCode int) bool {
+	return method == http.MethodHead ||
+		statusCode == http.StatusNoContent ||
+		statusCode == http.StatusResetContent ||
+		statusCode == http.StatusNotModified ||
+		(statusCode >= 100 && statusCode < 200)
+}
+
+func copyHTTPResponseBody(stream *mux.Stream, bodySrc io.Reader, compressGzip bool) {
+	var dst io.Writer = stream
+	var gzW *StreamingGzipWriter
+	if compressGzip {
+		gzW = NewStreamingGzipWriter(stream)
+		dst = gzW
+	}
+
+	bufPtr := proxyCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(dst, bodySrc, *bufPtr)
+	proxyCopyBufPool.Put(bufPtr)
+	if copyErr != nil {
+		if gzW != nil {
+			gzW.Abort()
+		}
+		stream.Reset(protocol.ErrCodeInternalError)
+		return
+	}
+	if gzW != nil {
+		if err := gzW.Close(); err != nil {
+			stream.Reset(protocol.ErrCodeInternalError)
+			return
+		}
+	}
+}
+
+func responseHeaderLimitErrorMessage(err error) string {
+	if errors.Is(err, protocol.ErrTLVTooLarge) {
+		return "upstream response headers exceed gateway limit (64 KiB)"
+	}
+	if errors.Is(err, protocol.ErrTLVTooManyHeaders) {
+		return "upstream response headers exceed gateway limit (1024 headers)"
+	}
+	return "upstream response headers exceed gateway limit"
+}
+
 // HandleStream processes a single HTTP stream whose RequestHeaders have already been decoded.
 // allowRealTargetOrigin MUST be true ONLY for authenticated owner sessions (`sess.role == "owner"`),
 // never derived from `capScope == nil` (public sessions also have nil capScope).
@@ -137,84 +417,19 @@ func (p *HTTPProxy) HandleStream(
 		return
 	}
 
-	clientAcceptsGzip := (reqHdr.FetchCtx & protocol.FetchCtxClientDecompressGzip) != 0
-	clientAcceptsSSE := false
-	hasRangeHeader := false
-	var declaredContentLen int64 = -1
-	sawContentLen := false
-	for _, f := range reqHdr.Headers {
-		k := strings.ToLower(f.Name)
-		switch k {
-		case "accept":
-			if strings.Contains(strings.ToLower(f.Value), "text/event-stream") {
-				clientAcceptsSSE = true
-			}
-		case "range":
-			if strings.TrimSpace(f.Value) != "" {
-				hasRangeHeader = true
-			}
-		case "content-length":
-			n, perr := parseStrictContentLength(f.Value)
-			if perr != nil {
-				p.writeSimpleError(stream, isHead, http.StatusBadRequest, "invalid Content-Length header")
-				return
-			}
-			if sawContentLen && n != declaredContentLen {
-				// Reject conflicting duplicate Content-Length (RFC 9112 §6.3 request smuggling defense).
-				p.writeSimpleError(stream, isHead, http.StatusBadRequest, "conflicting Content-Length headers")
-				return
-			}
-			sawContentLen = true
-			declaredContentLen = n
-		}
+	meta, metaErr := inspectHTTPRequestHeaders(reqHdr.Headers, reqHdr.FetchCtx)
+	if metaErr != "" {
+		p.writeSimpleError(stream, isHead, http.StatusBadRequest, metaErr)
+		return
 	}
 
 	credentialsOmit := (reqHdr.FetchCtx & protocol.FetchCtxCredentialsOmit) != 0
-	var rollbackDeltas []CookieDelta
-	if jar != nil && !credentialsOmit && len(reqHdr.CookieMutations) > 0 {
-		rollbackDeltas = jar.ApplyClientMutations(p.policy.CookieURL(dest.URL), cookieEntriesToMutations(reqHdr.CookieMutations))
-	}
-	readonly := capScope != nil && capScope.Readonly
-	upstreamHeaders := p.policy.SanitizeRequestHeaders(
-		reqHdr.Headers, reqHdr.FetchCtx, method, dest, clientIP, jar, false, readonly,
+	httpReq, rollbackDeltas, buildErr := p.buildUpstreamHTTPRequest(
+		stream, method, isHead, dest, reqHdr, meta, clientIP, jar, capScope, credentialsOmit,
 	)
-	if hasRangeHeader {
-		// RFC 9110 §14.2/§14.4: force identity representation so byte ranges stay in
-		// plaintext space instead of colliding with Content-Encoding decompression.
-		upstreamHeaders.Set("Accept-Encoding", "identity")
-	} else if clientAcceptsGzip && !clientAcceptsSSE && !isHead && upstreamHeaders.Get("Accept-Encoding") == "" {
-		upstreamHeaders.Set("Accept-Encoding", "gzip")
-	}
-
-	// Step 3: Gate request body strictly on stream.HasRequestBody() (!headersHadFin).
-	var bodyReader io.Reader
-	if method == http.MethodGet || isHead {
-		upstreamHeaders.Del("Content-Length")
-	} else if declaredContentLen == 0 {
-		upstreamHeaders.Del("Content-Length")
-		bodyReader = nil
-	} else if stream.HasRequestBody() {
-		upstreamHeaders.Del("Content-Length")
-		bodyReader = io.NopCloser(stream)
-	} else if declaredContentLen > 0 {
-		// M-15: Non-GET/HEAD with Content-Length > 0 and no request body is 400 Bad Request, not 502.
-		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadRequest, "missing request body for declared Content-Length", rollbackDeltas)
+	if buildErr != "" {
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadRequest, buildErr, rollbackDeltas)
 		return
-	}
-
-	reqCtx := stream.Context()
-	if capScope != nil && capScope.PathPrefix != "" {
-		reqCtx = WithStaticPathPrefix(reqCtx, capScope.PathPrefix)
-	}
-	httpReq, err := http.NewRequestWithContext(reqCtx, method, dest.URL.String(), bodyReader)
-	if err != nil {
-		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadRequest, "invalid request", rollbackDeltas)
-		return
-	}
-	httpReq.Header = upstreamHeaders
-	httpReq.Host = p.policy.EffectiveHost()
-	if method != http.MethodGet && !isHead && sawContentLen {
-		httpReq.ContentLength = declaredContentLen
 	}
 
 	resp, err := p.client.Do(httpReq)
@@ -245,145 +460,26 @@ func (p *HTTPProxy) HandleStream(
 
 	// Save Set-Cookie in authoritative ProxyCookieJar; emit visible deltas and value-less HttpOnly
 	// guards for browser CookieMirror. Per Fetch standard, credentials: 'omit' must not store cookies.
-	var cookieDeltas []CookieDelta
-	if len(rollbackDeltas) > 0 {
-		cookieDeltas = append(cookieDeltas, rollbackDeltas...)
+	cookieDeltas := p.collectResponseCookieDeltas(dest, resp, jar, credentialsOmit, rollbackDeltas)
+
+	isNullBody := isNullHTTPResponseBody(method, resp.StatusCode)
+	plan, planErr, canceled := p.planResponseEncoding(stream.Context(), resp, isNullBody, meta.clientAcceptsGzip)
+	if canceled {
+		return
 	}
-	if !credentialsOmit {
-		if setCookies := resp.Header.Values("Set-Cookie"); len(setCookies) > 0 && jar != nil {
-			cookieDeltas = append(cookieDeltas, jar.SaveResponseCookies(p.policy.CookieURL(dest.URL), setCookies)...)
+	if planErr != "" {
+		if p.onUpstreamError != nil {
+			p.onUpstreamError()
 		}
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, planErr, cookieDeltas)
+		return
 	}
-
-	ceTokens := parseContentEncodingTokens(resp.Header.Values("Content-Encoding"))
-	isNullBody := method == http.MethodHead ||
-		resp.StatusCode == http.StatusNoContent ||
-		resp.StatusCode == http.StatusResetContent ||
-		resp.StatusCode == http.StatusNotModified ||
-		(resp.StatusCode >= 100 && resp.StatusCode < 200)
-	isPartial := resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != ""
-	noTransform := hasNoTransformCacheControl(resp.Header.Values("Cache-Control"))
-
-	// Native browser DecompressionStream('gzip') pipeline (zero double-transcoding, zero strong ETag loss!)
-	// plus bounded Agent-side streaming decompression for non-negotiated or stacked Content-Encoding
-	// (`br`, `deflate`, `zstd`, `gzip, gzip`, or `gzip`/`x-gzip` when the browser lacks DecompressionStream),
-	// since synthetic Service Worker Responses are never auto-decoded by browsers per WHATWG Fetch.
-	// For 206 Partial Content carrying Content-Encoding, only a single complete representation
-	// (`Content-Range: bytes 0-(N-1)/N`) contains a complete compressed stream that can be
-	// decoded without corrupting truncated byte-range slices (RFC 9110 §14.2 / §14.4).
-	crVals := resp.Header.Values("Content-Range")
-	canDecompressUpstream := !isNullBody && resp.ContentLength != 0 &&
-		(!isPartial || (len(crVals) == 1 && contentRangeIsCompleteRepresentation(crVals[0])))
-
-	passthroughGzip := canDecompressUpstream && clientAcceptsGzip &&
-		len(ceTokens) == 1 && (ceTokens[0] == "gzip" || ceTokens[0] == "x-gzip")
-
-	var agentDecompressEncs []string
-	if canDecompressUpstream && !passthroughGzip && len(ceTokens) > 0 {
-		allSupported := true
-		for _, tok := range ceTokens {
-			if !IsSupportedDecompressEncoding(tok) {
-				allSupported = false
-				break
-			}
-		}
-		if allSupported {
-			if len(ceTokens) > maxStackedContentEncodings {
-				if p.onUpstreamError != nil {
-					p.onUpstreamError()
-				}
-				p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream response has too many Content-Encoding layers", cookieDeltas)
-				return
-			}
-			agentDecompressEncs = ceTokens
-		}
+	if plan.decompCloser != nil {
+		defer func() {
+			_ = plan.decompCloser.Close()
+		}()
 	}
 
-	var bodySrc io.Reader = resp.Body
-	var decompEmpty bool
-	if len(agentDecompressEncs) > 0 {
-		decompReader, isEmpty, derr := NewUpstreamDecompressChain(resp.Body, agentDecompressEncs)
-		if derr != nil {
-			if stream.Context().Err() != nil {
-				return
-			}
-			if p.onUpstreamError != nil {
-				p.onUpstreamError()
-			}
-			p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, "upstream compressed response invalid", cookieDeltas)
-			return
-		}
-		if isEmpty {
-			decompEmpty = true
-		} else {
-			bodySrc = decompReader
-			defer func() {
-				_ = decompReader.Close()
-			}()
-		}
-	}
-
-	// Compress ONLY if uncompressed (or decoded by Agent), non-empty, non-partial, no `Cache-Control: no-transform`, compressible MIME!
-	var compressGzip bool
-	if !isNullBody && !isPartial && !noTransform && clientAcceptsGzip && !decompEmpty {
-		if len(ceTokens) == 0 && resp.ContentLength != 0 && ShouldCompressContentType(resp.Header.Get("Content-Type"), resp.ContentLength) {
-			compressGzip = true
-		} else if len(agentDecompressEncs) > 0 && ShouldCompressContentType(resp.Header.Get("Content-Type"), -1) {
-			compressGzip = true
-		}
-	}
-	swDecompressGzip := passthroughGzip || compressGzip
-	decompressedPartial := isPartial && (passthroughGzip || len(agentDecompressEncs) > 0)
-	stripContentEncoding := swDecompressGzip || len(agentDecompressEncs) > 0
-	// Upstream Content-Length represents compressed bytes when upstream sent Content-Encoding
-	// (passthroughGzip or agentDecompressEncs), so it MUST be stripped. When Agent applies
-	// transparent tunnel gzip to an originally uncompressed response (compressGzip with
-	// len(ceTokens) == 0), upstream's Content-Length IS the exact decompressed plaintext length
-	// delivered by the Service Worker — preserve it so XHR.lengthComputable & download progress work.
-	stripContentLength := passthroughGzip || len(agentDecompressEncs) > 0
-
-	dropSet := StripResponseHopByHop(resp.Header)
-	var outFields []protocol.HeaderField
-	for k, vals := range resp.Header {
-		lk := strings.ToLower(k)
-		if dropSet[lk] || lk == "set-cookie" {
-			continue
-		}
-		if stripContentEncoding && lk == "content-encoding" {
-			continue
-		}
-		if stripContentLength && lk == "content-length" {
-			continue
-		}
-		if decompressedPartial && lk == "content-range" {
-			// RFC 9110 §14.4: compressed-space Content-Range is invalid once decoded to plaintext.
-			continue
-		}
-		for _, v := range vals {
-			if lk == "location" {
-				v = p.policy.RewriteLocationHeader(v, dest)
-			} else if lk == "etag" && (len(agentDecompressEncs) > 0 || decompressedPartial) {
-				// RFC 9110 §8.8.3.3 / §13.1.5: weaken strong ETag when Agent permanently removes
-				// non-negotiated Content-Encoding or normalizes a decompressed complete-range 206,
-				// so If-None-Match 304 still works while preventing If-Range + 206 byte-range splicing
-				// of compressed bytes onto decoded plaintext.
-				trimmed := strings.TrimSpace(v)
-				if strings.HasPrefix(trimmed, "\"") {
-					v = "W/" + trimmed
-				}
-			}
-			// Preserve strong ETag on transparent hop-by-hop tunnel gzip (`passthroughGzip` / `compressGzip`);
-			// SW decompresses back to exact original representation bytes before returning to the app.
-			outFields = append(outFields, protocol.HeaderField{
-				Name:  lk,
-				Value: protocol.SanitizeHeaderValue(v),
-			})
-		}
-	}
-	var respFlags uint8
-	if swDecompressGzip {
-		respFlags |= protocol.RespFlagDecompressGzip
-	}
 	if resp.StatusCode < 100 || resp.StatusCode > 599 {
 		if p.onUpstreamError != nil {
 			p.onUpstreamError()
@@ -392,28 +488,26 @@ func (p *HTTPProxy) HandleStream(
 		return
 	}
 	statusCode := uint16(resp.StatusCode)
-	if decompressedPartial && statusCode == http.StatusPartialContent {
+	if plan.decompressedPartial && statusCode == http.StatusPartialContent {
 		// RFC 9110 §14.4: a decompressed complete-range 206 no longer carries Content-Range;
 		// normalize status to 200 OK so status, headers, and full plaintext body are consistent.
 		statusCode = http.StatusOK
 	}
-	cookieEntries := prepareResponseCookieEntries(cookieDeltas)
-	respTLV, err := encodeBoundedResponseHeaders(statusCode, respFlags, outFields, cookieEntries)
+	var respFlags uint8
+	if plan.swDecompressGzip {
+		respFlags |= protocol.RespFlagDecompressGzip
+	}
+	outFields := p.buildResponseHeaderFields(resp, dest, plan)
+	respTLV, err := encodeBoundedResponseHeaders(statusCode, respFlags, outFields, prepareResponseCookieEntries(cookieDeltas))
 	if err != nil {
 		if p.onUpstreamError != nil {
 			p.onUpstreamError()
 		}
-		msg := "upstream response headers exceed gateway limit"
-		if errors.Is(err, protocol.ErrTLVTooLarge) {
-			msg = "upstream response headers exceed gateway limit (64 KiB)"
-		} else if errors.Is(err, protocol.ErrTLVTooManyHeaders) {
-			msg = "upstream response headers exceed gateway limit (1024 headers)"
-		}
-		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, msg, cookieDeltas)
+		p.writeSimpleErrorWithCookies(stream, isHead, http.StatusBadGateway, responseHeaderLimitErrorMessage(err), cookieDeltas)
 		return
 	}
 
-	if isNullBody || decompEmpty {
+	if isNullBody || plan.decompEmpty {
 		_ = stream.WriteHeaders(respTLV, true)
 		return
 	}
@@ -421,30 +515,26 @@ func (p *HTTPProxy) HandleStream(
 		stream.Reset(protocol.ErrCodeInternalError)
 		return
 	}
+	copyHTTPResponseBody(stream, plan.bodySrc, plan.compressGzip)
+}
 
-	var dst io.Writer = stream
-	var gzW *StreamingGzipWriter
-	if compressGzip {
-		gzW = NewStreamingGzipWriter(stream)
-		dst = gzW
+func (p *HTTPProxy) collectResponseCookieDeltas(
+	dest *ResolvedDestination,
+	resp *http.Response,
+	jar *ProxyCookieJar,
+	credentialsOmit bool,
+	rollbackDeltas []CookieDelta,
+) []CookieDelta {
+	var cookieDeltas []CookieDelta
+	if len(rollbackDeltas) > 0 {
+		cookieDeltas = append(cookieDeltas, rollbackDeltas...)
 	}
-
-	bufPtr := proxyCopyBufPool.Get().(*[]byte)
-	_, copyErr := io.CopyBuffer(dst, bodySrc, *bufPtr)
-	proxyCopyBufPool.Put(bufPtr)
-	if copyErr != nil {
-		if gzW != nil {
-			gzW.Abort()
-		}
-		stream.Reset(protocol.ErrCodeInternalError)
-		return
-	}
-	if gzW != nil {
-		if err := gzW.Close(); err != nil {
-			stream.Reset(protocol.ErrCodeInternalError)
-			return
+	if !credentialsOmit && jar != nil {
+		if setCookies := resp.Header.Values("Set-Cookie"); len(setCookies) > 0 {
+			cookieDeltas = append(cookieDeltas, jar.SaveResponseCookies(p.policy.CookieURL(dest.URL), setCookies)...)
 		}
 	}
+	return cookieDeltas
 }
 
 func dedupCookieEntries(in []protocol.CookieEntry) []protocol.CookieEntry {

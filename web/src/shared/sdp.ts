@@ -90,6 +90,79 @@ export function formatColonFingerprint(fpHex: string): string {
   return parts.join(':');
 }
 
+interface SdpParseAcc {
+  mediaCount: number;
+  inMedia: boolean;
+  sessFP: string;
+  mediaFP: string;
+  ufrag: string;
+  pwd: string;
+  setup: string;
+  mid: string;
+  sctpPort: number;
+  maxMsgSize: number;
+}
+
+function parseStrictSdpUint(label: string, val: string): number {
+  if (!STRICT_UINT_RE.test(val)) throw new Error(`Invalid ${label}: ${val}`);
+  const n = Number(val);
+  if (!Number.isSafeInteger(n)) throw new Error(`Invalid ${label}: ${val}`);
+  return n;
+}
+
+function recordFingerprintAttr(acc: SdpParseAcc, val: string): void {
+  const hex = parseSHA256FingerprintHex(val);
+  if (hex === null) return;
+  if (acc.inMedia) {
+    if (acc.mediaFP && acc.mediaFP !== hex) {
+      throw new Error('Conflicting media-level DTLS fingerprints');
+    }
+    acc.mediaFP = hex;
+  } else {
+    if (acc.sessFP && acc.sessFP !== hex) {
+      throw new Error('Conflicting session-level DTLS fingerprints');
+    }
+    acc.sessFP = hex;
+  }
+}
+
+function applySdpAttr(acc: SdpParseAcc, key: string, val: string): void {
+  switch (key) {
+    case 'fingerprint':
+      recordFingerprintAttr(acc, val);
+      break;
+    case 'ice-ufrag':
+      acc.ufrag = val;
+      break;
+    case 'ice-pwd':
+      acc.pwd = val;
+      break;
+    case 'setup':
+      acc.setup = val.toLowerCase();
+      break;
+    case 'mid':
+      if (acc.inMedia) acc.mid = val;
+      break;
+    case 'sctp-port':
+      acc.sctpPort = parseStrictSdpUint('sctp-port', val);
+      break;
+    case 'max-message-size':
+      acc.maxMsgSize = parseStrictSdpUint('max-message-size', val);
+      break;
+  }
+}
+
+function normalizeSdpMaxMessageSize(maxMsgSize: number): number {
+  // RFC 8841 §6.1: omitted max-message-size defaults to 65536 (64 KiB);
+  // explicit max-message-size:0 denotes unlimited -> normalize to 262144;
+  // positive values below MIN_NEGOTIATED_MAX_MSG_SIZE (4096) fail closed.
+  if (maxMsgSize === 0) return 262144;
+  if (maxMsgSize < MIN_NEGOTIATED_MAX_MSG_SIZE) {
+    throw new Error(`max-message-size ${maxMsgSize} below minimum ${MIN_NEGOTIATED_MAX_MSG_SIZE}`);
+  }
+  return Math.min(1073741824, maxMsgSize);
+}
+
 /**
  * Strictly extracts a DataChannel-only SessionDescriptor from locally created WebRTC SDP.
  * Supports multi-algorithm fingerprint lines while rejecting multi-section SDPs or conflicting sha-256 fingerprints.
@@ -98,24 +171,25 @@ export function extractSessionDescriptor(rawSdp: string, sdpVer = 2): SessionDes
   if (!rawSdp || !rawSdp.trim()) {
     throw new Error('Empty SDP');
   }
-  const lines = rawSdp.split(/\r?\n/);
-  let mediaCount = 0;
-  let inMedia = false;
-  let sessFP = '';
-  let mediaFP = '';
-  let ufrag = '';
-  let pwd = '';
-  let setup = '';
-  let mid = '';
-  let sctpPort = 5000;
-  let maxMsgSize = 262144;
+  const acc: SdpParseAcc = {
+    mediaCount: 0,
+    inMedia: false,
+    sessFP: '',
+    mediaFP: '',
+    ufrag: '',
+    pwd: '',
+    setup: '',
+    mid: '',
+    sctpPort: 5000,
+    maxMsgSize: 65536,
+  };
 
-  for (const rawLine of lines) {
+  for (const rawLine of rawSdp.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     if (line.startsWith('m=')) {
-      mediaCount++;
-      inMedia = true;
+      acc.mediaCount++;
+      acc.inMedia = true;
       if (!line.startsWith('m=application ')) {
         throw new Error(`Unexpected non-application media section: ${line}`);
       }
@@ -125,86 +199,27 @@ export function extractSessionDescriptor(rawSdp: string, sdpVer = 2): SessionDes
     const attr = line.slice(2);
     const colon = attr.indexOf(':');
     if (colon < 0) continue;
-    const key = attr.slice(0, colon);
-    const val = attr.slice(colon + 1).trim();
-
-    switch (key) {
-      case 'fingerprint': {
-        const hex = parseSHA256FingerprintHex(val);
-        if (hex === null) break;
-        if (inMedia) {
-          if (mediaFP && mediaFP !== hex) {
-            throw new Error('Conflicting media-level DTLS fingerprints');
-          }
-          mediaFP = hex;
-        } else {
-          if (sessFP && sessFP !== hex) {
-            throw new Error('Conflicting session-level DTLS fingerprints');
-          }
-          sessFP = hex;
-        }
-        break;
-      }
-      case 'ice-ufrag':
-        ufrag = val;
-        break;
-      case 'ice-pwd':
-        pwd = val;
-        break;
-      case 'setup':
-        setup = val.toLowerCase();
-        break;
-      case 'mid':
-        if (inMedia) mid = val;
-        break;
-      case 'sctp-port': {
-        if (!STRICT_UINT_RE.test(val)) throw new Error(`Invalid sctp-port: ${val}`);
-        const n = Number(val);
-        if (!Number.isSafeInteger(n)) throw new Error(`Invalid sctp-port: ${val}`);
-        sctpPort = n;
-        break;
-      }
-      case 'max-message-size': {
-        if (!STRICT_UINT_RE.test(val)) throw new Error(`Invalid max-message-size: ${val}`);
-        const n = Number(val);
-        if (!Number.isSafeInteger(n)) throw new Error(`Invalid max-message-size: ${val}`);
-        maxMsgSize = n;
-        break;
-      }
-    }
+    applySdpAttr(acc, attr.slice(0, colon), attr.slice(colon + 1).trim());
   }
 
-  if (mediaCount !== 1) {
-    throw new Error(`Expected exactly 1 media description, got ${mediaCount}`);
+  if (acc.mediaCount !== 1) {
+    throw new Error(`Expected exactly 1 media description, got ${acc.mediaCount}`);
   }
-  if (sessFP && mediaFP && sessFP !== mediaFP) {
+  if (acc.sessFP && acc.mediaFP && acc.sessFP !== acc.mediaFP) {
     throw new Error('Conflicting session-level and media-level DTLS fingerprints');
   }
-  const fp = mediaFP || sessFP;
-  if (!mid) mid = '0';
-  // RFC 8841 §6.6: max-message-size:0 denotes unlimited -> normalize to 262144;
-  // positive values below MIN_NEGOTIATED_MAX_MSG_SIZE (4096) fail closed.
-  let normalizedMMS: number;
-  if (maxMsgSize === 0) {
-    normalizedMMS = 262144;
-  } else if (maxMsgSize < MIN_NEGOTIATED_MAX_MSG_SIZE) {
-    throw new Error(`max-message-size ${maxMsgSize} below minimum ${MIN_NEGOTIATED_MAX_MSG_SIZE}`);
-  } else {
-    normalizedMMS = Math.min(1073741824, maxMsgSize);
-  }
-  const ver = Math.max(2, Math.floor(sdpVer));
 
   const desc: SessionDescriptor = {
-    fp,
-    ice_ufrag: ufrag,
-    ice_pwd: pwd,
-    setup: setup as SessionDescriptor['setup'],
-    mid,
-    sctp_port: sctpPort,
-    max_msg_size: normalizedMMS,
-    sdp_ver: ver,
+    fp: acc.mediaFP || acc.sessFP,
+    ice_ufrag: acc.ufrag,
+    ice_pwd: acc.pwd,
+    setup: acc.setup as SessionDescriptor['setup'],
+    mid: acc.mid || '0',
+    sctp_port: acc.sctpPort,
+    max_msg_size: normalizeSdpMaxMessageSize(acc.maxMsgSize),
+    sdp_ver: Math.max(2, Math.floor(sdpVer)),
   };
-  if (!validateSessionDescriptor(desc, setup === 'actpass')) {
+  if (!validateSessionDescriptor(desc, acc.setup === 'actpass')) {
     throw new Error('Extracted SessionDescriptor failed strict validation');
   }
   return desc;

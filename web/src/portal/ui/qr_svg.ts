@@ -364,15 +364,13 @@ function maskCondition(mask: number, r: number, c: number): boolean {
   }
 }
 
-function evaluatePenalty(modules: Uint8Array, size: number): number {
+function evaluateRunPenalty(modules: Uint8Array, size: number, byRow: boolean): number {
   let penalty = 0;
-
-  // N1: 5+ consecutive same-color modules in rows & columns
-  for (let r = 0; r < size; r++) {
-    let runColor = modules[r * size];
+  for (let i = 0; i < size; i++) {
+    let runColor = modules[byRow ? i * size : i];
     let runLen = 1;
-    for (let c = 1; c < size; c++) {
-      const v = modules[r * size + c];
+    for (let j = 1; j < size; j++) {
+      const v = modules[byRow ? i * size + j : j * size + i];
       if (v === runColor) {
         runLen++;
       } else {
@@ -383,23 +381,11 @@ function evaluatePenalty(modules: Uint8Array, size: number): number {
     }
     if (runLen >= 5) penalty += 3 + (runLen - 5);
   }
-  for (let c = 0; c < size; c++) {
-    let runColor = modules[c];
-    let runLen = 1;
-    for (let r = 1; r < size; r++) {
-      const v = modules[r * size + c];
-      if (v === runColor) {
-        runLen++;
-      } else {
-        if (runLen >= 5) penalty += 3 + (runLen - 5);
-        runColor = v;
-        runLen = 1;
-      }
-    }
-    if (runLen >= 5) penalty += 3 + (runLen - 5);
-  }
+  return penalty;
+}
 
-  // N2: 2×2 blocks of same color
+function evaluateBlockPenalty(modules: Uint8Array, size: number): number {
+  let penalty = 0;
   for (let r = 0; r < size - 1; r++) {
     const rowOff = r * size;
     const nextOff = rowOff + size;
@@ -410,34 +396,43 @@ function evaluatePenalty(modules: Uint8Array, size: number): number {
       }
     }
   }
+  return penalty;
+}
 
-  // N3: 1:1:3:1:1 finder-like ratio preceded or followed by 4 light modules
-  const isFinderLike = (bits: number) => bits === 0b10111010000 || bits === 0b00001011101;
-  for (let r = 0; r < size; r++) {
+function evaluateFinderPenalty(modules: Uint8Array, size: number, byRow: boolean): number {
+  let penalty = 0;
+  for (let i = 0; i < size; i++) {
     let win = 0;
-    for (let c = 0; c < size; c++) {
-      win = ((win << 1) | modules[r * size + c]) & 0x7ff;
-      if (c >= 10 && isFinderLike(win)) penalty += 40;
+    for (let j = 0; j < size; j++) {
+      const idx = byRow ? i * size + j : j * size + i;
+      win = ((win << 1) | modules[idx]) & 0x7ff;
+      if (j >= 10 && (win === 0b10111010000 || win === 0b00001011101)) {
+        penalty += 40;
+      }
     }
   }
-  for (let c = 0; c < size; c++) {
-    let win = 0;
-    for (let r = 0; r < size; r++) {
-      win = ((win << 1) | modules[r * size + c]) & 0x7ff;
-      if (r >= 10 && isFinderLike(win)) penalty += 40;
-    }
-  }
+  return penalty;
+}
 
-  // N4: dark/light balance deviation from 50%
+function evaluateBalancePenalty(modules: Uint8Array): number {
   let dark = 0;
   for (let i = 0; i < modules.length; i++) {
     dark += modules[i];
   }
   const total = modules.length;
-  const k = Math.floor(Math.abs(dark * 20 - total * 10) / total);
-  penalty += k * 10;
+  return Math.floor(Math.abs(dark * 20 - total * 10) / total) * 10;
+}
 
-  return penalty;
+function evaluatePenalty(modules: Uint8Array, size: number): number {
+  // N1 (5+ runs), N2 (2×2 blocks), N3 (finder-like 1:1:3:1:1), N4 (dark/light balance)
+  return (
+    evaluateRunPenalty(modules, size, true) +
+    evaluateRunPenalty(modules, size, false) +
+    evaluateBlockPenalty(modules, size) +
+    evaluateFinderPenalty(modules, size, true) +
+    evaluateFinderPenalty(modules, size, false) +
+    evaluateBalancePenalty(modules)
+  );
 }
 
 /**

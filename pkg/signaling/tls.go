@@ -130,12 +130,16 @@ func NewReloadingCertProvider(certPath, keyPath string, expectedHosts ...string)
 	return p, nil
 }
 
-func readFileWithStat(path string) ([]byte, os.FileInfo, error) {
+func readFileWithStat(path string) (_ []byte, _ os.FileInfo, retErr error) {
 	f, err := os.Open(path) // #nosec G304 -- operator-configured TLS cert/key path
 	if err != nil {
 		return nil, nil, err
 	}
-	defer f.Close()
+	defer func() {
+		if cerr := f.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, nil, err
@@ -223,6 +227,17 @@ func (p *ReloadingCertProvider) GetCertificate(*tls.ClientHelloInfo) (*tls.Certi
 		p.mu.RLock()
 		cur = p.cert
 		p.mu.RUnlock()
+		if cur != nil && cur.Leaf != nil {
+			serial := ""
+			if cur.Leaf.SerialNumber != nil {
+				serial = cur.Leaf.SerialNumber.Text(16)
+			}
+			slog.Info("TLS cert hot-reloaded",
+				"component", "signal",
+				"serial", serial,
+				"not_after", cur.Leaf.NotAfter.UTC().Format(time.RFC3339),
+			)
+		}
 		return cur, nil
 	}
 

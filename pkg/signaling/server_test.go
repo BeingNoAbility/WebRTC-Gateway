@@ -921,7 +921,6 @@ func TestRound8_H2UpgradeRequiredAndHealthJSONAndConcurrentCFIP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for _, ip := range clientIPs {
-		ip := ip
 		go func() {
 			c, _, derr := websocket.Dial(ctx, cfWSBase+"/ws/client/cfnode", &websocket.DialOptions{
 				Host: "localhost:" + cfPort,

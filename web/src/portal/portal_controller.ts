@@ -31,11 +31,11 @@ import {
 } from './core/config';
 import {
   PeerSession,
-  type AuthSuccessInfo,
   type PeerSessionCallbacks,
 } from './core/peer_session';
 import { syncPortalModalInert } from './core/stage_recovery';
 import { StatsCollector, type TunnelStatsSnapshot } from './core/stats_collector';
+import { extractCapPathPrefix } from './core/tab_path_store';
 import {
   getLang,
   localizeAuthError,
@@ -47,9 +47,11 @@ import {
   t,
   type LocalizedNotice,
 } from './i18n';
+import { PortalView } from './portal_view';
 import {
   SandboxMountManager,
   type SandboxBridgeLike,
+  type SandboxMountCallbacks,
 } from './sandbox_mount';
 import {
   PortalModals,
@@ -124,6 +126,8 @@ export interface PortalModalsLike {
 export interface SmartPillLike {
   getViewMode(): SmartPillViewMode;
   setViewMode(mode: SmartPillViewMode): void;
+  setExpanded?(open: boolean): void;
+  focusTrigger?(): void;
   setStatus(status: string, nodeId: string): void;
   setSessionInfo(info: {
     nodeId: string;
@@ -198,33 +202,7 @@ export class PortalController {
   private readonly resetNodeSaltFn: (nodeId: string) => void;
   private readonly storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
 
-  private readonly landingEl: HTMLElement;
-  private readonly landingSubEl: HTMLElement;
-  private readonly nodeInputEl: HTMLInputElement;
-  private readonly connectBtnEl: HTMLButtonElement;
-  private readonly landingErrEl: HTMLElement;
-  private readonly landingFormEl: HTMLFormElement;
-  private readonly langToggleBtnEl: HTMLButtonElement | null;
-  private readonly versionBadgeEl: HTMLElement;
-  private readonly statusBannerEl: HTMLElement;
-  private readonly sameSiteBannerEl: HTMLElement;
-  private readonly sameSiteBannerTextEl: HTMLElement;
-  private readonly sameSiteBannerCloseEl: HTMLButtonElement;
-  private readonly stageEl: HTMLElement;
-  private readonly stageOverlayEl: HTMLElement | null;
-  private readonly stageCardEl: HTMLElement | null;
-  private readonly stageIndicatorEl: HTMLElement | null;
-  private readonly stageTitleEl: HTMLElement | null;
-  private readonly stageDescEl: HTMLElement | null;
-  private readonly stageDetailsWrapEl: HTMLDetailsElement | null;
-  private readonly stageDetailsSummaryEl: HTMLElement | null;
-  private readonly stageDetailsTextEl: HTMLElement | null;
-  private readonly stageRetryBtnEl: HTMLButtonElement | null;
-  private readonly stageSettingsBtnEl: HTMLButtonElement | null;
-  private readonly stageHomeBtnEl: HTMLButtonElement | null;
-  private readonly modalHostEl: HTMLElement;
-  private readonly hudHostEl: HTMLElement;
-
+  private readonly view: PortalView;
   private readonly modals: PortalModalsLike;
   private readonly pill: SmartPillLike;
   private readonly statsCollector: StatsCollectorLike;
@@ -236,10 +214,6 @@ export class PortalController {
   private activeNodeId = '';
   private activePinnedPk = '';
   private pendingRawRouteHash = '';
-  private downloadBannerFilename = '';
-  private coiNoticeActive = false;
-  private tier2BannerDismissed = false;
-  private lastStageRender: (() => void) | null = null;
 
   private started = false;
   private unsubscribeLang: (() => void) | null = null;
@@ -255,18 +229,7 @@ export class PortalController {
     this.icePrefs = (opts.loadIcePrefsFn ?? loadIcePreferences)();
     this.resetTofuKeyFn = opts.resetTofuKeyFn ?? resetTofuKey;
     this.resetNodeSaltFn = opts.resetNodeSaltFn ?? resetNodeSandboxSalt;
-
-    if (opts.storage !== undefined) {
-      this.storage = opts.storage;
-    } else {
-      let s: Storage | null = null;
-      try {
-        s = this.win.sessionStorage ?? null;
-      } catch {
-        s = null;
-      }
-      this.storage = s;
-    }
+    this.storage = this.resolveStorage(opts.storage);
 
     this.createPeerSession =
       opts.createPeerSession ??
@@ -290,49 +253,33 @@ export class PortalController {
           (this.win as Window & { crossOriginIsolated?: boolean }).crossOriginIsolated
         ));
 
-    this.landingEl = this.doc.getElementById('landingView') as HTMLElement;
-    this.landingSubEl = this.doc.getElementById('landingSubtitle') as HTMLElement;
-    this.nodeInputEl = this.doc.getElementById('nodeIdInput') as HTMLInputElement;
-    this.connectBtnEl = this.doc.getElementById('connectBtn') as HTMLButtonElement;
-    this.landingErrEl = this.doc.getElementById('landingError') as HTMLElement;
-    this.landingFormEl = this.doc.getElementById('landingForm') as HTMLFormElement;
-    this.langToggleBtnEl = this.doc.getElementById('langToggleBtn') as HTMLButtonElement | null;
-    this.versionBadgeEl = this.doc.getElementById('versionBadge') as HTMLElement;
-    this.statusBannerEl = this.doc.getElementById('statusBanner') as HTMLElement;
-    this.sameSiteBannerEl = this.doc.getElementById('sameSiteBanner') as HTMLElement;
-    this.sameSiteBannerTextEl = this.doc.getElementById('sameSiteBannerText') as HTMLElement;
-    this.sameSiteBannerCloseEl = this.doc.getElementById('sameSiteBannerClose') as HTMLButtonElement;
-    this.stageEl = this.doc.getElementById('appStage') as HTMLElement;
-    this.stageOverlayEl = this.doc.getElementById('stageOverlay') as HTMLElement | null;
-    this.stageCardEl =
-      (this.stageOverlayEl?.querySelector?.('.p2p-stage-card') as HTMLElement | null) ?? null;
-    this.stageIndicatorEl = this.doc.getElementById('stageIndicator') as HTMLElement | null;
-    this.stageTitleEl = this.doc.getElementById('stageTitle') as HTMLElement | null;
-    this.stageDescEl = this.doc.getElementById('stageDesc') as HTMLElement | null;
-    this.stageDetailsWrapEl = this.doc.getElementById(
-      'stageDetailsWrap'
-    ) as HTMLDetailsElement | null;
-    this.stageDetailsSummaryEl = this.doc.getElementById(
-      'stageDetailsSummary'
-    ) as HTMLElement | null;
-    this.stageDetailsTextEl = this.doc.getElementById('stageDetailsText') as HTMLElement | null;
-    this.stageRetryBtnEl = this.doc.getElementById('stageRetryBtn') as HTMLButtonElement | null;
-    this.stageSettingsBtnEl = this.doc.getElementById(
-      'stageSettingsBtn'
-    ) as HTMLButtonElement | null;
-    this.stageHomeBtnEl = this.doc.getElementById('stageHomeBtn') as HTMLButtonElement | null;
-    this.modalHostEl = this.doc.getElementById('modalHost') as HTMLElement;
-    this.hudHostEl = this.doc.getElementById('hudHost') as HTMLElement;
+    this.view = new PortalView(this.doc, this.metaCfg, this.restrictedSandbox, {
+      hasAppFrame: () => Boolean(this.mountManager?.getAppFrame()),
+      isModalOpen: () => Boolean(this.modals?.isOpen()),
+      getActiveNodeId: () => this.activeNodeId,
+      canSwitchToCoi: () =>
+        canSwitchToCoiFromBanner(
+          this.mountManager.getActiveAuthInfo()?.role,
+          this.mountManager.isActiveCap()
+        ),
+      onSwitchToCoi: () => {
+        this.switchPortalToCoi(this.buildCurrentRouteHash());
+      },
+    });
 
     const createModals =
       opts.createModals ?? ((host, modalOpts) => new PortalModals(host, modalOpts));
     const createPill = opts.createPill ?? ((host, handlers) => new SmartPill(host, handlers));
     const createStats = opts.createStatsCollector ?? (() => new StatsCollector());
 
-    this.modals = createModals(this.modalHostEl, {
+    this.modals = createModals(this.view.modalHostEl, {
       onOpenChange: (isOpen) => {
+        if (isOpen) {
+          this.view.hideFloatingBannerIfCovered();
+          this.pill?.setExpanded?.(false);
+        }
         syncPortalModalInert(
-          this.modalHostEl,
+          this.view.modalHostEl,
           this.mountManager?.getAppFrame() ?? null,
           isOpen,
           this.doc
@@ -340,10 +287,45 @@ export class PortalController {
       },
     });
     this.statsCollector = createStats();
+    this.pill = createPill(this.view.hudHostEl, this.buildPillHandlers());
 
-    this.pill = createPill(this.hudHostEl, {
+    this.mountManager = new SandboxMountManager({
+      win: this.win,
+      doc: this.doc,
+      stageEl: this.view.stageEl,
+      tabId: this.tabId,
+      metaCfg: this.metaCfg,
+      storage: this.storage,
+      createBridge: opts.createBridge,
+      computeOrigin: opts.computeOrigin,
+      isGecko: opts.isGecko,
+      now: opts.now,
+      bridgeReadyTimeoutMs: opts.bridgeReadyTimeoutMs,
+      callbacks: this.buildMountCallbacks(),
+    });
+  }
+
+  private resolveStorage(
+    explicit: PortalControllerOptions['storage']
+  ): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
+    if (explicit !== undefined) return explicit;
+    try {
+      return this.win.sessionStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private collapsePillForModal(): void {
+    this.pill.setExpanded?.(false);
+    this.pill.focusTrigger?.();
+  }
+
+  private buildPillHandlers(): SmartPillHandlers {
+    return {
       onShare: () => {
         if (!this.transport || !this.activeNodeId) return;
+        this.collapsePillForModal();
         const activeTransport = this.transport;
         this.modals.showShareModal(this.activeNodeId, this.win.location.origin, {
           mint: (mintOpts) => activeTransport.requestCapabilityOp({ action: 'mint', ...mintOpts }),
@@ -352,6 +334,7 @@ export class PortalController {
         });
       },
       onSettings: () => {
+        this.collapsePillForModal();
         this.openSettingsDialog();
       },
       onReconnect: () => {
@@ -380,79 +363,65 @@ export class PortalController {
           void this.mountManager.mount(activeAuthInfo, false);
         }
       },
-    });
+    };
+  }
 
-    this.mountManager = new SandboxMountManager({
-      win: this.win,
-      doc: this.doc,
-      stageEl: this.stageEl,
-      tabId: this.tabId,
-      metaCfg: this.metaCfg,
-      createBridge: opts.createBridge,
-      computeOrigin: opts.computeOrigin,
-      isGecko: opts.isGecko,
-      now: opts.now,
-      bridgeReadyTimeoutMs: opts.bridgeReadyTimeoutMs,
-      callbacks: {
-        getMux: () => this.transport?.getMux() ?? null,
-        isSessionActive: () =>
-          Boolean(this.transport && this.sessionAbort && !this.sessionAbort.signal.aborted),
-        getSessionAbortSignal: () => this.sessionAbort?.signal ?? null,
-        getNodeId: () => this.activeNodeId,
-        isModalOpen: () => this.modals.isOpen(),
-        isPortalCrossOriginIsolated: () => this.isPortalCrossOriginIsolated(),
-        hasCoiQueryParam: () => this.hasCoiQueryParam(),
-        onRouteSync: () => {
-          // currentAppPath is owned by mountManager
-        },
-        onTitleSync: (title) => {
-          this.doc.title = `${title} · ${t('app.title')}`;
-        },
-        onRootDownloadStarted: (display) => {
-          this.downloadBannerFilename = display;
-          this.setBanner(true, t('banner.downloadStarted', { name: display }), false, true);
-        },
-        onClearDownloadBanner: () => {
-          if (this.downloadBannerFilename) {
-            this.setBanner(false);
-          }
-        },
-        onResetDownloadState: () => {
-          this.downloadBannerFilename = '';
-        },
-        onCoiRequired: (role) => {
-          if (role === 'public') {
-            this.switchPortalToCoi(this.buildCurrentRouteHash());
-            return;
-          }
-          this.coiNoticeActive = true;
-          this.renderCoiBanner();
-        },
-        onBridgeError: (code, msg, includeCodeInLog) => {
-          const notice = localizeBridgeError(code, msg);
-          this.setBanner(true, notice.title, true);
-          this.renderStageNotice(() => localizeBridgeError(code, msg));
-          this.pill.setStatus('error', this.activeNodeId);
-          this.pill.appendLog(
-            includeCodeInLog ? `[Bridge] Error (${code}): ${msg}` : `[Bridge] Error: ${msg}`
-          );
-        },
-        onSilentReconnectComplete: () => {
-          this.setBanner(false);
-        },
-        onAppMounted: (aFrame) => {
-          this.hideStageOverlay();
-          this.stageEl.appendChild(aFrame);
-          this.stageEl.style.display = 'block';
-          this.landingEl.style.display = 'none';
-          this.setBanner(false);
-        },
-        onRevealStageOverlayForDetachedFrame: () => {
-          this.revealStageOverlayForDetachedFrame();
-        },
-        onLog: (line) => this.pill.appendLog(line),
+  private buildMountCallbacks(): SandboxMountCallbacks {
+    return {
+      getMux: () => this.transport?.getMux() ?? null,
+      isSessionActive: () =>
+        Boolean(this.transport && this.sessionAbort && !this.sessionAbort.signal.aborted),
+      getSessionAbortSignal: () => this.sessionAbort?.signal ?? null,
+      getNodeId: () => this.activeNodeId,
+      isModalOpen: () => this.modals.isOpen(),
+      isPortalCrossOriginIsolated: () => this.isPortalCrossOriginIsolated(),
+      hasCoiQueryParam: () => this.hasCoiQueryParam(),
+      onRouteSync: () => {
+        // currentAppPath is owned by mountManager
       },
-    });
+      onTitleSync: (title) => {
+        this.doc.title = `${title} · ${t('app.title')}`;
+      },
+      onRootDownloadStarted: (display) => {
+        this.view.showDownloadBanner(display);
+      },
+      onClearDownloadBanner: () => {
+        this.view.clearDownloadBannerIfActive();
+      },
+      onResetDownloadState: () => {
+        this.view.resetDownloadState();
+      },
+      onCoiRequired: (role) => {
+        if (role === 'public') {
+          this.switchPortalToCoi(this.buildCurrentRouteHash());
+          return;
+        }
+        this.view.showCoiBanner();
+      },
+      onBridgeError: (code, msg, includeCodeInLog) => {
+        const notice = localizeBridgeError(code, msg);
+        this.view.setBanner(true, notice.title, true);
+        this.view.renderStageNotice(() => localizeBridgeError(code, msg));
+        this.pill.setStatus('error', this.activeNodeId);
+        this.pill.appendLog(
+          includeCodeInLog ? `[Bridge] Error (${code}): ${msg}` : `[Bridge] Error: ${msg}`
+        );
+      },
+      onSilentReconnectComplete: () => {
+        this.view.setBanner(false);
+      },
+      onAppMounted: (aFrame) => {
+        this.view.hideStageOverlay();
+        this.view.stageEl.appendChild(aFrame);
+        this.view.stageEl.style.display = 'block';
+        this.view.landingEl.style.display = 'none';
+        this.view.setBanner(false);
+      },
+      onRevealStageOverlayForDetachedFrame: () => {
+        this.view.revealStageOverlayForDetachedFrame();
+      },
+      onLog: (line) => this.pill.appendLog(line),
+    };
   }
 
   getMountManager(): SandboxMountManager {
@@ -464,7 +433,7 @@ export class PortalController {
   }
 
   isCoiNoticeActive(): boolean {
-    return this.coiNoticeActive;
+    return this.view.isCoiNoticeActive();
   }
 
   readCapSessionMarker(nodeId: string): boolean {
@@ -556,183 +525,18 @@ export class PortalController {
     });
   }
 
-  private showStageOverlay(notice: LocalizedNotice): void {
-    if (!this.stageOverlayEl) return;
-    if (this.stageCardEl) {
-      this.stageCardEl.classList.toggle('p2p-stage-card-error', Boolean(notice.isError));
-    }
-    if (this.stageIndicatorEl) {
-      this.stageIndicatorEl.className = notice.isError ? 'p2p-stage-icon-error' : 'p2p-spinner';
-      this.stageIndicatorEl.textContent = notice.isError ? '!' : '';
-    }
-    if (this.stageTitleEl) this.stageTitleEl.textContent = notice.title;
-    if (this.stageDescEl) this.stageDescEl.textContent = notice.desc;
-    if (this.stageDetailsWrapEl && this.stageDetailsSummaryEl && this.stageDetailsTextEl) {
-      this.stageDetailsSummaryEl.textContent = t('stage.techDetails');
-      if (notice.techDetail) {
-        this.stageDetailsTextEl.textContent = notice.techDetail;
-        this.stageDetailsWrapEl.style.display = 'block';
-      } else {
-        this.stageDetailsTextEl.textContent = '';
-        this.stageDetailsWrapEl.style.display = 'none';
-        this.stageDetailsWrapEl.open = false;
-      }
-    }
-    if (this.stageRetryBtnEl) {
-      this.stageRetryBtnEl.textContent = t('stage.retry');
-      this.stageRetryBtnEl.style.display = notice.showRetry ? 'inline-flex' : 'none';
-    }
-    if (this.stageSettingsBtnEl) {
-      this.stageSettingsBtnEl.textContent = t('stage.settings');
-      this.stageSettingsBtnEl.style.display = notice.showSettings ? 'inline-flex' : 'none';
-    }
-    if (this.stageHomeBtnEl) {
-      this.stageHomeBtnEl.textContent = t('stage.backHome');
-      this.stageHomeBtnEl.style.display = 'inline-flex';
-    }
-    this.stageOverlayEl.style.display = 'flex';
-  }
-
-  private hideStageOverlay(): void {
-    this.lastStageRender = null;
-    if (this.stageOverlayEl) {
-      this.stageOverlayEl.style.display = 'none';
-    }
-  }
-
-  private renderStageNotice(builder: () => LocalizedNotice): void {
-    this.lastStageRender = () => {
-      if (!this.mountManager.getAppFrame()) {
-        this.showStageOverlay(builder());
-      }
-    };
-    if (!this.mountManager.getAppFrame()) {
-      this.showStageOverlay(builder());
-    }
-  }
-
-  private revealStageOverlayForDetachedFrame(): void {
-    if (this.mountManager.getAppFrame()) return;
-    if (this.lastStageRender) {
-      this.lastStageRender();
-    } else {
-      this.renderStageNotice(() => localizeStatusNotice('connecting', this.activeNodeId));
-    }
-  }
-
-  private syncTier2BannerOffset(): void {
-    const visible = this.restrictedSandbox && !this.tier2BannerDismissed;
-    if (!visible) {
-      this.doc.documentElement?.style?.removeProperty?.('--tier2-banner-height');
-      return;
-    }
-    const h = Math.ceil(this.sameSiteBannerEl.getBoundingClientRect?.().height || 0);
-    if (h > 0) {
-      this.doc.documentElement?.style?.setProperty?.('--tier2-banner-height', `${h}px`);
-    }
-  }
-
-  private syncTier2BannerVisibility(): void {
-    const visible = this.restrictedSandbox && !this.tier2BannerDismissed;
-    this.sameSiteBannerEl.style.display = visible ? 'flex' : 'none';
-    if (this.restrictedSandbox) {
-      this.sameSiteBannerEl.setAttribute('data-sandbox-tier', 'tier2');
-    }
-    this.doc.body?.classList?.toggle?.('p2p-has-tier2-banner', visible);
-    this.syncTier2BannerOffset();
-  }
-
-  private renderCoiBanner(): void {
-    this.downloadBannerFilename = '';
-    const allowSwitch = canSwitchToCoiFromBanner(
-      this.mountManager.getActiveAuthInfo()?.role,
-      this.mountManager.isActiveCap()
-    );
-    this.statusBannerEl.className = 'p2p-status-banner p2p-status-coi';
-    this.statusBannerEl.replaceChildren();
-    const msgSpan = this.doc.createElement('span');
-    msgSpan.className = 'p2p-banner-msg';
-    msgSpan.textContent = t(allowSwitch ? 'banner.coiRequired' : 'banner.coiRequiredCap');
-    const closeBtn = this.doc.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'p2p-coi-dismiss';
-    closeBtn.textContent = '×';
-    closeBtn.title = t('banner.dismiss');
-    closeBtn.setAttribute('aria-label', t('banner.dismiss'));
-    closeBtn.addEventListener('click', () => {
-      this.coiNoticeActive = false;
-      this.setBanner(false);
-    });
-    if (allowSwitch) {
-      const switchBtn = this.doc.createElement('button');
-      switchBtn.id = 'coiSwitchBtn';
-      switchBtn.type = 'button';
-      switchBtn.className = 'p2p-btn p2p-btn-sm p2p-btn-primary';
-      switchBtn.textContent = t('banner.coiSwitchBtn');
-      switchBtn.addEventListener('click', () => {
-        this.switchPortalToCoi(this.buildCurrentRouteHash());
-      });
-      this.statusBannerEl.append(msgSpan, switchBtn, closeBtn);
-    } else {
-      this.statusBannerEl.append(msgSpan, closeBtn);
-    }
-    this.statusBannerEl.style.display = 'inline-flex';
-  }
-
-  private setBanner(
-    visible: boolean,
-    text = '',
-    isError = false,
-    isDownloadNotice = false
-  ): void {
-    this.coiNoticeActive = false;
-    if (!visible || isError || !isDownloadNotice) {
-      this.downloadBannerFilename = '';
-    }
-    this.statusBannerEl.style.display = visible ? 'block' : 'none';
-    this.statusBannerEl.textContent = text;
-    this.statusBannerEl.className = isError
-      ? 'p2p-status-banner p2p-status-error'
-      : 'p2p-status-banner';
-  }
-
   refreshStaticText(): void {
-    this.landingSubEl.textContent = t('landing.subtitle');
-    this.nodeInputEl.placeholder = t('landing.nodePlaceholder');
-    this.nodeInputEl.setAttribute('aria-label', t('landing.nodeAria'));
-    this.connectBtnEl.textContent = t('landing.connect');
-    if (this.langToggleBtnEl) {
-      this.langToggleBtnEl.textContent = t('landing.langToggle');
-    }
-    this.sameSiteBannerTextEl.textContent = this.metaCfg.sameSiteMode
-      ? t('banner.sameSite')
-      : t('banner.fixedSandbox');
-    this.sameSiteBannerCloseEl.title = t('banner.dismiss');
-    this.sameSiteBannerCloseEl.setAttribute('aria-label', t('banner.dismiss'));
-    this.versionBadgeEl.textContent = this.metaCfg.version;
-    if (this.coiNoticeActive) {
-      this.renderCoiBanner();
-    } else if (this.downloadBannerFilename) {
-      this.setBanner(
-        true,
-        t('banner.downloadStarted', { name: this.downloadBannerFilename }),
-        false,
-        true
-      );
-    }
-    if (this.lastStageRender && !this.mountManager.getAppFrame()) {
-      this.lastStageRender();
-    }
+    this.view.refreshStaticText();
     this.pill.refreshLabels();
-    this.syncTier2BannerOffset();
+    this.view.syncTier2BannerOffset();
   }
 
   private showLanding(): void {
     this.teardownSession();
-    this.hideStageOverlay();
-    this.landingEl.style.display = 'flex';
-    this.stageEl.style.display = 'none';
-    this.setBanner(false);
+    this.view.hideStageOverlay();
+    this.view.landingEl.style.display = 'flex';
+    this.view.stageEl.style.display = 'none';
+    this.view.setBanner(false);
     if (this.pill.getViewMode() === 'hidden') {
       this.pill.setViewMode('pill');
     }
@@ -755,8 +559,156 @@ export class PortalController {
     this.activeNodeId = '';
     this.activePinnedPk = '';
     this.pendingRawRouteHash = '';
-    this.downloadBannerFilename = '';
-    this.coiNoticeActive = false;
+    this.view.resetSessionBanners();
+  }
+
+  private buildPeerSessionCallbacks(
+    isCurrentSession: () => boolean,
+    isCap: boolean
+  ): PeerSessionCallbacks {
+    return {
+      onStatus: (status, detail) => {
+        if (!isCurrentSession()) return;
+        this.pill.setStatus(status, this.activeNodeId);
+        if (status === 'error') {
+          this.modals.closeAuthModal();
+          const notice = localizeStatusNotice('error', this.activeNodeId, detail);
+          this.view.setBanner(true, notice.desc || notice.title, true);
+          this.view.renderStageNotice(() => localizeStatusNotice('error', this.activeNodeId, detail));
+        } else if (status !== 'connected') {
+          if (status === 'disconnected' || status === 'waiting') {
+            this.modals.closeAuthModal();
+          }
+          this.view.setBanner(true, t(`status.${status}`));
+          this.view.renderStageNotice(() => localizeStatusNotice(status, this.activeNodeId, detail));
+        }
+      },
+      onLog: (line) => {
+        if (!isCurrentSession()) return;
+        this.pill.appendLog(line);
+      },
+      onCrossOriginIsolationRequired: () => {
+        if (!isCurrentSession()) return false;
+        return this.switchPortalToCoi(this.pendingRawRouteHash || this.buildCurrentRouteHash());
+      },
+      onAuthRequired: (nodeId) => {
+        if (!isCurrentSession()) return;
+        this.view.setBanner(false);
+        this.view.renderStageNotice(() => localizeStatusNotice('auth_required', nodeId));
+        this.modals.showAuthModal(
+          nodeId,
+          null,
+          async (secret) => {
+            if (!isCurrentSession()) return;
+            await this.transport?.submitOwnerPassword(secret);
+          },
+          () => {
+            if (!isCurrentSession()) return;
+            this.win.location.hash = '';
+          },
+          {
+            showCapReloadHint: true,
+            emphasizedCapHint: this.readCapSessionMarker(nodeId),
+          }
+        );
+      },
+      onAuthFailed: (code, message, retryAfterSec) => {
+        if (!isCurrentSession()) return;
+        const localized = localizeAuthError(code, message, retryAfterSec, isCap);
+        if (isCap) {
+          this.view.setBanner(true, localized.summary, true);
+          this.view.renderStageNotice(() => {
+            const loc = localizeAuthError(code, message, retryAfterSec, true);
+            return {
+              title: t('stage.capErrorTitle'),
+              desc: loc.summary,
+              techDetail: loc.detail,
+              showRetry: false,
+              isError: true,
+            };
+          });
+          this.pill.setStatus('error', this.activeNodeId);
+        } else {
+          this.modals.showAuthModal(
+            this.activeNodeId,
+            localized.summary,
+            async (secret) => {
+              if (!isCurrentSession() || !this.transport) return;
+              await this.transport.submitOwnerPassword(secret);
+            },
+            () => {
+              if (!isCurrentSession()) return;
+              this.win.location.hash = '';
+            },
+            {
+              showCapReloadHint: true,
+              emphasizedCapHint: this.readCapSessionMarker(this.activeNodeId),
+            }
+          );
+        }
+      },
+      onKeyMismatch: (result, isPinned) => {
+        if (!isCurrentSession()) return;
+        this.pill.setStatus('error', this.activeNodeId);
+        this.view.setBanner(true, t('tofu.title'), true);
+        this.view.renderStageNotice(() => ({
+          title: t('tofu.title'),
+          desc: isPinned ? t('tofu.pinnedDesc') : t('tofu.tofuDesc'),
+          isError: true,
+        }));
+        this.modals.showKeyMismatchModal(
+          result,
+          isPinned,
+          async () => {
+            if (!isCurrentSession()) return;
+            await this.resetTofuKeyFn(`${this.win.location.origin}::${this.activeNodeId}`);
+            if (!isCurrentSession()) return;
+            void this.transport?.connect();
+          },
+          () => {
+            if (!isCurrentSession()) return;
+            this.win.location.hash = '';
+          }
+        );
+      },
+      onAuthenticated: (info, _mux) => {
+        if (!isCurrentSession()) return;
+        this.pendingRawRouteHash = '';
+        if (isCap || info.role === 'capability') {
+          this.writeCapSessionMarker(this.activeNodeId, true);
+        } else if (info.role === 'owner') {
+          this.writeCapSessionMarker(this.activeNodeId, false);
+        }
+        this.modals.closeAuthModal();
+        this.pill.setStatus('connected', this.activeNodeId);
+        this.pill.setSessionInfo({
+          nodeId: this.activeNodeId,
+          role: info.role,
+          pkHash: info.pkHash,
+          version: this.metaCfg.version,
+          sameSiteMode: this.metaCfg.sameSiteMode,
+          restrictedSandbox: this.restrictedSandbox,
+          canResetSandbox: !isCap && this.metaCfg.sandboxMode !== 'fixed',
+        });
+        this.statsCollector.start(
+          () => this.transport?.getPeerConnection() ?? null,
+          () => this.transport?.getMux() ?? null,
+          (snap) => this.pill.updateStats(snap)
+        );
+        this.mountManager.replaceCookieSnapshot(info.meta.initialCookies);
+        void this.mountManager.mount(info, isCap);
+      },
+      onDisconnected: (reason, willReconnect) => {
+        if (!isCurrentSession()) return;
+        this.pill.setStatus(willReconnect ? 'connecting' : 'disconnected', this.activeNodeId);
+        if (!willReconnect) {
+          this.modals.closeAuthModal();
+          const notice = localizeDisconnectReason(reason);
+          this.view.setBanner(true, `${notice.title}: ${notice.desc}`, true);
+          this.view.renderStageNotice(() => localizeDisconnectReason(reason));
+        }
+      },
+    };
   }
 
   startRouteConnection(): void {
@@ -789,9 +741,13 @@ export class PortalController {
     this.activePinnedPk = parsed.pinnedPk;
     this.pendingRawRouteHash =
       this.isPortalCrossOriginIsolated() || this.hasCoiQueryParam() ? '' : rawHash;
-    this.mountManager.setCurrentAppPath(parsed.initialPath || '/');
-    this.landingEl.style.display = 'none';
-    this.stageEl.style.display = 'block';
+    this.mountManager.setRoutePathContext(
+      parsed.initialPath || '/',
+      parsed.hasExplicitPath,
+      extractCapPathPrefix(parsed.capToken)
+    );
+    this.view.landingEl.style.display = 'none';
+    this.view.stageEl.style.display = 'block';
 
     const capErr = this.checkCapabilitiesFn();
     if (capErr) {
@@ -802,8 +758,8 @@ export class PortalController {
         showRetry: false,
         isError: true,
       };
-      this.setBanner(true, notice.title, true);
-      this.renderStageNotice(() => ({
+      this.view.setBanner(true, notice.title, true);
+      this.view.renderStageNotice(() => ({
         title: t('stage.capabilityUnsupportedTitle'),
         desc: t('stage.capabilityUnsupportedDesc'),
         techDetail: capErr,
@@ -815,8 +771,8 @@ export class PortalController {
       return;
     }
 
-    this.setBanner(true, t('status.connecting'));
-    this.renderStageNotice(() => localizeStatusNotice('connecting', this.activeNodeId));
+    this.view.setBanner(true, t('status.connecting'));
+    this.view.renderStageNotice(() => localizeStatusNotice('connecting', this.activeNodeId));
     this.pill.setStatus('connecting', this.activeNodeId);
 
     const isCap = Boolean(parsed.capToken);
@@ -828,148 +784,7 @@ export class PortalController {
       pinnedPk: parsed.pinnedPk,
       capToken: parsed.capToken,
       icePrefs: this.icePrefs,
-      callbacks: {
-        onStatus: (status, detail) => {
-          if (!isCurrentSession()) return;
-          this.pill.setStatus(status, this.activeNodeId);
-          if (status === 'error') {
-            this.modals.closeAuthModal();
-            const notice = localizeStatusNotice('error', this.activeNodeId, detail);
-            this.setBanner(true, notice.desc || notice.title, true);
-            this.renderStageNotice(() => localizeStatusNotice('error', this.activeNodeId, detail));
-          } else if (status !== 'connected') {
-            if (status === 'disconnected' || status === 'waiting') {
-              this.modals.closeAuthModal();
-            }
-            this.setBanner(true, t(`status.${status}`));
-            this.renderStageNotice(() => localizeStatusNotice(status, this.activeNodeId, detail));
-          }
-        },
-        onLog: (line) => {
-          if (!isCurrentSession()) return;
-          this.pill.appendLog(line);
-        },
-        onCrossOriginIsolationRequired: () => {
-          if (!isCurrentSession()) return false;
-          return this.switchPortalToCoi(this.pendingRawRouteHash || this.buildCurrentRouteHash());
-        },
-        onAuthRequired: (nodeId) => {
-          if (!isCurrentSession()) return;
-          this.renderStageNotice(() => localizeStatusNotice('auth_required', nodeId));
-          this.modals.showAuthModal(
-            nodeId,
-            null,
-            async (secret) => {
-              if (!isCurrentSession()) return;
-              await this.transport?.submitOwnerPassword(secret);
-            },
-            () => {
-              if (!isCurrentSession()) return;
-              this.win.location.hash = '';
-            },
-            {
-              showCapReloadHint: true,
-              emphasizedCapHint: this.readCapSessionMarker(nodeId),
-            }
-          );
-        },
-        onAuthFailed: (code, message, retryAfterSec) => {
-          if (!isCurrentSession()) return;
-          const localized = localizeAuthError(code, message, retryAfterSec, isCap);
-          if (isCap) {
-            this.setBanner(true, localized.summary, true);
-            this.renderStageNotice(() => {
-              const loc = localizeAuthError(code, message, retryAfterSec, true);
-              return {
-                title: t('stage.capErrorTitle'),
-                desc: loc.summary,
-                techDetail: loc.detail,
-                showRetry: false,
-                isError: true,
-              };
-            });
-            this.pill.setStatus('error', this.activeNodeId);
-          } else {
-            this.modals.showAuthModal(
-              this.activeNodeId,
-              localized.summary,
-              async (secret) => {
-                if (!isCurrentSession() || !this.transport) return;
-                await this.transport.submitOwnerPassword(secret);
-              },
-              () => {
-                if (!isCurrentSession()) return;
-                this.win.location.hash = '';
-              },
-              {
-                showCapReloadHint: true,
-                emphasizedCapHint: this.readCapSessionMarker(this.activeNodeId),
-              }
-            );
-          }
-        },
-        onKeyMismatch: (result, isPinned) => {
-          if (!isCurrentSession()) return;
-          this.pill.setStatus('error', this.activeNodeId);
-          this.setBanner(true, t('tofu.title'), true);
-          this.renderStageNotice(() => ({
-            title: t('tofu.title'),
-            desc: isPinned ? t('tofu.pinnedDesc') : t('tofu.tofuDesc'),
-            isError: true,
-          }));
-          this.modals.showKeyMismatchModal(
-            result,
-            isPinned,
-            async () => {
-              if (!isCurrentSession()) return;
-              await this.resetTofuKeyFn(`${this.win.location.origin}::${this.activeNodeId}`);
-              if (!isCurrentSession()) return;
-              void this.transport?.connect();
-            },
-            () => {
-              if (!isCurrentSession()) return;
-              this.win.location.hash = '';
-            }
-          );
-        },
-        onAuthenticated: (info, _mux) => {
-          if (!isCurrentSession()) return;
-          this.pendingRawRouteHash = '';
-          if (isCap || info.role === 'capability') {
-            this.writeCapSessionMarker(this.activeNodeId, true);
-          } else if (info.role === 'owner') {
-            this.writeCapSessionMarker(this.activeNodeId, false);
-          }
-          this.modals.closeAuthModal();
-          this.pill.setStatus('connected', this.activeNodeId);
-          this.pill.setSessionInfo({
-            nodeId: this.activeNodeId,
-            role: info.role,
-            pkHash: info.pkHash,
-            version: this.metaCfg.version,
-            sameSiteMode: this.metaCfg.sameSiteMode,
-            restrictedSandbox: this.restrictedSandbox,
-            canResetSandbox: !isCap && this.metaCfg.sandboxMode !== 'fixed',
-          });
-          this.statsCollector.start(
-            () => this.transport?.getPeerConnection() ?? null,
-            () => this.transport?.getMux() ?? null,
-            (snap) => this.pill.updateStats(snap)
-          );
-          this.mountManager.replaceCookieSnapshot(info.meta.initialCookies);
-          void this.mountManager.mount(info, isCap);
-        },
-        onDisconnected: (reason, willReconnect) => {
-          if (!isCurrentSession()) return;
-          this.pill.setStatus(willReconnect ? 'connecting' : 'disconnected', this.activeNodeId);
-          if (!willReconnect) {
-            this.modals.closeAuthModal();
-            const notice = localizeDisconnectReason(reason);
-            this.setBanner(true, `${notice.title}: ${notice.desc}`, true);
-            this.renderStageNotice(() => localizeDisconnectReason(reason));
-          }
-        },
-      },
+      callbacks: this.buildPeerSessionCallbacks(isCurrentSession, isCap),
     });
 
     void this.transport.connect();
@@ -989,40 +804,40 @@ export class PortalController {
     if (this.started) return;
     this.started = true;
 
-    this.addListener(this.langToggleBtnEl, 'click', () => {
+    this.addListener(this.view.langToggleBtnEl, 'click', () => {
       setLang(getLang() === 'zh' ? 'en' : 'zh');
     });
-    this.addListener(this.stageRetryBtnEl, 'click', () => {
+    this.addListener(this.view.stageRetryBtnEl, 'click', () => {
       if (this.transport) {
         void this.transport.connect();
       } else {
         this.startRouteConnection();
       }
     });
-    this.addListener(this.stageSettingsBtnEl, 'click', () => {
+    this.addListener(this.view.stageSettingsBtnEl, 'click', () => {
+      this.pill.setExpanded?.(false);
       this.openSettingsDialog();
     });
-    this.addListener(this.stageHomeBtnEl, 'click', () => {
+    this.addListener(this.view.stageHomeBtnEl, 'click', () => {
       this.win.location.hash = '';
     });
-    this.addListener(this.sameSiteBannerCloseEl, 'click', () => {
-      this.tier2BannerDismissed = true;
-      this.syncTier2BannerVisibility();
+    this.addListener(this.view.sameSiteBannerCloseEl, 'click', () => {
+      this.view.dismissTier2Banner();
     });
 
-    this.addListener(this.landingFormEl, 'submit', (ev) => {
+    this.addListener(this.view.landingFormEl, 'submit', (ev) => {
       ev.preventDefault();
-      this.landingErrEl.style.display = 'none';
-      const norm = normalizeNodeId(this.nodeInputEl.value);
+      this.view.landingErrEl.style.display = 'none';
+      const norm = normalizeNodeId(this.view.nodeInputEl.value);
       if (!norm) {
-        this.landingErrEl.textContent = t('landing.invalidNode');
-        this.landingErrEl.style.display = 'block';
+        this.view.landingErrEl.textContent = t('landing.invalidNode');
+        this.view.landingErrEl.style.display = 'block';
         return;
       }
       this.win.location.hash = `#${encodeURIComponent(norm)}`;
     });
 
-    this.addListener(this.win, 'resize', () => this.syncTier2BannerOffset());
+    this.addListener(this.win, 'resize', () => this.view.syncTier2BannerOffset());
     this.addListener(this.win, 'hashchange', () => {
       this.startRouteConnection();
     });
@@ -1039,15 +854,15 @@ export class PortalController {
 
     this.unsubscribeLang = subscribeLang(() => this.refreshStaticText());
     this.refreshStaticText();
-    this.syncTier2BannerVisibility();
+    this.view.syncTier2BannerVisibility();
 
     const ResizeObs =
       (this.win as Window & { ResizeObserver?: typeof ResizeObserver }).ResizeObserver ??
       (typeof ResizeObserver === 'function' ? ResizeObserver : undefined);
     if (typeof ResizeObs === 'function') {
       try {
-        this.bannerResizeObserver = new ResizeObs(() => this.syncTier2BannerOffset());
-        this.bannerResizeObserver.observe(this.sameSiteBannerEl);
+        this.bannerResizeObserver = new ResizeObs(() => this.view.syncTier2BannerOffset());
+        this.bannerResizeObserver.observe(this.view.sameSiteBannerEl);
       } catch {
         this.bannerResizeObserver = null;
       }

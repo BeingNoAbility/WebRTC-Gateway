@@ -3,11 +3,14 @@
  * Imported statically as the first statement of every proxied ES Module Worker (with optional
  * `#p2p_b=<encodedBackendOrigin>` fragment — stripped over HTTP per RFC 3986 §3.5 and ignored by
  * W3C CSP3 §6.7.2.5 exact path matching) so ECMA-262 module graph evaluation installs
- * `installWorkerFetchPatch()` BEFORE any user static `import './dep.js'` runs, while keeping
- * `import.meta.url` of the user's module worker untouched and preserving `immutable` caching.
+ * `installWorkerFetchPatch()`, `installXhrPatch()`, and `installEventSourcePatch()` BEFORE any
+ * user static `import './dep.js'` runs, while keeping `import.meta.url` of the user's module worker
+ * untouched and preserving `immutable` caching.
  */
 
+import { installEventSourcePatch } from './eventsource_patch';
 import { installWorkerFetchPatch } from './worker_fetch_patch';
+import { installXhrPatch } from './xhr_patch';
 
 export interface WorkerEsmBootstrapConfig {
   currentOrigin: string;
@@ -70,6 +73,8 @@ export function installWorkerEsmPatch(moduleUrl: string = import.meta.url): bool
   }
   globalThis.__P2P_GW_ESM_PATCH__ = true;
   installWorkerFetchPatch(cfg);
+  installXhrPatch(cfg, { blockSameOriginSyncXhr: false });
+  installEventSourcePatch(cfg);
   return true;
 }
 

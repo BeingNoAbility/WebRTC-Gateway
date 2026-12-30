@@ -20,7 +20,7 @@
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/beingnoability)
 
 > [!IMPORTANT]
-> **版本状态**：当前为 **v5.1.0** 正式稳定版本（GA）。版本亮点见 [发布说明](docs/RELEASE_NOTES.md)，完整变更记录见 [CHANGELOG](CHANGELOG.md)。
+> **版本状态**：当前为 **v5.1.1** 正式稳定版本（GA）。版本亮点见 [发布说明](docs/RELEASE_NOTES.md)，完整变更记录见 [CHANGELOG](CHANGELOG.md)。
 
 ---
 

@@ -1,15 +1,18 @@
 package signaling
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -240,5 +243,111 @@ func TestRound8_CertValidationAndHotReloadRejectsInvalid(t *testing.T) {
 	}
 	if active.Leaf == nil || active.Leaf.Subject.CommonName != "portal.example.com" {
 		t.Fatalf("A9 regression: hot-reload must reject expired replacement and preserve active cert, got leaf=%v", active.Leaf)
+	}
+}
+
+func TestBB002_HotReloadEmitsInfoLogWithoutKeyLeak(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	now := time.Now().UTC().Truncate(time.Second)
+	dir := t.TempDir()
+	certPath, keyPath := writeTempCertWithParams(
+		t,
+		dir,
+		"initial.example.com",
+		[]string{"portal.example.com"},
+		now.Add(-time.Hour),
+		now.Add(2*time.Hour),
+	)
+
+	prov, err := NewReloadingCertProvider(certPath, keyPath, "portal.example.com")
+	if err != nil {
+		t.Fatalf("NewReloadingCertProvider: %v", err)
+	}
+	// Initial load must NOT emit a hot-reload log.
+	if strings.Contains(logBuf.String(), "TLS cert hot-reloaded") {
+		t.Fatalf("initial startup load must not log hot-reloaded, got: %s", logBuf.String())
+	}
+
+	// Rotate to a new valid certificate and force reload check.
+	rotatedNotAfter := now.Add(48 * time.Hour)
+	writeTempCertWithParams(
+		t,
+		dir,
+		"rotated.example.com",
+		[]string{"portal.example.com"},
+		now.Add(-time.Hour),
+		rotatedNotAfter,
+	)
+	futureMtime := now.Add(10 * time.Second)
+	_ = os.Chtimes(certPath, futureMtime, futureMtime)
+	_ = os.Chtimes(keyPath, futureMtime, futureMtime)
+	prov.mu.Lock()
+	prov.lastCheck = time.Time{}
+	prov.mu.Unlock()
+
+	cur, err := prov.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate after rotation: %v", err)
+	}
+	if cur == nil || cur.Leaf == nil {
+		t.Fatal("expected reloaded certificate with parsed Leaf")
+	}
+
+	gotLog := logBuf.String()
+	wantSerial := "serial=" + cur.Leaf.SerialNumber.Text(16)
+	wantNotAfter := "not_after=" + rotatedNotAfter.UTC().Format(time.RFC3339)
+	for _, want := range []string{
+		"level=INFO",
+		`msg="TLS cert hot-reloaded"`,
+		"component=signal",
+		wantSerial,
+		wantNotAfter,
+	} {
+		if !strings.Contains(gotLog, want) {
+			t.Fatalf("BB-002 regression: hot-reload log missing %q, got:\n%s", want, gotLog)
+		}
+	}
+
+	// Negative security check: ZERO private key or raw PEM leakage in logs.
+	rawKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"PRIVATE KEY", "BEGIN CERTIFICATE", string(rawKey)} {
+		if strings.Contains(gotLog, forbidden) {
+			t.Fatalf("BB-002 security regression: log leaked PEM/key material (%q)", forbidden)
+		}
+	}
+
+	// Negative check: failed hot-reload (expired replacement) emits WARN and MUST NOT emit a second INFO hot-reloaded line.
+	logBuf.Reset()
+	writeTempCertWithParams(
+		t,
+		dir,
+		"expired-rotated.example.com",
+		[]string{"portal.example.com"},
+		now.Add(-3*time.Hour),
+		now.Add(-time.Hour),
+	)
+	futureMtime2 := now.Add(20 * time.Second)
+	_ = os.Chtimes(certPath, futureMtime2, futureMtime2)
+	_ = os.Chtimes(keyPath, futureMtime2, futureMtime2)
+	prov.mu.Lock()
+	prov.lastCheck = time.Time{}
+	prov.mu.Unlock()
+
+	if _, err := prov.GetCertificate(nil); err != nil {
+		t.Fatalf("GetCertificate on expired replacement: %v", err)
+	}
+	failedLog := logBuf.String()
+	if !strings.Contains(failedLog, "level=WARN") || !strings.Contains(failedLog, "TLS cert hot-reload failed") {
+		t.Fatalf("expected WARN log on failed hot-reload, got:\n%s", failedLog)
+	}
+	if strings.Contains(failedLog, "TLS cert hot-reloaded") {
+		t.Fatalf("failed hot-reload must not emit INFO hot-reloaded log, got:\n%s", failedLog)
 	}
 }

@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { validateRatchetForVersion } from './lib/ratchet_sunset.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,6 +72,16 @@ if (checkTag !== null) {
     checkTag === expectedTag,
     `Requested tag (${checkTag}) matches VERSION (${expectedTag})`
   );
+}
+
+// 1b. O(1) .code-ratchet.json schema, state-machine quota & v5.2.0 hard-sunset fuse
+const ratchetRes = validateRatchetForVersion(rootDir, baseVersion);
+if (ratchetRes.ok) {
+  check(true, `.code-ratchet.json schema, exemption quota & v5.2.0 sunset fuse satisfied for ${baseVersion}`);
+} else {
+  for (const rErr of ratchetRes.errors) {
+    check(false, rErr);
+  }
 }
 
 // 2. Check package manifests align with VERSION
@@ -356,10 +367,14 @@ for (const fullPath of auditFiles) {
     leakCount++;
   }
   // Enforce Zero Private Data Invariant for RFC 1918 LAN IPs outside unit/integration test files
-  // (allow only the well-known standard Docker default bridge CIDR literal 172.17.0.0/16).
+  // (allow ONLY the two standard Docker bridge CIDR network literals 172.16.0.0/12 and 172.17.0.0/16;
+  // host IPs such as 172.16.0.1 / 172.18.0.1 and non-allowlisted subnets still fail closed).
   const isTestFile = /(?:^|\/)(?:test\/|.*_test\.go$|.*\.test\.[cm]?js$)/.test(relFile);
   if (!isTestFile) {
-    const scrubbedDockerBridge = content.replace(/172\.17\.0\.0\/16/g, '');
+    const scrubbedDockerBridge = content.replace(
+      /(?<![0-9A-Za-z_.])(?:172\.16\.0\.0\/12|172\.17\.0\.0\/16)(?![0-9A-Za-z_/])(?!\.\d)/g,
+      ' '
+    );
     const rfc1918 = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/;
     if (rfc1918.test(scrubbedDockerBridge)) {
       errors.push(`Privacy/secret leak detected: RFC 1918 private IP matched in ${relFile} (use RFC 5737 192.0.2.x / 198.51.100.x / 203.0.113.x)`);

@@ -16,6 +16,7 @@ function createIsolatedFixtureRoot() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webrtc-hygiene-'));
   const relFiles = [
     'VERSION',
+    '.code-ratchet.json',
     'web/package.json',
     'docs/package.json',
     'web/package-lock.json',
@@ -24,6 +25,7 @@ function createIsolatedFixtureRoot() {
     'CHANGELOG.md',
     'docker-compose.yml',
     'docs/.vitepress/theme/config-generator/generator.mjs',
+    'docs/.vitepress/theme/config-generator/server_proxy_yaml.mjs',
     'README.md',
     'README_en.md',
     'docs/guide/server-use-cases.md',
@@ -226,8 +228,10 @@ test('Release hygiene gate: rejects secrets/ and *.secret in workspace scan and 
   const gitUnreadableSecret = path.join(tmpGit, 'secrets', 'unreadable.secret');
   try {
     const tmpScript = path.join(tmpGit, 'scripts', 'verify-release-hygiene.mjs');
-    fs.mkdirSync(path.dirname(tmpScript), { recursive: true });
+    const tmpSunset = path.join(tmpGit, 'scripts', 'lib', 'ratchet_sunset.mjs');
+    fs.mkdirSync(path.dirname(tmpSunset), { recursive: true });
     fs.copyFileSync(gateScript, tmpScript);
+    fs.copyFileSync(path.join(rootDir, 'scripts', 'lib', 'ratchet_sunset.mjs'), tmpSunset);
     fs.copyFileSync(path.join(rootDir, '.gitignore'), path.join(tmpGit, '.gitignore'));
     fs.copyFileSync(
       path.join(rootDir, 'docker-compose.secrets.example.yml'),
@@ -421,7 +425,7 @@ test('bump-version: --dry-run does not modify workspace files', () => {
   try {
     const beforeVer = fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8');
     const beforeCompose = fs.readFileSync(path.join(tmpRoot, 'docker-compose.yml'), 'utf8');
-    const out = runBump(['5.2.0', '--dry-run'], { BUMP_ROOT_DIR: tmpRoot });
+    const out = runBump(['5.1.9', '--dry-run'], { BUMP_ROOT_DIR: tmpRoot });
     assert.ok(out.includes('[DRY-RUN]'));
     assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
     assert.equal(fs.readFileSync(path.join(tmpRoot, 'docker-compose.yml'), 'utf8'), beforeCompose);
@@ -437,7 +441,7 @@ test('bump-version: fails closed with zero partial writes when an expected marke
     const genPath = path.join(tmpRoot, 'docs', '.vitepress', 'theme', 'config-generator', 'generator.mjs');
     fs.writeFileSync(genPath, '// corrupted file without DEFAULT_IMAGE_TAG\n');
     assert.throws(
-      () => runBump(['5.3.0'], { BUMP_ROOT_DIR: tmpRoot }),
+      () => runBump(['5.1.9'], { BUMP_ROOT_DIR: tmpRoot }),
       (err) => ((err.stdout || '') + (err.stderr || '')).includes('0 files modified')
     );
     assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
@@ -510,19 +514,75 @@ test('Release hygiene gate (A5-05 & A5-08): rejects unknown/incomplete CLI args,
     const readmePath = path.join(tmpRoot, 'README.md');
     const readmeEnPath = path.join(tmpRoot, 'README_en.md');
     fs.appendFileSync(readmePath, '\nNote: historical milestone **v5.0.0** must not be overwritten.\n');
-    runBump(['5.9.0'], { BUMP_ROOT_DIR: tmpRoot });
+    runBump(['5.1.9'], { BUMP_ROOT_DIR: tmpRoot });
     const bumpedReadme = fs.readFileSync(readmePath, 'utf8');
     const bumpedReadmeEn = fs.readFileSync(readmeEnPath, 'utf8');
     assert.ok(bumpedReadme.includes('> **版本状态**：'), 'README.md must preserve status callout prefix');
     assert.ok(!bumpedReadme.includes('$1'), 'README.md must not contain literal $1 placeholder');
-    assert.ok(bumpedReadme.includes('**v5.9.0**'), 'status callout must update to v5.9.0');
+    assert.ok(bumpedReadme.includes('**v5.1.9**'), 'status callout must update to v5.1.9');
     assert.ok(bumpedReadme.includes('historical milestone **v5.0.0**'), 'non-status bold version must NOT be mutated');
     assert.ok(bumpedReadmeEn.includes('> **Release Status**:'), 'README_en.md must preserve status callout prefix');
     assert.ok(!bumpedReadmeEn.includes('$1'), 'README_en.md must not contain literal $1 placeholder');
     // Consecutive second bump must also succeed idempotently against the preserved callout line
-    runBump(['5.9.1'], { BUMP_ROOT_DIR: tmpRoot });
-    assert.ok(fs.readFileSync(readmePath, 'utf8').includes('**v5.9.1**'));
-    assert.ok(fs.readFileSync(readmeEnPath, 'utf8').includes('**v5.9.1**'));
+    runBump(['5.1.10'], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(fs.readFileSync(readmePath, 'utf8').includes('**v5.1.10**'));
+    assert.ok(fs.readFileSync(readmeEnPath, 'utf8').includes('**v5.1.10**'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Release hygiene & bump-version: enforce v5.2.0 hard-sunset fuse Fail-Closed', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    const ratchetPath = path.join(tmpRoot, '.code-ratchet.json');
+    const beforeVer = fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8');
+
+    // 1. Missing .code-ratchet.json fails release hygiene closed.
+    fs.unlinkSync(ratchetPath);
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpRoot }),
+      (err) => ((err.stdout || '') + (err.stderr || '')).includes('Missing required .code-ratchet.json')
+    );
+
+    // 2. Synthetic non-empty baseline: bump-version to 5.2.0-rc.1, 5.2.0, and 5.9.0 must fail closed.
+    const liveRatchet = JSON.parse(fs.readFileSync(path.join(rootDir, '.code-ratchet.json'), 'utf8'));
+    fs.writeFileSync(
+      ratchetPath,
+      JSON.stringify(
+        {
+          ...liveRatchet,
+          files: { 'pkg/proxy/cookie_jar.go': 1276 },
+          functions: { 'pkg/proxy/ws_proxy.go::(*WSProxy).HandleStream': { sloc: 466, cog: 259 } },
+          goLint: { 'pkg/proxy/ws_proxy.go::errorlint': 5 },
+          goCoverageFloors: { ...liveRatchet.goCoverageFloors, 'pkg/agent': 73 },
+        },
+        null,
+        2
+      ) + '\n'
+    );
+    for (const target of ['5.2.0-rc.1', '5.2.0', '5.9.0']) {
+      assert.throws(
+        () => runBump([target], { BUMP_ROOT_DIR: tmpRoot }),
+        (err) => ((err.stdout || '') + (err.stderr || '')).includes('v5.2.0 sunset fuse')
+      );
+    }
+    assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
+
+    // 3. Live zero-debt .code-ratchet.json (all 6 core security package floors >= 79) allows bump to 5.2.0 & passes gate.
+    fs.copyFileSync(path.join(rootDir, '.code-ratchet.json'), ratchetPath);
+    const out = runBump(['5.2.0'], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(out.includes('-> 5.2.0 (v5.2.0)'));
+    fs.writeFileSync(
+      path.join(tmpRoot, 'CHANGELOG.md'),
+      '# Changelog\n\n## [Unreleased]\n\n## [v5.2.0] - 2026-12-30\n- Sunset achieved.\n'
+    );
+    fs.writeFileSync(
+      path.join(tmpRoot, 'docs', 'RELEASE_NOTES.md'),
+      '## [v5.2.0]\n\ndocker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.2.0\ndocker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.2.0\n'
+    );
+    const gateOut = runGate(['--check-tag', 'v5.2.0'], { HYGIENE_ROOT_DIR: tmpRoot });
+    assert.ok(gateOut.includes('All release hygiene and version parity checks PASSED'));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -738,6 +798,12 @@ test('TD-OPS-01: CI workflows deduplicate tag gates, bundle deploy/, pin attest-
     'release.yml must pin actions/attest-build-provenance by commit SHA'
   );
   assert.ok(releaseYml.includes('id-token: write') && releaseYml.includes('attestations: write'));
+  const glIdx = releaseYml.indexOf('golangci/golangci-lint-action@cc093231b8ee9ab1ca0dcfd8cd421bed99bc4d2d');
+  const gateIdx = releaseYml.indexOf('bash scripts/gate.sh --full');
+  assert.ok(
+    glIdx >= 0 && gateIdx > glIdx && releaseYml.includes('version: v2.16.0') && releaseYml.includes('install-only: true'),
+    'release.yml must install golangci-lint v2.16.0 (install-only: true) before running scripts/gate.sh --full'
+  );
 
   // docker.yml assertions: workflow_dispatch-only (no duplicate push: tags: v*)
   assert.ok(!/push:\s*\n\s*tags:/m.test(dockerYml), 'docker.yml must not duplicate tag-push trigger');
@@ -1118,4 +1184,126 @@ test('TD-OPS-01: docker-compose profiles isolate server and agent without cross-
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('OA-02: Release hygiene gate allows only standard Docker bridge CIDR literals (172.16.0.0/12 & 172.17.0.0/16) and fails closed on RFC 1918 host IPs & non-allowlisted subnets', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  const sampleDoc = path.join(tmpRoot, 'docs', 'docker_proxy_hygiene_check.md');
+  try {
+    // Allowed: ONLY the exact two standard Docker bridge CIDR network literals.
+    const allowedSamples = [
+      'trusted_proxies: "127.0.0.0/8,::1/128,172.16.0.0/12"\n',
+      'TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16\n',
+      'Docker default bridge pool is 172.16.0.0/12. Legacy default bridge is 172.17.0.0/16.\n',
+    ];
+    for (const sample of allowedSamples) {
+      fs.writeFileSync(sampleDoc, sample);
+      const out = runGate([], { HYGIENE_ROOT_DIR: tmpRoot });
+      assert.ok(out.includes('All release hygiene and version parity checks PASSED'));
+    }
+
+    // Forbidden: host IPs, bare network IPs without prefix, non-allowlisted subnets, and malformed suffixes MUST fail closed.
+    const forbiddenSamples = [
+      'gateway: 172.16.0.1\n',
+      'gateway: 172.17.0.1\n',
+      'gateway: 172.18.0.1\n',
+      'gateway: 172.19.0.1\n',
+      'bare_net: 172.16.0.0\n',
+      'wrong_prefix: 172.16.0.0/16\n',
+      'wrong_prefix: 172.17.0.0/12\n',
+      'compose_subnet: 172.18.0.0/16\n',
+      'malformed_suffix: 172.16.0.0/120\n',
+      'malformed_dotted: 172.16.0.0/12.1\n',
+      'malformed_slash: 172.16.0.0/12/24\n',
+      'mixed_allow_and_host: "172.16.0.0/12,172.18.0.1"\n',
+      'lan_10: 10.0.0.1\n',
+      'lan_192: 192.168.1.1\n',
+    ];
+    for (const sample of forbiddenSamples) {
+      fs.writeFileSync(sampleDoc, sample);
+      assert.throws(
+        () => runGate([], { HYGIENE_ROOT_DIR: tmpRoot }),
+        (err) => ((err.stdout || '') + (err.stderr || '')).includes('RFC 1918 private IP'),
+        `expected Fail-Closed RFC 1918 rejection for sample: ${sample.trim()}`
+      );
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('OA-05: release.yml publish-release depends on build-docker alongside verify-release-readiness and build-matrix', () => {
+  const extractJobNeeds = (workflowYaml, jobName) => {
+    const lines = workflowYaml.split(/\r?\n/);
+    let inJobs = false;
+    let inTargetJob = false;
+    let jobIndent = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!inJobs) {
+        if (/^jobs:\s*$/.test(line)) inJobs = true;
+        continue;
+      }
+      if (!line.trim() || line.trim().startsWith('#')) continue;
+      if (/^\S/.test(line)) break;
+      const mJob = /^(\s+)([A-Za-z0-9_-]+):\s*$/.exec(line);
+      if (mJob) {
+        if (jobIndent === null) jobIndent = mJob[1].length;
+        if (mJob[1].length === jobIndent) {
+          if (inTargetJob) break;
+          if (mJob[2] === jobName) inTargetJob = true;
+          continue;
+        }
+      }
+      if (!inTargetJob) continue;
+      const mNeeds = /^(\s+)needs:\s*(.*)$/.exec(line);
+      if (!mNeeds || mNeeds[1].length <= jobIndent) continue;
+      const rest = mNeeds[2].replace(/\s+#.*$/, '').trim();
+      if (rest.startsWith('[') && rest.endsWith(']')) {
+        return rest
+          .slice(1, -1)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      if (rest) return [rest];
+      const items = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const sub = lines[j];
+        if (!sub.trim() || sub.trim().startsWith('#')) continue;
+        const mItem = /^(\s+)-\s+([A-Za-z0-9_-]+)\s*(?:#.*)?$/.exec(sub);
+        if (!mItem || mItem[1].length <= mNeeds[1].length) break;
+        items.push(mItem[2]);
+      }
+      return items;
+    }
+    return [];
+  };
+
+  const releaseYml = fs.readFileSync(path.join(rootDir, '.github', 'workflows', 'release.yml'), 'utf8');
+  const publishNeeds = extractJobNeeds(releaseYml, 'publish-release');
+  assert.ok(
+    publishNeeds.includes('verify-release-readiness'),
+    `publish-release.needs must include verify-release-readiness, got: ${JSON.stringify(publishNeeds)}`
+  );
+  assert.ok(
+    publishNeeds.includes('build-matrix'),
+    `publish-release.needs must include build-matrix, got: ${JSON.stringify(publishNeeds)}`
+  );
+  assert.ok(
+    publishNeeds.includes('build-docker'),
+    `OA-05 regression: publish-release.needs must include build-docker before publishing Docker pull notes, got: ${JSON.stringify(publishNeeds)}`
+  );
+
+  // Negative self-check: removing build-docker from publish-release.needs MUST fail the check.
+  const mutated = releaseYml.replace(
+    /needs:\s*\[\s*verify-release-readiness,\s*build-matrix,\s*build-docker\s*\]/,
+    'needs: [ verify-release-readiness, build-matrix ]'
+  );
+  assert.notEqual(mutated, releaseYml, 'self-check mutation must modify publish-release.needs');
+  assert.equal(
+    extractJobNeeds(mutated, 'publish-release').includes('build-docker'),
+    false,
+    'mutated release.yml without build-docker must fail the publish-release.needs dependency check'
+  );
 });

@@ -133,6 +133,212 @@ export function authorizeFetchRequest(
   };
 }
 
+function buildForbiddenFetchResponse(
+  req: Request,
+  registry: SessionRegistry,
+  reason: string
+): Response {
+  if (req.mode !== 'navigate') {
+    return new Response(`Forbidden: ${reason}`, {
+      status: 403,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+  const isIframeNav =
+    req.destination !== 'document' &&
+    (req.destination === 'iframe' ||
+      (req.headers.get('sec-fetch-dest') || '').toLowerCase() === 'iframe');
+  const allowedPortalOrigins = isIframeNav ? registry.getAllowedPortalOrigins() : [];
+  const singleSess = isIframeNav ? registry.getSingleActiveSession() : null;
+  const coiIframe =
+    isIframeNav && (singleSess ? Boolean(singleSess.meta.portalCrossOriginIsolated) : true);
+  return buildGatewayNavErrorResponse(
+    403,
+    `Forbidden: ${reason}`,
+    coiIframe,
+    allowedPortalOrigins
+  );
+}
+
+async function reconcileBoundIframeNavigation(
+  registry: SessionRegistry,
+  session: TabSession,
+  event: FetchEvent,
+  reqRawTarget: string,
+  reqMethod: string,
+  replacesClientId: string
+): Promise<void> {
+  // P1-1: Immediately clear any matching child-nav expectation when an already-bound child
+  // iframe succeeds via clientId / replacesClientId so no 3s dangling token remains open.
+  // P2-1: On engines lacking replacesClientId (Firefox/WebKit), if a same-frame root
+  // `<form method="POST">` authorized via clientId before `beforeunload` arrived, promote
+  // `resultingClientId` to `rootClientId` using the cleared expectation's trusted `isRoot` flag.
+  const cleared = registry.clearChildNavExpectation(session.tabId, reqRawTarget, reqMethod);
+  if (!replacesClientId && cleared?.isRoot && event.resultingClientId) {
+    registry.bindClient(event.resultingClientId, session.tabId, true);
+    return;
+  }
+  if (
+    replacesClientId ||
+    cleared ||
+    !event.clientId ||
+    !event.resultingClientId ||
+    session.rootClientId !== event.clientId ||
+    event.resultingClientId === session.rootClientId
+  ) {
+    return;
+  }
+  // On engines lacking W3C `FetchEvent.replacesClientId` (Chromium 118+, Firefox, Safari),
+  // `beforeunload`'s `P2P_EXPECT_NAV` postMessage can arrive ~1–5 ms after the same-frame
+  // navigation `FetchEvent` on a separate IPC channel. Wait boundedly (~80 ms, waking
+  // immediately when `P2P_EXPECT_NAV` arrives) so root navigations retain `rootClientId` and
+  // `Sec-Fetch-Dest: document` without letting child iframes hijack `rootClientId`.
+  const expectedRoot = await registry.waitForExpectedRootNav(session.tabId, event.clientId);
+  if (expectedRoot && registry.getSessionByTabId(session.tabId) === session) {
+    registry.bindClient(event.resultingClientId, session.tabId, true);
+  }
+}
+
+async function resolveChildIframeNavigation(
+  swScope: ServiceWorkerGlobalScope,
+  registry: SessionRegistry,
+  event: FetchEvent,
+  req: Request,
+  childTarget: string
+): Promise<FetchAuthResult | null> {
+  const secFetchSite = req.headers.get('sec-fetch-site') || '';
+  const originHdr = req.headers.get('origin') || '';
+  const upperMethod = req.method.toUpperCase();
+
+  let childMatch = registry.consumeChildNavExpectationWithMeta(
+    childTarget,
+    req.method,
+    req.referrer,
+    swScope.location.origin,
+    secFetchSite,
+    originHdr
+  );
+  if (!childMatch && (upperMethod === 'GET' || upperMethod === 'HEAD')) {
+    const refSess = await registry.resolveBoundReferrerSession(swScope, req.referrer);
+    if (refSess) {
+      childMatch = { session: refSess, isRoot: false };
+    }
+  }
+  if (
+    !childMatch &&
+    (upperMethod === 'POST' || upperMethod === 'GET' || upperMethod === 'HEAD')
+  ) {
+    // Handle cross-IPC ordering races where a child/same-frame navigation FetchEvent arrives
+    // slightly ahead of `controller.postMessage(SW_EXPECT_CHILD_NAV)` (e.g. `no-referrer`
+    // dynamic `iframe.src` or Firefox/WebKit `<form method="POST">`). Cross-site / same-site /
+    // foreign-origin / proof-less POST probes still reject in 0 ms via hasValidChildNavOriginProof.
+    childMatch = await registry.waitForChildNavExpectation(
+      childTarget,
+      req.method,
+      req.referrer,
+      swScope.location.origin,
+      secFetchSite,
+      originHdr
+    );
+  }
+  if (!childMatch) return null;
+  if (event.resultingClientId) {
+    registry.bindClient(event.resultingClientId, childMatch.session.tabId, childMatch.isRoot);
+  }
+  return { allowed: true, session: childMatch.session, sameOriginClient: true };
+}
+
+async function resolveUnboundNonDocumentAuth(
+  swScope: ServiceWorkerGlobalScope,
+  registry: SessionRegistry,
+  event: FetchEvent,
+  req: Request,
+  reqRawTarget: string
+): Promise<FetchAuthResult | null> {
+  // Same-origin child iframe navigation (initial HTML, <a/form target>, dynamic iframe.src):
+  // Chromium omits both clientId and replacesClientId on initial child iframe navigations.
+  if (req.mode === 'navigate' && req.destination === 'iframe') {
+    return resolveChildIframeNavigation(swScope, registry, event, req, reqRawTarget);
+  }
+  if (req.mode !== 'navigate' && event.clientId) {
+    // Inherited same-origin subcontexts (blob: Classic/Module Worker, about:srcdoc / about:blank / blob: iframe)
+    // never trigger an initial SW fetch; bind strictly via SW clients inspection + tabId disambiguation.
+    const inheritedSess = await registry.resolveInheritedSubcontextSession(
+      swScope,
+      event.clientId,
+      req.referrer
+    );
+    if (inheritedSess) {
+      return { allowed: true, session: inheritedSess, sameOriginClient: true };
+    }
+  }
+  return null;
+}
+
+function postEvictedHintQuietly(client: Client): void {
+  try {
+    client.postMessage({ type: 'P2P_SW_EVICTED' });
+  } catch {
+    // ignore
+  }
+}
+
+async function tryEmitSwEvictedResponse(
+  swScope: ServiceWorkerGlobalScope,
+  registry: SessionRegistry,
+  event: FetchEvent,
+  req: Request,
+  replacesClientId: string
+): Promise<Response | null> {
+  if (req.destination === 'document') return null;
+
+  // Emit per-tab P2P_SW_EVICTED recovery hint whenever an existing live nested appFrame/worker
+  // lost its session binding — including iframe reload/back/forward where event.clientId is ""
+  // (checking replacesClientId or live nested clients on empty-registry same-origin reloads).
+  const callerId = event.clientId || replacesClientId;
+  let liveCaller = callerId ? await registry.isLiveNestedAppClient(swScope, callerId) : null;
+  // Never misclassify an unresolvable inherited subcontext (e.g. ambiguous multi-tab Tier 2
+  // blob Worker / srcdoc) as an evicted SW while active sessions still exist!
+  if (
+    liveCaller &&
+    registry.getActiveSessionCount() > 0 &&
+    registry.isInheritedSubcontextClient(liveCaller, swScope.location.origin)
+  ) {
+    liveCaller = null;
+  }
+  const fetchSite = (req.headers.get('sec-fetch-site') || '').toLowerCase();
+  if (
+    !liveCaller &&
+    req.mode === 'navigate' &&
+    req.destination === 'iframe' &&
+    registry.getActiveSessionCount() === 0 &&
+    hasValidChildNavOriginProof(
+      req.method,
+      req.referrer,
+      swScope.location.origin,
+      fetchSite,
+      req.headers.get('origin') || ''
+    )
+  ) {
+    liveCaller = await registry.findAnyLiveNestedAppClient(swScope);
+  }
+  if (!liveCaller) return null;
+
+  postEvictedHintQuietly(liveCaller);
+  // Workers & srcdoc frames don't run the Portal eviction bridge; also notify a live appFrame window!
+  if (
+    liveCaller.type !== 'window' ||
+    liveCaller.url === 'about:srcdoc' ||
+    liveCaller.url === 'about:blank'
+  ) {
+    const liveWin = await registry.findAnyLiveNestedAppClient(swScope);
+    if (liveWin && liveWin.id !== liveCaller.id) {
+      postEvictedHintQuietly(liveWin);
+    }
+  }
+  return buildSwEvictedResponse(req.mode === 'navigate', registry.getAllowedPortalOrigins());
+}
+
 /**
  * Full async fetch-event session resolution encapsulating:
  *  - dead-session pruning retry when multiple sessions are active,
@@ -147,9 +353,11 @@ export async function resolveAuthorizedFetchSession(
   reqUrl: URL
 ): Promise<ResolvedFetchSession> {
   const req = event.request;
-  const replacesClientId = (event as FetchEvent & { replacesClientId?: string }).replacesClientId || '';
+  const replacesClientId =
+    (event as FetchEvent & { replacesClientId?: string }).replacesClientId || '';
   const reqRawSearch = extractRawSearch(reqUrl);
   const reqRawTarget = `${reqUrl.pathname}${reqRawSearch}`;
+  const isIframeNav = req.mode === 'navigate' && req.destination === 'iframe';
   const authInput: FetchAuthInput = {
     clientId: event.clientId,
     resultingClientId: event.resultingClientId,
@@ -163,185 +371,45 @@ export async function resolveAuthorizedFetchSession(
     target: reqRawTarget,
     swOrigin: swScope.location.origin,
   };
+
   let auth = authorizeFetchRequest(registry, authInput);
-  if (
-    !auth.allowed &&
-    req.mode === 'navigate' &&
-    req.destination === 'iframe' &&
-    registry.getActiveSessionCount() > 1
-  ) {
+  if (!auth.allowed && isIframeNav && registry.getActiveSessionCount() > 1) {
     await registry.pruneDeadSessions(swScope);
     auth = authorizeFetchRequest(registry, authInput);
   }
-  if (auth.allowed && req.mode === 'navigate' && req.destination === 'iframe') {
-    // P1-1: Immediately clear any matching child-nav expectation when an already-bound child
-    // iframe succeeds via clientId / replacesClientId so no 3s dangling token remains open.
-    // P2-1: On engines lacking replacesClientId (Firefox/WebKit), if a same-frame root
-    // `<form method="POST">` authorized via clientId before `beforeunload` arrived, promote
-    // `resultingClientId` to `rootClientId` using the cleared expectation's trusted `isRoot` flag.
-    const cleared = registry.clearChildNavExpectation(
-      auth.session.tabId,
+  if (auth.allowed && isIframeNav) {
+    await reconcileBoundIframeNavigation(
+      registry,
+      auth.session,
+      event,
       reqRawTarget,
-      req.method
+      req.method,
+      replacesClientId
     );
-    if (!replacesClientId && cleared?.isRoot && event.resultingClientId) {
-      registry.bindClient(event.resultingClientId, auth.session.tabId, true);
-    } else if (
-      !replacesClientId &&
-      !cleared &&
-      event.clientId &&
-      event.resultingClientId &&
-      auth.session.rootClientId === event.clientId &&
-      event.resultingClientId !== auth.session.rootClientId
-    ) {
-      // On engines lacking W3C `FetchEvent.replacesClientId` (Chromium 118+, Firefox, Safari),
-      // `beforeunload`'s `P2P_EXPECT_NAV` postMessage can arrive ~1–5 ms after the same-frame
-      // navigation `FetchEvent` on a separate IPC channel. Wait boundedly (~80 ms, waking
-      // immediately when `P2P_EXPECT_NAV` arrives) so root navigations retain `rootClientId` and
-      // `Sec-Fetch-Dest: document` without letting child iframes hijack `rootClientId`.
-      const expectedRoot = await registry.waitForExpectedRootNav(
-        auth.session.tabId,
-        event.clientId
-      );
-      if (expectedRoot && registry.getSessionByTabId(auth.session.tabId) === auth.session) {
-        registry.bindClient(event.resultingClientId, auth.session.tabId, true);
-      }
+  } else if (!auth.allowed && req.destination !== 'document') {
+    const recovered = await resolveUnboundNonDocumentAuth(
+      swScope,
+      registry,
+      event,
+      req,
+      reqRawTarget
+    );
+    if (recovered) {
+      auth = recovered;
     }
   }
-  if (!auth.allowed && req.destination !== 'document') {
-    // Same-origin child iframe navigation (initial HTML, <a/form target>, dynamic iframe.src):
-    // Chromium omits both clientId and replacesClientId on initial child iframe navigations.
-    if (req.mode === 'navigate' && req.destination === 'iframe') {
-      const childTarget = reqRawTarget;
-      const secFetchSite = req.headers.get('sec-fetch-site') || '';
-      const originHdr = req.headers.get('origin') || '';
-      const upperMethod = req.method.toUpperCase();
-      let childMatch = registry.consumeChildNavExpectationWithMeta(
-        childTarget,
-        req.method,
-        req.referrer,
-        swScope.location.origin,
-        secFetchSite,
-        originHdr
-      );
-      if (!childMatch && (upperMethod === 'GET' || upperMethod === 'HEAD')) {
-        const refSess = await registry.resolveBoundReferrerSession(swScope, req.referrer);
-        if (refSess) {
-          childMatch = { session: refSess, isRoot: false };
-        }
-      }
-      if (
-        !childMatch &&
-        (upperMethod === 'POST' || upperMethod === 'GET' || upperMethod === 'HEAD')
-      ) {
-        // Handle cross-IPC ordering races where a child/same-frame navigation FetchEvent arrives
-        // slightly ahead of `controller.postMessage(SW_EXPECT_CHILD_NAV)` (e.g. `no-referrer`
-        // dynamic `iframe.src` or Firefox/WebKit `<form method="POST">`). Cross-site / same-site /
-        // foreign-origin / proof-less POST probes still reject in 0 ms via hasValidChildNavOriginProof.
-        childMatch = await registry.waitForChildNavExpectation(
-          childTarget,
-          req.method,
-          req.referrer,
-          swScope.location.origin,
-          secFetchSite,
-          originHdr
-        );
-      }
-      if (childMatch) {
-        if (event.resultingClientId) {
-          registry.bindClient(event.resultingClientId, childMatch.session.tabId, childMatch.isRoot);
-        }
-        auth = { allowed: true, session: childMatch.session, sameOriginClient: true };
-      }
-    } else if (req.mode !== 'navigate' && event.clientId) {
-      // Inherited same-origin subcontexts (blob: Classic/Module Worker, about:srcdoc / about:blank / blob: iframe)
-      // never trigger an initial SW fetch; bind strictly via SW clients inspection + tabId disambiguation.
-      const inheritedSess = await registry.resolveInheritedSubcontextSession(
-        swScope,
-        event.clientId,
-        req.referrer
-      );
-      if (inheritedSess) {
-        auth = { allowed: true, session: inheritedSess, sameOriginClient: true };
-      }
-    }
-  }
+
   if (!auth.allowed) {
-    // Emit per-tab P2P_SW_EVICTED recovery hint whenever an existing live nested appFrame/worker
-    // lost its session binding — including iframe reload/back/forward where event.clientId is ""
-    // (checking replacesClientId or live nested clients on empty-registry same-origin reloads).
-    if (req.destination !== 'document') {
-      const callerId = event.clientId || replacesClientId;
-      let liveCaller = callerId
-        ? await registry.isLiveNestedAppClient(swScope, callerId)
-        : null;
-      // Never misclassify an unresolvable inherited subcontext (e.g. ambiguous multi-tab Tier 2
-      // blob Worker / srcdoc) as an evicted SW while active sessions still exist!
-      if (
-        liveCaller &&
-        registry.getActiveSessionCount() > 0 &&
-        registry.isInheritedSubcontextClient(liveCaller, swScope.location.origin)
-      ) {
-        liveCaller = null;
-      }
-      const fetchSite = (req.headers.get('sec-fetch-site') || '').toLowerCase();
-      if (
-        !liveCaller &&
-        req.mode === 'navigate' &&
-        req.destination === 'iframe' &&
-        registry.getActiveSessionCount() === 0 &&
-        hasValidChildNavOriginProof(
-          req.method,
-          req.referrer,
-          swScope.location.origin,
-          fetchSite,
-          req.headers.get('origin') || ''
-        )
-      ) {
-        liveCaller = await registry.findAnyLiveNestedAppClient(swScope);
-      }
-      if (liveCaller) {
-        try {
-          liveCaller.postMessage({ type: 'P2P_SW_EVICTED' });
-        } catch {
-          // ignore
-        }
-        // Workers & srcdoc frames don't run the Portal eviction bridge; also notify a live appFrame window!
-        if (
-          liveCaller.type !== 'window' ||
-          liveCaller.url === 'about:srcdoc' ||
-          liveCaller.url === 'about:blank'
-        ) {
-          const liveWin = await registry.findAnyLiveNestedAppClient(swScope);
-          if (liveWin && liveWin.id !== liveCaller.id) {
-            try {
-              liveWin.postMessage({ type: 'P2P_SW_EVICTED' });
-            } catch {
-              // ignore
-            }
-          }
-        }
-        return {
-          ok: false,
-          response: buildSwEvictedResponse(
-            req.mode === 'navigate',
-            registry.getAllowedPortalOrigins()
-          ),
-        };
-      }
-    }
-    if (req.mode === 'navigate') {
-      return {
-        ok: false,
-        response: buildGatewayNavErrorResponse(403, `Forbidden: ${auth.reason}`, false),
-      };
-    }
+    const evictedResp = await tryEmitSwEvictedResponse(
+      swScope,
+      registry,
+      event,
+      req,
+      replacesClientId
+    );
     return {
       ok: false,
-      response: new Response(`Forbidden: ${auth.reason}`, {
-        status: 403,
-        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-      }),
+      response: evictedResp ?? buildForbiddenFetchResponse(req, registry, auth.reason),
     };
   }
 

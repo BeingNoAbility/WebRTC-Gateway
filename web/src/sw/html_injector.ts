@@ -9,15 +9,21 @@
  */
 
 import type { CookieDelta } from '../shared/ipc';
+import {
+  GATEWAY_BOOT_SCRIPT_PATH,
+  injectWorkerBootstrap,
+  resolvePatchAssetUrl,
+  resolveWorkerEsmPatchAssetUrl,
+  type PatchInjectConfig,
+} from './worker_bootstrap';
 
-export interface PatchInjectConfig {
-  nodeId: string;
-  portalOrigin: string;
-  backendOrigin: string;
-  cookieSecureContext?: boolean;
-  pinnedPk?: string;
-  initCookies: CookieDelta[];
-}
+export {
+  GATEWAY_BOOT_SCRIPT_PATH,
+  injectWorkerBootstrap,
+  resolvePatchAssetUrl,
+  resolveWorkerEsmPatchAssetUrl,
+  type PatchInjectConfig,
+};
 
 export interface HtmlInjectorOptions {
   /** True when the HTTP `Content-Type` header already carries an explicit `charset=` parameter. */
@@ -31,24 +37,6 @@ const MAX_BOOT_JSON_BYTES = 16 * 1024;
 const CHARSET_PRESCAN_LIMIT_BYTES = 1024;
 const MAX_SCAN_BUFFER_BYTES = 256 * 1024;
 const SAFE_NONCE_RE = /^[A-Za-z0-9+/=_-]{1,128}$/;
-
-export const GATEWAY_BOOT_SCRIPT_PATH = '/__p2p_gw__/boot.js';
-
-export function resolvePatchAssetUrl(): string {
-  const injected: unknown = globalThis.__P2P_GW_PATCH_URL__;
-  if (typeof injected === 'string' && injected.startsWith('/__p2p_gw__/')) {
-    return injected;
-  }
-  return '/__p2p_gw__/assets/patch.js';
-}
-
-export function resolveWorkerEsmPatchAssetUrl(): string {
-  const injected: unknown = globalThis.__P2P_GW_WORKER_ESM_PATCH_URL__;
-  if (typeof injected === 'string' && injected.startsWith('/__p2p_gw__/')) {
-    return injected;
-  }
-  return '/__p2p_gw__/assets/worker_esm_patch.js';
-}
 
 export function pruneAndBoundBootConfig(cfg: PatchInjectConfig, now = Date.now()): PatchInjectConfig {
   const freshGuards: CookieDelta[] = [];
@@ -186,6 +174,7 @@ export class StreamingHtmlInjector {
   private curAttrName = '';
   private curAttrVal = '';
   private metaIsCharset = false;
+  private metaIsCsp = false;
 
   private pendingChunks: Uint8Array[] = [];
   private pendingBytes = 0;
@@ -206,70 +195,75 @@ export class StreamingHtmlInjector {
     return top === 'svg' || top === 'math';
   }
 
+  private prependBytes(prefix: Uint8Array, rest: Uint8Array): Uint8Array {
+    const combined = new Uint8Array(prefix.byteLength + rest.byteLength);
+    combined.set(prefix, 0);
+    combined.set(rest, prefix.byteLength);
+    return combined;
+  }
+
+  private consumeLeadingBom(chunk: Uint8Array): { bypassOut?: Uint8Array[]; data: Uint8Array } {
+    let data = chunk;
+    let i = 0;
+    while (i < data.byteLength && this.bomState < 3) {
+      const b = data[i];
+      if (this.bomState === 0) {
+        if (b === 0xef || b === 0xff || b === 0xfe) {
+          this.bomState = 1;
+          this.bomFirstByte = b;
+          i++;
+        } else {
+          this.bomState = 3;
+          break;
+        }
+      } else if (this.bomState === 1) {
+        if (this.bomFirstByte === 0xef && b === 0xbb) {
+          this.bomState = 2;
+          i++;
+        } else if (
+          (this.bomFirstByte === 0xff && b === 0xfe) ||
+          (this.bomFirstByte === 0xfe && b === 0xff)
+        ) {
+          this.bomState = 3;
+          this.bypassed = true;
+          const prefix = new Uint8Array([this.bomFirstByte, b]);
+          const rest = data.subarray(i + 1);
+          return { bypassOut: rest.byteLength > 0 ? [prefix, rest] : [prefix], data };
+        } else {
+          this.bomState = 3;
+          data = this.prependBytes(new Uint8Array([this.bomFirstByte]), data.subarray(i));
+          i = 0;
+          break;
+        }
+      } else if (b === 0xbf) {
+        this.bomState = 3;
+        i++;
+        this.pendingChunks.push(new Uint8Array([0xef, 0xbb, 0xbf]));
+        this.pendingBytes += 3;
+        this.fallbackInsertGlobalOffset = 3;
+        this.prescanLimitGlobalOffset = 3 + CHARSET_PRESCAN_LIMIT_BYTES;
+      } else {
+        this.bomState = 3;
+        data = this.prependBytes(new Uint8Array([0xef, 0xbb]), data.subarray(i));
+        i = 0;
+        break;
+      }
+    }
+    if (i > 0) {
+      data = data.subarray(i);
+    }
+    return { data };
+  }
+
   push(chunk: Uint8Array): Uint8Array[] {
     if (chunk.byteLength === 0) return [];
     if (this.injected || this.bypassed) return [chunk];
 
     let data = chunk;
     if (this.bomState < 3) {
-      let i = 0;
-      while (i < data.byteLength && this.bomState < 3) {
-        const b = data[i];
-        if (this.bomState === 0) {
-          if (b === 0xef || b === 0xff || b === 0xfe) {
-            this.bomState = 1;
-            this.bomFirstByte = b;
-            i++;
-          } else {
-            this.bomState = 3;
-            break;
-          }
-        } else if (this.bomState === 1) {
-          if (this.bomFirstByte === 0xef && b === 0xbb) {
-            this.bomState = 2;
-            i++;
-          } else if (
-            (this.bomFirstByte === 0xff && b === 0xfe) ||
-            (this.bomFirstByte === 0xfe && b === 0xff)
-          ) {
-            this.bomState = 3;
-            this.bypassed = true;
-            const prefix = new Uint8Array([this.bomFirstByte, b]);
-            const rest = data.subarray(i + 1);
-            return rest.byteLength > 0 ? [prefix, rest] : [prefix];
-          } else {
-            const prefix = new Uint8Array([this.bomFirstByte]);
-            this.bomState = 3;
-            const combined = new Uint8Array(1 + (data.byteLength - i));
-            combined.set(prefix, 0);
-            combined.set(data.subarray(i), 1);
-            data = combined;
-            i = 0;
-            break;
-          }
-        } else if (this.bomState === 2) {
-          if (b === 0xbf) {
-            this.bomState = 3;
-            i++;
-            this.pendingChunks.push(new Uint8Array([0xef, 0xbb, 0xbf]));
-            this.pendingBytes += 3;
-            this.fallbackInsertGlobalOffset = 3;
-            this.prescanLimitGlobalOffset = 3 + CHARSET_PRESCAN_LIMIT_BYTES;
-          } else {
-            const prefix = new Uint8Array([0xef, 0xbb]);
-            this.bomState = 3;
-            const combined = new Uint8Array(2 + (data.byteLength - i));
-            combined.set(prefix, 0);
-            combined.set(data.subarray(i), 2);
-            data = combined;
-            i = 0;
-            break;
-          }
-        }
-      }
-      if (i > 0) {
-        data = data.subarray(i);
-      }
+      const bomRes = this.consumeLeadingBom(data);
+      if (bomRes.bypassOut) return bomRes.bypassOut;
+      data = bomRes.data;
       if (data.byteLength === 0) return [];
     }
 
@@ -340,16 +334,16 @@ export class StreamingHtmlInjector {
   }
 
   private commitAttr(): void {
-    if (
-      this.inHeadPrescan &&
-      this.skipStack.length === 0 &&
-      !this.isEndTag &&
-      this.tagName === 'meta'
-    ) {
+    if (this.skipStack.length === 0 && !this.isEndTag && this.tagName === 'meta') {
       const name = this.curAttrName.toLowerCase();
-      if (name === 'charset') {
-        this.metaIsCharset = true;
-      } else if (name === 'http-equiv' && this.curAttrVal.trim().toLowerCase() === 'content-type') {
+      if (name === 'http-equiv') {
+        const val = this.curAttrVal.trim().toLowerCase();
+        if (val === 'content-security-policy') {
+          this.metaIsCsp = true;
+        } else if (this.inHeadPrescan && val === 'content-type') {
+          this.metaIsCharset = true;
+        }
+      } else if (this.inHeadPrescan && name === 'charset') {
         this.metaIsCharset = true;
       }
     }
@@ -366,6 +360,7 @@ export class StreamingHtmlInjector {
     this.curAttrName = '';
     this.curAttrVal = '';
     this.metaIsCharset = false;
+    this.metaIsCsp = false;
   }
 
   private scanChunkForInsertGlobalOffset(data: Uint8Array, baseOffset: number): number {
@@ -664,6 +659,33 @@ export class StreamingHtmlInjector {
     this.state = State.RAWTEXT;
   }
 
+  private onHeadPrescanTagClosed(tag: string, closeBracketGlobalOffset: number): number {
+    if (!this.isEndTag && tag === 'meta') {
+      if (this.metaIsCsp) {
+        return this.tagOpenGlobalOffset;
+      }
+      if (this.metaIsCharset) {
+        return closeBracketGlobalOffset + 1;
+      }
+    }
+    if ((!this.isEndTag && tag === 'body') || (this.isEndTag && tag === 'head')) {
+      return this.headCloseEndGlobalOffset;
+    }
+    if (!this.isEndTag && (tag === 'script' || FOREIGN_CONTAINER_TAGS.has(tag))) {
+      return this.tagOpenGlobalOffset >= this.headCloseEndGlobalOffset
+        ? this.tagOpenGlobalOffset
+        : this.headCloseEndGlobalOffset;
+    }
+    if (!this.isEndTag && NESTED_SKIP_TAGS.has(tag)) {
+      this.skipStack.push(tag);
+      return -1;
+    }
+    if (!this.isEndTag && RAWTEXT_TAGS.has(tag)) {
+      this.enterRawtext(tag);
+    }
+    return -1;
+  }
+
   private onTagClosed(closeBracketGlobalOffset: number): number {
     this.state = State.DATA;
     const tag = this.tagName;
@@ -689,25 +711,7 @@ export class StreamingHtmlInjector {
     }
 
     if (this.inHeadPrescan) {
-      if (!this.isEndTag && tag === 'meta' && this.metaIsCharset) {
-        return closeBracketGlobalOffset + 1;
-      }
-      if (
-        (!this.isEndTag && (tag === 'script' || tag === 'body' || FOREIGN_CONTAINER_TAGS.has(tag))) ||
-        (this.isEndTag && tag === 'head')
-      ) {
-        return this.tagOpenGlobalOffset >= this.headCloseEndGlobalOffset
-          ? this.tagOpenGlobalOffset
-          : this.headCloseEndGlobalOffset;
-      }
-      if (!this.isEndTag && NESTED_SKIP_TAGS.has(tag)) {
-        this.skipStack.push(tag);
-        return -1;
-      }
-      if (!this.isEndTag && RAWTEXT_TAGS.has(tag)) {
-        this.enterRawtext(tag);
-      }
-      return -1;
+      return this.onHeadPrescanTagClosed(tag, closeBracketGlobalOffset);
     }
 
     if (this.isEndTag) return -1;
@@ -732,7 +736,7 @@ export class StreamingHtmlInjector {
       return -1;
     }
 
-    if (tag === 'script' || FOREIGN_CONTAINER_TAGS.has(tag)) {
+    if (tag === 'script' || FOREIGN_CONTAINER_TAGS.has(tag) || (tag === 'meta' && this.metaIsCsp)) {
       return this.tagOpenGlobalOffset;
     }
 
@@ -766,229 +770,4 @@ export function createHtmlInjectorTransform(
       }
     },
   });
-}
-
-function isJsLineTerminator(c: number): boolean {
-  return c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029;
-}
-
-function isJsWhitespace(c: number): boolean {
-  return (
-    c === 0x20 || c === 0x09 || c === 0x0b || c === 0x0c || c === 0x00a0 || c === 0x1680 ||
-    (c >= 0x2000 && c <= 0x200a) || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff ||
-    isJsLineTerminator(c)
-  );
-}
-
-function isJsIdentPart(c: number): boolean {
-  // Include `\` (0x5c) so UnicodeEscapeSequence identifiers (`in\u0061`) are never split as `in`.
-  return (
-    !isJsWhitespace(c) &&
-    ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) ||
-      c === 0x5f || c === 0x24 || c === 0x5c || c >= 0x80)
-  );
-}
-
-function skipToLineEnd(s: string, i: number): number {
-  while (i < s.length && !isJsLineTerminator(s.charCodeAt(i))) i++;
-  return i;
-}
-
-function consumeLineBreak(s: string, i: number): number {
-  if (i >= s.length) return i;
-  const c = s.charCodeAt(i);
-  if (c === 0x0d && i + 1 < s.length && s.charCodeAt(i + 1) === 0x0a) return i + 2;
-  return isJsLineTerminator(c) ? i + 1 : i;
-}
-
-function consumeAfterSemicolon(s: string, semiPos: number): number {
-  let i = semiPos + 1;
-  while (i < s.length && isJsWhitespace(s.charCodeAt(i)) && !isJsLineTerminator(s.charCodeAt(i))) i++;
-  return consumeLineBreak(s, i);
-}
-
-function skipBlockComment(s: string, start: number): { end: number; hasLineBreak: boolean } {
-  let i = start + 2;
-  let hasLineBreak = false;
-  while (i + 1 < s.length && !(s.charCodeAt(i) === 0x2a && s.charCodeAt(i + 1) === 0x2f)) {
-    if (isJsLineTerminator(s.charCodeAt(i))) hasLineBreak = true;
-    i++;
-  }
-  return { end: i + 1 < s.length ? i + 2 : s.length, hasLineBreak };
-}
-
-function skipWsAndComments(s: string, i: number, atLineStart = false): number {
-  while (i < s.length) {
-    const c = s.charCodeAt(i);
-    if (isJsWhitespace(c)) {
-      if (isJsLineTerminator(c)) atLineStart = true;
-      i++;
-    } else if (c === 0x2f && s.startsWith('//', i)) {
-      i = skipToLineEnd(s, i + 2);
-    } else if (c === 0x2f && s.startsWith('/*', i)) {
-      const blk = skipBlockComment(s, i);
-      if (blk.hasLineBreak) atLineStart = true;
-      i = blk.end;
-    } else if (c === 0x3c && s.startsWith('<!--', i)) {
-      i = skipToLineEnd(s, i + 4);
-    } else if (atLineStart && c === 0x2d && s.startsWith('-->', i)) {
-      i = skipToLineEnd(s, i + 3);
-    } else {
-      break;
-    }
-  }
-  return i;
-}
-
-const CONTINUING_EXPR_PUNCT = '.([`?*/%,:=&|^<>';
-
-function continuesStringExpression(s: string, pos: number): boolean {
-  if (pos >= s.length) return false;
-  const ch = s[pos];
-  if (CONTINUING_EXPR_PUNCT.includes(ch)) return true;
-  if (ch === '+' || ch === '-') return !(pos + 1 < s.length && s[pos + 1] === ch);
-  if (ch === '!') return pos + 1 < s.length && s[pos + 1] === '=';
-  if (s.startsWith('in', pos) && (pos + 2 >= s.length || !isJsIdentPart(s.charCodeAt(pos + 2)))) {
-    return true;
-  }
-  return s.startsWith('instanceof', pos) && (pos + 10 >= s.length || !isJsIdentPart(s.charCodeAt(pos + 10)));
-}
-
-/**
- * Finds the safe worker bootstrap insertion offset:
- * - ESM (`isModule === true`): right after leading BOM + ES2023 `#!` hashbang.
- * - Classic (`isModule === false`): also preserves consecutive ECMA-262 directive prologue
- *   strings while rejecting multiline non-directive expressions (`"use strict"\nin\u00a0{}`).
- */
-function findWorkerBootstrapInsertOffset(source: string, isModule = false): number {
-  const n = source.length;
-  let pos = source.charCodeAt(0) === 0xfeff ? 1 : 0;
-  if (source.startsWith('#!', pos)) {
-    pos = consumeLineBreak(source, skipToLineEnd(source, pos + 2));
-  }
-  if (isModule) return pos;
-
-  let insertAt = pos;
-  let cursor = pos;
-  let atLineStart = true;
-  while (cursor < n) {
-    const strStart = skipWsAndComments(source, cursor, atLineStart);
-    if (strStart >= n) break;
-    const quote = source.charCodeAt(strStart);
-    if (quote !== 0x27 && quote !== 0x22) break;
-
-    let k = strStart + 1;
-    let closed = false;
-    while (k < n) {
-      const sc = source.charCodeAt(k);
-      if (sc === 0x5c) {
-        k += k + 2 < n && source.charCodeAt(k + 1) === 0x0d && source.charCodeAt(k + 2) === 0x0a ? 3 : 2;
-      } else if (sc === quote) {
-        k++;
-        closed = true;
-        break;
-      } else if (sc === 0x0a || sc === 0x0d) {
-        break;
-      } else {
-        k++;
-      }
-    }
-    if (!closed) break;
-
-    let hasLineBreak = false;
-    while (k < n) {
-      const c = source.charCodeAt(k);
-      if (isJsWhitespace(c) && !isJsLineTerminator(c)) {
-        k++;
-      } else if (c === 0x2f && source.startsWith('/*', k)) {
-        const blk = skipBlockComment(source, k);
-        k = blk.end;
-        if (blk.hasLineBreak) {
-          hasLineBreak = true;
-          break;
-        }
-      } else {
-        break;
-      }
-    }
-
-    let stmtEnd = n;
-    let endedWithSemi = false;
-    if (k < n && !hasLineBreak) {
-      const term = source.charCodeAt(k);
-      if (term === 0x3b) {
-        endedWithSemi = true;
-        stmtEnd = consumeAfterSemicolon(source, k);
-      } else if (isJsLineTerminator(term)) {
-        hasLineBreak = true;
-        stmtEnd = consumeLineBreak(source, k);
-      } else if ((term === 0x2f && source.startsWith('//', k)) || (term === 0x3c && source.startsWith('<!--', k))) {
-        hasLineBreak = true;
-        stmtEnd = consumeLineBreak(source, skipToLineEnd(source, k + (term === 0x2f ? 2 : 4)));
-      } else {
-        break;
-      }
-    } else if (hasLineBreak) {
-      stmtEnd = k;
-    }
-
-    if (!endedWithSemi && hasLineBreak) {
-      const nextPos = skipWsAndComments(source, stmtEnd, true);
-      if (nextPos < n && source.charCodeAt(nextPos) === 0x3b) {
-        stmtEnd = consumeAfterSemicolon(source, nextPos);
-        endedWithSemi = true;
-      } else if (nextPos < n && continuesStringExpression(source, nextPos)) {
-        break;
-      }
-    }
-
-    insertAt = stmtEnd;
-    cursor = stmtEnd;
-    atLineStart =
-      (hasLineBreak && !endedWithSemi) ||
-      (stmtEnd > 0 && isJsLineTerminator(source.charCodeAt(stmtEnd - 1)));
-  }
-  return insertAt;
-}
-
-/**
- * Injects Web Worker bootstrap URL rewrite helper while preserving BOM, `#!` hashbang, and
- * (for Classic Workers) ECMA-262 directive prologues:
- * - ESM (`opts?.isModule === true`): static `import` of hashed `worker_esm_patch.<hash>.js` with
- *   optional `#p2p_b=<encodedBackendOrigin>` fragment (stripped over HTTP, CSP3 exact-path safe).
- * - Classic (`!opts?.isModule`): initializes `__P2P_GW_WORKER_CFG__` and loads `patch.<hash>.js`.
- */
-export function injectWorkerBootstrap(
-  source: string,
-  sandboxOrigin: string,
-  cfg: Pick<PatchInjectConfig, 'backendOrigin'>,
-  opts?: { isModule?: boolean }
-): string {
-  const safeOrigin = sandboxOrigin.replace(/\/+$/, '');
-  const isModule = Boolean(opts?.isModule);
-  let preamble: string;
-  if (isModule) {
-    const frag = cfg.backendOrigin ? `#p2p_b=${encodeURIComponent(cfg.backendOrigin)}` : '';
-    const esmPatchUrlJson = JSON.stringify(`${safeOrigin}${resolveWorkerEsmPatchAssetUrl()}${frag}`);
-    preamble = `import ${esmPatchUrlJson};\n`;
-  } else {
-    const safeCfgJson = JSON.stringify({
-      currentOrigin: safeOrigin,
-      backendOrigin: cfg.backendOrigin || '',
-    })
-      .replace(/</g, '\\u003c')
-      .replace(/\u2028/g, '\\u2028')
-      .replace(/\u2029/g, '\\u2029');
-    const patchUrlJson = JSON.stringify(`${safeOrigin}${resolvePatchAssetUrl()}`);
-    preamble = `globalThis.__P2P_GW_WORKER_CFG__=${safeCfgJson};\ntry{importScripts(${patchUrlJson});}catch(_){}\n`;
-  }
-
-  const insertAt = findWorkerBootstrapInsertOffset(source, isModule);
-  if (insertAt > 0) {
-    const prefix = source.slice(0, insertAt);
-    const sep =
-      prefix === '\uFEFF' || isJsLineTerminator(prefix.charCodeAt(prefix.length - 1)) ? '' : '\n';
-    return `${prefix}${sep}${preamble}${source.slice(insertAt)}`;
-  }
-  return `${preamble}${source}`;
 }

@@ -25,7 +25,7 @@ go test -list . ./...
 
 # Go race suite (with embedded web) and per-target fuzz smoke tests
 go test -race -count=1 -tags embedweb ./...
-for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling; do
+for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling ./pkg/agent; do
   for ft in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz'); do
     go test -run='^$' -fuzz="^${ft}\$" -fuzztime=20000x "$pkg"
   done

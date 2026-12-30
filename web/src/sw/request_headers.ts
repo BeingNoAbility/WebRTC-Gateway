@@ -106,6 +106,103 @@ export function stripGatewayNestedEsmParam(rawSearch: string): {
   };
 }
 
+interface PresentRequestHeaders {
+  referer: boolean;
+  origin: boolean;
+  acceptLanguage: boolean;
+  userAgent: boolean;
+  contentLength: boolean;
+  secFetchSite: boolean;
+  secFetchMode: boolean;
+  secFetchDest: boolean;
+}
+
+function appendSynthesizedFetchMetadataHeaders(
+  out: HeaderField[],
+  request: Request,
+  present: PresentRequestHeaders,
+  opts: {
+    swOrigin: string;
+    sameOriginClient: boolean;
+    isBodylessMethod: boolean;
+    isRootNavigation: boolean;
+  }
+): void {
+  // Synthesize W3C Fetch Metadata headers & same-origin Origin header (omitted from
+  // FetchEvent.request.headers per Fetch §4.5 because browsers attach them at the post-SW HTTP
+  // network layer). Never spoof `same-origin` or `Origin` when `sameOriginClient` is false,
+  // and never overwrite an explicit `Origin` (including opaque `Origin: null`).
+  if (!present.origin && opts.sameOriginClient && !opts.isBodylessMethod && opts.swOrigin) {
+    out.push({ name: 'origin', value: opts.swOrigin });
+  }
+  if (!present.secFetchSite) {
+    out.push({
+      name: 'sec-fetch-site',
+      value: opts.sameOriginClient ? 'same-origin' : 'cross-site',
+    });
+  }
+  const reqMode = (request.mode || '').toLowerCase();
+  if (!present.secFetchMode && VALID_SEC_FETCH_MODES.has(reqMode)) {
+    out.push({ name: 'sec-fetch-mode', value: reqMode });
+  }
+  if (!present.secFetchDest) {
+    const rawDest = (request.destination || '').toLowerCase();
+    const mappedDest =
+      rawDest === '' ? 'empty' : opts.isRootNavigation && rawDest === 'iframe' ? 'document' : rawDest;
+    if (VALID_SEC_FETCH_DESTS.has(mappedDest)) {
+      out.push({ name: 'sec-fetch-dest', value: mappedDest });
+    }
+  }
+}
+
+function appendSynthesizedClientHeaders(
+  out: HeaderField[],
+  request: Request,
+  present: PresentRequestHeaders,
+  opts: {
+    swOrigin: string;
+    sameOriginClient: boolean;
+    defaultAcceptLanguage?: string;
+    defaultUserAgent?: string;
+  }
+): void {
+  if (!present.acceptLanguage) {
+    const acceptLang =
+      opts.defaultAcceptLanguage !== undefined
+        ? opts.defaultAcceptLanguage
+        : buildAcceptLanguageHeader();
+    if (acceptLang) {
+      out.push({ name: 'accept-language', value: acceptLang });
+    }
+  }
+  if (!present.userAgent) {
+    const ua =
+      opts.defaultUserAgent !== undefined
+        ? buildUserAgentHeader(opts.defaultUserAgent)
+        : buildUserAgentHeader();
+    if (ua) {
+      out.push({ name: 'user-agent', value: ua });
+    }
+  }
+  if (opts.sameOriginClient && !present.referer && request.referrer && request.referrer !== 'about:client') {
+    try {
+      if (new URL(request.referrer).origin === opts.swOrigin) {
+        out.push({ name: 'referer', value: request.referrer });
+      }
+    } catch {
+      // ignore invalid referrer
+    }
+  }
+}
+
+function computeFetchCtxFlags(sameOriginClient: boolean, credentialsOmit: boolean): number {
+  let fetchCtx = 0;
+  if (sameOriginClient) fetchCtx |= FetchCtxFlag.SAME_ORIGIN_CLIENT;
+  if (typeof DecompressionStream === 'function') fetchCtx |= FetchCtxFlag.CLIENT_DECOMPRESS_GZIP;
+  if (credentialsOmit) fetchCtx |= FetchCtxFlag.CREDENTIALS_OMIT;
+  return fetchCtx;
+}
+
 export function collectRequestHeaders(
   request: Request,
   swOrigin: string,
@@ -129,16 +226,18 @@ export function collectRequestHeaders(
   const method = (request.method || 'GET').toUpperCase();
   const isBodylessMethod = method === 'GET' || method === 'HEAD';
   const out: HeaderField[] = [];
+  const present: PresentRequestHeaders = {
+    referer: false,
+    origin: false,
+    acceptLanguage: false,
+    userAgent: false,
+    contentLength: false,
+    secFetchSite: false,
+    secFetchMode: false,
+    secFetchDest: false,
+  };
   let inlineMutations: ClientCookieMutation[] = [];
   let inlineMutationSeq = 0;
-  let hasReferer = false;
-  let hasOrigin = false;
-  let hasAcceptLanguage = false;
-  let hasUserAgent = false;
-  let hasContentLength = false;
-  let hasSecFetchSite = false;
-  let hasSecFetchMode = false;
-  let hasSecFetchDest = false;
   let uploadProgressId = '';
   let declaredUploadTotal = 0;
   let hintedBodyLength: number | null = null;
@@ -170,19 +269,19 @@ export function collectRequestHeaders(
       return;
     }
     if (lower === 'content-length') {
-      hasContentLength = true;
+      present.contentLength = true;
       const parsed = parseBodyLengthHeader(value);
       if (parsed !== null && parsed > 0) {
         declaredUploadTotal = parsed;
       }
     }
-    if (lower === 'referer') hasReferer = true;
-    if (lower === 'origin') hasOrigin = true;
-    if (lower === 'accept-language') hasAcceptLanguage = true;
-    if (lower === 'user-agent') hasUserAgent = true;
-    if (lower === 'sec-fetch-site') hasSecFetchSite = true;
-    if (lower === 'sec-fetch-mode') hasSecFetchMode = true;
-    if (lower === 'sec-fetch-dest') hasSecFetchDest = true;
+    if (lower === 'referer') present.referer = true;
+    if (lower === 'origin') present.origin = true;
+    if (lower === 'accept-language') present.acceptLanguage = true;
+    if (lower === 'user-agent') present.userAgent = true;
+    if (lower === 'sec-fetch-site') present.secFetchSite = true;
+    if (lower === 'sec-fetch-mode') present.secFetchMode = true;
+    if (lower === 'sec-fetch-dest') present.secFetchDest = true;
     // Fetch Headers stores UTF-8 Last-Event-ID bytes as Latin-1 ByteString code units;
     // restore UTF-8 string once before TLV UTF-8 encoding so non-ASCII event IDs never double-encode.
     let normalizedValue = lower === 'last-event-id' ? decodeUtf8ByteString(value) : value;
@@ -193,7 +292,7 @@ export function collectRequestHeaders(
   });
 
   if (
-    !hasContentLength &&
+    !present.contentLength &&
     !isBodylessMethod &&
     hintedBodyLength !== null &&
     (hintedBodyLength === 0 || request.body !== null)
@@ -204,73 +303,27 @@ export function collectRequestHeaders(
     }
   }
 
-  // Synthesize W3C Fetch Metadata headers & same-origin Origin header (omitted from
-  // FetchEvent.request.headers per Fetch §4.5 because browsers attach them at the post-SW HTTP
-  // network layer). Never spoof `same-origin` or `Origin` when `sameOriginClient` is false,
-  // and never overwrite an explicit `Origin` (including opaque `Origin: null`).
-  if (!hasOrigin && sameOriginClient && !isBodylessMethod && swOrigin) {
-    out.push({ name: 'origin', value: swOrigin });
-  }
-  if (!hasSecFetchSite) {
-    out.push({ name: 'sec-fetch-site', value: sameOriginClient ? 'same-origin' : 'cross-site' });
-  }
-  const reqMode = (request.mode || '').toLowerCase();
-  if (!hasSecFetchMode && VALID_SEC_FETCH_MODES.has(reqMode)) {
-    out.push({ name: 'sec-fetch-mode', value: reqMode });
-  }
-  if (!hasSecFetchDest) {
-    const rawDest = (request.destination || '').toLowerCase();
-    const mappedDest =
-      rawDest === '' ? 'empty' : isRootNavigation && rawDest === 'iframe' ? 'document' : rawDest;
-    if (VALID_SEC_FETCH_DESTS.has(mappedDest)) {
-      out.push({ name: 'sec-fetch-dest', value: mappedDest });
-    }
-  }
-
-  if (!hasAcceptLanguage) {
-    const acceptLang =
-      defaultAcceptLanguage !== undefined ? defaultAcceptLanguage : buildAcceptLanguageHeader();
-    if (acceptLang) {
-      out.push({ name: 'accept-language', value: acceptLang });
-    }
-  }
-  if (!hasUserAgent) {
-    const ua =
-      defaultUserAgent !== undefined ? buildUserAgentHeader(defaultUserAgent) : buildUserAgentHeader();
-    if (ua) {
-      out.push({ name: 'user-agent', value: ua });
-    }
-  }
-
-  if (sameOriginClient && !hasReferer && request.referrer && request.referrer !== 'about:client') {
-    try {
-      const refUrl = new URL(request.referrer);
-      if (refUrl.origin === swOrigin) {
-        out.push({ name: 'referer', value: request.referrer });
-      }
-    } catch {
-      // ignore invalid referrer
-    }
-  }
+  appendSynthesizedFetchMetadataHeaders(out, request, present, {
+    swOrigin,
+    sameOriginClient,
+    isBodylessMethod,
+    isRootNavigation,
+  });
+  appendSynthesizedClientHeaders(out, request, present, {
+    swOrigin,
+    sameOriginClient,
+    defaultAcceptLanguage,
+    defaultUserAgent,
+  });
 
   const combinedMutations =
     sameOriginClient && !credentialsOmit ? extraMutations.concat(inlineMutations) : [];
-  let fetchCtx = 0;
-  if (sameOriginClient) {
-    fetchCtx |= FetchCtxFlag.SAME_ORIGIN_CLIENT;
-  }
-  if (typeof DecompressionStream === 'function') {
-    fetchCtx |= FetchCtxFlag.CLIENT_DECOMPRESS_GZIP;
-  }
-  if (credentialsOmit) {
-    fetchCtx |= FetchCtxFlag.CREDENTIALS_OMIT;
-  }
   return {
     headers: out,
     inlineMutations,
     inlineMutationSeq,
     combinedMutations,
-    fetchCtx,
+    fetchCtx: computeFetchCtxFlags(sameOriginClient, credentialsOmit),
     credentialsOmit,
     uploadProgressId,
     declaredUploadTotal,

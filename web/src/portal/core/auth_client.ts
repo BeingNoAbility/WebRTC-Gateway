@@ -22,6 +22,7 @@ import {
   type SPAKE2PProverCreds,
 } from '../../shared/spake2p';
 import { normalizeTargetSubpath } from './config';
+import { CookieResumeBus, type CookieResumeRole } from './cookie_resume_bus';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -188,6 +189,9 @@ export class AuthClient {
   private cookieResumeToken = '';
   private cookieResumePkHash = '';
   private cookieResumeRole: 'owner' | 'public' | 'capability' | '' = '';
+  private lastSharedResumePkHash = '';
+  private lastSharedResumeRole: CookieResumeRole | '' = '';
+  private readonly cookieResumeBus: CookieResumeBus | null;
 
   // Per-handshake ephemeral state.
   private expectedConfirmV: Uint8Array | null = null;
@@ -203,7 +207,18 @@ export class AuthClient {
     readonly pinnedPkHash: string,
     readonly capToken: string,
     private readonly callbacks: AuthClientCallbacks
-  ) {}
+  ) {
+    // Capability sessions MUST NEVER participate in cross-tab cookie resume handoff.
+    this.cookieResumeBus = capToken
+      ? null
+      : new CookieResumeBus(portalOrigin, nodeId, {
+          getActiveToken: (verifiedPkHash, role) =>
+            this.lookupLocalResumeTokenForSibling(verifiedPkHash, role),
+          onRemoteClear: (verifiedPkHash, role) => {
+            this.applyRemoteResumeClear(verifiedPkHash, role);
+          },
+        });
+  }
 
   getState(): AuthFsmState {
     return this.state;
@@ -247,10 +262,43 @@ export class AuthClient {
   }
 
   clearCookieResumeToken(): void {
+    const broadcastPkHash =
+      this.cookieResumePkHash || this.lastSharedResumePkHash || this.channelCtx?.verifiedPkHash || '';
+    const broadcastRole: CookieResumeRole | '' =
+      this.cookieResumeRole === 'owner' || this.cookieResumeRole === 'public'
+        ? this.cookieResumeRole
+        : this.lastSharedResumeRole;
     this.cookieResumeToken = '';
     this.cookieResumePkHash = '';
     this.cookieResumeRole = '';
     clearTabCookieResumeTokens(this.nodeId);
+    if (!this.capToken && broadcastPkHash && broadcastRole) {
+      this.cookieResumeBus?.broadcastClear(broadcastPkHash, broadcastRole);
+    }
+  }
+
+  private lookupLocalResumeTokenForSibling(
+    verifiedPkHash: string,
+    role: CookieResumeRole
+  ): string {
+    if (this.capToken || !verifiedPkHash) return '';
+    if (
+      this.cookieResumeToken &&
+      this.cookieResumePkHash === verifiedPkHash &&
+      this.cookieResumeRole === role
+    ) {
+      return this.cookieResumeToken;
+    }
+    return loadTabCookieResumeToken(this.nodeId, verifiedPkHash, role);
+  }
+
+  private applyRemoteResumeClear(verifiedPkHash: string, role: CookieResumeRole): void {
+    if (this.cookieResumePkHash === verifiedPkHash && this.cookieResumeRole === role) {
+      this.cookieResumeToken = '';
+      this.cookieResumePkHash = '';
+      this.cookieResumeRole = '';
+    }
+    removeTabCookieResumeToken(this.nodeId, verifiedPkHash, role);
   }
 
   resetChannel(reason: string): void {
@@ -299,206 +347,237 @@ export class AuthClient {
     if (!isRecord(parsed)) return;
 
     switch (frame.type) {
-      case FrameType.SETTINGS: {
-        if (
-          typeof parsed.max_frame_payload === 'number' &&
-          Number.isInteger(parsed.max_frame_payload) &&
-          parsed.max_frame_payload >= MIN_CHUNK_SIZE
-        ) {
-          ctx.mux.setMaxMessageSize(parsed.max_frame_payload + HEADER_SIZE);
-        }
+      case FrameType.SETTINGS:
+        this.handleSettingsFrame(ctx, parsed);
         break;
-      }
-
-      case FrameType.AUTH_CHALLENGE: {
-        // Strict 3-state FSM: AUTH_CHALLENGE is ONLY valid once in WAIT_CHALLENGE!
-        if (this.state !== 'WAIT_CHALLENGE' || this.currentAgentNonce !== '') {
-          this.failSecurity('Unexpected duplicate AUTH_CHALLENGE frame');
-          return;
-        }
-        const agentNonce = typeof parsed.agent_nonce === 'string' ? parsed.agent_nonce : '';
-        const authMethods = Array.isArray(parsed.auth_methods)
-          ? parsed.auth_methods.filter((m): m is string => typeof m === 'string')
-          : [];
-        const shareV = typeof parsed.share_v === 'string' ? parsed.share_v : '';
-        if (!agentNonce) {
-          this.failSecurity('Malformed AUTH_CHALLENGE missing agent_nonce');
-          return;
-        }
-        this.currentAgentNonce = agentNonce;
-        this.currentShareVB64 = shareV;
-
-        if (this.capToken) {
-          await this.sendAuthResponse(gen, 'cap');
-        } else if (authMethods.includes('public') && !this.hasCachedCredentialsFor(ctx.agentPkB64)) {
-          await this.sendAuthResponse(gen, 'public');
-        } else if (this.spakeCreds && this.spakeCredsAgentPk === ctx.agentPkB64 && shareV) {
-          await this.sendAuthResponse(gen, 'spake2p');
-        } else {
-          this.waitingForPasswordOnChallenge = true;
-          this.callbacks.onStatus('auth_required', 'Access secret required');
-          this.callbacks.onAuthRequired(this.nodeId);
-        }
+      case FrameType.AUTH_CHALLENGE:
+        await this.handleAuthChallengeFrame(gen, ctx, parsed);
         break;
+      case FrameType.AUTH_RESULT:
+        await this.handleAuthResultFrame(gen, ctx, parsed);
+        break;
+      case FrameType.CAP_RESP:
+        this.handleCapRespFrame(parsed);
+        break;
+    }
+  }
+
+  private handleSettingsFrame(ctx: AuthChannelContext, parsed: Record<string, unknown>): void {
+    if (
+      typeof parsed.max_frame_payload === 'number' &&
+      Number.isInteger(parsed.max_frame_payload) &&
+      parsed.max_frame_payload >= MIN_CHUNK_SIZE
+    ) {
+      ctx.mux.setMaxMessageSize(parsed.max_frame_payload + HEADER_SIZE);
+    }
+  }
+
+  private async handleAuthChallengeFrame(
+    gen: number,
+    ctx: AuthChannelContext,
+    parsed: Record<string, unknown>
+  ): Promise<void> {
+    // Strict 3-state FSM: AUTH_CHALLENGE is ONLY valid once in WAIT_CHALLENGE!
+    if (this.state !== 'WAIT_CHALLENGE' || this.currentAgentNonce !== '') {
+      this.failSecurity('Unexpected duplicate AUTH_CHALLENGE frame');
+      return;
+    }
+    const agentNonce = typeof parsed.agent_nonce === 'string' ? parsed.agent_nonce : '';
+    const authMethods = Array.isArray(parsed.auth_methods)
+      ? parsed.auth_methods.filter((m): m is string => typeof m === 'string')
+      : [];
+    const shareV = typeof parsed.share_v === 'string' ? parsed.share_v : '';
+    if (!agentNonce) {
+      this.failSecurity('Malformed AUTH_CHALLENGE missing agent_nonce');
+      return;
+    }
+    this.currentAgentNonce = agentNonce;
+    this.currentShareVB64 = shareV;
+
+    if (this.capToken) {
+      await this.sendAuthResponse(gen, 'cap');
+    } else if (authMethods.includes('public') && !this.hasCachedCredentialsFor(ctx.agentPkB64)) {
+      await this.sendAuthResponse(gen, 'public');
+    } else if (this.spakeCreds && this.spakeCredsAgentPk === ctx.agentPkB64 && shareV) {
+      await this.sendAuthResponse(gen, 'spake2p');
+    } else {
+      this.waitingForPasswordOnChallenge = true;
+      this.callbacks.onStatus('auth_required', 'Access secret required');
+      this.callbacks.onAuthRequired(this.nodeId);
+    }
+  }
+
+  private handleAuthRejection(sentMethod: AuthMethod, parsed: Record<string, unknown>): void {
+    this.state = 'FAILED';
+    const code = typeof parsed.code === 'string' ? parsed.code : 'AUTH_FAILED';
+    const errMsg = typeof parsed.error === 'string' ? parsed.error : 'Authentication failed';
+    const retryAfter =
+      typeof parsed.retry_after_sec === 'number' ? parsed.retry_after_sec : undefined;
+    if (sentMethod === 'spake2p') {
+      this.spakeCreds = null;
+      this.spakeCredsAgentPk = '';
+    }
+    this.callbacks.onAuthFailed(code, errMsg, retryAfter);
+  }
+
+  private verifySpakeConfirmV(confirmVRaw: unknown, expectedConfirmV: Uint8Array | null): boolean {
+    const confirmVB64 = typeof confirmVRaw === 'string' ? confirmVRaw : '';
+    if (!confirmVB64 || !expectedConfirmV) return false;
+    try {
+      return constantTimeEqual(base64UrlDecode(confirmVB64), expectedConfirmV);
+    } catch {
+      return false;
+    }
+  }
+
+  private updateCookieResumeState(
+    ctx: AuthChannelContext,
+    expectedRole: 'owner' | 'capability' | 'public',
+    rawToken: unknown
+  ): void {
+    if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
+      this.lastSharedResumePkHash = ctx.verifiedPkHash;
+      this.lastSharedResumeRole = expectedRole;
+    }
+    if (typeof rawToken === 'string' && rawToken) {
+      this.cookieResumeToken = rawToken;
+      this.cookieResumePkHash = ctx.verifiedPkHash;
+      this.cookieResumeRole = expectedRole;
+      if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
+        saveTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole, rawToken);
       }
+      return;
+    }
+    if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
+      this.cookieResumeToken = '';
+      this.cookieResumePkHash = '';
+      this.cookieResumeRole = '';
+      removeTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
+      this.cookieResumeBus?.broadcastClear(ctx.verifiedPkHash, expectedRole);
+    }
+  }
 
-      case FrameType.AUTH_RESULT: {
-        // Strict 3-state FSM: AUTH_RESULT is ONLY valid once in WAIT_RESULT!
-        if (this.state !== 'WAIT_RESULT' || this.sentMethod === null) {
-          this.failSecurity('Unexpected AUTH_RESULT outside WAIT_RESULT state');
-          return;
-        }
-        const sentMethod = this.sentMethod;
-        const expectedConfirmV = this.expectedConfirmV;
-        this.expectedConfirmV = null;
+  private buildBackendMeta(rawMeta: Record<string, unknown>): BackendMeta {
+    const initialCookies = Array.isArray(rawMeta.initialCookies)
+      ? rawMeta.initialCookies.filter(isCookieDelta)
+      : [];
+    const targetSubpath = normalizeTargetSubpath(rawMeta.targetSubpath);
+    return {
+      nodeId: this.nodeId,
+      backendOrigin: typeof rawMeta.backendOrigin === 'string' ? rawMeta.backendOrigin : '',
+      targetSubpath: targetSubpath || undefined,
+      sameSiteMode: this.sameSiteMode,
+      cookieSecureContext:
+        typeof rawMeta.cookieSecureContext === 'boolean'
+          ? rawMeta.cookieSecureContext
+          : undefined,
+      pinnedPk: this.pinnedPkHash || undefined,
+      initialCookies,
+    };
+  }
 
-        const ok = Boolean(parsed.ok);
-        if (!ok) {
-          this.state = 'FAILED';
-          const code = typeof parsed.code === 'string' ? parsed.code : 'AUTH_FAILED';
-          const errMsg = typeof parsed.error === 'string' ? parsed.error : 'Authentication failed';
-          const retryAfter =
-            typeof parsed.retry_after_sec === 'number' ? parsed.retry_after_sec : undefined;
-          if (sentMethod === 'spake2p') {
-            this.spakeCreds = null;
-            this.spakeCredsAgentPk = '';
-          }
-          this.callbacks.onAuthFailed(code, errMsg, retryAfter);
-          return;
-        }
+  private async handleAuthResultFrame(
+    gen: number,
+    ctx: AuthChannelContext,
+    parsed: Record<string, unknown>
+  ): Promise<void> {
+    // Strict 3-state FSM: AUTH_RESULT is ONLY valid once in WAIT_RESULT!
+    if (this.state !== 'WAIT_RESULT' || this.sentMethod === null) {
+      this.failSecurity('Unexpected AUTH_RESULT outside WAIT_RESULT state');
+      return;
+    }
+    const sentMethod = this.sentMethod;
+    const expectedConfirmV = this.expectedConfirmV;
+    this.expectedConfirmV = null;
 
-        // Strict sentMethod -> role binding (blocks auth downgrade from spake2p to public).
-        const rawRole = typeof parsed.role === 'string' ? parsed.role : '';
-        const expectedRole: 'owner' | 'capability' | 'public' =
-          sentMethod === 'spake2p' ? 'owner' : sentMethod === 'cap' ? 'capability' : 'public';
-        if (rawRole !== expectedRole) {
-          this.failSecurity(
-            `Auth role downgrade rejected: sent method=${sentMethod} requires role=${expectedRole}, got ${rawRole || '<empty>'}`
-          );
-          return;
-        }
+    if (!Boolean(parsed.ok)) {
+      this.handleAuthRejection(sentMethod, parsed);
+      return;
+    }
 
-        // Unconditional mutual SPAKE2+ verifier confirmation check whenever sentMethod === 'spake2p'!
-        if (sentMethod === 'spake2p') {
-          const confirmVB64 = typeof parsed.confirm_v === 'string' ? parsed.confirm_v : '';
-          let confirmOk = false;
-          try {
-            if (confirmVB64 && expectedConfirmV) {
-              confirmOk = constantTimeEqual(base64UrlDecode(confirmVB64), expectedConfirmV);
-            }
-          } catch {
-            confirmOk = false;
-          }
-          if (!confirmOk) {
-            this.failSecurity('SPAKE2+ verifier key confirmation failed');
-            return;
-          }
-        }
+    // Strict sentMethod -> role binding (blocks auth downgrade from spake2p to public).
+    const rawRole = typeof parsed.role === 'string' ? parsed.role : '';
+    const expectedRole: 'owner' | 'capability' | 'public' =
+      sentMethod === 'spake2p' ? 'owner' : sentMethod === 'cap' ? 'capability' : 'public';
+    if (rawRole !== expectedRole) {
+      this.failSecurity(
+        `Auth role downgrade rejected: sent method=${sentMethod} requires role=${expectedRole}, got ${rawRole || '<empty>'}`
+      );
+      return;
+    }
 
-        // Commit TOFU key ONLY AFTER Ed25519 signature + DTLS cert + strict channel auth succeed!
-        // Also record TOFU on first verified `?pk=` pinned visit so subsequent bare `#node` visits
-        // are protected against MITM (idempotent if already matched, Fail-Closed on conflict).
-        if (ctx.verifiedPkHash) {
-          try {
-            await commitTofuKey(this.portalOrigin, this.nodeId, ctx.verifiedPkHash);
-          } catch (err) {
-            this.failSecurity(
-              `Failed to commit TOFU identity key: ${err instanceof Error ? err.message : String(err)}`
-            );
-            return;
-          }
-        }
-        if (gen !== this.channelGen || this.channelCtx !== ctx) return;
+    // Unconditional mutual SPAKE2+ verifier confirmation check whenever sentMethod === 'spake2p'!
+    if (sentMethod === 'spake2p' && !this.verifySpakeConfirmV(parsed.confirm_v, expectedConfirmV)) {
+      this.failSecurity('SPAKE2+ verifier key confirmation failed');
+      return;
+    }
 
-        if (typeof parsed.cookie_resume_token === 'string' && parsed.cookie_resume_token) {
-          this.cookieResumeToken = parsed.cookie_resume_token;
-          this.cookieResumePkHash = ctx.verifiedPkHash;
-          this.cookieResumeRole = expectedRole;
-          if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
-            saveTabCookieResumeToken(
-              this.nodeId,
-              ctx.verifiedPkHash,
-              expectedRole,
-              parsed.cookie_resume_token
-            );
-          }
-        } else if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
-          this.cookieResumeToken = '';
-          this.cookieResumePkHash = '';
-          this.cookieResumeRole = '';
-          removeTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
-        }
-
-        const rawMeta = isRecord(parsed.meta) ? parsed.meta : {};
-        const initialCookies = Array.isArray(rawMeta.initialCookies)
-          ? rawMeta.initialCookies.filter(isCookieDelta)
-          : [];
-        const targetSubpath = normalizeTargetSubpath(rawMeta.targetSubpath);
-        const meta: BackendMeta = {
-          nodeId: this.nodeId,
-          backendOrigin: typeof rawMeta.backendOrigin === 'string' ? rawMeta.backendOrigin : '',
-          targetSubpath: targetSubpath || undefined,
-          sameSiteMode: this.sameSiteMode,
-          cookieSecureContext:
-            typeof rawMeta.cookieSecureContext === 'boolean'
-              ? rawMeta.cookieSecureContext
-              : undefined,
-          pinnedPk: this.pinnedPkHash || undefined,
-          initialCookies,
-        };
-
-        this.state = 'AUTHENTICATED';
-        this.callbacks.onLog(`[Auth] DTLS channel authenticated (role=${expectedRole})`);
-        this.callbacks.onAuthenticated(
-          {
-            role: expectedRole,
-            meta,
-            pkHash: ctx.verifiedPkHash,
-            keyStatus: ctx.verifiedKeyStatus,
-          },
-          ctx.mux
+    // Commit TOFU key ONLY AFTER Ed25519 signature + DTLS cert + strict channel auth succeed!
+    // Also record TOFU on first verified `?pk=` pinned visit so subsequent bare `#node` visits
+    // are protected against MITM (idempotent if already matched, Fail-Closed on conflict).
+    if (ctx.verifiedPkHash) {
+      try {
+        await commitTofuKey(this.portalOrigin, this.nodeId, ctx.verifiedPkHash);
+      } catch (err) {
+        this.failSecurity(
+          `Failed to commit TOFU identity key: ${err instanceof Error ? err.message : String(err)}`
         );
-        break;
-      }
-
-      case FrameType.CAP_RESP: {
-        if (this.state !== 'AUTHENTICATED') return;
-        const reqId = typeof parsed.req_id === 'string' ? parsed.req_id : '';
-        const pending = this.pendingCapReqs.get(reqId);
-        if (!pending) return;
-        this.pendingCapReqs.delete(reqId);
-        clearTimeout(pending.timer);
-
-        const payloadObj = isRecord(parsed.payload) ? parsed.payload : null;
-        const jti =
-          typeof parsed.jti === 'string'
-            ? parsed.jti
-            : payloadObj && typeof payloadObj.jti === 'string'
-              ? payloadObj.jti
-              : undefined;
-        const rawItems = Array.isArray(parsed.items)
-          ? parsed.items
-          : Array.isArray(parsed.records)
-            ? parsed.records
-            : undefined;
-        const records = rawItems ? rawItems.filter(isCapabilityRecordDTO) : undefined;
-
-        pending.resolve({
-          ok: Boolean(parsed.ok),
-          error: typeof parsed.error === 'string' ? parsed.error : undefined,
-          token: typeof parsed.token === 'string' ? parsed.token : undefined,
-          jti,
-          revoked: typeof parsed.revoked === 'boolean' ? parsed.revoked : undefined,
-          pkHash: typeof parsed.pk_hash === 'string' ? parsed.pk_hash : undefined,
-          records,
-          total: typeof parsed.total === 'number' ? parsed.total : undefined,
-          offset: typeof parsed.offset === 'number' ? parsed.offset : undefined,
-          limit: typeof parsed.limit === 'number' ? parsed.limit : undefined,
-          hasMore: typeof parsed.has_more === 'boolean' ? parsed.has_more : undefined,
-        });
-        break;
+        return;
       }
     }
+    if (gen !== this.channelGen || this.channelCtx !== ctx) return;
+
+    this.updateCookieResumeState(ctx, expectedRole, parsed.cookie_resume_token);
+    const meta = this.buildBackendMeta(isRecord(parsed.meta) ? parsed.meta : {});
+
+    this.state = 'AUTHENTICATED';
+    this.callbacks.onLog(`[Auth] DTLS channel authenticated (role=${expectedRole})`);
+    this.callbacks.onAuthenticated(
+      {
+        role: expectedRole,
+        meta,
+        pkHash: ctx.verifiedPkHash,
+        keyStatus: ctx.verifiedKeyStatus,
+      },
+      ctx.mux
+    );
+  }
+
+  private handleCapRespFrame(parsed: Record<string, unknown>): void {
+    if (this.state !== 'AUTHENTICATED') return;
+    const reqId = typeof parsed.req_id === 'string' ? parsed.req_id : '';
+    const pending = this.pendingCapReqs.get(reqId);
+    if (!pending) return;
+    this.pendingCapReqs.delete(reqId);
+    clearTimeout(pending.timer);
+
+    const payloadObj = isRecord(parsed.payload) ? parsed.payload : null;
+    const jti =
+      typeof parsed.jti === 'string'
+        ? parsed.jti
+        : payloadObj && typeof payloadObj.jti === 'string'
+          ? payloadObj.jti
+          : undefined;
+    const rawItems = Array.isArray(parsed.items)
+      ? parsed.items
+      : Array.isArray(parsed.records)
+        ? parsed.records
+        : undefined;
+    const records = rawItems ? rawItems.filter(isCapabilityRecordDTO) : undefined;
+
+    pending.resolve({
+      ok: Boolean(parsed.ok),
+      error: typeof parsed.error === 'string' ? parsed.error : undefined,
+      token: typeof parsed.token === 'string' ? parsed.token : undefined,
+      jti,
+      revoked: typeof parsed.revoked === 'boolean' ? parsed.revoked : undefined,
+      pkHash: typeof parsed.pk_hash === 'string' ? parsed.pk_hash : undefined,
+      records,
+      total: typeof parsed.total === 'number' ? parsed.total : undefined,
+      offset: typeof parsed.offset === 'number' ? parsed.offset : undefined,
+      limit: typeof parsed.limit === 'number' ? parsed.limit : undefined,
+      hasMore: typeof parsed.has_more === 'boolean' ? parsed.has_more : undefined,
+    });
   }
 
   requestCapabilityOp(payload: {
@@ -546,27 +625,57 @@ export class AuthClient {
 
   destroy(): void {
     this.resetChannel('client destroyed');
+    this.cookieResumeBus?.close();
     this.spakeCreds = null;
     this.spakeCredsAgentPk = '';
     this.cookieResumeToken = '';
     this.cookieResumePkHash = '';
     this.cookieResumeRole = '';
+    this.lastSharedResumePkHash = '';
+    this.lastSharedResumeRole = '';
+  }
+
+  private async resolveCookieResumeToken(
+    gen: number,
+    ctx: AuthChannelContext,
+    expectedRole: 'owner' | 'public' | 'capability'
+  ): Promise<string> {
+    if (
+      this.cookieResumeToken &&
+      this.cookieResumePkHash === ctx.verifiedPkHash &&
+      this.cookieResumeRole === expectedRole
+    ) {
+      return this.cookieResumeToken;
+    }
+    if ((expectedRole !== 'owner' && expectedRole !== 'public') || !ctx.verifiedPkHash) {
+      return '';
+    }
+    const tabToken = loadTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
+    if (tabToken) {
+      return tabToken;
+    }
+    const busToken = (await this.cookieResumeBus?.queryToken(ctx.verifiedPkHash, expectedRole)) ?? '';
+    if (gen !== this.channelGen || this.channelCtx !== ctx || this.state !== 'WAIT_CHALLENGE') {
+      return '';
+    }
+    return busToken;
   }
 
   private async sendAuthResponse(gen: number, method: AuthMethod): Promise<void> {
     if (gen !== this.channelGen || !this.channelCtx || this.state !== 'WAIT_CHALLENGE') return;
     const ctx = this.channelCtx;
+    if (
+      method === 'spake2p' &&
+      (!this.spakeCreds || this.spakeCredsAgentPk !== ctx.agentPkB64 || !this.currentShareVB64)
+    ) {
+      return;
+    }
     const resp: Record<string, unknown> = { method };
     const expectedRole: 'owner' | 'public' | 'capability' =
       method === 'spake2p' ? 'owner' : method === 'cap' ? 'capability' : 'public';
-    let resumeToken =
-      this.cookieResumeToken &&
-      this.cookieResumePkHash === ctx.verifiedPkHash &&
-      this.cookieResumeRole === expectedRole
-        ? this.cookieResumeToken
-        : '';
-    if (!resumeToken && (expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
-      resumeToken = loadTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
+    const resumeToken = await this.resolveCookieResumeToken(gen, ctx, expectedRole);
+    if (gen !== this.channelGen || this.channelCtx !== ctx || this.state !== 'WAIT_CHALLENGE') {
+      return;
     }
     if (resumeToken) {
       resp.cookie_resume_token = resumeToken;

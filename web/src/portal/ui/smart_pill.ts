@@ -8,14 +8,65 @@
  * - Bounded 200-line ring buffer for #logBox (prevents unbounded DOM/memory growth).
  */
 
+import { isRecord } from '../../shared/ipc';
 import type { TunnelStatsSnapshot } from '../core/stats_collector';
 import { t } from '../i18n';
 
 const MAX_LOG_LINES = 200;
 const DRAG_THRESHOLD_PX = 4;
 const VIEWPORT_MARGIN_PX = 8;
+export const SMART_PILL_PREFS_STORAGE_KEY = 'p2p_gw_hud_prefs_v1';
 
 export type SmartPillViewMode = 'pill' | 'minimized' | 'hidden';
+export type PersistableSmartPillMode = 'pill' | 'minimized';
+
+export interface SmartPillPersistedPrefs {
+  mode: PersistableSmartPillMode;
+  pos: HudCoords | null;
+}
+
+export function loadSmartPillPrefs(): SmartPillPersistedPrefs {
+  const def: SmartPillPersistedPrefs = { mode: 'pill', pos: null };
+  try {
+    if (typeof localStorage === 'undefined') return def;
+    const raw = localStorage.getItem(SMART_PILL_PREFS_STORAGE_KEY);
+    if (!raw) return def;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return def;
+    // NEVER restore 'hidden' even if tampered in storage so users can never lock themselves out.
+    const mode: PersistableSmartPillMode = parsed.mode === 'minimized' ? 'minimized' : 'pill';
+    const hasCoords =
+      typeof parsed.left === 'number' &&
+      Number.isFinite(parsed.left) &&
+      typeof parsed.top === 'number' &&
+      Number.isFinite(parsed.top);
+    return {
+      mode,
+      pos: hasCoords ? { left: parsed.left as number, top: parsed.top as number } : null,
+    };
+  } catch {
+    return def;
+  }
+}
+
+export function saveSmartPillPrefs(
+  mode: SmartPillViewMode,
+  pos: HudCoords | null
+): void {
+  // NEVER persist 'hidden' so page reload always restores a visible HUD.
+  if (mode === 'hidden') return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const payload: Record<string, unknown> = { mode };
+    if (pos && Number.isFinite(pos.left) && Number.isFinite(pos.top)) {
+      payload.left = Math.round(pos.left);
+      payload.top = Math.round(pos.top);
+    }
+    localStorage.setItem(SMART_PILL_PREFS_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota/privacy restrictions
+  }
+}
 
 export interface ViewportSize {
   width: number;
@@ -103,9 +154,12 @@ export class SmartPill {
   private diagnosticsExpanded = true;
   private userToggledDiagnostics = false;
   private viewMode: SmartPillViewMode = 'pill';
+  private lastPersistableMode: PersistableSmartPillMode = 'pill';
   private logCount = 0;
   private customPos: HudCoords | null = null;
   private suppressClickUntil = 0;
+  private destroyed = false;
+  private initClampRaf: number | null = null;
   private lastStatus = 'idle';
   private lastNodeId = '';
   private lastSessionInfo: {
@@ -118,6 +172,27 @@ export class SmartPill {
     canResetSandbox?: boolean;
   } | null = null;
   private lastStats: TunnelStatsSnapshot | null = null;
+  private activeDrag: {
+    handleEl: HTMLElement;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startLeft: number;
+    startTop: number;
+    elWidth: number;
+    elHeight: number;
+    dragged: boolean;
+  } | null = null;
+  private readonly boundOnDragMove = (ev: PointerEvent): void => {
+    this.onDragPointerMove(ev);
+  };
+  private readonly boundOnDragEnd = (ev: PointerEvent): void => {
+    if (!this.activeDrag || ev.pointerId !== this.activeDrag.pointerId) return;
+    this.finishActiveDrag(true);
+  };
+  private readonly boundOnDragBlur = (): void => {
+    this.finishActiveDrag(true);
+  };
   private readonly boundOnResize: () => void;
   private readonly boundOnKeyDown: (ev: KeyboardEvent) => void;
 
@@ -136,6 +211,7 @@ export class SmartPill {
     this.dotEl = document.createElement('span');
     this.dotEl.className = 'p2p-dot p2p-dot-idle';
     this.labelEl = document.createElement('span');
+    this.labelEl.className = 'p2p-pill-label';
     this.labelEl.textContent = t('status.idle');
     this.pillBtn.append(this.dotEl, this.labelEl);
 
@@ -309,11 +385,35 @@ export class SmartPill {
 
     this.refreshLabels();
     this.setDiagnosticsExpanded(true);
+
+    const savedPrefs = loadSmartPillPrefs();
+    this.viewMode = savedPrefs.mode;
+    this.lastPersistableMode = savedPrefs.mode;
     this.syncViewMode();
+    if (savedPrefs.pos) {
+      this.applyPosition(savedPrefs.pos.left, savedPrefs.pos.top);
+      this.reclampPosition();
+      if (typeof requestAnimationFrame === 'function') {
+        this.initClampRaf = requestAnimationFrame(() => {
+          this.initClampRaf = null;
+          if (!this.destroyed) {
+            this.reclampPosition();
+          }
+        });
+      }
+    }
   }
 
   getViewMode(): SmartPillViewMode {
     return this.viewMode;
+  }
+
+  focusTrigger(): void {
+    if (this.viewMode === 'pill') {
+      this.pillBtn.focus?.();
+    } else if (this.viewMode === 'minimized') {
+      this.dotBtn.focus?.();
+    }
   }
 
   setViewMode(mode: SmartPillViewMode): void {
@@ -322,10 +422,17 @@ export class SmartPill {
       this.drawerEl.style.display = 'none';
       this.pillBtn.setAttribute('aria-expanded', 'false');
     }
+    if (mode === 'hidden') {
+      this.finishActiveDrag(false);
+    }
     this.viewMode = mode;
     this.syncViewMode();
     if (mode !== 'hidden') {
       this.reclampPosition();
+    }
+    if (mode === 'pill' || mode === 'minimized') {
+      this.lastPersistableMode = mode;
+      saveSmartPillPrefs(mode, this.customPos);
     }
   }
 
@@ -355,6 +462,8 @@ export class SmartPill {
   setExpanded(open: boolean): void {
     if (open && this.viewMode !== 'pill') {
       this.viewMode = 'pill';
+      this.lastPersistableMode = 'pill';
+      saveSmartPillPrefs('pill', this.customPos);
       this.syncViewMode();
     }
     this.expanded = open;
@@ -368,6 +477,9 @@ export class SmartPill {
   setStatus(status: string, nodeId: string): void {
     this.lastStatus = status;
     this.lastNodeId = nodeId;
+    if (status !== 'connected') {
+      this.lastStats = null;
+    }
     const dotCls = `p2p-dot p2p-dot-${status}`;
     this.dotEl.className = dotCls;
     this.minDotEl.className = dotCls;
@@ -384,18 +496,25 @@ export class SmartPill {
   }): void {
     const roleKey = `pill.role.${info.role}`;
     const roleLabel = t(roleKey) !== roleKey ? t(roleKey) : info.role;
-    const parts = [
-      `${t('pill.node')}: ${info.nodeId}`,
-      `${t('pill.role')}: ${roleLabel}`,
-      `${t('pill.keyVerified')}: ${info.pkHash.slice(0, 12)}…`,
-      info.version,
-    ];
+    const prefixSpan = document.createElement('span');
+    prefixSpan.textContent = `${t('pill.node')}: ${info.nodeId} | ${t('pill.role')}: ${roleLabel} | `;
+    const fpGroupSpan = document.createElement('span');
+    fpGroupSpan.className = 'p2p-pill-fp-group';
+    const fpLabelSpan = document.createElement('span');
+    fpLabelSpan.textContent = `${t('pill.keyVerified')}: `;
+    const fpSpan = document.createElement('span');
+    fpSpan.className = 'p2p-pill-fp';
+    fpSpan.textContent = `${info.pkHash.slice(0, 12)}…`;
+    fpGroupSpan.append(fpLabelSpan, fpSpan);
+    const tailParts = [info.version];
     if (info.sameSiteMode) {
-      parts.push(`⚠ ${t('pill.tier2SameSite')}`);
+      tailParts.push(`⚠ ${t('pill.tier2SameSite')}`);
     } else if (info.restrictedSandbox) {
-      parts.push(`⚠ ${t('pill.tier2Fixed')}`);
+      tailParts.push(`⚠ ${t('pill.tier2Fixed')}`);
     }
-    this.metaEl.textContent = parts.join(' | ');
+    const suffixSpan = document.createElement('span');
+    suffixSpan.textContent = ` | ${tailParts.join(' | ')}`;
+    this.metaEl.replaceChildren(prefixSpan, fpGroupSpan, suffixSpan);
   }
 
   isDiagnosticsExpanded(): boolean {
@@ -441,9 +560,14 @@ export class SmartPill {
   }
 
   updateStats(snap: TunnelStatsSnapshot): void {
+    const prevRelay = this.lastStats?.candidateType === 'relay';
     this.lastStats = snap;
+    const nextRelay = snap.candidateType === 'relay';
     const rtt = snap.rttMs !== null ? `${snap.rttMs} ms` : '—';
     this.statsEl.textContent = `RTT: ${rtt} · ↑ ${formatRate(snap.txBps)} · ↓ ${formatRate(snap.rxBps)} · ${t('pill.streams')}: ${snap.activeStreams} · ${snap.poolSize} ${t('pill.lanes')} (${snap.candidateType})`;
+    if (prevRelay !== nextRelay) {
+      this.updateStatusText();
+    }
   }
 
   appendLog(line: string): void {
@@ -466,6 +590,12 @@ export class SmartPill {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.finishActiveDrag(false);
+    if (this.initClampRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.initClampRaf);
+      this.initClampRaf = null;
+    }
     window.removeEventListener('resize', this.boundOnResize);
     window.removeEventListener('keydown', this.boundOnKeyDown);
     document.body.classList.remove('p2p-hud-dragging');
@@ -474,12 +604,16 @@ export class SmartPill {
   }
 
   private updateStatusText(): void {
-    const txt = t(`status.${this.lastStatus}`);
+    const isRelay = this.lastStatus === 'connected' && this.lastStats?.candidateType === 'relay';
+    const txt = t(isRelay ? 'status.connectedRelay' : `status.${this.lastStatus}`);
     const full = this.lastNodeId ? `${this.lastNodeId} · ${txt}` : txt;
     this.labelEl.textContent = full;
     const dotLabel = `${full} — ${t('pill.restore')}`;
     this.dotBtn.title = dotLabel;
     this.dotBtn.setAttribute('aria-label', dotLabel);
+    if (this.customPos) {
+      this.reclampPosition();
+    }
   }
 
   private syncViewMode(): void {
@@ -511,13 +645,16 @@ export class SmartPill {
 
   private reclampPosition(): void {
     if (!this.customPos || this.viewMode === 'hidden') return;
-    const rect = this.host.getBoundingClientRect();
+    const vw = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0;
+    const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 0;
+    if (vw <= 0 || vh <= 0) return;
+    const rect = this.host.getBoundingClientRect?.() ?? { width: 0, height: 0 };
     const clamped = clampHudCoords(
       this.customPos.left,
       this.customPos.top,
       rect.width,
       rect.height,
-      { width: window.innerWidth, height: window.innerHeight }
+      { width: vw, height: vh }
     );
     this.applyPosition(clamped.left, clamped.top);
   }
@@ -535,77 +672,99 @@ export class SmartPill {
   }
 
   private attachDragHandle(handleEl: HTMLElement, ignoreInteractiveChildren = false): void {
-    let activePointerId: number | null = null;
-    let startX = 0;
-    let startY = 0;
-    let startLeft = 0;
-    let startTop = 0;
-    let elWidth = 0;
-    let elHeight = 0;
-    let dragged = false;
-
-    const finishDrag = (ev: PointerEvent) => {
-      if (activePointerId === null || ev.pointerId !== activePointerId) return;
-      activePointerId = null;
-      try {
-        handleEl.releasePointerCapture?.(ev.pointerId);
-      } catch {
-        // ignore
-      }
-      document.body.classList.remove('p2p-hud-dragging');
-      this.host.classList.remove('p2p-hud-dragging-host');
-      if (dragged) {
-        dragged = false;
-        this.suppressClickUntil = Date.now() + 250;
-      }
-    };
-
     handleEl.addEventListener('pointerdown', (ev: PointerEvent) => {
-      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
-      if (
-        ignoreInteractiveChildren &&
-        ev.target instanceof Element &&
-        ev.target.closest('button, a, input, select, textarea')
-      ) {
-        return;
-      }
-      const rect = this.host.getBoundingClientRect();
-      activePointerId = ev.pointerId;
-      startX = ev.clientX;
-      startY = ev.clientY;
-      startLeft = rect.left;
-      startTop = rect.top;
-      elWidth = rect.width;
-      elHeight = rect.height;
-      dragged = false;
-      try {
-        handleEl.setPointerCapture?.(ev.pointerId);
-      } catch {
-        // ignore
-      }
+      this.onDragPointerDown(handleEl, ignoreInteractiveChildren, ev);
     });
+  }
 
-    handleEl.addEventListener('pointermove', (ev: PointerEvent) => {
-      if (activePointerId === null || ev.pointerId !== activePointerId) return;
-      const dx = ev.clientX - startX;
-      const dy = ev.clientY - startY;
-      if (!dragged) {
-        if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
-        dragged = true;
-        document.body.classList.add('p2p-hud-dragging');
-        this.host.classList.add('p2p-hud-dragging-host');
-      }
-      const clamped = clampHudCoords(startLeft + dx, startTop + dy, elWidth, elHeight, {
-        width: window.innerWidth,
-        height: window.innerHeight,
-      });
-      this.applyPosition(clamped.left, clamped.top);
-      if (this.expanded) {
-        this.updateDrawerPlacement();
-      }
+  private attachWindowDragListeners(): void {
+    window.addEventListener('pointermove', this.boundOnDragMove);
+    window.addEventListener('pointerup', this.boundOnDragEnd);
+    window.addEventListener('pointercancel', this.boundOnDragEnd);
+    window.addEventListener('blur', this.boundOnDragBlur);
+  }
+
+  private detachWindowDragListeners(): void {
+    window.removeEventListener('pointermove', this.boundOnDragMove);
+    window.removeEventListener('pointerup', this.boundOnDragEnd);
+    window.removeEventListener('pointercancel', this.boundOnDragEnd);
+    window.removeEventListener('blur', this.boundOnDragBlur);
+  }
+
+  private onDragPointerDown(
+    handleEl: HTMLElement,
+    ignoreInteractiveChildren: boolean,
+    ev: PointerEvent
+  ): void {
+    if (this.destroyed || ev.isPrimary === false) return;
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (
+      ignoreInteractiveChildren &&
+      typeof Element !== 'undefined' &&
+      ev.target instanceof Element &&
+      ev.target.closest('button, a, input, select, textarea')
+    ) {
+      return;
+    }
+    if (this.activeDrag) {
+      this.finishActiveDrag(false);
+    }
+    const rect = this.host.getBoundingClientRect();
+    this.activeDrag = {
+      handleEl,
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      startLeft: rect.left,
+      startTop: rect.top,
+      elWidth: rect.width,
+      elHeight: rect.height,
+      dragged: false,
+    };
+    document.body.classList.add('p2p-hud-dragging');
+    this.attachWindowDragListeners();
+    try {
+      handleEl.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // ignore
+    }
+  }
+
+  private onDragPointerMove(ev: PointerEvent): void {
+    const drag = this.activeDrag;
+    if (!drag || ev.pointerId !== drag.pointerId) return;
+    const dx = ev.clientX - drag.startX;
+    const dy = ev.clientY - drag.startY;
+    if (!drag.dragged) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      drag.dragged = true;
+      this.host.classList.add('p2p-hud-dragging-host');
+    }
+    const clamped = clampHudCoords(drag.startLeft + dx, drag.startTop + dy, drag.elWidth, drag.elHeight, {
+      width: window.innerWidth,
+      height: window.innerHeight,
     });
+    this.applyPosition(clamped.left, clamped.top);
+    if (this.expanded) {
+      this.updateDrawerPlacement();
+    }
+  }
 
-    handleEl.addEventListener('pointerup', finishDrag);
-    handleEl.addEventListener('pointercancel', finishDrag);
+  private finishActiveDrag(persistIfDragged: boolean): void {
+    const drag = this.activeDrag;
+    if (!drag) return;
+    this.activeDrag = null;
+    this.detachWindowDragListeners();
+    try {
+      drag.handleEl.releasePointerCapture?.(drag.pointerId);
+    } catch {
+      // ignore
+    }
+    document.body.classList.remove('p2p-hud-dragging');
+    this.host.classList.remove('p2p-hud-dragging-host');
+    if (persistIfDragged && drag.dragged) {
+      this.suppressClickUntil = Date.now() + 250;
+      saveSmartPillPrefs(this.lastPersistableMode, this.customPos);
+    }
   }
 }

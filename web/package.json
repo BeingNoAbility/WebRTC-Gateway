@@ -1,10 +1,11 @@
 {
   "name": "webrtc-gateway-web",
-  "version": "5.1.0",
+  "version": "5.1.1",
   "private": true,
   "description": "Zero-Client WebRTC P2P Gateway Web Portal & Service Worker",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "lint": "oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.json --ignore-pattern 'src/sw/**' src && oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.sw.json src/sw src/shared src/protocol/tlv.ts && oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.worker.json src/patch/eventsource_patch.ts src/patch/worker_esm_patch.ts src/patch/worker_fetch_patch.ts src/patch/xhr_patch.ts src/patch/xhr_upload_progress.ts src/shared/http_headers.ts src/shared/upload_progress.ts src/shared/url_rewrite.ts",
     "build": "npm run typecheck && node esbuild.config.mjs",
     "watch": "node esbuild.config.mjs --watch",
     "test": "node --test ../test/web/*.test.mjs",
@@ -24,6 +25,9 @@
   "type": "commonjs",
   "devDependencies": {
     "esbuild": "^0.28.2",
+    "oxc-parser": "^0.165.1",
+    "oxlint": "^1.100.0",
+    "oxlint-tsgolint": "^7.1.2000",
     "typescript": "^7.0.2"
   }
 }

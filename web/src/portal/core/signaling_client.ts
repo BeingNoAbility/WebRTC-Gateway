@@ -158,92 +158,14 @@ export class SignalingClient {
 
       ws.onmessage = (ev: MessageEvent) => {
         if (this.ws !== ws || typeof ev.data !== 'string') return;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(ev.data);
-        } catch {
-          return;
-        }
-        if (!isRecord(parsed) || typeof parsed.type !== 'string') return;
-
-        switch (parsed.type) {
-          case 'joined': {
-            const msg: SignalJoinedMsg = {
-              nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
-              sessionId: typeof parsed.session_id === 'string' ? parsed.session_id : '',
-              online: Boolean(parsed.online),
-              requireVisitorAuth: Boolean(parsed.require_visitor_auth),
-              crossOriginIsolated: Boolean(parsed.cross_origin_isolated),
-              agentPk: typeof parsed.agent_pk === 'string' ? parsed.agent_pk : '',
-            };
-            this.sessionId = msg.sessionId;
-            this.joinedOnce = true;
-            this.online = msg.online;
-            this.requireVisitorAuth = msg.requireVisitorAuth;
-            this.crossOriginIsolated = msg.crossOriginIsolated;
-            this.agentPk = msg.agentPk;
-            this.clearJoinTimer();
-            if (!settled) {
-              settled = true;
-              this.connectPromise = null;
-              this.cancelPendingConnect = null;
-              resolve(msg);
-            }
-            this.callbacks.onJoined?.(msg);
-            break;
+        this.handleIncomingMessage(ev.data, (msg) => {
+          if (!settled) {
+            settled = true;
+            this.connectPromise = null;
+            this.cancelPendingConnect = null;
+            resolve(msg);
           }
-          case 'peer_status': {
-            const msg: SignalPeerStatusMsg = {
-              nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
-              online: Boolean(parsed.online),
-              requireVisitorAuth: Boolean(parsed.require_visitor_auth),
-              crossOriginIsolated: Boolean(parsed.cross_origin_isolated),
-              agentPk: typeof parsed.agent_pk === 'string' ? parsed.agent_pk : '',
-            };
-            this.online = msg.online;
-            this.requireVisitorAuth = msg.requireVisitorAuth;
-            this.crossOriginIsolated = msg.crossOriginIsolated;
-            if (msg.agentPk) this.agentPk = msg.agentPk;
-            this.callbacks.onPeerStatus?.(msg);
-            break;
-          }
-          case 'answer': {
-            if (
-              validateSessionDescriptor(parsed.desc, false) &&
-              typeof parsed.pk === 'string' &&
-              typeof parsed.sig === 'string'
-            ) {
-              this.callbacks.onAnswer?.({
-                nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
-                sessionId: typeof parsed.session_id === 'string' ? parsed.session_id : this.sessionId,
-                desc: parsed.desc,
-                pk: parsed.pk,
-                sig: parsed.sig,
-              });
-            }
-            break;
-          }
-          case 'candidate': {
-            if (typeof parsed.candidate === 'string') {
-              this.callbacks.onCandidate?.({
-                nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
-                sessionId: typeof parsed.session_id === 'string' ? parsed.session_id : this.sessionId,
-                candidate: parsed.candidate,
-                sdpMid: typeof parsed.sdp_mid === 'string' ? parsed.sdp_mid : '',
-                sdpMLineIndex:
-                  typeof parsed.sdp_mline_index === 'number' ? parsed.sdp_mline_index : undefined,
-              });
-            }
-            break;
-          }
-          case 'error': {
-            this.callbacks.onError?.({
-              code: typeof parsed.code === 'string' ? parsed.code : 'SIGNAL_ERROR',
-              error: typeof parsed.error === 'string' ? parsed.error : 'Signaling error',
-            });
-            break;
-          }
-        }
+        });
       };
 
       ws.onerror = () => {
@@ -295,6 +217,108 @@ export class SignalingClient {
       throw new Error('Signaling WebSocket is not open');
     }
     this.ws.send(JSON.stringify(obj));
+  }
+
+  private handleIncomingMessage(raw: string, onJoinSettled: (msg: SignalJoinedMsg) => void): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!isRecord(parsed) || typeof parsed.type !== 'string') return;
+
+    switch (parsed.type) {
+      case 'joined':
+        this.handleJoinedMessage(parsed, onJoinSettled);
+        break;
+      case 'peer_status':
+        this.handlePeerStatusMessage(parsed);
+        break;
+      case 'answer':
+        this.handleAnswerMessage(parsed);
+        break;
+      case 'candidate':
+        this.handleCandidateMessage(parsed);
+        break;
+      case 'error':
+        this.handleErrorMessage(parsed);
+        break;
+    }
+  }
+
+  private handleJoinedMessage(
+    parsed: Record<string, unknown>,
+    onJoinSettled: (msg: SignalJoinedMsg) => void
+  ): void {
+    const msg: SignalJoinedMsg = {
+      nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
+      sessionId: typeof parsed.session_id === 'string' ? parsed.session_id : '',
+      online: Boolean(parsed.online),
+      requireVisitorAuth: Boolean(parsed.require_visitor_auth),
+      crossOriginIsolated: Boolean(parsed.cross_origin_isolated),
+      agentPk: typeof parsed.agent_pk === 'string' ? parsed.agent_pk : '',
+    };
+    this.sessionId = msg.sessionId;
+    this.joinedOnce = true;
+    this.online = msg.online;
+    this.requireVisitorAuth = msg.requireVisitorAuth;
+    this.crossOriginIsolated = msg.crossOriginIsolated;
+    this.agentPk = msg.agentPk;
+    this.clearJoinTimer();
+    onJoinSettled(msg);
+    this.callbacks.onJoined?.(msg);
+  }
+
+  private handlePeerStatusMessage(parsed: Record<string, unknown>): void {
+    const msg: SignalPeerStatusMsg = {
+      nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
+      online: Boolean(parsed.online),
+      requireVisitorAuth: Boolean(parsed.require_visitor_auth),
+      crossOriginIsolated: Boolean(parsed.cross_origin_isolated),
+      agentPk: typeof parsed.agent_pk === 'string' ? parsed.agent_pk : '',
+    };
+    this.online = msg.online;
+    this.requireVisitorAuth = msg.requireVisitorAuth;
+    this.crossOriginIsolated = msg.crossOriginIsolated;
+    if (msg.agentPk) this.agentPk = msg.agentPk;
+    this.callbacks.onPeerStatus?.(msg);
+  }
+
+  private handleAnswerMessage(parsed: Record<string, unknown>): void {
+    if (
+      validateSessionDescriptor(parsed.desc, false) &&
+      typeof parsed.pk === 'string' &&
+      typeof parsed.sig === 'string'
+    ) {
+      this.callbacks.onAnswer?.({
+        nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
+        sessionId: typeof parsed.session_id === 'string' ? parsed.session_id : this.sessionId,
+        desc: parsed.desc,
+        pk: parsed.pk,
+        sig: parsed.sig,
+      });
+    }
+  }
+
+  private handleCandidateMessage(parsed: Record<string, unknown>): void {
+    if (typeof parsed.candidate === 'string') {
+      this.callbacks.onCandidate?.({
+        nodeId: typeof parsed.node_id === 'string' ? parsed.node_id : this.nodeId,
+        sessionId: typeof parsed.session_id === 'string' ? parsed.session_id : this.sessionId,
+        candidate: parsed.candidate,
+        sdpMid: typeof parsed.sdp_mid === 'string' ? parsed.sdp_mid : '',
+        sdpMLineIndex:
+          typeof parsed.sdp_mline_index === 'number' ? parsed.sdp_mline_index : undefined,
+      });
+    }
+  }
+
+  private handleErrorMessage(parsed: Record<string, unknown>): void {
+    this.callbacks.onError?.({
+      code: typeof parsed.code === 'string' ? parsed.code : 'SIGNAL_ERROR',
+      error: typeof parsed.error === 'string' ? parsed.error : 'Signaling error',
+    });
   }
 
   close(): void {

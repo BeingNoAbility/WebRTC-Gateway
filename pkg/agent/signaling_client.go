@@ -63,7 +63,10 @@ func BuildAgentSignalURL(rawBase, nodeID string) (string, string, error) {
 	default:
 		return "", "", fmt.Errorf("unsupported signal URL scheme %q", u.Scheme)
 	}
-	if strings.TrimSpace(u.Host) == "" {
+	if u.User != nil {
+		return "", "", errors.New("embedded userinfo is not allowed in signal URL")
+	}
+	if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
 		return "", "", errors.New("missing host in signal URL")
 	}
 	u.Path = "/ws/agent/" + nodeID
@@ -129,7 +132,7 @@ func (a *Agent) RunSignalingLoop(ctx context.Context) error {
 	}
 }
 
-func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL string) (registeredAt time.Time, runErr error) {
+func (a *Agent) dialSignalingWS(ctx context.Context, dialURL, redactedURL string) (*websocket.Conn, error) {
 	hdr := http.Header{}
 	if a.cfg.SignalSecret != "" {
 		hdr.Set("Authorization", "Bearer "+a.cfg.SignalSecret)
@@ -145,20 +148,173 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		hint := ""
-		if resp != nil {
-			switch resp.StatusCode {
-			case http.StatusUnauthorized:
-				hint = " (hint: verify SIGNAL_SECRET / -node-secrets-file matches the signaling server)"
-			case http.StatusForbidden, http.StatusMisdirectedRequest:
-				hint = " (hint: verify -signal URL host/scheme and reverse proxy Host forwarding match -portal-origin)"
-			case http.StatusTooManyRequests:
-				hint = " (hint: rate-limited or auth-locked by signaling server; check credentials and retry later)"
-			}
-		}
-		return time.Time{}, fmt.Errorf("dial %s: %w%s", redactedURL, err, hint)
+		return nil, fmt.Errorf("dial %s: %w%s", redactedURL, err, signalingDialErrorHint(resp))
 	}
 	conn.SetReadLimit(signaling.MaxWSMessageBytes)
+	return conn, nil
+}
+
+func signalingDialErrorHint(resp *http.Response) string {
+	if resp == nil {
+		return ""
+	}
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return " (hint: verify SIGNAL_SECRET / -node-secrets-file matches the signaling server)"
+	case http.StatusForbidden, http.StatusMisdirectedRequest:
+		return " (hint: verify -signal URL host/scheme and reverse proxy Host forwarding match -portal-origin)"
+	case http.StatusTooManyRequests:
+		return " (hint: rate-limited or auth-locked by signaling server; check credentials and retry later)"
+	default:
+		return ""
+	}
+}
+
+func runSignalingWriter(connCtx context.Context, connCancel context.CancelFunc, conn *websocket.Conn, sendCh <-chan []byte, touchAlive func()) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("Recovered panic in signaling writer", "component", "agent", "panic", fmt.Sprint(rec))
+			connCancel()
+		}
+	}()
+	pingTicker := time.NewTicker(agentSignalPingInterval)
+	defer pingTicker.Stop()
+	for {
+		select {
+		case <-connCtx.Done():
+			return
+		case raw := <-sendCh:
+			wctx, wcancel := context.WithTimeout(connCtx, agentSignalPingTimeout)
+			werr := conn.Write(wctx, websocket.MessageText, raw)
+			wcancel()
+			if werr != nil {
+				connCancel()
+				return
+			}
+		case <-pingTicker.C:
+			pctx, pcancel := context.WithTimeout(connCtx, agentSignalPingTimeout)
+			perr := conn.Ping(pctx)
+			pcancel()
+			if perr != nil {
+				connCancel()
+				return
+			}
+			touchAlive()
+		}
+	}
+}
+
+func runSignalingWatchdog(connCtx context.Context, connCancel context.CancelFunc, connStart time.Time, lastAliveNanos *atomic.Int64) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("Recovered panic in signaling watchdog", "component", "agent", "panic", fmt.Sprint(rec))
+			connCancel()
+		}
+	}()
+	watchTicker := time.NewTicker(agentSignalPingTimeout)
+	defer watchTicker.Stop()
+	for {
+		select {
+		case <-connCtx.Done():
+			return
+		case <-watchTicker.C:
+			idle := time.Since(connStart) - time.Duration(lastAliveNanos.Load())
+			if idle > agentSignalReadTimeout {
+				slog.Warn("Signaling connection read/keepalive timeout", "component", "agent", "timeout", agentSignalReadTimeout.String())
+				connCancel()
+				return
+			}
+		}
+	}
+}
+
+func (a *Agent) registerSignalingConn(connCtx context.Context, conn *websocket.Conn, enqueue func(any) error, touchAlive func()) error {
+	hctx, hcancel := context.WithTimeout(connCtx, 10*time.Second)
+	_, chRaw, err := conn.Read(hctx)
+	hcancel()
+	if err != nil {
+		return fmt.Errorf("read challenge: %w", err)
+	}
+	touchAlive()
+	var ch signaling.ChallengeDTO
+	if err := json.Unmarshal(chRaw, &ch); err != nil || ch.Type != signaling.TypeChallenge || ch.Nonce == "" {
+		return errors.New("invalid signaling challenge")
+	}
+
+	sigBytes := ed25519.Sign(a.cfg.Identity.PrivateKey, signaling.RegisterSignPayload(a.cfg.NodeID, ch.Nonce))
+	regMsg := map[string]any{
+		"type":                 signaling.TypeRegister,
+		"pk":                   a.cfg.Identity.PublicKeyBase64(),
+		"sig":                  base64.RawURLEncoding.EncodeToString(sigBytes),
+		"require_visitor_auth": a.RequiresVisitorAuth(),
+		"force_rekey":          a.cfg.ForceRekey,
+	}
+	if a.cfg.CrossOriginIsolated {
+		regMsg["cross_origin_isolated"] = true
+	}
+	if err := enqueue(regMsg); err != nil {
+		return err
+	}
+
+	ackCtx, ackCancel := context.WithTimeout(connCtx, 10*time.Second)
+	_, ackRaw, err := conn.Read(ackCtx)
+	ackCancel()
+	if err != nil {
+		return fmt.Errorf("read register ack: %w", err)
+	}
+	touchAlive()
+	var ack signaling.InboundEnvelope
+	if err := json.Unmarshal(ackRaw, &ack); err != nil || ack.Type != signaling.TypeRegistered {
+		code := sanitizeLogField(ack.Code)
+		msg := sanitizeLogMessage(ack.Error, 120)
+		hint := ""
+		if code == "NODE_OWNERSHIP_CONFLICT" {
+			hint = " (hint: restore the original -identity-key file, or pass -force-rekey if intentionally rotating keys and enabled on signal)"
+		}
+		return fmt.Errorf("registration rejected: %s (%s)%s", code, msg, hint)
+	}
+	return nil
+}
+
+func (a *Agent) dispatchSignalingMessage(raw []byte) {
+	var env signaling.InboundEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	switch env.Type {
+	case signaling.TypePong:
+	case signaling.TypeOffer:
+		var offer signaling.OfferRelayDTO
+		if json.Unmarshal(raw, &offer) == nil {
+			// Synchronously stage handshaking session before spawning heavy WebRTC setup so
+			// immediately following TypeCandidate frames never race and get dropped.
+			if offerSDP, sess, ok := a.prepareOffer(offer); ok {
+				go func(o signaling.OfferRelayDTO, sdp string, s *VisitorSession) {
+					defer func() {
+						if rec := recover(); rec != nil {
+							slog.Error("Recovered panic in completeOffer", "component", "agent", "session", sanitizeLogField(o.SessionID), "panic", fmt.Sprint(rec))
+							a.closeSession(s)
+						}
+					}()
+					a.completeOffer(o, sdp, s)
+				}(offer, offerSDP, sess)
+			}
+		}
+	case signaling.TypeCandidate:
+		var cand signaling.CandidateRelayDTO
+		if json.Unmarshal(raw, &cand) == nil {
+			a.HandleCandidate(cand)
+		}
+	case signaling.TypeError:
+		slog.Warn("Signal error", "component", "agent", "code", sanitizeLogField(env.Code), "err", sanitizeLogMessage(env.Error, 120))
+	}
+}
+
+func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL string) (registeredAt time.Time, runErr error) {
+	conn, err := a.dialSignalingWS(ctx, dialURL, redactedURL)
+	if err != nil {
+		return time.Time{}, err
+	}
 	defer func() {
 		if ctx.Err() != nil {
 			_ = conn.Close(websocket.StatusNormalClosure, "agent stopping")
@@ -178,65 +334,9 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 	}
 	touchAlive()
 
-	// Writer & RFC 6455 Ping keepalive goroutine.
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				slog.Error("Recovered panic in signaling writer", "component", "agent", "panic", fmt.Sprint(rec))
-				connCancel()
-			}
-		}()
-		pingTicker := time.NewTicker(agentSignalPingInterval)
-		defer pingTicker.Stop()
-		for {
-			select {
-			case <-connCtx.Done():
-				return
-			case raw := <-sendCh:
-				wctx, wcancel := context.WithTimeout(connCtx, agentSignalPingTimeout)
-				werr := conn.Write(wctx, websocket.MessageText, raw)
-				wcancel()
-				if werr != nil {
-					connCancel()
-					return
-				}
-			case <-pingTicker.C:
-				pctx, pcancel := context.WithTimeout(connCtx, agentSignalPingTimeout)
-				perr := conn.Ping(pctx)
-				pcancel()
-				if perr != nil {
-					connCancel()
-					return
-				}
-				touchAlive()
-			}
-		}
-	}()
-
-	// 60s monotonic liveness watchdog: catches silently wedged or half-open signaling sockets even if sendCh starves pings.
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				slog.Error("Recovered panic in signaling watchdog", "component", "agent", "panic", fmt.Sprint(rec))
-				connCancel()
-			}
-		}()
-		watchTicker := time.NewTicker(agentSignalPingTimeout)
-		defer watchTicker.Stop()
-		for {
-			select {
-			case <-connCtx.Done():
-				return
-			case <-watchTicker.C:
-				idle := time.Since(connStart) - time.Duration(lastAliveNanos.Load())
-				if idle > agentSignalReadTimeout {
-					slog.Warn("Signaling connection read/keepalive timeout", "component", "agent", "timeout", agentSignalReadTimeout.String())
-					connCancel()
-					return
-				}
-			}
-		}
-	}()
+	// Writer & RFC 6455 Ping keepalive goroutine + 60s monotonic liveness watchdog.
+	go runSignalingWriter(connCtx, connCancel, conn, sendCh, touchAlive)
+	go runSignalingWatchdog(connCtx, connCancel, connStart, &lastAliveNanos)
 
 	enqueue := func(v any) error {
 		raw, err := json.Marshal(v)
@@ -254,49 +354,8 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 	}
 
 	// Step 1: Read challenge & complete Pure Ed25519 ownership handshake.
-	hctx, hcancel := context.WithTimeout(connCtx, 10*time.Second)
-	_, chRaw, err := conn.Read(hctx)
-	hcancel()
-	if err != nil {
-		return time.Time{}, fmt.Errorf("read challenge: %w", err)
-	}
-	touchAlive()
-	var ch signaling.ChallengeDTO
-	if err := json.Unmarshal(chRaw, &ch); err != nil || ch.Type != signaling.TypeChallenge || ch.Nonce == "" {
-		return time.Time{}, errors.New("invalid signaling challenge")
-	}
-
-	sigBytes := ed25519.Sign(a.cfg.Identity.PrivateKey, signaling.RegisterSignPayload(a.cfg.NodeID, ch.Nonce))
-	regMsg := map[string]any{
-		"type":                 signaling.TypeRegister,
-		"pk":                   a.cfg.Identity.PublicKeyBase64(),
-		"sig":                  base64.RawURLEncoding.EncodeToString(sigBytes),
-		"require_visitor_auth": a.RequiresVisitorAuth(),
-		"force_rekey":          a.cfg.ForceRekey,
-	}
-	if a.cfg.CrossOriginIsolated {
-		regMsg["cross_origin_isolated"] = true
-	}
-	if err := enqueue(regMsg); err != nil {
+	if err := a.registerSignalingConn(connCtx, conn, enqueue, touchAlive); err != nil {
 		return time.Time{}, err
-	}
-
-	ackCtx, ackCancel := context.WithTimeout(connCtx, 10*time.Second)
-	_, ackRaw, err := conn.Read(ackCtx)
-	ackCancel()
-	if err != nil {
-		return time.Time{}, fmt.Errorf("read register ack: %w", err)
-	}
-	touchAlive()
-	var ack signaling.InboundEnvelope
-	if err := json.Unmarshal(ackRaw, &ack); err != nil || ack.Type != signaling.TypeRegistered {
-		code := sanitizeLogField(ack.Code)
-		msg := sanitizeLogMessage(ack.Error, 120)
-		hint := ""
-		if code == "NODE_OWNERSHIP_CONFLICT" {
-			hint = " (hint: restore the original -identity-key file, or pass -force-rekey if intentionally rotating keys and enabled on signal)"
-		}
-		return time.Time{}, fmt.Errorf("registration rejected: %s (%s)%s", code, msg, hint)
 	}
 
 	a.sigMu.Lock()
@@ -322,36 +381,6 @@ func (a *Agent) runOneSignalingConn(ctx context.Context, dialURL, redactedURL st
 			return registeredAt, err
 		}
 		touchAlive()
-		var env signaling.InboundEnvelope
-		if err := json.Unmarshal(raw, &env); err != nil {
-			continue
-		}
-		switch env.Type {
-		case signaling.TypePong:
-		case signaling.TypeOffer:
-			var offer signaling.OfferRelayDTO
-			if json.Unmarshal(raw, &offer) == nil {
-				// Synchronously stage handshaking session before spawning heavy WebRTC setup so
-				// immediately following TypeCandidate frames never race and get dropped.
-				if offerSDP, sess, ok := a.prepareOffer(offer); ok {
-					go func(o signaling.OfferRelayDTO, sdp string, s *VisitorSession) {
-						defer func() {
-							if rec := recover(); rec != nil {
-								slog.Error("Recovered panic in completeOffer", "component", "agent", "session", sanitizeLogField(o.SessionID), "panic", fmt.Sprint(rec))
-								a.closeSession(s)
-							}
-						}()
-						a.completeOffer(o, sdp, s)
-					}(offer, offerSDP, sess)
-				}
-			}
-		case signaling.TypeCandidate:
-			var cand signaling.CandidateRelayDTO
-			if json.Unmarshal(raw, &cand) == nil {
-				a.HandleCandidate(cand)
-			}
-		case signaling.TypeError:
-			slog.Warn("Signal error", "component", "agent", "code", sanitizeLogField(env.Code), "err", sanitizeLogMessage(env.Error, 120))
-		}
+		a.dispatchSignalingMessage(raw)
 	}
 }

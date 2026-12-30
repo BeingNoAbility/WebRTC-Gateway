@@ -603,8 +603,7 @@ func (m *Mux) handleLaneReset(lane *dataLane, f *protocol.Frame) {
 	if st == nil {
 		return
 	}
-	code := protocol.ErrorCode(binary.BigEndian.Uint32(f.Payload))
-	st.onPeerReset(code)
+	st.onPeerReset()
 }
 
 func (m *Mux) HandleLaneClose(laneIdx int) {
@@ -649,6 +648,9 @@ func (m *Mux) deliverAcceptedStream(st *Stream) {
 
 // AcceptStream waits for the next peer-opened stream whose headers have finished assembling.
 func (m *Mux) AcceptStream(ctx context.Context) (*Stream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case st := <-m.acceptCh:
 		return st, nil

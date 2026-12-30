@@ -268,6 +268,7 @@ export function hasSandboxCspDirective(cspValue: string): boolean {
       found = true;
       return false;
     }
+    return;
   });
   return found;
 }
@@ -327,6 +328,7 @@ export function stripFrameAncestorsFromSandboxCsp(rawValue: string, isHttpSw: bo
       needsStrip = true;
       return false;
     }
+    return;
   });
   if (!needsStrip) {
     return rawValue;
@@ -466,20 +468,28 @@ export function extractPreferredCspNonce(cspValues: string[], forWorker = false)
           }
         }
       }
+      return;
     });
     if (found !== undefined) return found;
   }
   return undefined;
 }
 
-function rewriteScriptDirectiveTokens(
-  tokens: string[],
-  state: {
-    detectedNonce: string | undefined;
-    gwSources: string[];
-    forWorker: boolean;
-  }
-): { tokens: string[]; modified: boolean } {
+interface ScriptDirectiveFlags {
+  dirNonce: string | undefined;
+  hasSelf: boolean;
+  hasWildcard: boolean;
+  hasStrictDynamic: boolean;
+  hasUnsafeInline: boolean;
+}
+
+interface ScriptRewriteState {
+  detectedNonce: string | undefined;
+  gwSources: string[];
+  forWorker: boolean;
+}
+
+function scanScriptDirectiveFlags(tokens: string[]): ScriptDirectiveFlags {
   let dirNonce: string | undefined;
   let hasSelf = false;
   let hasWildcard = false;
@@ -497,57 +507,53 @@ function rewriteScriptDirectiveTokens(
     else if (low === "'strict-dynamic'") hasStrictDynamic = true;
     else if (low === "'unsafe-inline'") hasUnsafeInline = true;
   }
+  return { dirNonce, hasSelf, hasWildcard, hasStrictDynamic, hasUnsafeInline };
+}
 
-  if (dirNonce) {
-    const needsWorkerUrlAllowance =
-      state.forWorker &&
-      state.gwSources.length > 0 &&
-      (hasStrictDynamic || (!hasSelf && !hasWildcard));
-    if (!state.detectedNonce || state.detectedNonce === dirNonce) {
-      state.detectedNonce = dirNonce;
-      if (!needsWorkerUrlAllowance) {
-        return { tokens, modified: false };
-      }
-      const base = hasStrictDynamic
-        ? tokens.filter((tok) => tok.toLowerCase() !== "'strict-dynamic'")
-        : [...tokens];
-      base.push(...state.gwSources);
-      return { tokens: base, modified: true };
+function rewriteNonceScriptDirective(
+  tokens: string[],
+  flags: ScriptDirectiveFlags,
+  state: ScriptRewriteState
+): { tokens: string[]; modified: boolean } {
+  const { dirNonce, hasSelf, hasWildcard, hasStrictDynamic } = flags;
+  const needsWorkerUrlAllowance =
+    state.forWorker &&
+    state.gwSources.length > 0 &&
+    (hasStrictDynamic || (!hasSelf && !hasWildcard));
+
+  if (!state.detectedNonce || state.detectedNonce === dirNonce) {
+    state.detectedNonce = dirNonce;
+    if (!needsWorkerUrlAllowance) {
+      return { tokens, modified: false };
     }
-    // Multi-header/comma-separated CSP with distinct nonces: permit the already-chosen
-    // gateway script nonce alongside this policy's nonce so injected scripts pass ALL policies.
-    const sharedTok = `'nonce-${state.detectedNonce}'`;
-    const next = hasStrictDynamic && state.forWorker
+    const base = hasStrictDynamic
       ? tokens.filter((tok) => tok.toLowerCase() !== "'strict-dynamic'")
       : [...tokens];
-    if (!next.includes(sharedTok)) {
-      next.push(sharedTok);
-    }
-    if (needsWorkerUrlAllowance) {
-      next.push(...state.gwSources);
-    }
-    return { tokens: next, modified: true };
+    base.push(...state.gwSources);
+    return { tokens: base, modified: true };
   }
 
-  // Without `'strict-dynamic'`, existing `'self'` or `*` already permits same-origin gateway scripts.
-  if (!hasStrictDynamic && (hasSelf || hasWildcard)) {
-    return { tokens, modified: false };
+  // Multi-header/comma-separated CSP with distinct nonces: permit the already-chosen
+  // gateway script nonce alongside this policy's nonce so injected scripts pass ALL policies.
+  const sharedTok = `'nonce-${state.detectedNonce}'`;
+  const next =
+    hasStrictDynamic && state.forWorker
+      ? tokens.filter((tok) => tok.toLowerCase() !== "'strict-dynamic'")
+      : [...tokens];
+  if (!next.includes(sharedTok)) {
+    next.push(sharedTok);
   }
-
-  // Under HTML `'strict-dynamic'`, CSP3 ignores URL host sources — generate/reuse a per-response nonce
-  // while keeping `'strict-dynamic'` intact (`'strict-dynamic'` already disables `'unsafe-inline'`).
-  if (hasStrictDynamic && !state.forWorker) {
-    if (!state.detectedNonce) {
-      state.detectedNonce = generateGatewayCspNonce();
-    }
-    const next = tokens.filter((tok) => tok.toLowerCase() !== "'none'");
-    const nonceTok = `'nonce-${state.detectedNonce}'`;
-    if (!next.includes(nonceTok)) {
-      next.push(nonceTok);
-    }
-    return { tokens: next, modified: true };
+  if (needsWorkerUrlAllowance) {
+    next.push(...state.gwSources);
   }
+  return { tokens: next, modified: true };
+}
 
+function rewriteRestrictedScriptDirective(
+  tokens: string[],
+  flags: ScriptDirectiveFlags,
+  state: ScriptRewriteState
+): { tokens: string[]; modified: boolean } {
   // Restricted directive (e.g. `'none'`, `https://cdn.example`, `'unsafe-inline' https://cdn.example`):
   // strip `'none'` and permit ONLY the two exact gateway script URLs — never widening to `'self'`
   // (which would allow arbitrary same-origin `/probe.js`) and never injecting a nonce that would
@@ -562,7 +568,7 @@ function rewriteScriptDirectiveTokens(
     next.push(...state.gwSources);
     return { tokens: next, modified: true };
   }
-  if (!hasUnsafeInline) {
+  if (!flags.hasUnsafeInline) {
     if (!state.detectedNonce) {
       state.detectedNonce = generateGatewayCspNonce();
     }
@@ -571,6 +577,37 @@ function rewriteScriptDirectiveTokens(
     next.unshift("'self'");
   }
   return { tokens: next, modified: true };
+}
+
+function rewriteScriptDirectiveTokens(
+  tokens: string[],
+  state: ScriptRewriteState
+): { tokens: string[]; modified: boolean } {
+  const flags = scanScriptDirectiveFlags(tokens);
+  if (flags.dirNonce) {
+    return rewriteNonceScriptDirective(tokens, flags, state);
+  }
+
+  // Without `'strict-dynamic'`, existing `'self'` or `*` already permits same-origin gateway scripts.
+  if (!flags.hasStrictDynamic && (flags.hasSelf || flags.hasWildcard)) {
+    return { tokens, modified: false };
+  }
+
+  // Under HTML `'strict-dynamic'`, CSP3 ignores URL host sources — generate/reuse a per-response nonce
+  // while keeping `'strict-dynamic'` intact (`'strict-dynamic'` already disables `'unsafe-inline'`).
+  if (flags.hasStrictDynamic && !state.forWorker) {
+    if (!state.detectedNonce) {
+      state.detectedNonce = generateGatewayCspNonce();
+    }
+    const next = tokens.filter((tok) => tok.toLowerCase() !== "'none'");
+    const nonceTok = `'nonce-${state.detectedNonce}'`;
+    if (!next.includes(nonceTok)) {
+      next.push(nonceTok);
+    }
+    return { tokens: next, modified: true };
+  }
+
+  return rewriteRestrictedScriptDirective(tokens, flags, state);
 }
 
 function objectTokensPermitSameOrigin(
@@ -638,8 +675,204 @@ export function anyPolicyBlocksSameOriginObjects(
       blocked = true;
       return false;
     }
+    return;
   });
   return blocked;
+}
+
+interface MutableCspDirective {
+  name: string;
+  tokens: string[];
+}
+
+interface CspPolicyRewriteContext {
+  backendOrigin: string;
+  backendWsOrigin: string;
+  swOrigin: string;
+  swWsOrigin: string;
+  effectiveSwOrigin: string | undefined;
+  isHttpSw: boolean;
+  swIsHttps: boolean;
+  forWorker: boolean;
+  validatedGeckoSwScriptUrl: string;
+  canSynthesizeObjectBlob: boolean;
+}
+
+function dedupeTokens(tokens: string[]): string[] {
+  const deduped: string[] = [];
+  for (const tok of tokens) {
+    if (!deduped.includes(tok)) deduped.push(tok);
+  }
+  return deduped;
+}
+
+function applyBackendAndGeckoRewrites(
+  directives: MutableCspDirective[],
+  ctx: CspPolicyRewriteContext
+): void {
+  // First rewrite backendOrigin / backendOrigin/path tokens on source directives so effective
+  // object-src / frame-src checks see the post-rewrite origins consistently regardless of ordering.
+  if (ctx.backendOrigin) {
+    for (const dir of directives) {
+      if (CSP_SOURCE_DIRECTIVES.has(dir.name)) {
+        dir.tokens = dir.tokens.map((tok) =>
+          rewriteBackendCspToken(
+            tok,
+            dir.name,
+            ctx.backendOrigin,
+            ctx.backendWsOrigin,
+            ctx.swOrigin,
+            ctx.swWsOrigin
+          )
+        );
+      }
+    }
+  }
+
+  // Gecko-only least-privilege allowance: Gecko checks SW-synthesized `new Response(...)`
+  // subresources against the SW script URL (`/__p2p_gw__/sw.js`). Append the exact canonical
+  // SW script URL BEFORE `rewriteScriptDirectiveTokens()` ONLY on Fetch directives that already
+  // carry a same-origin path-scoped HTTP(S) token and are not already covered by a broader source.
+  if (!ctx.validatedGeckoSwScriptUrl) return;
+  for (const dir of directives) {
+    if (
+      GECKO_SYNTHETIC_FETCH_CSP_DIRECTIVES.has(dir.name) &&
+      shouldAppendGeckoSwScript(dir.name, dir.tokens, ctx.swOrigin, ctx.swIsHttps, ctx.forWorker) &&
+      !dir.tokens.includes(ctx.validatedGeckoSwScriptUrl)
+    ) {
+      dir.tokens = [...dir.tokens, ctx.validatedGeckoSwScriptUrl];
+    }
+  }
+}
+
+function synthesizeBlobForDirective(
+  explicitDir: MutableCspDirective | undefined,
+  effectiveDir: MutableCspDirective,
+  synthName: string
+): MutableCspDirective | null {
+  if (effectiveDir.tokens.some((tok) => tok.toLowerCase() === 'blob:')) {
+    return null;
+  }
+  if (explicitDir) {
+    explicitDir.tokens = [...explicitDir.tokens, 'blob:'];
+    return null;
+  }
+  return {
+    name: synthName,
+    tokens: [...stripNonFetchSourceKeywords(effectiveDir.tokens), 'blob:'],
+  };
+}
+
+function applyObjectAndFrameBlobSynthesis(
+  directives: MutableCspDirective[],
+  ctx: CspPolicyRewriteContext
+): {
+  synthesizedObjectDir: MutableCspDirective | null;
+  synthesizedFrameDir: MutableCspDirective | null;
+} {
+  if (!ctx.canSynthesizeObjectBlob) {
+    return { synthesizedObjectDir: null, synthesizedFrameDir: null };
+  }
+  const objectDir = directives.find((d) => d.name === 'object-src');
+  const frameDir = directives.find((d) => d.name === 'frame-src');
+  const childDir = directives.find((d) => d.name === 'child-src');
+  const defaultDir = directives.find((d) => d.name === 'default-src');
+  const effectiveObjectDir = objectDir ?? defaultDir;
+  if (
+    !effectiveObjectDir ||
+    !objectTokensPermitSameOrigin(effectiveObjectDir.tokens, ctx.effectiveSwOrigin, ctx.backendOrigin)
+  ) {
+    return { synthesizedObjectDir: null, synthesizedFrameDir: null };
+  }
+
+  // F-06: Preserve upstream `object-src` / `frame-src` security while allowing `object_embed_patch.ts`
+  // `blob:` rendering ONLY when upstream already permits whole-origin same-origin/backend object loads
+  // across ALL policies in the response (Chromium checks both `object-src` and `frame-src` for document
+  // `<object>` such as SVG; never relax upstream `object-src 'none'`, `frame-src 'none'`, or `default-src 'none'`).
+  const synthesizedObjectDir = synthesizeBlobForDirective(objectDir, effectiveObjectDir, 'object-src');
+  const effectiveFrameDir = frameDir ?? childDir ?? defaultDir;
+  const canSynthesizeFrame =
+    Boolean(effectiveFrameDir) &&
+    objectTokensPermitSameOrigin(effectiveFrameDir!.tokens, ctx.effectiveSwOrigin, ctx.backendOrigin);
+  const synthesizedFrameDir = canSynthesizeFrame
+    ? synthesizeBlobForDirective(frameDir, effectiveFrameDir!, 'frame-src')
+    : null;
+  return { synthesizedObjectDir, synthesizedFrameDir };
+}
+
+function shouldRewriteExplicitScriptDirective(
+  dirName: string,
+  forWorker: boolean,
+  hasScriptSrcElem: boolean
+): boolean {
+  // WC-04 (W3C CSP3 §6.8.1 + Blink/Gecko/WebKit): on Workers, explicit `script-src-elem`
+  // constrains Classic Worker `importScripts()` while `script-src` constrains ESM static `import`
+  // (and Classic fallback when `script-src-elem` is absent), so BOTH explicit directives must
+  // permit the exact Worker patch URLs when present.
+  if (forWorker) {
+    return dirName === 'script-src' || dirName === 'script-src-elem';
+  }
+  return dirName === 'script-src-elem' || (dirName === 'script-src' && !hasScriptSrcElem);
+}
+
+function rewriteSingleCspPolicy(
+  parsedDirs: ReadonlyArray<{ name: string; tokens: readonly string[] }>,
+  ctx: CspPolicyRewriteContext,
+  state: ScriptRewriteState
+): string | null {
+  const directives: MutableCspDirective[] = [];
+  for (const dir of parsedDirs) {
+    if (dir.name === 'frame-ancestors') continue;
+    if (ctx.isHttpSw && dir.name === 'upgrade-insecure-requests') continue;
+    directives.push({ name: dir.name, tokens: dir.tokens.slice() });
+  }
+  if (directives.length === 0) return null;
+
+  const hasScriptSrc = directives.some((d) => d.name === 'script-src');
+  const hasScriptSrcElem = directives.some((d) => d.name === 'script-src-elem');
+
+  applyBackendAndGeckoRewrites(directives, ctx);
+  const { synthesizedObjectDir, synthesizedFrameDir } = applyObjectAndFrameBlobSynthesis(
+    directives,
+    ctx
+  );
+
+  const renderedDirs: string[] = [];
+  let synthesizedScriptDir: MutableCspDirective | null = null;
+
+  for (const dir of directives) {
+    let tokens = dir.tokens;
+    const synthesizeFromDefault =
+      dir.name === 'default-src' &&
+      (state.forWorker ? !hasScriptSrc : !hasScriptSrc && !hasScriptSrcElem);
+
+    if (synthesizeFromDefault) {
+      // Keep `default-src` untouched (never relax `default-src 'none'` into `default-src 'self'`
+      // which would open img-src/object-src/frame-src/connect-src). Synthesize minimal
+      // `script-src-elem` for HTML documents, or `script-src` for Workers (so Firefox/WebKit ESM
+      // static `import` and Classic `importScripts()` without explicit `script-src-elem` do not hit
+      // `default-src`; any explicit Worker `script-src-elem` is rewritten separately below).
+      const res = rewriteScriptDirectiveTokens(tokens, state);
+      if (res.modified) {
+        synthesizedScriptDir = {
+          name: state.forWorker ? 'script-src' : 'script-src-elem',
+          tokens: res.tokens,
+        };
+      }
+    } else if (shouldRewriteExplicitScriptDirective(dir.name, state.forWorker, hasScriptSrcElem)) {
+      tokens = rewriteScriptDirectiveTokens(tokens, state).tokens;
+    }
+
+    const deduped = dedupeTokens(tokens);
+    renderedDirs.push(deduped.length > 0 ? `${dir.name} ${deduped.join(' ')}` : dir.name);
+  }
+
+  for (const synth of [synthesizedScriptDir, synthesizedObjectDir, synthesizedFrameDir]) {
+    if (!synth) continue;
+    renderedDirs.push(`${synth.name} ${dedupeTokens(synth.tokens).join(' ')}`);
+  }
+
+  return renderedDirs.length > 0 ? renderedDirs.join('; ') : null;
 }
 
 /**
@@ -667,18 +900,28 @@ export function rewriteUpstreamCsp(
   );
   const { httpOrigin: swOrigin, wsOrigin: swWsOrigin } = normalizeHttpOrigin(opts.swOrigin);
   const effectiveSwOrigin = swOrigin || opts.swOrigin;
-  const isHttpSw = Boolean(effectiveSwOrigin && toAsciiLower(effectiveSwOrigin).startsWith('http://'));
-  const swIsHttps = swOrigin.startsWith('https://');
   const forWorker = Boolean(opts.forWorker);
   const validatedGeckoSwScriptUrl = normalizeGeckoSwScriptUrl(opts.geckoSwScriptUrl, swOrigin);
-  const canSynthesizeObjectBlob =
-    !forWorker &&
-    opts.allowObjectBlobSynthesis !== false &&
-    !anyPolicyBlocksSameOriginObjects([rawValue], {
-      swOrigin: effectiveSwOrigin,
-      backendOrigin: opts.backendOrigin,
-    });
-  const state = {
+
+  const ctx: CspPolicyRewriteContext = {
+    backendOrigin,
+    backendWsOrigin,
+    swOrigin,
+    swWsOrigin,
+    effectiveSwOrigin,
+    isHttpSw: Boolean(effectiveSwOrigin && toAsciiLower(effectiveSwOrigin).startsWith('http://')),
+    swIsHttps: swOrigin.startsWith('https://'),
+    forWorker,
+    validatedGeckoSwScriptUrl,
+    canSynthesizeObjectBlob:
+      !forWorker &&
+      opts.allowObjectBlobSynthesis !== false &&
+      !anyPolicyBlocksSameOriginObjects([rawValue], {
+        swOrigin: effectiveSwOrigin,
+        backendOrigin: opts.backendOrigin,
+      }),
+  };
+  const state: ScriptRewriteState = {
     detectedNonce: opts.preferredNonce ?? extractPreferredCspNonce([rawValue], forWorker),
     gwSources: gatewayScriptSources(effectiveSwOrigin, forWorker, validatedGeckoSwScriptUrl),
     forWorker,
@@ -686,134 +929,9 @@ export function rewriteUpstreamCsp(
 
   const rewrittenPolicies: string[] = [];
   forEachCspPolicy([rawValue], (parsedDirs) => {
-    const directives: Array<{ name: string; tokens: string[] }> = [];
-    for (const dir of parsedDirs) {
-      if (dir.name === 'frame-ancestors') continue;
-      if (isHttpSw && dir.name === 'upgrade-insecure-requests') continue;
-      directives.push({ name: dir.name, tokens: dir.tokens.slice() });
-    }
-    if (directives.length === 0) return;
-
-    const hasScriptSrc = directives.some((d) => d.name === 'script-src');
-    const hasScriptSrcElem = directives.some((d) => d.name === 'script-src-elem');
-
-    // First rewrite backendOrigin / backendOrigin/path tokens on source directives so effective
-    // object-src / frame-src checks see the post-rewrite origins consistently regardless of ordering.
-    for (const dir of directives) {
-      if (CSP_SOURCE_DIRECTIVES.has(dir.name) && backendOrigin) {
-        dir.tokens = dir.tokens.map((tok) =>
-          rewriteBackendCspToken(tok, dir.name, backendOrigin, backendWsOrigin, swOrigin, swWsOrigin)
-        );
-      }
-    }
-
-    // Gecko-only least-privilege allowance: Gecko checks SW-synthesized `new Response(...)`
-    // subresources against the SW script URL (`/__p2p_gw__/sw.js`). Append the exact canonical
-    // SW script URL BEFORE `rewriteScriptDirectiveTokens()` ONLY on Fetch directives that already
-    // carry a same-origin path-scoped HTTP(S) token and are not already covered by a broader source.
-    if (validatedGeckoSwScriptUrl) {
-      for (const dir of directives) {
-        if (
-          GECKO_SYNTHETIC_FETCH_CSP_DIRECTIVES.has(dir.name) &&
-          shouldAppendGeckoSwScript(dir.name, dir.tokens, swOrigin, swIsHttps, forWorker) &&
-          !dir.tokens.includes(validatedGeckoSwScriptUrl)
-        ) {
-          dir.tokens = [...dir.tokens, validatedGeckoSwScriptUrl];
-        }
-      }
-    }
-
-    const objectDir = directives.find((d) => d.name === 'object-src');
-    const frameDir = directives.find((d) => d.name === 'frame-src');
-    const childDir = directives.find((d) => d.name === 'child-src');
-    const defaultDir = directives.find((d) => d.name === 'default-src');
-    const effectiveObjectDir = objectDir ?? defaultDir;
-    const effectiveFrameDir = frameDir ?? childDir ?? defaultDir;
-
-    const renderedDirs: string[] = [];
-    let synthesizedScriptDir: { name: string; tokens: string[] } | null = null;
-    let synthesizedObjectDir: { name: string; tokens: string[] } | null = null;
-    let synthesizedFrameDir: { name: string; tokens: string[] } | null = null;
-
-    // F-06: Preserve upstream `object-src` / `frame-src` security while allowing `object_embed_patch.ts`
-    // `blob:` rendering ONLY when upstream already permits whole-origin same-origin/backend object loads
-    // across ALL policies in the response (Chromium checks both `object-src` and `frame-src` for document
-    // `<object>` such as SVG; never relax upstream `object-src 'none'`, `frame-src 'none'`, or `default-src 'none'`).
-    if (
-      canSynthesizeObjectBlob &&
-      effectiveObjectDir &&
-      objectTokensPermitSameOrigin(effectiveObjectDir.tokens, effectiveSwOrigin, backendOrigin)
-    ) {
-      if (!effectiveObjectDir.tokens.some((tok) => tok.toLowerCase() === 'blob:')) {
-        if (objectDir) {
-          objectDir.tokens = [...objectDir.tokens, 'blob:'];
-        } else {
-          synthesizedObjectDir = {
-            name: 'object-src',
-            tokens: [...stripNonFetchSourceKeywords(effectiveObjectDir.tokens), 'blob:'],
-          };
-        }
-      }
-      if (
-        effectiveFrameDir &&
-        objectTokensPermitSameOrigin(effectiveFrameDir.tokens, effectiveSwOrigin, backendOrigin) &&
-        !effectiveFrameDir.tokens.some((tok) => tok.toLowerCase() === 'blob:')
-      ) {
-        if (frameDir) {
-          frameDir.tokens = [...frameDir.tokens, 'blob:'];
-        } else {
-          synthesizedFrameDir = {
-            name: 'frame-src',
-            tokens: [...stripNonFetchSourceKeywords(effectiveFrameDir.tokens), 'blob:'],
-          };
-        }
-      }
-    }
-
-    for (const dir of directives) {
-      let tokens = dir.tokens;
-
-      if (
-        dir.name === 'default-src' &&
-        (state.forWorker ? !hasScriptSrc : !hasScriptSrc && !hasScriptSrcElem)
-      ) {
-        // Keep `default-src` untouched (never relax `default-src 'none'` into `default-src 'self'`
-        // which would open img-src/object-src/frame-src/connect-src). Synthesize a minimal
-        // `script-src-elem` (HTML) or `script-src` (Workers, where importScripts ignores script-src-elem).
-        const res = rewriteScriptDirectiveTokens(tokens, state);
-        if (res.modified) {
-          synthesizedScriptDir = {
-            name: state.forWorker ? 'script-src' : 'script-src-elem',
-            tokens: res.tokens,
-          };
-        }
-      } else if (
-        state.forWorker
-          ? dir.name === 'script-src'
-          : dir.name === 'script-src-elem' || (dir.name === 'script-src' && !hasScriptSrcElem)
-      ) {
-        const res = rewriteScriptDirectiveTokens(tokens, state);
-        tokens = res.tokens;
-      }
-
-      const deduped: string[] = [];
-      for (const tok of tokens) {
-        if (!deduped.includes(tok)) deduped.push(tok);
-      }
-      renderedDirs.push(deduped.length > 0 ? `${dir.name} ${deduped.join(' ')}` : dir.name);
-    }
-
-    for (const synth of [synthesizedScriptDir, synthesizedObjectDir, synthesizedFrameDir]) {
-      if (!synth) continue;
-      const deduped: string[] = [];
-      for (const tok of synth.tokens) {
-        if (!deduped.includes(tok)) deduped.push(tok);
-      }
-      renderedDirs.push(`${synth.name} ${deduped.join(' ')}`);
-    }
-
-    if (renderedDirs.length > 0) {
-      rewrittenPolicies.push(renderedDirs.join('; '));
+    const rewritten = rewriteSingleCspPolicy(parsedDirs, ctx, state);
+    if (rewritten) {
+      rewrittenPolicies.push(rewritten);
     }
   });
 

@@ -1,0 +1,67 @@
+version: "2"
+
+run:
+  build-tags:
+    - embedweb
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  default: none
+  enable:
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - errcheck
+    - errchkjson
+    - errorlint
+    - exhaustive
+    - fatcontext
+    - gosec
+    - govet
+    - makezero
+    - noctx
+    - nolintlint
+    - recvcheck
+    - sloglint
+    - staticcheck
+    - unparam
+  settings:
+    errcheck:
+      check-blank: false
+      check-type-assertions: false
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST1000"
+        - "-ST1003"
+        - "-ST1016"
+        - "-ST1020"
+        - "-ST1021"
+        - "-ST1022"
+        - "-ST1023"
+        - "-QF*"
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - bodyclose
+          - errcheck
+          - errchkjson
+          - errorlint
+          - exhaustive
+          - gosec
+          - makezero
+          - noctx
+          - unparam

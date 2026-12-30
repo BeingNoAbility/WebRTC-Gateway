@@ -8,8 +8,8 @@
  *   `new WebSocket()` hitting the signaling server directly for 403).
  * - Synchronously bridges `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `document.cookie`,
  *   `cookieStore`, and `navigator.serviceWorker` stubbing onto same-origin `about:blank`/`about:srcdoc`
- *   child realms upon `HTMLIFrameElement.prototype.contentWindow` / `contentDocument` access and
- *   capture-phase `load`.
+ *   child realms upon `HTMLIFrameElement.prototype.contentWindow` / `contentDocument` access,
+ *   `MutationObserver` pre-parse detection of `<iframe srcdoc>`, and capture-phase `load`.
  * - Tracks bridge state per concrete Window realm (NOT per WindowProxy) so repeated `srcdoc` / `about:blank`
  *   reloads into the same `<iframe>` always bridge the fresh realm, supports clean `teardown()` when an
  *   initial `about:blank` navigates to a real same-origin HTTP document reusing the Window (WHATWG §7.5.2.2),
@@ -22,6 +22,17 @@ import {
   isNonHttpScheme,
   rewriteBackendUrl,
 } from '../shared/url_rewrite';
+import { installBeaconPatch, type BeaconQuotaTracker } from './beacon_patch';
+import {
+  captureOwnDescriptor,
+  hookChildDocumentWriteReattach,
+  hookIframePrototype,
+  installSrcdocMutationObserver,
+  makeCaptureLoadHandler,
+  restoreOwnDescriptor,
+  type SavedDescriptor,
+  type SrcdocObserverHandle,
+} from './child_iframe_dom';
 import type { AttachedCookieWindowHandle, CookieBridgeState } from './cookie_patch';
 import { installEventSourcePatch } from './eventsource_patch';
 import {
@@ -52,29 +63,15 @@ export interface ChildIframePatchDeps {
   notifyPortalSwEvicted: () => void;
   stubServiceWorker: (targetWin: Window) => (() => void) | void;
   onSocketCountChange?: (delta: number) => void;
+  gatewayFetch?: typeof fetch;
+  beaconQuota?: BeaconQuotaTracker;
 }
 
-interface SavedDescriptor {
-  hadOwn: boolean;
-  desc: PropertyDescriptor | undefined;
-}
-
-function captureOwnDescriptor(obj: object, prop: string): SavedDescriptor {
-  return {
-    hadOwn: Object.prototype.hasOwnProperty.call(obj, prop),
-    desc: Object.getOwnPropertyDescriptor(obj, prop),
-  };
-}
-
-function restoreOwnDescriptor(obj: object, prop: string, saved: SavedDescriptor): void {
+function runQuiet(fn?: (() => void) | null): void {
   try {
-    if (saved.hadOwn && saved.desc) {
-      Object.defineProperty(obj, prop, saved.desc);
-    } else {
-      delete (obj as Record<string, unknown>)[prop];
-    }
+    fn?.();
   } catch {
-    // ignore non-configurable environments
+    // ignore
   }
 }
 
@@ -246,7 +243,7 @@ function installChildXhrBridge(childWin: Window, parentWin: Window): () => void 
   // child scripts/libraries monkey-patching `XMLHttpRequest.prototype.{open,send}` never
   // pollute `parentWin.XMLHttpRequest.prototype` and prototype interceptors are never shadowed.
   class ChildXMLHttpRequest extends ParentXHR {
-    open(
+    override open(
       method: string,
       url: string | URL,
       async?: boolean,
@@ -504,6 +501,32 @@ function installChildWorkerBridge(
   };
 }
 
+function installChildCoreNetworkBridges(
+  cfg: RuntimePatchConfig,
+  childWin: Window,
+  rootWin: Window,
+  deps: ChildIframePatchDeps
+): ChildWorkerBridgeHandle {
+  const restoreFetch = installChildFetchBridge(cfg, childWin, rootWin);
+  const restoreXhr = installChildXhrBridge(childWin, rootWin);
+  const restoreBeacon = installBeaconPatch(cfg, {
+    targetWin: childWin,
+    parentWin: rootWin,
+    fetchImpl: deps.gatewayFetch,
+    quotaTracker: deps.beaconQuota,
+  });
+  const workerHandle = installChildWorkerBridge(cfg, childWin, rootWin, deps.swHandle);
+  return {
+    cleanup: () => workerHandle.cleanup(),
+    restore: () => {
+      runQuiet(restoreFetch);
+      runQuiet(restoreXhr);
+      runQuiet(restoreBeacon);
+      runQuiet(workerHandle.restore);
+    },
+  };
+}
+
 export function installChildIframePatch(
   cfg: RuntimePatchConfig,
   deps: ChildIframePatchDeps
@@ -534,8 +557,11 @@ export function installChildIframePatch(
   };
 
   // Single root `pagehide` listener for the entire parent window lifetime (zero per-child leak).
+  let rootSrcdocObserver: SrcdocObserverHandle | null = null;
+  let rootIframeCtor: typeof HTMLIFrameElement | undefined;
   try {
     rootWin.addEventListener('pagehide', () => {
+      runQuiet(() => rootSrcdocObserver?.disconnect());
       for (const entry of Array.from(activeChildBridges)) {
         entry.cleanup();
       }
@@ -543,109 +569,6 @@ export function installChildIframePatch(
   } catch {
     // ignore
   }
-
-  const hookIframePrototype = (
-    win: Window
-  ): {
-    origGetCW?: () => Window | null;
-    IframeCtor?: typeof HTMLIFrameElement;
-    restoreProto: () => void;
-  } => {
-    const IframeCtor = (win as unknown as { HTMLIFrameElement?: typeof HTMLIFrameElement })
-      .HTMLIFrameElement;
-    const iframeProto = IframeCtor?.prototype;
-    if (!iframeProto) {
-      return { IframeCtor, restoreProto: () => {} };
-    }
-    const cwDesc = Object.getOwnPropertyDescriptor(iframeProto, 'contentWindow');
-    const origGetCW = cwDesc?.get as (() => Window | null) | undefined;
-    if (hookedPrototypes.has(iframeProto)) {
-      return { origGetCW, IframeCtor, restoreProto: () => {} };
-    }
-    hookedPrototypes.add(iframeProto);
-
-    let patchedCW = false;
-    if (origGetCW && cwDesc?.configurable) {
-      try {
-        Object.defineProperty(iframeProto, 'contentWindow', {
-          configurable: true,
-          enumerable: cwDesc.enumerable ?? true,
-          get(this: HTMLIFrameElement) {
-            const cw = origGetCW.call(this);
-            patchChildWindow(cw);
-            return cw;
-          },
-        });
-        patchedCW = true;
-      } catch {
-        // ignore non-configurable environments
-      }
-    }
-
-    const cdDesc = Object.getOwnPropertyDescriptor(iframeProto, 'contentDocument');
-    const origGetCD = cdDesc?.get as (() => Document | null) | undefined;
-    let patchedCD = false;
-    if (origGetCD && cdDesc?.configurable) {
-      try {
-        Object.defineProperty(iframeProto, 'contentDocument', {
-          configurable: true,
-          enumerable: cdDesc.enumerable ?? true,
-          get(this: HTMLIFrameElement) {
-            const cd = origGetCD.call(this);
-            if (cd) {
-              try {
-                patchChildWindow(cd.defaultView);
-              } catch {
-                // ignore
-              }
-            }
-            return cd;
-          },
-        });
-        patchedCD = true;
-      } catch {
-        // ignore non-configurable environments
-      }
-    }
-
-    const restoreProto = () => {
-      hookedPrototypes.delete(iframeProto);
-      if (patchedCW && cwDesc) {
-        try {
-          Object.defineProperty(iframeProto, 'contentWindow', cwDesc);
-        } catch {
-          // ignore
-        }
-      }
-      if (patchedCD && cdDesc) {
-        try {
-          Object.defineProperty(iframeProto, 'contentDocument', cdDesc);
-        } catch {
-          // ignore
-        }
-      }
-    };
-
-    return { origGetCW, IframeCtor, restoreProto };
-  };
-
-  const makeCaptureLoadHandler = (
-    IframeCtor: typeof HTMLIFrameElement | undefined,
-    origGetCW: (() => Window | null) | undefined
-  ) => {
-    return (ev: Event) => {
-      const tgt = ev.target;
-      if (!tgt || !IframeCtor || !(tgt instanceof IframeCtor)) return;
-      try {
-        const cw = origGetCW
-          ? origGetCW.call(tgt)
-          : (tgt as HTMLIFrameElement).contentWindow;
-        patchChildWindow(cw);
-      } catch {
-        // ignore cross-origin frames
-      }
-    };
-  };
 
   const patchChildWindow = (childWin: Window | null | undefined): void => {
     pruneClosedChildBridges();
@@ -690,11 +613,10 @@ export function installChildIframePatch(
     let wsHandle: VirtualWebSocketHandle | null = null;
     let cookieHandle: AttachedCookieWindowHandle | null = null;
     let restoreSw: (() => void) | null = null;
-    let restoreFetch: (() => void) | null = null;
-    let restoreXhr: (() => void) | null = null;
-    let workerHandle: ChildWorkerBridgeHandle | null = null;
+    let coreNetHandle: ChildWorkerBridgeHandle | null = null;
     let restoreDocOpen: (() => void) | null = null;
     let restoreProto: (() => void) | null = null;
+    let childSrcdocObserver: SrcdocObserverHandle | null = null;
     let origEsDesc: SavedDescriptor | null = null;
     let origWsDesc: SavedDescriptor | null = null;
     let cleanedUp = false;
@@ -702,9 +624,13 @@ export function installChildIframePatch(
     let transitionedFromInitialBlank = false;
     let transitionVerifyTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const { origGetCW, IframeCtor, restoreProto: protoRestorer } = hookIframePrototype(childWin);
+    const { origGetCW, IframeCtor, restoreProto: protoRestorer } = hookIframePrototype(
+      childWin,
+      hookedPrototypes,
+      patchChildWindow
+    );
     restoreProto = protoRestorer;
-    const childLoadHandler = makeCaptureLoadHandler(IframeCtor, origGetCW);
+    const childLoadHandler = makeCaptureLoadHandler(IframeCtor, origGetCW, patchChildWindow);
 
     let entry!: ActiveChildEntry;
     let bridgeControl: ChildBridgeControl | null = null;
@@ -717,26 +643,11 @@ export function installChildIframePatch(
         transitionVerifyTimer = null;
       }
       activeChildBridges.delete(entry);
-      try {
-        esCleanupFn?.();
-      } catch {
-        // ignore
-      }
-      try {
-        wsHandle?.closeAll();
-      } catch {
-        // ignore
-      }
-      try {
-        workerHandle?.cleanup();
-      } catch {
-        // ignore
-      }
-      try {
-        cookieHandle?.detach();
-      } catch {
-        // ignore
-      }
+      runQuiet(() => childSrcdocObserver?.disconnect());
+      runQuiet(esCleanupFn);
+      runQuiet(() => wsHandle?.closeAll());
+      runQuiet(() => coreNetHandle?.cleanup());
+      runQuiet(() => cookieHandle?.detach());
       const w = getChildWin();
       if (w) {
         try {
@@ -826,7 +737,7 @@ export function installChildIframePatch(
       teardown();
     };
 
-    const reattachListeners = (): void => {
+    const reattachListeners = (forceSrcdocScan = false): void => {
       if (cleanedUp) return;
       const w = getChildWin();
       if (!w) return;
@@ -850,6 +761,7 @@ export function installChildIframePatch(
       } catch {
         // ignore
       }
+      runQuiet(() => childSrcdocObserver?.reattach(forceSrcdocScan));
     };
 
     entry = {
@@ -864,54 +776,14 @@ export function installChildIframePatch(
     const teardown = (): void => {
       cleanup();
       const w = getChildWin();
-      try {
-        restoreDocOpen?.();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreProto?.();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreFetch?.();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreXhr?.();
-      } catch {
-        // ignore
-      }
-      try {
-        workerHandle?.restore();
-      } catch {
-        // ignore
-      }
-      if (w && origEsDesc) {
-        restoreOwnDescriptor(w, 'EventSource', origEsDesc);
-      }
-      if (w && origWsDesc) {
-        restoreOwnDescriptor(w, 'WebSocket', origWsDesc);
-      }
-      try {
-        cookieHandle?.restore();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreSw?.();
-      } catch {
-        // ignore
-      }
-      if (w) {
-        try {
-          delete (w as unknown as Record<string, unknown>)[CHILD_BRIDGE_KEY];
-        } catch {
-          // ignore
-        }
-      }
+      runQuiet(restoreDocOpen);
+      runQuiet(restoreProto);
+      runQuiet(() => coreNetHandle?.restore());
+      if (w && origEsDesc) restoreOwnDescriptor(w, 'EventSource', origEsDesc);
+      if (w && origWsDesc) restoreOwnDescriptor(w, 'WebSocket', origWsDesc);
+      runQuiet(() => cookieHandle?.restore());
+      runQuiet(restoreSw);
+      if (w) runQuiet(() => { delete (w as unknown as Record<string, unknown>)[CHILD_BRIDGE_KEY]; });
     };
 
     bridgeControl = { teardown, reattachListeners, isCleanedUp: () => cleanedUp };
@@ -940,9 +812,7 @@ export function installChildIframePatch(
       cookieHandle = attachedCookie;
     }
 
-    restoreFetch = installChildFetchBridge(cfg, childWin, rootWin);
-    restoreXhr = installChildXhrBridge(childWin, rootWin);
-    workerHandle = installChildWorkerBridge(cfg, childWin, rootWin, deps.swHandle);
+    coreNetHandle = installChildCoreNetworkBridges(cfg, childWin, rootWin, deps);
 
     origEsDesc = captureOwnDescriptor(childWin, 'EventSource');
     installEventSourcePatch(cfg, {
@@ -989,52 +859,31 @@ export function installChildIframePatch(
       );
     }
 
-    // Hook `Document.prototype.{open,write,writeln}` on this child realm so both explicit
-    // `d.open(); d.write(...);` (WHATWG §8.4.5.2) and direct `d.write(...);` (implicit open per
-    // WHATWG §8.4.5.3) immediately re-arm `document` capture-phase `load` and `window` `pagehide`.
-    const ChildDocCtor = (childWin as unknown as { Document?: typeof Document }).Document;
-    const docProto = ChildDocCtor?.prototype;
-    if (docProto) {
-      const docMethodRestorers: Array<() => void> = [];
-      for (const methodName of ['open', 'write', 'writeln'] as const) {
-        const origMethod = docProto[methodName] as ((...a: unknown[]) => unknown) | undefined;
-        if (typeof origMethod !== 'function') continue;
-        const origDesc = captureOwnDescriptor(docProto, methodName);
-        try {
-          Object.defineProperty(docProto, methodName, {
-            configurable: true,
-            writable: true,
-            value: function (this: Document, ...args: unknown[]) {
-              const ret = Reflect.apply(origMethod, this, args);
-              if (methodName !== 'open' || args.length <= 2) {
-                reattachListeners();
-              }
-              return ret;
-            },
-          });
-          docMethodRestorers.push(() => {
-            restoreOwnDescriptor(docProto, methodName, origDesc);
-          });
-        } catch {
-          // ignore non-configurable Document.prototype methods
-        }
-      }
-      if (docMethodRestorers.length > 0) {
-        restoreDocOpen = () => {
-          for (const restoreFn of docMethodRestorers) {
-            restoreFn();
-          }
-        };
-      }
-    }
+    restoreDocOpen = hookChildDocumentWriteReattach(childWin, reattachListeners);
+    childSrcdocObserver = installSrcdocMutationObserver({
+      targetWin: childWin,
+      rootWin,
+      IframeCtor,
+      rootIframeCtor,
+      origGetCW,
+      isPatchable: isPatchableSameOriginChildWindow,
+      patchChildWindow,
+      deferAttach: true,
+    });
 
     reattachListeners();
   };
 
   // Hook rootWin's `HTMLIFrameElement.prototype` + capture-phase `load` fallback on `document`
-  // (WHATWG HTML §8.1.6: element `load` events capture through `document`, NOT `window`).
-  const { origGetCW: rootOrigGetCW, IframeCtor: rootIframeCtor } = hookIframePrototype(rootWin);
-  const rootLoadHandler = makeCaptureLoadHandler(rootIframeCtor, rootOrigGetCW);
+  // (WHATWG HTML §8.1.6: element `load` events capture through `document`, NOT `window`) +
+  // `MutationObserver` pre-parse bridge for `<iframe srcdoc="...">` (BB-007).
+  const rootHook = hookIframePrototype(rootWin, hookedPrototypes, patchChildWindow);
+  rootIframeCtor = rootHook.IframeCtor;
+  const rootLoadHandler = makeCaptureLoadHandler(
+    rootHook.IframeCtor,
+    rootHook.origGetCW,
+    patchChildWindow
+  );
   try {
     if (rootWin.document && typeof rootWin.document.addEventListener === 'function') {
       rootWin.document.addEventListener('load', rootLoadHandler, true);
@@ -1044,4 +893,13 @@ export function installChildIframePatch(
   } catch {
     // ignore
   }
+  rootSrcdocObserver = installSrcdocMutationObserver({
+    targetWin: rootWin,
+    rootWin,
+    IframeCtor: rootHook.IframeCtor,
+    rootIframeCtor: rootHook.IframeCtor,
+    origGetCW: rootHook.origGetCW,
+    isPatchable: isPatchableSameOriginChildWindow,
+    patchChildWindow,
+  });
 }

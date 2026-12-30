@@ -204,93 +204,93 @@ func ValidateFrameMeta(streamID uint32, frameType, flags uint8, payloadLen int) 
 	switch frameType {
 	case TypeSettings, TypeAuthChallenge, TypeAuthResponse, TypeAuthResult,
 		TypeCapReq, TypeCapResp:
-		if streamID != 0 {
-			return ErrInvalidStreamID
-		}
-		if flags & ^FlagMore != 0 {
-			return ErrInvalidFlags
-		}
-		if payloadLen == 0 && flags&FlagMore != 0 {
-			return ErrInvalidPayloadSize
-		}
+		return validateControlJSONMeta(streamID, flags, payloadLen)
 	case TypePing, TypePong:
-		if streamID != 0 {
-			return ErrInvalidStreamID
-		}
-		if flags != FlagNone {
-			return ErrInvalidFlags
-		}
-		if payloadLen != 8 {
-			return ErrInvalidPayloadSize
-		}
+		return validateFixedLenMeta(streamID, true, flags, payloadLen, 8)
 	case TypeGoAway:
-		if streamID != 0 {
-			return ErrInvalidStreamID
-		}
-		if flags != FlagNone {
-			return ErrInvalidFlags
-		}
-		if payloadLen != 4 {
-			return ErrInvalidPayloadSize
-		}
+		return validateFixedLenMeta(streamID, true, flags, payloadLen, 4)
 	case TypeCredit, TypeReset:
-		if streamID == 0 {
-			return ErrInvalidStreamID
-		}
-		if flags != FlagNone {
-			return ErrInvalidFlags
-		}
-		if payloadLen != 4 {
-			return ErrInvalidPayloadSize
-		}
+		return validateFixedLenMeta(streamID, false, flags, payloadLen, 4)
 	case TypeHeaders:
-		if streamID == 0 {
-			return ErrInvalidStreamID
-		}
-		if flags & ^(FlagFin|FlagMore) != 0 {
-			return ErrInvalidFlags
-		}
-		// FlagFin belongs exclusively on the final HEADERS chunk (FlagMore == 0).
-		if flags&(FlagFin|FlagMore) == (FlagFin | FlagMore) {
-			return ErrInvalidFlags
-		}
-		// Non-final 0-byte HEADERS chunk is forbidden (anti-DoS).
-		if payloadLen == 0 && flags&FlagMore != 0 {
-			return ErrInvalidPayloadSize
-		}
+		return validateHeadersMeta(streamID, flags, payloadLen)
 	case TypeData:
-		if streamID == 0 {
-			return ErrInvalidStreamID
-		}
-		if flags & ^FlagFin != 0 {
-			return ErrInvalidFlags
-		}
-		if payloadLen == 0 && flags&FlagFin == 0 {
-			return ErrInvalidPayloadSize
-		}
+		return validateStreamPayloadMeta(streamID, flags, FlagFin, payloadLen)
 	case TypeWSText, TypeWSBinary:
-		if streamID == 0 {
-			return ErrInvalidStreamID
-		}
-		if flags & ^FlagMsgFin != 0 {
-			return ErrInvalidFlags
-		}
-		// Non-final 0-byte WS chunk is forbidden (anti-DoS); 0-byte WITH FlagMsgFin is valid (ws.send("")).
-		if payloadLen == 0 && flags&FlagMsgFin == 0 {
-			return ErrInvalidPayloadSize
-		}
+		return validateStreamPayloadMeta(streamID, flags, FlagMsgFin, payloadLen)
 	case TypeWSClose:
-		if streamID == 0 {
-			return ErrInvalidStreamID
-		}
-		if flags != FlagNone {
-			return ErrInvalidFlags
-		}
-		if payloadLen < 2 || payloadLen > MaxWSClosePayloadBytes {
-			return ErrInvalidPayloadSize
-		}
+		return validateWSCloseMeta(streamID, flags, payloadLen)
 	default:
 		return ErrInvalidFrameType
+	}
+}
+
+func validateControlJSONMeta(streamID uint32, flags uint8, payloadLen int) error {
+	if streamID != 0 {
+		return ErrInvalidStreamID
+	}
+	if flags & ^FlagMore != 0 {
+		return ErrInvalidFlags
+	}
+	if payloadLen == 0 && flags&FlagMore != 0 {
+		return ErrInvalidPayloadSize
+	}
+	return nil
+}
+
+func validateFixedLenMeta(streamID uint32, expectZeroStream bool, flags uint8, payloadLen, exactLen int) error {
+	if (streamID == 0) != expectZeroStream {
+		return ErrInvalidStreamID
+	}
+	if flags != FlagNone {
+		return ErrInvalidFlags
+	}
+	if payloadLen != exactLen {
+		return ErrInvalidPayloadSize
+	}
+	return nil
+}
+
+func validateHeadersMeta(streamID uint32, flags uint8, payloadLen int) error {
+	if streamID == 0 {
+		return ErrInvalidStreamID
+	}
+	if flags & ^(FlagFin|FlagMore) != 0 {
+		return ErrInvalidFlags
+	}
+	// FlagFin belongs exclusively on the final HEADERS chunk (FlagMore == 0).
+	if flags&(FlagFin|FlagMore) == (FlagFin | FlagMore) {
+		return ErrInvalidFlags
+	}
+	// Non-final 0-byte HEADERS chunk is forbidden (anti-DoS).
+	if payloadLen == 0 && flags&FlagMore != 0 {
+		return ErrInvalidPayloadSize
+	}
+	return nil
+}
+
+func validateStreamPayloadMeta(streamID uint32, flags, finFlag uint8, payloadLen int) error {
+	if streamID == 0 {
+		return ErrInvalidStreamID
+	}
+	if flags & ^finFlag != 0 {
+		return ErrInvalidFlags
+	}
+	// Non-final 0-byte stream payload is forbidden (anti-DoS); 0-byte with finFlag is valid.
+	if payloadLen == 0 && flags&finFlag == 0 {
+		return ErrInvalidPayloadSize
+	}
+	return nil
+}
+
+func validateWSCloseMeta(streamID uint32, flags uint8, payloadLen int) error {
+	if streamID == 0 {
+		return ErrInvalidStreamID
+	}
+	if flags != FlagNone {
+		return ErrInvalidFlags
+	}
+	if payloadLen < 2 || payloadLen > MaxWSClosePayloadBytes {
+		return ErrInvalidPayloadSize
 	}
 	return nil
 }

@@ -6,6 +6,71 @@ import path from 'node:path';
 import { getFreePort, launchHeadlessChrome, openPageTab, spawnLoggedProcess, waitFor } from '../cdp_harness.mjs';
 import { chromeHttpsArgs as buildChromeHttpsArgs, httpsGet, startLoopbackConnectProxy, startMockAppBackend, submitOwnerPassword } from '../e2e_fixtures.mjs';
 
+async function dispatchMouseClick(cdp, sessionId, x, y) {
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mousePressed',
+      x,
+      y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    },
+    sessionId
+  );
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mouseReleased',
+      x,
+      y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    },
+    sessionId
+  );
+}
+
+async function dispatchFastMouseDrag(cdp, sessionId, fromX, fromY, toX, toY) {
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mousePressed',
+      x: fromX,
+      y: fromY,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    },
+    sessionId
+  );
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mouseMoved',
+      x: toX,
+      y: toY,
+      button: 'left',
+      buttons: 1,
+    },
+    sessionId
+  );
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mouseReleased',
+      x: toX,
+      y: toY,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    },
+    sessionId
+  );
+}
+
 export function registerCoreTransportSuites(ctx) {
   const { workDir, signalBin, agentBin, tlsCert } = ctx;
   const chromeHttpsArgs = () => buildChromeHttpsArgs(tlsCert);
@@ -415,43 +480,161 @@ export function registerCoreTransportSuites(ctx) {
         assert.equal(up.uploadLoaded, 512 * 1024, `${label} xhr.upload.onload must fire`);
       }
 
-      // Verify SmartPill HUD drag (without click toggle), minimize/restore, and session-only hide.
+      // Verify SmartPill HUD drag via REAL CDP Input.dispatchMouseEvent straight onto the live
+      // cross-origin sandbox OOPIF (BB-011: both 31px pill and 28x28 minimized dot), persistence,
+      // clean class teardown, minimize/restore, and session-only hide.
+      await chrome.client.send('Page.bringToFront', {}, tab.sessionId);
+      const pillDragBefore = await tab.eval(`(() => {
+        const host = document.getElementById('hudHost');
+        const pillBtn = document.querySelector('.p2p-pill-btn');
+        const appFrame = document.querySelector('iframe.p2p-app-frame');
+        const hostRect = host.getBoundingClientRect();
+        const btnRect = pillBtn.getBoundingClientRect();
+        const frameRect = appFrame.getBoundingClientRect();
+        return {
+          hostRect: { left: hostRect.left, top: hostRect.top, width: hostRect.width, height: hostRect.height },
+          btnCenter: { x: btnRect.left + btnRect.width / 2, y: btnRect.top + btnRect.height / 2 },
+          frameRect: { left: frameRect.left, top: frameRect.top, right: frameRect.right, bottom: frameRect.bottom },
+        };
+      })()`);
+      const pillTarget = { x: 260, y: 220 };
+      assert.ok(
+        pillTarget.x > pillDragBefore.frameRect.left &&
+          pillTarget.x < pillDragBefore.frameRect.right &&
+          pillTarget.y > pillDragBefore.frameRect.top &&
+          pillTarget.y < pillDragBefore.frameRect.bottom,
+        `BB-011: drag target ${JSON.stringify(pillTarget)} must lie inside live cross-origin OOPIF ${JSON.stringify(pillDragBefore.frameRect)}`
+      );
+      // Normal click (< 4px) via real CDP mouse input must toggle drawer cleanly & clear p2p-hud-dragging
+      await dispatchMouseClick(chrome.client, tab.sessionId, pillDragBefore.btnCenter.x, pillDragBefore.btnCenter.y);
+      const afterNormalClickOpen = await tab.eval(`({
+        drawerOpen: getComputedStyle(document.querySelector('.p2p-pill-drawer')).display !== 'none',
+        bodyDragging: document.body.classList.contains('p2p-hud-dragging'),
+      })`);
+      assert.deepEqual(afterNormalClickOpen, { drawerOpen: true, bodyDragging: false });
+      await dispatchMouseClick(chrome.client, tab.sessionId, pillDragBefore.btnCenter.x, pillDragBefore.btnCenter.y);
+      const afterNormalClickClose = await tab.eval(`({
+        drawerOpen: getComputedStyle(document.querySelector('.p2p-pill-drawer')).display !== 'none',
+        bodyDragging: document.body.classList.contains('p2p-hud-dragging'),
+      })`);
+      assert.deepEqual(afterNormalClickClose, { drawerOpen: false, bodyDragging: false });
+
+      await dispatchFastMouseDrag(
+        chrome.client,
+        tab.sessionId,
+        pillDragBefore.btnCenter.x,
+        pillDragBefore.btnCenter.y,
+        pillTarget.x,
+        pillTarget.y
+      );
+      const pillDragAfter = await tab.eval(`(() => {
+        const host = document.getElementById('hudHost');
+        const pillBtn = document.querySelector('.p2p-pill-btn');
+        const drawer = document.querySelector('.p2p-pill-drawer');
+        const rect = host.getBoundingClientRect();
+        return {
+          rect: { left: rect.left, top: rect.top },
+          prefs: JSON.parse(localStorage.getItem('p2p_gw_hud_prefs_v1') || 'null'),
+          bodyDragging: document.body.classList.contains('p2p-hud-dragging'),
+          hostDragging: host.classList.contains('p2p-hud-dragging-host'),
+          stagePointerEvents: getComputedStyle(document.getElementById('appStage')).pointerEvents,
+          drawerClosed: getComputedStyle(drawer).display === 'none' && pillBtn.getAttribute('aria-expanded') === 'false',
+        };
+      })()`);
+      assert.ok(
+        pillDragAfter.rect.left < pillDragBefore.hostRect.left - 100 &&
+          pillDragAfter.rect.top < pillDragBefore.hostRect.top - 100,
+        `BB-011: fast CDP drag of 31px pill onto OOPIF must move #hudHost (before=${JSON.stringify(pillDragBefore.hostRect)}, after=${JSON.stringify(pillDragAfter.rect)})`
+      );
+      assert.equal(pillDragAfter.prefs?.mode, 'pill', 'BB-011: pill drag must persist mode=pill');
+      assert.ok(
+        Math.abs((pillDragAfter.prefs?.left ?? -1) - Math.round(pillDragAfter.rect.left)) <= 2 &&
+          Math.abs((pillDragAfter.prefs?.top ?? -1) - Math.round(pillDragAfter.rect.top)) <= 2,
+        `BB-011: persisted pill coords must match moved #hudHost (prefs=${JSON.stringify(pillDragAfter.prefs)}, rect=${JSON.stringify(pillDragAfter.rect)})`
+      );
+      assert.equal(pillDragAfter.bodyDragging, false, 'BB-011: p2p-hud-dragging must be cleared after pill drag');
+      assert.equal(pillDragAfter.hostDragging, false, 'BB-011: p2p-hud-dragging-host must be cleared after pill drag');
+      assert.notEqual(pillDragAfter.stagePointerEvents, 'none', 'BB-011: #appStage must remain interactive after pill drag');
+      assert.equal(pillDragAfter.drawerClosed, true, 'BB-011: fast pill drag must NOT accidentally open drawer');
+
+      // Minimize via quick '-' button -> repeat REAL CDP fast mouse drag on 28x28 minimized dot onto OOPIF
+      const dotDragBefore = await tab.eval(`(() => {
+        document.querySelector('.p2p-pill-min-btn').click();
+        const host = document.getElementById('hudHost');
+        const dotBtn = document.querySelector('.p2p-pill-dot-btn');
+        const hostRect = host.getBoundingClientRect();
+        const dotRect = dotBtn.getBoundingClientRect();
+        return {
+          mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
+          dotVisible: getComputedStyle(dotBtn).display !== 'none',
+          hostRect: { left: hostRect.left, top: hostRect.top },
+          dotCenter: { x: dotRect.left + dotRect.width / 2, y: dotRect.top + dotRect.height / 2 },
+        };
+      })()`);
+      assert.equal(dotDragBefore.mode, 'minimized');
+      assert.equal(dotDragBefore.dotVisible, true);
+      const dotTarget = { x: 460, y: 360 };
+      assert.ok(
+        dotTarget.x > pillDragBefore.frameRect.left &&
+          dotTarget.x < pillDragBefore.frameRect.right &&
+          dotTarget.y > pillDragBefore.frameRect.top &&
+          dotTarget.y < pillDragBefore.frameRect.bottom,
+        `BB-011: dot drag target ${JSON.stringify(dotTarget)} must lie inside live cross-origin OOPIF`
+      );
+      await dispatchFastMouseDrag(
+        chrome.client,
+        tab.sessionId,
+        dotDragBefore.dotCenter.x,
+        dotDragBefore.dotCenter.y,
+        dotTarget.x,
+        dotTarget.y
+      );
+      const dotDragAfter = await tab.eval(`(() => {
+        const host = document.getElementById('hudHost');
+        const drawer = document.querySelector('.p2p-pill-drawer');
+        const rect = host.getBoundingClientRect();
+        return {
+          rect: { left: rect.left, top: rect.top },
+          mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
+          prefs: JSON.parse(localStorage.getItem('p2p_gw_hud_prefs_v1') || 'null'),
+          bodyDragging: document.body.classList.contains('p2p-hud-dragging'),
+          hostDragging: host.classList.contains('p2p-hud-dragging-host'),
+          stagePointerEvents: getComputedStyle(document.getElementById('appStage')).pointerEvents,
+          drawerClosed: getComputedStyle(drawer).display === 'none',
+        };
+      })()`);
+      assert.ok(
+        Math.hypot(
+          dotDragAfter.rect.left - dotDragBefore.hostRect.left,
+          dotDragAfter.rect.top - dotDragBefore.hostRect.top
+        ) > 100,
+        `BB-011: fast CDP drag of 28x28 minimized dot onto OOPIF must move #hudHost (before=${JSON.stringify(dotDragBefore.hostRect)}, after=${JSON.stringify(dotDragAfter.rect)})`
+      );
+      assert.equal(dotDragAfter.mode, 'minimized', 'BB-011: fast dot drag must NOT accidentally restore pill');
+      assert.equal(dotDragAfter.prefs?.mode, 'minimized', 'BB-011: dot drag must persist mode=minimized');
+      assert.ok(
+        Math.abs((dotDragAfter.prefs?.left ?? -1) - Math.round(dotDragAfter.rect.left)) <= 2 &&
+          Math.abs((dotDragAfter.prefs?.top ?? -1) - Math.round(dotDragAfter.rect.top)) <= 2,
+        `BB-011: persisted dot coords must match moved #hudHost (prefs=${JSON.stringify(dotDragAfter.prefs)}, rect=${JSON.stringify(dotDragAfter.rect)})`
+      );
+      assert.equal(dotDragAfter.bodyDragging, false, 'BB-011: p2p-hud-dragging must be cleared after dot drag');
+      assert.equal(dotDragAfter.hostDragging, false, 'BB-011: p2p-hud-dragging-host must be cleared after dot drag');
+      assert.notEqual(dotDragAfter.stagePointerEvents, 'none', 'BB-011: #appStage must remain interactive after dot drag');
+      assert.equal(dotDragAfter.drawerClosed, true, 'BB-011: fast dot drag must NOT open drawer');
+
+      // Restore via normal click on minimized dot, open drawer via normal click, then session-only Hide.
       const hudRes = await tab.eval(`(() => {
         const host = document.getElementById('hudHost');
         const pillBtn = document.querySelector('.p2p-pill-btn');
         const drawer = document.querySelector('.p2p-pill-drawer');
-        const minBtn = document.querySelector('.p2p-pill-min-btn');
         const dotBtn = document.querySelector('.p2p-pill-dot-btn');
         const hideBtn = document.querySelector('.p2p-pill-hide-btn');
 
-        // 1. Minimize via quick '-' button -> dot visible, pill hidden
-        minBtn.click();
-        const afterMin = {
-          mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
-          dotVisible: getComputedStyle(dotBtn).display !== 'none',
-        };
-
-        // 2. Restore via clicking minimized dot -> pill visible
         dotBtn.click();
         const afterRestore = {
           mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
           pillVisible: getComputedStyle(pillBtn).display !== 'none',
         };
-
-        // 3. Pointer drag moves #hudHost within viewport and suppresses accidental drawer toggle
-        const beforeRect = host.getBoundingClientRect();
-        pillBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: beforeRect.left + 10, clientY: beforeRect.top + 10, bubbles: true }));
-        pillBtn.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: beforeRect.left - 120, clientY: beforeRect.top - 90, bubbles: true }));
-        pillBtn.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: beforeRect.left - 120, clientY: beforeRect.top - 90, bubbles: true }));
-        pillBtn.click(); // immediate post-drag click must be swallowed
-        const afterDragRect = host.getBoundingClientRect();
-        const afterDrag = {
-          movedLeft: afterDragRect.left < beforeRect.left - 50,
-          movedUp: afterDragRect.top < beforeRect.top - 40,
-          drawerStillClosed: getComputedStyle(drawer).display === 'none',
-        };
-
-        // 4. Open drawer & click session-only Hide -> #hudHost hidden
         pillBtn.click();
         const drawerOpened = getComputedStyle(drawer).display !== 'none';
         hideBtn.click();
@@ -459,11 +642,9 @@ export function registerCoreTransportSuites(ctx) {
           mode: document.querySelector('.p2p-pill-wrap')?.getAttribute('data-view-mode'),
           hostHidden: getComputedStyle(host).display === 'none',
         };
-        return { afterMin, afterRestore, afterDrag, drawerOpened, afterHide };
+        return { afterRestore, drawerOpened, afterHide };
       })()`);
-      assert.deepEqual(hudRes.afterMin, { mode: 'minimized', dotVisible: true });
       assert.deepEqual(hudRes.afterRestore, { mode: 'pill', pillVisible: true });
-      assert.deepEqual(hudRes.afterDrag, { movedLeft: true, movedUp: true, drawerStillClosed: true });
       assert.equal(hudRes.drawerOpened, true);
       assert.deepEqual(hudRes.afterHide, { mode: 'hidden', hostHidden: true });
       assert.equal(suite2Res.sendCloseRes.code, 1000);

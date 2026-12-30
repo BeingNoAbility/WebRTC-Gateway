@@ -98,117 +98,142 @@ func (s *SignalServer) readStaticFile(relPath string) ([]byte, error) {
 	return nil, os.ErrNotExist
 }
 
-func (s *SignalServer) loadAndPreRenderAssets() error {
-	if s.opts.StaticDir != "" {
-		fi, err := os.Stat(s.opts.StaticDir)
+func (s *SignalServer) readOptionalStaticFile(rel string) ([]byte, error) {
+	raw, err := s.readStaticFile(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("signaling: read static asset %q: %w", rel, err)
+	}
+	return raw, nil
+}
+
+func (s *SignalServer) validateStaticDir() error {
+	if s.opts.StaticDir == "" {
+		return nil
+	}
+	fi, err := os.Stat(s.opts.StaticDir)
+	if err != nil {
+		return fmt.Errorf("signaling: static dir %q is not accessible (Fail-Closed): %w", s.opts.StaticDir, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("signaling: static dir %q is not a directory (Fail-Closed)", s.opts.StaticDir)
+	}
+	return nil
+}
+
+func (s *SignalServer) loadStaticBinaryAssets() error {
+	specs := []struct {
+		relPath     string
+		contentType string
+		cacheCtrl   string
+		csp         string
+		dst         **preRenderedAsset
+	}{
+		{strings.TrimPrefix(s.manifest.PortalJS, "/"), "application/javascript; charset=utf-8", assetCacheControl(s.manifest.PortalJS), "", &s.assets.portalJS},
+		{strings.TrimPrefix(s.manifest.PortalCSS, "/"), "text/css; charset=utf-8", assetCacheControl(s.manifest.PortalCSS), "", &s.assets.portalCSS},
+		{strings.TrimPrefix(s.manifest.BridgeJS, "/"), "application/javascript; charset=utf-8", assetCacheControl(s.manifest.BridgeJS), "", &s.assets.bridgeJS},
+		{strings.TrimPrefix(s.manifest.PatchJS, "/"), "application/javascript; charset=utf-8", assetCacheControl(s.manifest.PatchJS), "", &s.assets.patchJS},
+		{strings.TrimPrefix(s.manifest.WorkerEsmPatchJS, "/"), "application/javascript; charset=utf-8", assetCacheControl(s.manifest.WorkerEsmPatchJS), "", &s.assets.workerEsmPatchJS},
+		{"favicon.svg", "image/svg+xml", "public, max-age=3600", "default-src 'none'; sandbox", &s.assets.faviconSVG},
+	}
+	for _, spec := range specs {
+		raw, err := s.readOptionalStaticFile(spec.relPath)
 		if err != nil {
-			return fmt.Errorf("signaling: static dir %q is not accessible (Fail-Closed): %w", s.opts.StaticDir, err)
+			return err
 		}
-		if !fi.IsDir() {
-			return fmt.Errorf("signaling: static dir %q is not a directory (Fail-Closed)", s.opts.StaticDir)
+		if raw != nil {
+			*spec.dst = newPreRendered(raw, spec.contentType, spec.cacheCtrl, spec.csp)
 		}
 	}
-	if err := s.loadAssetManifest(); err != nil {
-		return err
-	}
-	readOptional := func(rel string) ([]byte, error) {
-		raw, err := s.readStaticFile(rel)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, fs.ErrNotExist) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("signaling: read static asset %q: %w", rel, err)
-		}
-		return raw, nil
-	}
+	return nil
+}
 
-	if raw, err := readOptional(strings.TrimPrefix(s.manifest.PortalJS, "/")); err != nil {
-		return err
-	} else if raw != nil {
-		s.assets.portalJS = newPreRendered(raw, "application/javascript; charset=utf-8", assetCacheControl(s.manifest.PortalJS), "")
-	}
-	if raw, err := readOptional(strings.TrimPrefix(s.manifest.PortalCSS, "/")); err != nil {
-		return err
-	} else if raw != nil {
-		s.assets.portalCSS = newPreRendered(raw, "text/css; charset=utf-8", assetCacheControl(s.manifest.PortalCSS), "")
-	}
-	if raw, err := readOptional(strings.TrimPrefix(s.manifest.BridgeJS, "/")); err != nil {
-		return err
-	} else if raw != nil {
-		s.assets.bridgeJS = newPreRendered(raw, "application/javascript; charset=utf-8", assetCacheControl(s.manifest.BridgeJS), "")
-	}
-	if raw, err := readOptional(strings.TrimPrefix(s.manifest.PatchJS, "/")); err != nil {
-		return err
-	} else if raw != nil {
-		s.assets.patchJS = newPreRendered(raw, "application/javascript; charset=utf-8", assetCacheControl(s.manifest.PatchJS), "")
-	}
-	if raw, err := readOptional(strings.TrimPrefix(s.manifest.WorkerEsmPatchJS, "/")); err != nil {
-		return err
-	} else if raw != nil {
-		s.assets.workerEsmPatchJS = newPreRendered(raw, "application/javascript; charset=utf-8", assetCacheControl(s.manifest.WorkerEsmPatchJS), "")
-	}
-	if raw, err := readOptional("favicon.svg"); err != nil {
-		return err
-	} else if raw != nil {
-		s.assets.faviconSVG = newPreRendered(raw, "image/svg+xml", "public, max-age=3600", "default-src 'none'; sandbox")
-	}
-
-	ephemeralLocal := s.Policy.LocalDevMode && s.Policy.LocalPort == ""
-
-	if raw, err := readOptional("index.html"); err != nil {
+func (s *SignalServer) loadTemplateAssets(ephemeralLocal bool) error {
+	if raw, err := s.readOptionalStaticFile("index.html"); err != nil {
 		return err
 	} else if raw != nil {
 		s.assets.rawIndexHTML = string(raw)
 		if !ephemeralLocal {
-			s.assets.indexHTML = s.renderPortalIndex("")
+			asset, err := s.renderPortalIndex("")
+			if err != nil {
+				return err
+			}
+			s.assets.indexHTML = asset
 		}
 	}
-	if raw, err := readOptional("__p2p_gw__/bridge.html"); err != nil {
+	if raw, err := s.readOptionalStaticFile("__p2p_gw__/bridge.html"); err != nil {
 		return err
 	} else if raw != nil {
 		s.assets.rawBridgeHTML = string(raw)
 		if !ephemeralLocal {
-			s.assets.bridgeHTML = s.renderBridgeHTML("")
+			asset, err := s.renderBridgeHTML("")
+			if err != nil {
+				return err
+			}
+			s.assets.bridgeHTML = asset
 		}
 	}
-	if raw, err := readOptional(strings.TrimPrefix(s.manifest.SWJS, "/")); err != nil {
+	if raw, err := s.readOptionalStaticFile(strings.TrimPrefix(s.manifest.SWJS, "/")); err != nil {
 		return err
 	} else if raw != nil {
 		s.assets.rawSWJS = raw
 		if !ephemeralLocal {
-			s.assets.swJS = s.renderSWJS("")
+			asset, err := s.renderSWJS("")
+			if err != nil {
+				return err
+			}
+			s.assets.swJS = asset
 		}
 	}
+	return nil
+}
+
+func (s *SignalServer) validateRequiredStaticDirAssets() error {
+	checks := []struct {
+		name    string
+		missing bool
+	}{
+		{"index.html", s.assets.rawIndexHTML == ""},
+		{strings.TrimPrefix(s.manifest.PortalJS, "/"), s.assets.portalJS == nil || len(s.assets.portalJS.body) == 0},
+		{strings.TrimPrefix(s.manifest.PortalCSS, "/"), s.assets.portalCSS == nil || len(s.assets.portalCSS.body) == 0},
+		{"__p2p_gw__/bridge.html", s.assets.rawBridgeHTML == ""},
+		{strings.TrimPrefix(s.manifest.BridgeJS, "/"), s.assets.bridgeJS == nil || len(s.assets.bridgeJS.body) == 0},
+		{strings.TrimPrefix(s.manifest.PatchJS, "/"), s.assets.patchJS == nil || len(s.assets.patchJS.body) == 0},
+		{strings.TrimPrefix(s.manifest.WorkerEsmPatchJS, "/"), s.assets.workerEsmPatchJS == nil || len(s.assets.workerEsmPatchJS.body) == 0},
+		{strings.TrimPrefix(s.manifest.SWJS, "/"), len(s.assets.rawSWJS) == 0},
+	}
+	var missing []string
+	for _, c := range checks {
+		if c.missing {
+			missing = append(missing, c.name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("signaling: static dir %q is missing required frontend assets: %s (Fail-Closed)", s.opts.StaticDir, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func (s *SignalServer) loadAndPreRenderAssets() error {
+	if err := s.validateStaticDir(); err != nil {
+		return err
+	}
+	if err := s.loadAssetManifest(); err != nil {
+		return err
+	}
+	if err := s.loadStaticBinaryAssets(); err != nil {
+		return err
+	}
+	ephemeralLocal := s.Policy.LocalDevMode && s.Policy.LocalPort == ""
+	if err := s.loadTemplateAssets(ephemeralLocal); err != nil {
+		return err
+	}
 	if s.opts.StaticDir != "" {
-		var missing []string
-		if s.assets.rawIndexHTML == "" {
-			missing = append(missing, "index.html")
-		}
-		if s.assets.portalJS == nil || len(s.assets.portalJS.body) == 0 {
-			missing = append(missing, strings.TrimPrefix(s.manifest.PortalJS, "/"))
-		}
-		if s.assets.portalCSS == nil || len(s.assets.portalCSS.body) == 0 {
-			missing = append(missing, strings.TrimPrefix(s.manifest.PortalCSS, "/"))
-		}
-		if s.assets.rawBridgeHTML == "" {
-			missing = append(missing, "__p2p_gw__/bridge.html")
-		}
-		if s.assets.bridgeJS == nil || len(s.assets.bridgeJS.body) == 0 {
-			missing = append(missing, strings.TrimPrefix(s.manifest.BridgeJS, "/"))
-		}
-		if s.assets.patchJS == nil || len(s.assets.patchJS.body) == 0 {
-			missing = append(missing, strings.TrimPrefix(s.manifest.PatchJS, "/"))
-		}
-		if s.assets.workerEsmPatchJS == nil || len(s.assets.workerEsmPatchJS.body) == 0 {
-			missing = append(missing, strings.TrimPrefix(s.manifest.WorkerEsmPatchJS, "/"))
-		}
-		if len(s.assets.rawSWJS) == 0 {
-			missing = append(missing, strings.TrimPrefix(s.manifest.SWJS, "/"))
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("signaling: static dir %q is missing required frontend assets: %s (Fail-Closed)", s.opts.StaticDir, strings.Join(missing, ", "))
-		}
-	} else if s.opts.StaticFS != nil && s.assets.rawSWJS == nil {
+		return s.validateRequiredStaticDirAssets()
+	}
+	if s.opts.StaticFS != nil && s.assets.rawSWJS == nil {
 		slog.Warn("Embedded web assets are missing (built without '-tags embedweb' and no -static dir); rebuild with 'make build' or pass -static",
 			"component", "signal")
 	}
@@ -258,63 +283,92 @@ func (s *SignalServer) loadAssetManifest() error {
 	return nil
 }
 
-func (s *SignalServer) renderPortalIndex(portOverride string) *preRenderedAsset {
+type portalIndexConfig struct {
+	PortalOrigin      string  `json:"portalOrigin"`
+	PortalDomain      string  `json:"portalDomain"`
+	SandboxOrigin     string  `json:"sandboxOrigin"`
+	SandboxMode       string  `json:"sandboxMode"`
+	SandboxDomain     string  `json:"sandboxDomain"`
+	RestrictedSandbox bool    `json:"restrictedSandbox"`
+	SameSiteMode      bool    `json:"sameSiteMode"`
+	LocalDevMode      bool    `json:"localDevMode"`
+	Version           string  `json:"version"`
+	SandboxHost       string  `json:"sandboxHost,omitempty"`
+	LocalPort         *string `json:"localPort,omitempty"`
+}
+
+func (s *SignalServer) renderPortalIndex(portOverride string) (*preRenderedAsset, error) {
 	if s.assets.rawIndexHTML == "" {
-		return nil
+		return nil, nil
 	}
-	cfg := map[string]any{
-		"portalOrigin":      s.Policy.PortalOrigin,
-		"portalDomain":      s.Policy.PortalDomain,
-		"sandboxOrigin":     s.Policy.SandboxOrigin,
-		"sandboxMode":       string(s.Policy.Mode),
-		"sandboxDomain":     s.Policy.SandboxDomain,
-		"restrictedSandbox": s.Policy.RestrictedSandbox,
-		"sameSiteMode":      s.Policy.IsSameSite,
-		"localDevMode":      s.Policy.LocalDevMode,
-		"version":           s.opts.Version,
+	cfg := portalIndexConfig{
+		PortalOrigin:      s.Policy.PortalOrigin,
+		PortalDomain:      s.Policy.PortalDomain,
+		SandboxOrigin:     s.Policy.SandboxOrigin,
+		SandboxMode:       string(s.Policy.Mode),
+		SandboxDomain:     s.Policy.SandboxDomain,
+		RestrictedSandbox: s.Policy.RestrictedSandbox,
+		SameSiteMode:      s.Policy.IsSameSite,
+		LocalDevMode:      s.Policy.LocalDevMode,
+		Version:           s.opts.Version,
 	}
 	if s.Policy.Mode == SandboxModeFixed {
-		cfg["sandboxHost"] = s.Policy.SandboxDomain
+		cfg.SandboxHost = s.Policy.SandboxDomain
 	}
 	if s.Policy.LocalDevMode {
 		p := s.Policy.LocalPort
 		if p == "" {
 			p = portOverride
 		}
-		cfg["localPort"] = p
+		cfg.LocalPort = &p
 	}
-	rawJSON, _ := json.Marshal(cfg)
+	rawJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("signaling: marshal portal config: %w", err)
+	}
 	metaTag := fmt.Sprintf(`<meta name="p2p-config" content="%s">`, html.EscapeString(string(rawJSON)))
 	doc := injectHeadMeta(s.assets.rawIndexHTML, metaTag)
 	csp := fmt.Sprintf(
 		"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src %s; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
 		s.Policy.SandboxFrameSrc(portOverride),
 	)
-	return newPreRendered([]byte(doc), "text/html; charset=utf-8", "no-store", csp)
+	return newPreRendered([]byte(doc), "text/html; charset=utf-8", "no-store", csp), nil
 }
 
-func (s *SignalServer) renderBridgeHTML(portOverride string) *preRenderedAsset {
+func (s *SignalServer) renderBridgeHTML(portOverride string) (*preRenderedAsset, error) {
 	if s.assets.rawBridgeHTML == "" {
-		return nil
+		return nil, nil
 	}
 	origins := s.Policy.AllowedPortalOriginsList(portOverride)
-	rawJSON, _ := json.Marshal(origins)
+	rawJSON, err := json.Marshal(origins)
+	if err != nil {
+		return nil, fmt.Errorf("signaling: marshal bridge portal origins: %w", err)
+	}
 	metaTag := fmt.Sprintf(`<meta name="p2p-portal-origins" content="%s">`, html.EscapeString(string(rawJSON)))
 	doc := injectHeadMeta(s.assets.rawBridgeHTML, metaTag)
 	csp := fmt.Sprintf(
 		"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors %s; base-uri 'none'; object-src 'none'; form-action 'none'",
 		s.Policy.PortalFrameAncestors(portOverride),
 	)
-	return newPreRendered([]byte(doc), "text/html; charset=utf-8", "no-store", csp)
+	return newPreRendered([]byte(doc), "text/html; charset=utf-8", "no-store", csp), nil
 }
 
-func (s *SignalServer) renderSWJS(portOverride string) *preRenderedAsset {
+func (s *SignalServer) renderSWJS(portOverride string) (*preRenderedAsset, error) {
 	if s.assets.rawSWJS == nil {
-		return nil
+		return nil, nil
 	}
-	originsJSON, _ := json.Marshal(s.Policy.AllowedPortalOriginsList(portOverride))
-	patchJSON, _ := json.Marshal(s.manifest.PatchJS)
-	workerEsmPatchJSON, _ := json.Marshal(s.manifest.WorkerEsmPatchJS)
+	originsJSON, err := json.Marshal(s.Policy.AllowedPortalOriginsList(portOverride))
+	if err != nil {
+		return nil, fmt.Errorf("signaling: marshal sw portal origins: %w", err)
+	}
+	patchJSON, err := json.Marshal(s.manifest.PatchJS)
+	if err != nil {
+		return nil, fmt.Errorf("signaling: marshal sw patch url: %w", err)
+	}
+	workerEsmPatchJSON, err := json.Marshal(s.manifest.WorkerEsmPatchJS)
+	if err != nil {
+		return nil, fmt.Errorf("signaling: marshal sw worker esm patch url: %w", err)
+	}
 	preamble := fmt.Sprintf(
 		"self.__P2P_GW_PORTAL_ORIGINS__=%s;self.__P2P_GW_PATCH_URL__=%s;self.__P2P_GW_WORKER_ESM_PATCH_URL__=%s;\n",
 		originsJSON,
@@ -329,7 +383,7 @@ func (s *SignalServer) renderSWJS(portOverride string) *preRenderedAsset {
 		"application/javascript; charset=utf-8",
 		"private, no-cache",
 		"default-src 'none'; script-src 'self'; connect-src 'self'",
-	)
+	), nil
 }
 
 func assetCacheControl(urlPath string) string {
@@ -430,7 +484,12 @@ func (s *SignalServer) servePortalAsset(w http.ResponseWriter, r *http.Request, 
 	case "/", "/index.html":
 		asset := s.assets.indexHTML
 		if asset == nil && s.Policy.LocalDevMode && s.Policy.LocalPort == "" {
-			asset = s.renderPortalIndex(s.ephemeralPortOverride(r))
+			var err error
+			asset, err = s.renderPortalIndex(s.ephemeralPortOverride(r))
+			if err != nil {
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
 		}
 		if asset == nil {
 			http.Error(w, "Portal index.html not found", http.StatusNotFound)
@@ -467,7 +526,12 @@ func (s *SignalServer) serveSandboxAsset(w http.ResponseWriter, r *http.Request,
 		}
 		asset := s.assets.swJS
 		if asset == nil && s.Policy.LocalDevMode && s.Policy.LocalPort == "" {
-			asset = s.renderSWJS(s.ephemeralPortOverride(r))
+			var err error
+			asset, err = s.renderSWJS(s.ephemeralPortOverride(r))
+			if err != nil {
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
 		}
 		if asset == nil {
 			http.NotFound(w, r)
@@ -478,7 +542,12 @@ func (s *SignalServer) serveSandboxAsset(w http.ResponseWriter, r *http.Request,
 	case "/__p2p_gw__/bridge.html":
 		asset := s.assets.bridgeHTML
 		if asset == nil && s.Policy.LocalDevMode && s.Policy.LocalPort == "" {
-			asset = s.renderBridgeHTML(s.ephemeralPortOverride(r))
+			var err error
+			asset, err = s.renderBridgeHTML(s.ephemeralPortOverride(r))
+			if err != nil {
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
 		}
 		if asset == nil {
 			http.NotFound(w, r)

@@ -53,7 +53,6 @@ run_probe() {
 
 if [ ! -r "$CMDLINE_FILE" ]; then
   run_probe
-  exit $?
 fi
 
 tr '\0' '\n' < "$CMDLINE_FILE" | {

@@ -104,7 +104,16 @@ func TestLatestFileWriterNoRollbackAfterTransientError(t *testing.T) {
 }
 
 func TestCheckWritableFailsClosed(t *testing.T) {
+	if err := CheckWritable(""); err != nil {
+		t.Fatalf("empty CheckWritable should succeed, got %v", err)
+	}
 	dir := t.TempDir()
+	if err := CheckWritable(dir + string(os.PathSeparator)); err == nil {
+		t.Fatal("expected CheckWritable to reject trailing path separator")
+	}
+	if err := CheckWritable(dir); err == nil {
+		t.Fatal("expected CheckWritable to reject existing directory path")
+	}
 	blocker := filepath.Join(dir, "not-a-dir")
 	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
 		t.Fatal(err)
@@ -112,10 +121,100 @@ func TestCheckWritableFailsClosed(t *testing.T) {
 	if err := CheckWritable(filepath.Join(blocker, "state.json")); err == nil {
 		t.Fatal("expected CheckWritable to fail closed when parent path is not a directory")
 	}
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(dir, "readonly")
+		if err := os.Mkdir(roDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0700) })
+		if err := CheckWritable(filepath.Join(roDir, "state.json")); err == nil {
+			t.Fatal("expected CheckWritable to reject read-only directory")
+		}
+	}
 }
 
-func TestWithFileLockSerializesCallers(t *testing.T) {
-	lockPath := filepath.Join(t.TempDir(), "state.lock")
+func TestWriteAtomicAndLatestFileWriterEdgeCases(t *testing.T) {
+	// Empty path is a clean no-op.
+	if err := WriteAtomic("", []byte("ignored"), 0); err != nil {
+		t.Fatalf("WriteAtomic empty path failed: %v", err)
+	}
+
+	// Nil receiver safety on LatestFileWriter.
+	var nilWriter *LatestFileWriter
+	if nilWriter.Path() != "" {
+		t.Fatalf("nilWriter.Path() = %q", nilWriter.Path())
+	}
+	if err := nilWriter.CheckWritable(); err != nil {
+		t.Fatalf("nilWriter.CheckWritable() = %v", err)
+	}
+	if err := nilWriter.Save(1, []byte("x")); err != nil {
+		t.Fatalf("nilWriter.Save() = %v", err)
+	}
+
+	dir := t.TempDir()
+	// perm == 0 defaults to 0600.
+	pDefault := filepath.Join(dir, "nested", "default.json")
+	if err := WriteAtomic(pDefault, []byte(`{"ok":true}`), 0); err != nil {
+		t.Fatalf("WriteAtomic default perm failed: %v", err)
+	}
+	fi, err := os.Stat(pDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Fatalf("expected 0600 mode, got %04o", fi.Mode().Perm())
+	}
+
+	// Unversioned Save(0, ...) and Path().
+	unverPath := filepath.Join(dir, "unversioned.json")
+	w := NewLatestFileWriter(unverPath)
+	if w.Path() != unverPath {
+		t.Fatalf("Path() = %q, want %q", w.Path(), unverPath)
+	}
+	if err := w.Save(0, []byte(`{"mode":"unversioned"}`)); err != nil {
+		t.Fatalf("unversioned Save(0) failed: %v", err)
+	}
+	got, err := os.ReadFile(unverPath)
+	if err != nil || string(got) != `{"mode":"unversioned"}` {
+		t.Fatalf("unexpected unversioned payload: %q err=%v", string(got), err)
+	}
+
+	// Failed Rename cleans up its temp file without leaking artifacts.
+	renameFailDir := filepath.Join(dir, "rename-fail")
+	targetDir := filepath.Join(renameFailDir, "occupied")
+	if err := os.MkdirAll(filepath.Join(targetDir, "child"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteAtomic(targetDir, []byte("fail"), 0600); err == nil {
+		t.Fatal("expected WriteAtomic to fail when target is a non-empty directory")
+	}
+	entries, err := os.ReadDir(renameFailDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "occupied" {
+		t.Fatalf("WriteAtomic leaked temp file after rename failure: %v", entries)
+	}
+
+	// Parent path blocked by regular file fails MkdirAll.
+	blocker := filepath.Join(dir, "file-blocker")
+	if err := os.WriteFile(blocker, []byte("b"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteAtomic(filepath.Join(blocker, "child.json"), []byte("x"), 0600); err == nil {
+		t.Fatal("expected WriteAtomic to fail when parent is a regular file")
+	}
+}
+
+func TestWithFileLockSerializesCallersAndErrors(t *testing.T) {
+	// Empty lockPath runs fn directly and returns fn error.
+	sentinel := fmt.Errorf("direct-fn-err")
+	if err := WithFileLock("", func() error { return sentinel }); err != sentinel {
+		t.Fatalf("empty lockPath: got %v, want %v", err, sentinel)
+	}
+
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "state.lock")
 	var counter int
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -133,5 +232,23 @@ func TestWithFileLockSerializesCallers(t *testing.T) {
 	wg.Wait()
 	if counter != 8 {
 		t.Fatalf("expected 8 serialized executions, got %d", counter)
+	}
+
+	// Lock path is a directory -> OpenFile fails closed.
+	dirAsLock := filepath.Join(dir, "lock-dir")
+	if err := os.Mkdir(dirAsLock, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WithFileLock(dirAsLock, func() error { return nil }); err == nil {
+		t.Fatal("expected WithFileLock to reject directory as lock path")
+	}
+
+	// Parent of lock path is a regular file -> MkdirAll fails closed.
+	blocker := filepath.Join(dir, "not-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WithFileLock(filepath.Join(blocker, "s.lock"), func() error { return nil }); err == nil {
+		t.Fatal("expected WithFileLock to fail when parent is a regular file")
 	}
 }

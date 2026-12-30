@@ -35,7 +35,7 @@ WebRTC Gateway 以单一权威 Go 信令服务（`cmd/signal`）内嵌全部前�
 
 1. **反代必须透传原始 `Host`、WebSocket 与真实 IP**：
    - 使用 Nginx 终止 HTTPS 时保留 `proxy_set_header Host $http_host;`、使用 Caddy 非 443 端口时配置 `header_up Host {http.request.hostport}`，并完整透传 `X-Forwarded-For` 与 WebSocket `Upgrade` 头；
-   - 将反代网段加入 `-trusted-proxies`（通过 Docker `-p` 映射端口发布容器时，容器看到的来源 IP 为宿主机 Docker 网桥网关，须加入网桥 CIDR 如 `172.17.0.0/16`，`-client-ip-header` 与 `X-Forwarded-For` 才会生效，避免全部访客共用同一 IP 限流）；
+   - 将反代网段加入 `-trusted-proxies`（通过 Docker `-p` 映射端口发布容器时，容器看到的来源 IP 为宿主机 Docker Compose 网桥网关，默认分配自 `172.16.0.0/12` 池而非固定的 `172.17.0.0/16`，须加入网桥 CIDR 如 `172.16.0.0/12` 并可按 `docker network inspect` 精确收窄至网关 IP，`-client-ip-header` 与 `X-Forwarded-For` 才会生效，避免全部访客共用同一 IP 限流）；
    - 建议在反代开启 TLS 1.3 与混合后量子密钥交换（如 `X25519MLKEM768`），与内置 Go 1.26 TLS 保持一致的抗截获基线。
 2. **持久化密钥与绑定状态**：公网端配置 `bound_keys_file`（如 `/var/lib/webrtc-gateway/bound-keys.json`）防止重启后节点名被抢注；内网 Agent 持久化 `identity_key` 与 `state_file` 防止重启后浏览器提示密钥变更或已撤销的分享链接失效。
 3. **非特权端口、CLI 感知健康检查、Compose Profiles 与 `deploy/` 模板**：

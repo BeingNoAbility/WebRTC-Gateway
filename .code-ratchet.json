@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "sunsetVersion": "5.2.0",
+  "coreSecurityPackages": [
+    "pkg/protocol",
+    "pkg/mux",
+    "pkg/agent",
+    "pkg/proxy",
+    "pkg/signaling",
+    "pkg/state"
+  ],
+  "exemptions": {
+    "stateMachines": [
+      {
+        "file": "web/src/sw/html_injector.ts",
+        "func": "StreamingHtmlInjector.scanChunkForInsertGlobalOffset",
+        "maxSloc": 265,
+        "maxCog": 215,
+        "justification": "Single-pass 26-state WHATWG HTML5 streaming byte tokenizer; splitting across helper calls breaks tight byte-switch readability and hot-path latency."
+      }
+    ]
+  },
+  "files": {},
+  "functions": {},
+  "goLint": {},
+  "goCoverageFloors": {
+    "cmd/agent": 83,
+    "cmd/signal": 81,
+    "pkg/agent": 82,
+    "pkg/config": 86,
+    "pkg/mux": 84,
+    "pkg/protocol": 96,
+    "pkg/proxy": 84,
+    "pkg/signaling": 87,
+    "pkg/state": 92
+  }
+}

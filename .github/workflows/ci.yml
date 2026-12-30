@@ -35,12 +35,14 @@ jobs:
         run: |
           node scripts/verify-release-hygiene.mjs
           node --test test/hygiene/release_hygiene.test.mjs
+          shellcheck scripts/gate.sh scripts/docker-healthcheck.sh scripts/git-hooks/pre-commit scripts/git-hooks/pre-push
 
-      - name: Build Web Frontend & Audit Dependencies
+      - name: Build Web Frontend, Lint & Audit Dependencies
         working-directory: ./web
         run: |
           npm ci
           npm audit --audit-level=high
+          npm run lint
           npm run build
 
       - name: Run Web & Go Signaling Conformance Tests
@@ -55,7 +57,7 @@ jobs:
           npm --prefix docs run docs:lint
           npm --prefix docs run docs:build
 
-      - name: Check Go Formatting & Static Analysis
+      - name: Check Go Formatting & govulncheck
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -63,17 +65,22 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-          go vet ./...
-          go vet -tags embedweb ./...
-          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
-          "$(go env GOPATH)/bin/staticcheck" ./...
           "$(go env GOPATH)/bin/govulncheck" ./...
-          "$(go env GOPATH)/bin/gosec" ./...
 
-      - name: Run Go Unit & Integration Tests (-race, embedded web)
-        run: go test -v -race -short -tags embedweb ./...
+      - name: Run golangci-lint v2 (A-tier Hard Gate)
+        uses: golangci/golangci-lint-action@cc093231b8ee9ab1ca0dcfd8cd421bed99bc4d2d # v10
+        with:
+          version: v2.16.0
+          args: --config .golangci.yml
+
+      - name: Run Go Unit & Integration Tests (-race -shuffle=on, embedded web)
+        run: go test -v -race -short -shuffle=on -tags embedweb -coverprofile=/tmp/go-cover.out ./...
+
+      - name: Verify Code Budget, Complexity & Coverage Ratchet
+        run: |
+          node scripts/check-code-ratchet.mjs --go-coverprofile /tmp/go-cover.out --strict-go-lint
+          node --test test/hygiene/code_ratchet.test.mjs
 
       - name: Run Go Fuzz Smoke Tests
         run: |
@@ -116,7 +123,7 @@ jobs:
         env:
           AGENT_BIN: ${{ github.workspace }}/bin/agent
           SIGNAL_BIN: ${{ github.workspace }}/bin/signal
-        run: node --test test/docs/config_generator.test.mjs
+        run: node --test test/docs/*.test.mjs
 
       - name: Run Chrome CDP Browser E2E Suites (Embedded DistFS)
         timeout-minutes: 5
@@ -124,6 +131,61 @@ jobs:
           AGENT_BIN: ${{ github.workspace }}/bin/agent
           SIGNAL_BIN: ${{ github.workspace }}/bin/signal
         run: node --test --test-timeout=120000 test/e2e/browser_suite.test.mjs
+
+  cross-engine-smoke:
+    name: Cross-Engine Smoke (Chromium + Firefox + WebKit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Agent & Embedded Signal Binaries
+        run: make build
+
+      - name: Install Playwright Core (isolated in /tmp/pw)
+        run: |
+          mkdir -p /tmp/pw
+          npm --prefix /tmp/pw install --no-save playwright-core@1.66.1
+
+      - name: Cache Playwright Browsers
+        id: pw-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-1.66.1
+
+      - name: Install Playwright Browsers & OS Dependencies
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            /tmp/pw/node_modules/.bin/playwright-core install-deps chromium firefox webkit
+          else
+            /tmp/pw/node_modules/.bin/playwright-core install --with-deps chromium firefox webkit
+          fi
+
+      - name: Run 3-Engine Playwright Smoke & Phase 1 Regression Suites
+        timeout-minutes: 5
+        env:
+          PLAYWRIGHT_CORE_PATH: /tmp/pw/node_modules/playwright-core
+          REQUIRE_CROSS_ENGINE: '1'
+          AGENT_BIN: ${{ github.workspace }}/bin/agent
+          SIGNAL_BIN: ${{ github.workspace }}/bin/signal
+        run: node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs test/e2e/phase1_cross_engine.test.mjs
 
   cross-compile:
     name: Cross-Compile Release Targets
@@ -207,6 +269,12 @@ jobs:
         id: repo_vars
         run: echo "version=v$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
 
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -218,6 +286,17 @@ jobs:
           platforms: linux/amd64
           build-args: |
             VERSION=${{ steps.repo_vars.outputs.version }}
+          load: true
           push: false
+          tags: local-ci/${{ matrix.service }}:test
           cache-from: type=gha,scope=ci-${{ matrix.service }}
           cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=ci-{0}', matrix.service) || '' }}
+
+      - name: Scan Container Binary with govulncheck (-mode=binary)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          BIN_TMP="$(mktemp /tmp/container-bin.XXXXXX)"
+          CID="$(docker create "local-ci/${{ matrix.service }}:test")"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; rm -f "$BIN_TMP"' EXIT
+          docker cp "${CID}:/app/${{ matrix.service }}" "$BIN_TMP"
+          "$(go env GOPATH)/bin/govulncheck" -mode=binary "$BIN_TMP"

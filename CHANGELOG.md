@@ -8,6 +8,20 @@ Pre-release versions (tags containing `-`, such as `v5.0.0-alpha.3`) are publish
 
 ## [Unreleased]
 
+## [v5.1.1] - 2026-12-30
+
+### Added
+- **Strict Code Quality Gates, Anti-Regression CI & Zero-Debt Code Ratchet**: Added `.code-ratchet.json` and `scripts/check-code-ratchet.mjs` enforcing file/function SLOC, cognitive complexity, `golangci-lint` v2 debt, and `>= 80%` core security package coverage with a hard `v5.2.0` sunset fuse; enabled A+B-tier Go linters in `.golangci.yml`, type-aware `oxlint` and stricter `tsconfig*.json` checks, `govulncheck` container binary scans, and Signal Spy 3-engine zero-leak Playwright regression suites.
+
+### Changed
+- **Full Pre-`v5.2.0` Zero-Debt Modular Decomposition & Coverage Uplift**: Retired all tracked pre-`v5.2.0` ratchet debt (`files=0, functions=0, goLint=0`, `TD-DOCS-01`, `TD-FE-02/03/04`) by decomposing `ConfigGenerator.vue`, `generator.mjs`, `pkg/{signaling,proxy,agent,mux,protocol,config}`, `web/src/{portal,sw,patch,protocol}`, and legacy test monoliths while lifting all 6 core security Go packages above `80%` coverage.
+- **Interactive Config Generator TLS/Compose Parity & Bilingual Boundary Docs**: Made Nginx `separateCerts` certificate inputs default-blank with placeholder examples (WYSIWYG output matching user input), added `healthcheck` and `json-file` log rotation to generated Compose snippets, added separate TLS certificate inputs and systemd/proxy/TURN validation parity, and synchronized bilingual `browser-compatibility.md`, `troubleshooting.md`, `security.md`, and `file-server.md` documentation (native PDF `<iframe sandbox>` plugin boundary, two-stage bare sandbox `404` vs. SW-active `403`, and `-file-inline-active` directory index CSP).
+
+### Fixed
+- **Zero-Data-Relay Browser Patch Hardening (`sendBeacon`, `about:srcdoc`, `no-referrer`, Meta CSP, ESM Worker & Cookie/WS Edge Cases)**: Patched `navigator.sendBeacon` across Window and child iframes so payloads stay inside the encrypted tunnel with zero signaling leaks; added a pre-parse `MutationObserver` bridge in `child_iframe_dom.ts` / `child_iframe_patch.ts` fixing Firefox `about:srcdoc` `fetch` leaks and Cookie sync; preserved `no-referrer` same-origin form POSTs and bilingual `403` cards; injected gateway `<script>` strictly before `<meta http-equiv="Content-Security-Policy">`; hardened Worker CSP, ESM Worker `XMLHttpRequest`/`EventSource`, WebSocket/`cookieStore` edge cases, and `USVString` TOCTOU handling.
+- **Multi-Tab Session Sharing, Cross-Iframe SmartPill Drag, Honest TURN Relay Status & Portal UX**: Added pure-memory Portal-origin `BroadcastChannel` cookie-resume sharing (`cookie_resume_bus.ts`, `owner`/`public` only, zero `localStorage`, cleared on Reset Sandbox) fixing multi-tab `HttpOnly` session `401` errors; fixed fast dragging from the 31 px SmartPill or 28×28 minimized dot across cross-origin OOPIF iframes by applying `p2p-hud-dragging` immediately on `pointerdown` and tracking drag via `window` listeners with guaranteed cleanup; switched the collapsed SmartPill status live to `已加密中继` / `Connected (Relay)` when traversing a TURN relay; persisted HUD coordinates and `minimized` mode (never `hidden`), added single-tab `sessionStorage` F5 deep-link recovery (`tab_path_store.ts`), prevented mobile fingerprint label wraps, collapsed drawers cleanly before opening modals with WAI-ARIA focus return, and unified single-banner error/COI layouts with capability reopen guidance.
+- **Protocol, Crypto, Proxy & Operations Hardening**: Tightened ICE/TURN RFC 7064/7065 URI validation, Ed25519 small-order torsion and canonical Base64URL checks, `p2pctrl` `OnClose` teardown, RFC 8841 default `max-message-size`, Go signaling/agent Fail-Closed boundaries, RFC 6265 §5.2 `Set-Cookie` parsing, Docker Compose bridge subnet coverage in `trusted_proxies`, release gating on `build-docker`, `slog.Info` confirmation on successful TLS certificate hot-reload, and sanitized `jti` output on `stderr` from `agent -mint-link`.
+
 ## [v5.1.0] - 2026-12-19
 
 ### Added

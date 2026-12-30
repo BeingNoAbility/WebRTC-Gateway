@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -49,11 +51,17 @@ func runAgentHealthCheck(probeURL string) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Get(probeURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil) // #nosec G704 -- operator-configured local health probe URL
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	resp, err := client.Do(req) // #nosec G704 -- operator-configured local health probe URL with redirects disabled
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -89,6 +97,10 @@ func formatShareLink(portalURL, nodeID, pkHash, tok, pathPrefix string) (link st
 }
 
 func runMintLink(cfg *agentConfig, normNodeID string, identity *agent.Identity, mintDur time.Duration, normMintPath string) error {
+	return runMintLinkWithIO(cfg, normNodeID, identity, mintDur, normMintPath, os.Stdout, os.Stderr)
+}
+
+func runMintLinkWithIO(cfg *agentConfig, normNodeID string, identity *agent.Identity, mintDur time.Duration, normMintPath string, stdout, stderr io.Writer) error {
 	var jtiBuf [12]byte
 	if _, err := rand.Read(jtiBuf[:]); err != nil {
 		return fmt.Errorf("CSPRNG failure generating capability JTI: %w", err)
@@ -122,14 +134,24 @@ func runMintLink(cfg *agentConfig, normNodeID string, identity *agent.Identity, 
 	}
 	shareLink, usedPlaceholder := formatShareLink(cfg.portalURL, normNodeID, identity.PKHash(), tok, payload.PathPrefix)
 	if usedPlaceholder {
-		fmt.Fprintln(os.Stderr, "[Agent] WARNING: -portal-url is not set; using placeholder https://portal.example.com (pass -portal-url with your Portal origin)")
+		_, _ = fmt.Fprintln(stderr, "[Agent] WARNING: -portal-url is not set; using placeholder https://portal.example.com (pass -portal-url with your Portal origin)")
 	}
-	fmt.Println(shareLink)
+	pathDisplay := payload.PathPrefix
+	if pathDisplay == "" {
+		pathDisplay = "/"
+	}
+	_, _ = fmt.Fprintf(stderr, "[Agent] minted capability jti=%s expires=%s readonly=%t path=%s\n",
+		payload.JTI,
+		time.Unix(payload.Exp, 0).UTC().Format(time.RFC3339),
+		payload.Readonly,
+		pathDisplay,
+	)
+	_, _ = fmt.Fprintln(stdout, shareLink)
 	return nil
 }
 
 func runRevokeCap(statePath, jti string, stdout, stderr io.Writer) error {
-	_, statErr := os.Stat(statePath)
+	_, statErr := os.Stat(filepath.Clean(statePath)) // #nosec G703 -- operator-configured capability state file path
 	stateExisted := statErr == nil
 	capStore, serr := agent.NewCapabilityStoreWithFile(statePath)
 	if serr != nil {
@@ -141,10 +163,10 @@ func runRevokeCap(statePath, jti string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("revoke capability %q failed: %w", jti, rerr)
 	}
 	if !stateExisted {
-		fmt.Fprintf(stderr, "[Agent] WARNING: capability state file %q did not exist and was newly created; verify -id / -identity-key / -state-file matches the running Agent\n", statePath)
+		_, _ = fmt.Fprintf(stderr, "[Agent] WARNING: capability state file %q did not exist and was newly created; verify -id / -identity-key / -state-file matches the running Agent\n", statePath)
 	} else if !knownRecord && !alreadyRevoked {
-		fmt.Fprintf(stderr, "[Agent] WARNING: capability %q was not found in %q (offline revocation tombstone recorded; verify JTI and -id / -state-file)\n", jti, statePath)
+		_, _ = fmt.Fprintf(stderr, "[Agent] WARNING: capability %q was not found in %q (offline revocation tombstone recorded; verify JTI and -id / -state-file)\n", jti, statePath)
 	}
-	fmt.Fprintf(stdout, "revoked %s (state: %s)\n", jti, statePath)
+	_, _ = fmt.Fprintf(stdout, "revoked %s (state: %s)\n", jti, statePath)
 	return nil
 }

@@ -10,27 +10,18 @@
 
 ---
 
-## Track A：`v5.2+` 前端按需拆解与类型卫生
+## Track A：`v5.2+` 前端按需类型契约与辅助收口
 
-> 目标：在**零协议变更、零行为回归**前提下，将剩余前端单文件拆解与辅助类型收口延后至 `v5.2+` 触及对应模块时按需进行（`fetch_router.ts` 拆解与路径级 CSP 改写、`PortalController` / `SandboxMountManager` 与核心单测、以及按领域拆分的前端/E2E/移动端无障碍测试均已于 `v5.1` 完成）。
+> 背景：`< v5.2.0` 前端与配置生成器全部棘轮债（`TD-DOCS-01`、`TD-FE-02`、`TD-FE-03`、`TD-FE-04` 及 8 个历史巨型 JS 测试文件）已清零（`.code-ratchet.json` `files=0, functions=0, goLint=0`）；以下低优先级整理保留至 `v5.2+` 按需收口。
 
-### 1. 前端单文件按需拆解
-
-- **`TD-FE-02`（延后 / 按需 `v5.2+`）拆解 `web/src/sw/session_registry.ts`（约 1,950 行）**：按需抽离 `enter_nonce_store.ts`、`download_token_store.ts`、`child_nav_queue.ts` 与 `client_pruner.ts`，统一泛型有界 TTL 集合淘汰逻辑。
-- **`TD-FE-03`（延后 / 按需 `v5.2+`）拆解补丁单文件（`object_embed_patch.ts`、`cookie_patch.ts`、`child_iframe_patch.ts`、`nav_patch.ts`）**：在触及对应模块的功能或缺陷修复时顺势按关注点拆出子模块（MIME/CSP 白名单、W3C CookieStore Polyfill、`ChildRealmBridge` 类与下载/表单/Worker 子补丁）。
-- **`TD-FE-04`（延后 / 按需 `v5.2+`）拆解 `portal/core/bridge.ts`、`sw/stream_bridge.ts` 与 `portal/ui/modals.ts`**：在触及对应模块时按需拆出 `http_bridge.ts` / `ws_bridge.ts`、`request_body.ts` 与独立弹窗视图模块。
-
-### 2. 剩余类型契约与辅助收口
-
-- **`TD-FE-06`（延后 / 按需 `v5.2+`）收口剩余前端重复工具与 `RealmWindow` 类型**：在 `shared/csp.ts`、`env.d.ts`、`GATEWAY_INTERNAL_HEADERS`、Cookie 路径卫生与核心 IPC 联合类型落地后，剩余项（`MessageChannel` 带超时 RPC 封装、属性描述符保存恢复、`setIdlHandler` 与 `RealmWindow` 类型消除剩余 `as unknown as` 强转）随热点模块拆解顺势收口。
+- **`TD-FE-06`（延后 / 按需 `v5.2+`）收口剩余前端重复工具与 `RealmWindow` 类型**：在 `shared/csp.ts`、`env.d.ts`、`GATEWAY_INTERNAL_HEADERS`、Cookie 路径卫生与核心 IPC 联合类型落地后，剩余项（`MessageChannel` 带超时 RPC 封装、属性描述符保存恢复、`setIdlHandler` 与 `RealmWindow` 类型消除剩余 `as unknown as` 强转）随热点模块迭代顺势收口。
 
 ---
 
-## Track B：`v5.2+` Go 后端按需拆解与解耦
+## Track B：`v5.2+` Go 后端按需解耦
 
-> 目标：在保持 `pkg/` 无环 DAG 与既有锁序不变量的前提下，将低收益外观拆分顺延至 `v5.2+` 按需进行（`cmd/` 入口拆解、守护进程契约、`log/slog` 结构化日志与扩展 Prometheus 指标已于 `v5.1` Wave 2 完成）。
+> 背景：`< v5.2.0` Go 后端棘轮债（超限文件/函数、B 类 lint 与 6 个核心安全包 `>= 80%` 覆盖率）已清零并合入 `.golangci.yml`；以下低收益解耦项保留至 `v5.2+` 按需推进。
 
-- **`TD-GO-02`（延后 / 按需 `v5.2+`）拆解 `pkg/proxy/` 高复杂度文件**：按需将 `ws_proxy.go` 中的 `HandleStream` 重构为 `wsBridge` 方法组、拆解 `http_proxy.go` 请求准备与编码协商、按关注点拆分 `policy.go` 并将 `SessionCookieManager` 独立为 `cookie_sessions.go`。
 - **`TD-GO-03`（延后 / 按需 `v5.2+`）解除 `pkg/agent` / `cmd/agent` 对 `pkg/signaling` HTTP 服务包的耦合**：在 `AuthLockoutTable` 显式 `*Key` 方法修复后，择机将共享线 DTO、转录辅助函数、`AuthLockoutTable`、`RateLimitKey` 与 `IsLoopbackBindAddr` 下沉至轻量共享包（如 `pkg/sigproto`），避免 Agent 二进制链接信令 HTTP 服务与前端资产预渲染器；顺带合并 `CapabilityStore.Track` 与 `applyRevokeAndPersist` 重复锁盘流程并清理过时 `V7` / `p2pws` / `WS_CONT` 注释。
 
 ---
@@ -39,7 +30,7 @@
 
 - **`TD-SEC-01`（触发条件：`pion/webrtc/v5` 正式 GA）P2P 数据面升级至 DTLS 1.3 与混合后量子密钥交换**：升级 `go.mod` 至 `pion/webrtc/v5`（引入 `pion/dtls/v4`），在保持线协议零变更、前端零改动及向后兼容 DTLS 1.2 自动回退的前提下，与现代浏览器协商 **DTLS 1.3 + 混合 `X25519MLKEM768`**，消除数据面“先截获、后解密（HNDL）”暴露面；补充 Chrome CDP E2E 与 `coturn` 中继场景测试，验证较大后量子握手分片在受限 MTU 下的建联稳定性，并新增 DTLS 协商版本监控指标（保持 Go 默认混合 ML-KEM `CurvePreferences` 不被覆写）。
 - **`TD-COMPAT-02`（延后 / 按需 `v5.2+`）P2PMux 响应 Cookie TLV 扩展 `SameSite` 标志位**：当前 V8 响应 Cookie TLV `opFlags` 仅保留 `Secure`/`HttpOnly` 标志位，导致浏览器侧 `window.cookieStore.getAll()` 对服务端下发条目统一默认显示 `sameSite: 'lax'`（Go `ProxyCookieJar` 侧已严格按上游真实 `SameSite` 规则执行）；在后续线协议演进时利用保留位透传 `Strict`/`Lax`/`None` 状态。
-- **`TD-COMPAT-04`（延后 / 按需 `v5.2+`）动态 `about:blank` / `about:srcdoc` 子帧 `<form>` 与 `<a>` 导航补丁覆盖**：涉及模块 `web/src/patch/child_iframe_patch.ts` 与 `web/src/patch/nav_patch.ts`；在后续按需拆解 `child_iframe_patch.ts`（`TD-FE-03`）时，将跨 Realm 桥接从脚本请求/Worker/Cookie 扩展至动态 `about:blank` / `about:srcdoc` 子帧内的 `<form>`、`<a>` 与 `window.open` 防泄密与目标分类逻辑，并补齐三引擎回归测试。
+- **`TD-COMPAT-04`（延后 / 按需 `v5.2+`）动态 `about:blank` / `about:srcdoc` 子帧 `<form>` 与 `<a>` 导航补丁覆盖**：涉及模块 `web/src/patch/child_iframe_patch.ts` 与 `web/src/patch/nav_patch.ts`；在后续演进中将跨 Realm 桥接从脚本请求/Worker/Cookie 扩展至动态 `about:blank` / `about:srcdoc` 子帧内的 `<form>`、`<a>` 与 `window.open` 防泄密与目标分类逻辑，并补齐三引擎回归测试。
 
 ---
 

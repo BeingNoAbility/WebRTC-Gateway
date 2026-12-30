@@ -20,7 +20,7 @@ build-signal: build-web
 build: build-agent build-signal
 
 test-go: build-web
-	go test -race -short -tags embedweb ./...
+	go test -race -short -shuffle=on -tags embedweb ./...
 
 test-web: build-web
 	npm --prefix web test
@@ -36,7 +36,11 @@ test-e2e: build
 lint:
 	@unformatted="$$(gofmt -l .)"; if [ -n "$$unformatted" ]; then echo "Files not gofmt formatted:"; echo "$$unformatted"; exit 1; fi
 	go vet ./...
+	[ -d web/node_modules ] || npm --prefix web ci
+	[ -d docs/node_modules ] || npm --prefix docs ci
+	npm --prefix web run lint
 	node scripts/verify-release-hygiene.mjs
+	node scripts/check-code-ratchet.mjs
 	npm --prefix docs run docs:lint
 
 clean:

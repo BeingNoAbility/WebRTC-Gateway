@@ -158,160 +158,156 @@ func (a *Agent) handleControlFrame(sess *VisitorSession, f *protocol.Frame) {
 	}
 }
 
-func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
-	now := time.Now()
+type dtlsAuthSnapshot struct {
+	clientIP     string
+	visitorFP    string
+	agentFP      string
+	visitorNonce string
+	agentNonce   string
+	spakeSess    *SPAKE2PVerifierSession
+}
+
+type dtlsAuthOutcome struct {
+	role         string
+	capScope     *proxy.CapabilityScope
+	capJTI       string
+	capExp       int64
+	confirmVB64  string
+	cookiePrefix string
+	rejectCode   string
+	rejectMsg    string
+	retryAfter   int
+}
+
+type authRejectEnvelope struct {
+	OK            bool   `json:"ok"`
+	Code          string `json:"code"`
+	Error         string `json:"error"`
+	RetryAfterSec int    `json:"retry_after_sec"`
+}
+
+func (a *Agent) latchDTLSAuthAttempt(sess *VisitorSession) (dtlsAuthSnapshot, bool) {
 	sess.mu.Lock()
 	// Single auth attempt per connection MUST be latched BEFORE json.Unmarshal so malformed JSON
 	// cannot be replayed during the 150ms rejection window!
 	// Also Fail-Closed if AUTH_RESPONSE raced ahead of DTLS cert FP verification (`!challengeReady`).
 	if sess.state != StateHandshaking || sess.authAttempt || sess.mux == nil {
 		sess.mu.Unlock()
-		return
+		return dtlsAuthSnapshot{}, false
 	}
 	if !sess.challengeReady {
 		sess.authAttempt = true
 		sess.mu.Unlock()
 		go a.closeSession(sess)
-		return
+		return dtlsAuthSnapshot{}, false
 	}
 	sess.authAttempt = true
-	clientIP := sess.clientIP
-	visitorFP := sess.visitorFP
-	agentFP := sess.agentFP
-	visitorNonce := sess.visitorNonce
-	agentNonce := sess.agentNonce
-	spakeSess := sess.spakeSess
+	snap := dtlsAuthSnapshot{
+		clientIP:     sess.clientIP,
+		visitorFP:    sess.visitorFP,
+		agentFP:      sess.agentFP,
+		visitorNonce: sess.visitorNonce,
+		agentNonce:   sess.agentNonce,
+		spakeSess:    sess.spakeSess,
+	}
 	sess.spakeSess = nil // Single-use SPAKE2+ verifier session!
 	sess.mu.Unlock()
+	return snap, true
+}
 
-	var req authResponseEnvelope
-	if err := json.Unmarshal(raw, &req); err != nil {
-		a.rejectDTLSAuth(sess, "INVALID_AUTH", "malformed auth response", 0)
-		return
+func (a *Agent) evalSPAKE2PAuth(req authResponseEnvelope, snap dtlsAuthSnapshot, now time.Time) (dtlsAuthOutcome, bool) {
+	if a.spakeVerifier == nil || snap.spakeSess == nil {
+		a.authLimiter.RecordFailure(snap.clientIP, now)
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{rejectCode: "AUTH_UNAVAILABLE", rejectMsg: "owner password authentication not configured"}, false
 	}
-
-	// Reload capability store from disk OUTSIDE authLimiter.LockKey(clientIP) so disk I/O
-	// never holds the per-IP auth mutex.
-	if req.Method == "cap" {
-		a.capStore.MaybeReload()
+	shareP, err1 := decodeStrictBase64URL(req.ShareP)
+	confirmP, err2 := decodeStrictBase64URL(req.ConfirmP)
+	if err1 != nil || err2 != nil {
+		a.authLimiter.RecordFailure(snap.clientIP, now)
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{rejectCode: "AUTH_FAILED", rejectMsg: "malformed SPAKE2+ parameters"}, false
 	}
-
-	type authOutcome struct {
-		role         string
-		capScope     *proxy.CapabilityScope
-		capJTI       string
-		capExp       int64
-		confirmVB64  string
-		cookiePrefix string
-		rejectCode   string
-		rejectMsg    string
-		retryAfter   int
+	ctxBytes, ctxErr := BuildSPAKE2PContext(
+		a.cfg.NodeID, snap.visitorFP, snap.agentFP, a.cfg.Identity.PublicKeyBase64(), snap.visitorNonce, snap.agentNonce,
+	)
+	if ctxErr != nil {
+		a.authLimiter.RecordFailure(snap.clientIP, now)
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{rejectCode: "AUTH_FAILED", rejectMsg: "invalid SPAKE2+ context"}, false
 	}
+	confirmV, _, err := snap.spakeSess.Finish(ctxBytes, shareP, confirmP)
+	if err != nil {
+		a.authLimiter.RecordFailure(snap.clientIP, now)
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{rejectCode: "AUTH_FAILED", rejectMsg: "invalid access password"}, false
+	}
+	return dtlsAuthOutcome{
+		confirmVB64:  base64.RawURLEncoding.EncodeToString(confirmV),
+		role:         "owner",
+		cookiePrefix: "owner",
+	}, true
+}
 
+func (a *Agent) evalCapAuth(req authResponseEnvelope, clientIP string, now time.Time) dtlsAuthOutcome {
+	p, err := a.cfg.Identity.VerifyCapability(req.CapToken, a.cfg.NodeID, now)
+	if err != nil {
+		a.authLimiter.RecordFailure(clientIP, now)
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{rejectCode: "CAP_INVALID", rejectMsg: err.Error()}
+	}
+	if !a.capStore.AcquireConn(p) {
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{rejectCode: "CAP_REVOKED_OR_FULL", rejectMsg: "capability token revoked or connection limit reached"}
+	}
+	return dtlsAuthOutcome{
+		role:         "capability",
+		capJTI:       p.JTI,
+		capExp:       p.Exp,
+		capScope:     &proxy.CapabilityScope{PathPrefix: p.PathPrefix, Readonly: p.Readonly},
+		cookiePrefix: "cap:" + p.JTI,
+	}
+}
+
+func (a *Agent) evaluateDTLSAuth(req authResponseEnvelope, snap dtlsAuthSnapshot, now time.Time) dtlsAuthOutcome {
 	// Serialize auth attempts per IP bucket to eliminate concurrent multi-session brute-force windows.
-	outcome := func() authOutcome {
-		unlockIP := a.authLimiter.LockKey(clientIP)
-		defer unlockIP()
+	unlockIP := a.authLimiter.LockKey(snap.clientIP)
+	defer unlockIP()
 
-		if allowed, retryAfter := a.authLimiter.Allow(clientIP, now); !allowed {
-			a.metrics.AuthFailureTotal.Add(1)
-			return authOutcome{
-				rejectCode: "RATE_LIMITED",
-				rejectMsg:  "too many failed authentication attempts",
-				retryAfter: int(retryAfter.Seconds()) + 1,
-			}
+	if allowed, retryAfter := a.authLimiter.Allow(snap.clientIP, now); !allowed {
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{
+			rejectCode: "RATE_LIMITED",
+			rejectMsg:  "too many failed authentication attempts",
+			retryAfter: int(retryAfter.Seconds()) + 1,
 		}
+	}
 
-		var out authOutcome
-		resetOwnerLimiter := false
-
-		switch req.Method {
-		case "public":
-			if !a.cfg.AllowPublic || a.spakeVerifier != nil {
-				a.authLimiter.RecordFailure(clientIP, now)
-				a.metrics.AuthFailureTotal.Add(1)
-				return authOutcome{rejectCode: "AUTH_REQUIRED", rejectMsg: "public access is disabled on this node"}
-			}
-			out.role = "public"
-			out.cookiePrefix = "public"
-
-		case "spake2p":
-			if a.spakeVerifier == nil || spakeSess == nil {
-				a.authLimiter.RecordFailure(clientIP, now)
-				a.metrics.AuthFailureTotal.Add(1)
-				return authOutcome{rejectCode: "AUTH_UNAVAILABLE", rejectMsg: "owner password authentication not configured"}
-			}
-			shareP, err1 := decodeStrictBase64URL(req.ShareP)
-			confirmP, err2 := decodeStrictBase64URL(req.ConfirmP)
-			if err1 != nil || err2 != nil {
-				a.authLimiter.RecordFailure(clientIP, now)
-				a.metrics.AuthFailureTotal.Add(1)
-				return authOutcome{rejectCode: "AUTH_FAILED", rejectMsg: "malformed SPAKE2+ parameters"}
-			}
-			ctxBytes, ctxErr := BuildSPAKE2PContext(
-				a.cfg.NodeID, visitorFP, agentFP, a.cfg.Identity.PublicKeyBase64(), visitorNonce, agentNonce,
-			)
-			if ctxErr != nil {
-				a.authLimiter.RecordFailure(clientIP, now)
-				a.metrics.AuthFailureTotal.Add(1)
-				return authOutcome{rejectCode: "AUTH_FAILED", rejectMsg: "invalid SPAKE2+ context"}
-			}
-			confirmV, _, err := spakeSess.Finish(ctxBytes, shareP, confirmP)
-			if err != nil {
-				a.authLimiter.RecordFailure(clientIP, now)
-				a.metrics.AuthFailureTotal.Add(1)
-				return authOutcome{rejectCode: "AUTH_FAILED", rejectMsg: "invalid access password"}
-			}
-			out.confirmVB64 = base64.RawURLEncoding.EncodeToString(confirmV)
-			out.role = "owner"
-			out.cookiePrefix = "owner"
-			resetOwnerLimiter = true
-
-		case "cap":
-			p, err := a.cfg.Identity.VerifyCapability(req.CapToken, a.cfg.NodeID, now)
-			if err != nil {
-				a.authLimiter.RecordFailure(clientIP, now)
-				a.metrics.AuthFailureTotal.Add(1)
-				return authOutcome{rejectCode: "CAP_INVALID", rejectMsg: err.Error()}
-			}
-			if !a.capStore.AcquireConn(p) {
-				a.metrics.AuthFailureTotal.Add(1)
-				return authOutcome{rejectCode: "CAP_REVOKED_OR_FULL", rejectMsg: "capability token revoked or connection limit reached"}
-			}
-			out.role = "capability"
-			out.capJTI = p.JTI
-			out.capExp = p.Exp
-			out.capScope = &proxy.CapabilityScope{
-				PathPrefix: p.PathPrefix,
-				Readonly:   p.Readonly,
-			}
-			out.cookiePrefix = "cap:" + p.JTI
-
-		default:
-			a.authLimiter.RecordFailure(clientIP, now)
+	switch req.Method {
+	case "public":
+		if !a.cfg.AllowPublic || a.spakeVerifier != nil {
+			a.authLimiter.RecordFailure(snap.clientIP, now)
 			a.metrics.AuthFailureTotal.Add(1)
-			return authOutcome{rejectCode: "UNSUPPORTED_AUTH_METHOD", rejectMsg: "unsupported auth method"}
+			return dtlsAuthOutcome{rejectCode: "AUTH_REQUIRED", rejectMsg: "public access is disabled on this node"}
 		}
-
-		if resetOwnerLimiter {
-			a.authLimiter.Reset(clientIP)
+		return dtlsAuthOutcome{role: "public", cookiePrefix: "public"}
+	case "spake2p":
+		out, ok := a.evalSPAKE2PAuth(req, snap, now)
+		if ok {
+			a.authLimiter.Reset(snap.clientIP)
 		}
 		return out
-	}()
-
-	if outcome.rejectCode != "" {
-		a.rejectDTLSAuth(sess, outcome.rejectCode, outcome.rejectMsg, outcome.retryAfter)
-		return
+	case "cap":
+		return a.evalCapAuth(req, snap.clientIP, now)
+	default:
+		a.authLimiter.RecordFailure(snap.clientIP, now)
+		a.metrics.AuthFailureTotal.Add(1)
+		return dtlsAuthOutcome{rejectCode: "UNSUPPORTED_AUTH_METHOD", rejectMsg: "unsupported auth method"}
 	}
+}
 
-	role := outcome.role
-	capScope := outcome.capScope
-	capJTI := outcome.capJTI
-	capExp := outcome.capExp
-	confirmVB64 := outcome.confirmVB64
-	cookiePrefix := outcome.cookiePrefix
-
-	cookieKey, resumeTok, jar := a.cookieMgr.AcquireOrMint(cookiePrefix, req.CookieResumeToken)
+func (a *Agent) commitDTLSAuth(sess *VisitorSession, out dtlsAuthOutcome, clientIP, cookieResumeToken string) (*mux.Mux, *proxy.ProxyCookieJar, string, bool) {
+	cookieKey, resumeTok, jar := a.cookieMgr.AcquireOrMint(out.cookiePrefix, cookieResumeToken)
 
 	// STRICT LOCK ORDER: a.sessMu -> sess.mu.
 	// Re-check !IsRevoked(capJTI) atomically right before committing StateAuthenticated
@@ -321,31 +317,31 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 	if sess.state != StateHandshaking {
 		sess.mu.Unlock()
 		a.sessMu.Unlock()
-		if capJTI != "" {
-			a.capStore.ReleaseConn(capJTI)
+		if out.capJTI != "" {
+			a.capStore.ReleaseConn(out.capJTI)
 		}
 		a.cookieMgr.Release(cookieKey)
-		return
+		return nil, nil, "", false
 	}
-	if capJTI != "" && a.capStore.IsRevoked(capJTI) {
+	if out.capJTI != "" && a.capStore.IsRevoked(out.capJTI) {
 		sess.mu.Unlock()
 		a.sessMu.Unlock()
-		a.capStore.ReleaseConn(capJTI)
+		a.capStore.ReleaseConn(out.capJTI)
 		a.cookieMgr.DeleteByPrefix(cookieKey)
 		a.metrics.AuthFailureTotal.Add(1)
 		a.rejectDTLSAuth(sess, "CAP_REVOKED_OR_FULL", "capability token revoked", 0)
-		return
+		return nil, nil, "", false
 	}
 	if sess.unauthTimer != nil {
 		sess.unauthTimer.Stop()
 		sess.unauthTimer = nil
 	}
 	sess.state = StateAuthenticated
-	sess.role = role
+	sess.role = out.role
 	sess.authAt = time.Now()
-	sess.capScope = capScope
-	sess.capJTI = capJTI
-	sess.capExp = capExp
+	sess.capScope = out.capScope
+	sess.capJTI = out.capJTI
+	sess.capExp = out.capExp
 	sess.cookieKey = cookieKey
 	sess.cookieJar = jar
 	sess.authDone.Store(true)
@@ -359,6 +355,11 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 
 	a.metrics.ActiveSessions.Add(1)
 	a.metrics.AuthSuccessTotal.Add(1)
+	logVisitorConnected(sigID, clientIP, out.role, out.capJTI)
+	return m, jar, resumeTok, true
+}
+
+func logVisitorConnected(sigID, clientIP, role, capJTI string) {
 	if capJTI != "" {
 		slog.Info("Visitor connected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
 			"component", "agent",
@@ -367,18 +368,49 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 			"role", role,
 			"jti", sanitizeLogField(capJTI),
 		)
-	} else {
-		slog.Info("Visitor connected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
-			"component", "agent",
-			"session", sanitizeLogField(sigID),
-			"remote", sanitizeLogField(clientIP),
-			"role", role,
-		)
+		return
+	}
+	slog.Info("Visitor connected", // #nosec G706 -- fields sanitized to printable non-whitespace ASCII without CR/LF
+		"component", "agent",
+		"session", sanitizeLogField(sigID),
+		"remote", sanitizeLogField(clientIP),
+		"role", role,
+	)
+}
+
+func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
+	now := time.Now()
+	snap, ok := a.latchDTLSAuthAttempt(sess)
+	if !ok {
+		return
+	}
+
+	var req authResponseEnvelope
+	if err := json.Unmarshal(raw, &req); err != nil {
+		a.rejectDTLSAuth(sess, "INVALID_AUTH", "malformed auth response", 0)
+		return
+	}
+
+	// Reload capability store from disk OUTSIDE authLimiter.LockKey(clientIP) so disk I/O
+	// never holds the per-IP auth mutex.
+	if req.Method == "cap" {
+		a.capStore.MaybeReload()
+	}
+
+	outcome := a.evaluateDTLSAuth(req, snap, now)
+	if outcome.rejectCode != "" {
+		a.rejectDTLSAuth(sess, outcome.rejectCode, outcome.rejectMsg, outcome.retryAfter)
+		return
+	}
+
+	m, jar, resumeTok, committed := a.commitDTLSAuth(sess, outcome, snap.clientIP, req.CookieResumeToken)
+	if !committed {
+		return
 	}
 
 	pol := a.cfg.HTTPProxy.Policy()
 	backendOrigin := pol.EffectiveOrigin()
-	if role != "owner" {
+	if outcome.role != "owner" {
 		backendOrigin = "http://" + a.cfg.NodeID + ".internal"
 	}
 
@@ -389,7 +421,7 @@ func (a *Agent) handleDTLSAuthResponse(sess *VisitorSession, raw []byte) {
 		CookieSecureContext: proxy.IsSecureCookieOrigin(pol.EffectiveBaseURL()),
 		InitialCookies:      jar.ExportNonHttpOnlySnapshot(pol.EffectiveBaseURL()),
 	}
-	resPayload, err := marshalBoundedAuthResult(role, resumeTok, confirmVB64, meta)
+	resPayload, err := marshalBoundedAuthResult(outcome.role, resumeTok, outcome.confirmVB64, meta)
 	if err != nil || m.SendControlFrame(protocol.TypeAuthResult, resPayload) != nil {
 		go a.closeSession(sess)
 	}
@@ -412,13 +444,14 @@ func (a *Agent) rejectDTLSAuth(sess *VisitorSession, code, msg string, retryAfte
 		"code", sanitizeLogField(code),
 	)
 	if m != nil {
-		resPayload, _ := json.Marshal(map[string]any{
-			"ok":              false,
-			"code":            code,
-			"error":           msg,
-			"retry_after_sec": retryAfterSec,
-		})
-		_ = m.SendControlFrame(protocol.TypeAuthResult, resPayload)
+		if resPayload, err := json.Marshal(authRejectEnvelope{
+			OK:            false,
+			Code:          code,
+			Error:         msg,
+			RetryAfterSec: retryAfterSec,
+		}); err == nil {
+			_ = m.SendControlFrame(protocol.TypeAuthResult, resPayload)
+		}
 	}
 	time.AfterFunc(150*time.Millisecond, func() {
 		a.closeSession(sess)

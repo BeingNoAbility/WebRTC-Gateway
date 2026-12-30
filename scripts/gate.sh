@@ -37,18 +37,25 @@ step() { printf '\n==> %s\n' "$*"; }
 SKIPPED_TOOLS=()
 GOBIN_DIR="$(go env GOBIN)"
 GOPATH_BIN="$(go env GOPATH)/bin"
+COVER_FILE="$(mktemp "${TMPDIR:-/tmp}/webrtc-gw-cover.XXXXXX.out")"
+trap 'rm -f "$COVER_FILE"' EXIT
+
+find_go_tool() {
+  local name="$1"
+  if command -v "$name" >/dev/null 2>&1; then
+    printf '%s\n' "$name"
+  elif [ -n "$GOBIN_DIR" ] && [ -x "${GOBIN_DIR}/${name}" ]; then
+    printf '%s\n' "${GOBIN_DIR}/${name}"
+  elif [ -x "${GOPATH_BIN}/${name}" ]; then
+    printf '%s\n' "${GOPATH_BIN}/${name}"
+  fi
+}
 
 run_go_analyzer() {
   local name="$1"
   local install_pkg="$2"
   local bin=""
-  if command -v "$name" >/dev/null 2>&1; then
-    bin="$name"
-  elif [ -n "$GOBIN_DIR" ] && [ -x "${GOBIN_DIR}/${name}" ]; then
-    bin="${GOBIN_DIR}/${name}"
-  elif [ -x "${GOPATH_BIN}/${name}" ]; then
-    bin="${GOPATH_BIN}/${name}"
-  fi
+  bin="$(find_go_tool "$name")"
   if [ -n "$bin" ]; then
     "$bin" ./...
   elif [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
@@ -67,7 +74,18 @@ step "Release hygiene & version parity"
 node scripts/verify-release-hygiene.mjs
 node --test test/hygiene/release_hygiene.test.mjs
 
-step "Web frontend typecheck & build"
+step "Shell script static check (shellcheck)"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck scripts/gate.sh scripts/docker-healthcheck.sh scripts/git-hooks/pre-commit scripts/git-hooks/pre-push
+elif [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
+  echo "ERROR: shellcheck is required in CI but not installed" >&2
+  exit 1
+else
+  echo "WARN: shellcheck is not installed; skipping (CI enforces this)" >&2
+  SKIPPED_TOOLS+=("shellcheck")
+fi
+
+step "Web frontend typecheck, lint & build"
 if [ ! -d web/node_modules ]; then
   npm --prefix web ci
 fi
@@ -79,6 +97,7 @@ if [ "$FULL" -eq 1 ]; then
     npm --prefix web audit --audit-level=high
   fi
 fi
+npm --prefix web run lint
 npm --prefix web run build
 if [ -n "$(git ls-files web/dist)" ]; then
   echo "ERROR: web/dist must not be tracked in Git (build-time embedding rule)"
@@ -111,19 +130,43 @@ if [ -n "$unformatted" ]; then
   echo "$unformatted"
   exit 1
 fi
-go vet ./...
-go vet -tags embedweb ./...
-run_go_analyzer "staticcheck" "honnef.co/go/tools/cmd/staticcheck@v0.8.2"
+GL_BIN="$(find_go_tool "golangci-lint")"
+if [ -n "$GL_BIN" ]; then
+  if ! "$GL_BIN" --version 2>&1 | grep -Eq 'version[[:space:]]+2\.'; then
+    echo "WARN: found golangci-lint (${GL_BIN}) but it is not v2; ignoring (install v2.16.0)" >&2
+    GL_BIN=""
+  fi
+fi
+if [ -n "$GL_BIN" ]; then
+  "$GL_BIN" run --config .golangci.yml
+elif [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
+  echo "ERROR: golangci-lint v2.16.0 is required in CI but not installed" >&2
+  exit 1
+else
+  echo "WARN: golangci-lint v2 is not installed; falling back to go vet + staticcheck/gosec (install v2.16.0 for full CI parity)" >&2
+  SKIPPED_TOOLS+=("golangci-lint")
+  go vet ./...
+  go vet -tags embedweb ./...
+  run_go_analyzer "staticcheck" "honnef.co/go/tools/cmd/staticcheck@v0.8.2"
+  run_go_analyzer "gosec" "github.com/securego/gosec/v2/cmd/gosec@v2.30.0"
+fi
 if [ "$OFFLINE" -eq 1 ]; then
   echo "INFO: skipping govulncheck (--offline)"
   SKIPPED_TOOLS+=("govulncheck")
 else
   run_go_analyzer "govulncheck" "golang.org/x/vuln/cmd/govulncheck@v1.10.0"
 fi
-run_go_analyzer "gosec" "github.com/securego/gosec/v2/cmd/gosec@v2.30.0"
 
-step "Go unit & integration tests (-race -short -tags embedweb)"
-go test -race -short -tags embedweb ./...
+step "Go unit & integration tests (-race -short -shuffle=on -tags embedweb)"
+go test -race -short -shuffle=on -tags embedweb -coverprofile="$COVER_FILE" ./...
+
+step "Code budget, complexity & coverage ratchet"
+RATCHET_ARGS=(--go-coverprofile "$COVER_FILE")
+if [ -n "$GL_BIN" ] || [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
+  RATCHET_ARGS+=(--strict-go-lint)
+fi
+node scripts/check-code-ratchet.mjs "${RATCHET_ARGS[@]}"
+node --test test/hygiene/code_ratchet.test.mjs
 
 step "Go fuzz smoke tests"
 for pkg in ./pkg/protocol ./pkg/proxy ./pkg/signaling ./pkg/agent; do
@@ -161,7 +204,7 @@ node -e '
 ' "$embedded_files"
 
 step "Docs Config Generator <-> Go (-check) parity tests"
-SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/docs/config_generator.test.mjs
+SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/docs/*.test.mjs
 
 if [ "$FULL" -eq 1 ]; then
   step "Unified Chrome CDP browser E2E suite (embedded web.DistFS)"
@@ -169,8 +212,8 @@ if [ "$FULL" -eq 1 ]; then
 fi
 
 if [ "$CROSS_ENGINE" -eq 1 ]; then
-  step "Cross-engine Playwright smoke suite (Chromium + Firefox + WebKit)"
-  REQUIRE_CROSS_ENGINE=1 SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs
+  step "Cross-engine Playwright smoke & Phase 1 regression suites (Chromium + Firefox + WebKit)"
+  REQUIRE_CROSS_ENGINE=1 SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs test/e2e/phase1_cross_engine.test.mjs
 fi
 
 if [ "${#SKIPPED_TOOLS[@]}" -gt 0 ]; then

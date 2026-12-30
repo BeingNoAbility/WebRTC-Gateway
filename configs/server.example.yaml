@@ -35,7 +35,7 @@ bound_keys_file: "/var/lib/webrtc-gateway/bound-keys.json"
 # allow_anonymous_agents: false             # Local/isolated testing only (mutually exclusive with signal_secret / node_secrets_file)
 
 # --- Reverse Proxy / CDN Real IP & Rate Limits ---
-# trusted_proxies: "127.0.0.0/8,::1/128"    # Add Docker bridge (e.g. 172.17.0.0/16) or proxy/CDN CIDRs
+# trusted_proxies: "127.0.0.0/8,::1/128"    # Add Docker bridge pool (e.g. 172.16.0.0/12; narrow via `docker network inspect`) or proxy/CDN CIDRs
 # client_ip_header: ""                      # e.g. CF-Connecting-IP, Fastly-Client-IP, X-Real-IP
 # max_ip_conns: 64
 # max_ip_msgs: 120

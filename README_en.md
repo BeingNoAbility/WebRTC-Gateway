@@ -20,7 +20,7 @@
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/beingnoability)
 
 > [!IMPORTANT]
-> **Release Status**: Current stable release is **v5.1.0** (GA). See [Release Notes](docs/RELEASE_NOTES.md) for highlights and [CHANGELOG](CHANGELOG.md) for full history.
+> **Release Status**: Current stable release is **v5.1.1** (GA). See [Release Notes](docs/RELEASE_NOTES.md) for highlights and [CHANGELOG](CHANGELOG.md) for full history.
 
 ---
 

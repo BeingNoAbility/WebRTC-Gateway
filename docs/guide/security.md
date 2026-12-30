@@ -51,7 +51,7 @@ flowchart LR
 - **零离线暴破预言机**：访客口令（`ACCESS_SECRET`，与 `-allow-public` 互斥）结合已校验的 `agent_pk` 与 `node_id` 经 `PBKDF2-HMAC-SHA256`（300,000 次）+ `HKDF-SHA256` 派生为 SPAKE2+ 验证子（`w0`, `L = w1·G`），并在 DTLS `p2pctrl` 内完成 **RFC 9383 SPAKE2+（P-256）双向零知识认证**，拒绝降级与认证前任何数据通道业务帧。
 - **先输密码后建联与短生命周期信令**：Portal 在建联前弹出密码框避免人类输入触发 10 秒 `UnauthSessionTimeout`；每条连接严格限 1 次认证尝试；认证完成后立即关闭信令 WebSocket。
 - **抗 IPv6 轮换与 Fail-Closed 限流**：`VisitorAuthLimiter` 先对 IPv4-mapped IPv6 调用 `Unmap()` 再将 IPv6 归一至 `/64`，同时实施单 IP 并发握手上限（`4`）、单 IP 认证串行化、单 IP 累计 **10 次**认证失败触发活跃 **5 分钟**锁定（锁定期内不驱逐，Offer 阶段即返回 `RATE_LIMITED` 与剩余等待秒数）、表满 Fail-Closed 与全局失败上限（60 次/分钟）。
-- **静默重连与同标签刷新 Cookie 续用**：断连时复用当前标签页内存 `(w0, w1)` 静默完成 SPAKE2+ 重认证且不刷新 `appFrame`；`owner`/`public` 会话可凭绑定 `(nodeId, verifiedPkHash, role)` 的 `sessionStorage` 不透明 `cookie_resume_token` 在同标签刷新且 Agent 未重启时续用内存 `ProxyCookieJar`（能力分享永不写入，口令永不落盘）。
+- **静默重连与存活标签页 Cookie 续用**：断连时复用当前标签页内存 `(w0, w1)` 静默完成 SPAKE2+ 重认证且不刷新 `appFrame`；`owner`/`public` 会话在同浏览器已打开的存活标签页间可通过 Portal 同源内存通道与绑定 `(nodeId, verifiedPkHash, role)` 的 `sessionStorage` 不透明 `cookie_resume_token` 共享或同标签刷新续用 Agent 内存 `ProxyCookieJar`（绝不写入 `localStorage`，能力分享链接永不共享，口令永不落盘）。关闭该节点的全部标签页或重启 Agent 后，内存 CookieJar 即清空（同时依赖 `localStorage` 与 `HttpOnly` Cookie 的混合应用可能需要重新登录）。
 
 ---
 

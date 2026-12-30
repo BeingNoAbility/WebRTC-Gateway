@@ -1,0 +1,606 @@
+.wg-gen {
+  margin-top: 1rem;
+  color: var(--vp-c-text-1);
+}
+
+.wg-gen .wg-top-nav {
+  margin-bottom: 1.1rem;
+}
+
+.wg-gen .wg-top-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.55rem;
+}
+
+.wg-gen .wg-top-head .wg-section-label {
+  margin-bottom: 0;
+}
+
+.wg-gen .wg-profile-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.wg-gen .wg-profile-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-profile-toggle {
+  display: inline-flex;
+  border-radius: 999px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  padding: 2px;
+  gap: 2px;
+}
+
+.wg-gen .wg-profile-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.7rem;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--vp-c-text-2);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.wg-gen .wg-profile-btn.active {
+  background: var(--vp-c-brand-1);
+  color: var(--vp-c-bg);
+}
+
+.wg-gen .wg-ops-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.15rem;
+  height: 1.15rem;
+  padding: 0 0.3rem;
+  border-radius: 999px;
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.wg-gen .wg-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+@media (max-width: 720px) {
+  .wg-gen .wg-scope-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wg-gen .wg-scope-card {
+  text-align: left;
+  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.wg-gen .wg-scope-card:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+.wg-gen .wg-scope-card.selected {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+}
+
+.wg-gen .wg-scope-title {
+  font-size: 0.92rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.wg-gen .wg-scope-desc {
+  margin-top: 0.25rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-presets {
+  margin-bottom: 1.25rem;
+}
+
+.wg-gen .wg-section-label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+  margin-bottom: 0.5rem;
+}
+
+.wg-gen .wg-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.wg-gen .wg-chip {
+  padding: 0.42rem 0.78rem;
+  border-radius: 999px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
+  font-size: 0.84rem;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+}
+
+.wg-gen .wg-chip:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+.wg-gen .wg-chip.active {
+  background: var(--vp-c-brand-soft);
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
+  font-weight: 600;
+}
+
+.wg-gen .wg-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+@media (max-width: 1024px) {
+  .wg-gen .wg-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wg-gen .wg-form,
+.wg-gen .wg-output {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.wg-gen .wg-card {
+  background: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  padding: 1rem 1.1rem;
+}
+
+.wg-gen .wg-card-title {
+  margin: 0 0 0.75rem !important;
+  padding: 0 !important;
+  border: none !important;
+  font-size: 1rem !important;
+  font-weight: 600;
+}
+
+.wg-gen .wg-ops-teaser {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.75rem 1rem;
+  border-radius: 12px;
+  border: 1px dashed var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  font-size: 0.83rem;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-radio-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.6rem;
+}
+
+@media (max-width: 640px) {
+  .wg-gen .wg-radio-grid,
+  .wg-gen .wg-field-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+.wg-gen .wg-radio-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.wg-gen .wg-option-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
+  background: var(--vp-c-bg);
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.wg-gen .wg-option-card input {
+  margin-top: 0.22rem;
+  accent-color: var(--vp-c-brand-1);
+}
+
+.wg-gen .wg-option-card.selected {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+}
+
+.wg-gen .wg-option-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.wg-gen .wg-option-desc {
+  margin-top: 0.2rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-field-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+
+.wg-gen .wg-col-span {
+  grid-column: 1 / -1;
+}
+
+.wg-gen .wg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.wg-gen .wg-field label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-field input[type='text'],
+.wg-gen .wg-field select {
+  width: 100%;
+  padding: 0.48rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+
+.wg-gen .wg-field input[type='text']:focus,
+.wg-gen .wg-field select:focus {
+  outline: none;
+  border-color: var(--vp-c-brand-1);
+}
+
+.wg-gen .wg-input-row {
+  display: flex;
+  gap: 0.45rem;
+}
+
+.wg-gen .wg-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.wg-gen .wg-btn-sub {
+  flex-shrink: 0;
+  padding: 0.45rem 0.72rem;
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wg-gen .wg-btn-sub:hover {
+  background: var(--vp-c-brand-1);
+  color: var(--vp-c-bg);
+}
+
+.wg-gen .wg-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.wg-gen .wg-seg-btn {
+  flex: 1 1 auto;
+  padding: 0.45rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.wg-gen .wg-seg-btn.active {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+  font-weight: 600;
+}
+
+.wg-gen .wg-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.wg-gen .wg-check input {
+  margin-top: 0.22rem;
+  accent-color: var(--vp-c-brand-1);
+}
+
+.wg-gen .wg-hint {
+  margin: 0.25rem 0 0 !important;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-mt {
+  margin-top: 0.75rem;
+}
+
+.wg-gen .wg-mt-sm {
+  margin-top: 0.5rem;
+}
+
+.wg-gen .wg-alert {
+  border-radius: 10px;
+  padding: 0.75rem 0.9rem;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.wg-gen .wg-alert-actions {
+  margin-top: 0.35rem;
+}
+
+.wg-gen .wg-alert-error {
+  background: var(--vp-c-danger-soft);
+  border: 1px solid var(--vp-c-danger-2);
+  color: var(--vp-c-danger-1);
+}
+
+.wg-gen .wg-alert-warn {
+  background: var(--vp-c-warning-soft);
+  border: 1px solid var(--vp-c-warning-2);
+  color: var(--vp-c-warning-1);
+}
+
+.wg-gen .wg-secret-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  padding: 0.6rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-tip-2, var(--vp-c-divider));
+  background: var(--vp-c-tip-soft, var(--vp-c-bg-soft));
+  color: var(--vp-c-text-1);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.wg-gen .wg-proxy-box {
+  padding: 0.8rem 0.9rem;
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+}
+
+.wg-gen .wg-visitor-bar {
+  border: 1px solid var(--vp-c-brand-1);
+  background: var(--vp-c-brand-soft);
+  border-radius: 12px;
+  padding: 0.85rem 1rem;
+}
+
+.wg-gen .wg-handoff-row {
+  margin-top: 0.75rem;
+  padding-top: 0.7rem;
+  border-top: 1px dashed var(--vp-c-divider);
+}
+
+.wg-gen .wg-visitor-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-visitor-url-row {
+  margin-top: 0.35rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.wg-gen .wg-visitor-url {
+  font-size: 0.92rem;
+  font-weight: 600;
+  word-break: break-all;
+  background: var(--vp-c-bg);
+  padding: 0.25rem 0.55rem;
+  border-radius: 6px;
+}
+
+.wg-gen .wg-handoff-url {
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.wg-gen .wg-visitor-note {
+  margin-top: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
+.wg-gen .wg-tab {
+  padding: 0.65rem 0.9rem;
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-2);
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wg-gen .wg-tab.active {
+  border-color: var(--vp-c-brand-1);
+  background: var(--vp-c-brand-1);
+  color: var(--vp-c-bg);
+}
+
+.wg-gen .wg-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.wg-gen .wg-checklist {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
+  background: var(--vp-c-bg-soft);
+  padding: 0.85rem 1rem;
+}
+
+.wg-gen .wg-checklist-title {
+  font-size: 0.88rem;
+  font-weight: 600;
+  margin-bottom: 0.55rem;
+}
+
+.wg-gen .wg-dns-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0 !important;
+  font-size: 0.82rem;
+  display: table !important;
+}
+
+.wg-gen .wg-dns-table th,
+.wg-gen .wg-dns-table td {
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--vp-c-divider);
+  text-align: left;
+}
+
+.wg-gen .wg-cert-note {
+  margin: 0.55rem 0 0 !important;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
+}
+
+.wg-gen .wg-code-card {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--vp-code-block-bg);
+}
+
+.wg-gen .wg-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.8rem;
+  background: var(--vp-c-bg-soft);
+  border-bottom: 1px solid var(--vp-c-divider);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.wg-gen .wg-code-actions {
+  display: flex;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.wg-gen .wg-btn-mini {
+  padding: 0.22rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+
+.wg-gen .wg-btn-mini:hover:not(:disabled) {
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
+}
+
+.wg-gen .wg-btn-mini:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wg-gen .wg-code-card pre {
+  margin: 0 !important;
+  padding: 0.8rem 0.9rem !important;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  background: transparent !important;
+}
+
+.wg-gen .wg-code-card code {
+  color: var(--vp-c-text-1);
+  background: transparent !important;
+  padding: 0 !important;
+}

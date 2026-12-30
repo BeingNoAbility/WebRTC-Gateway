@@ -88,13 +88,26 @@ Wants=network-online.target
 Type=simple
 User=p2pgw
 Group=p2pgw
+StateDirectory=webrtc-gateway
+StateDirectoryMode=0700
 ExecStart=/usr/local/bin/agent -config /etc/webrtc-gateway/agent-%i.yaml
 Environment=SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret
 Environment=ACCESS_SECRET_FILE=/etc/webrtc-gateway/access-%i.secret
-Restart=always
-RestartSec=3
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=/etc/webrtc-gateway
 ReadWritePaths=/var/lib/webrtc-gateway
 
 [Install]
@@ -222,6 +235,8 @@ SHARE_URL=$(./bin/agent \
 
 printf '%s\n' "$SHARE_URL"
 ```
+
+`-mint-link` always writes only the pure share URL to `stdout` (safe for `SHARE_URL=$(...)` shell capture) while printing one sanitized, machine-readable line to `stderr` (`[Agent] minted capability jti=<jti> expires=<RFC3339> readonly=<bool> path=<path>`, never logging the raw signature or `cap=` token), making it easy to record the `jti` for later revocation with `-revoke-cap <jti>`.
 
 With Docker Compose, run a one-shot container sharing the persistent `agent_identity` volume:
 

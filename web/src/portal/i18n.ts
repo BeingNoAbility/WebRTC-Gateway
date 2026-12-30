@@ -33,6 +33,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'status.authenticating': '正在验证身份…',
     'status.auth_required': '需要访问密码',
     'status.connected': '已加密直连',
+    'status.connectedRelay': '已加密中继',
     'status.disconnected': '连接已断开',
     'status.error': '连接异常',
     'stage.connectingTitle': '正在建立加密直连…',
@@ -75,7 +76,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'banner.fixedSandbox': '固定沙箱模式（多标签共享同一沙箱源，适合自用；多服务建议使用通配符沙箱域名）',
     'banner.dismiss': '关闭提示条（本次会话）',
     'banner.downloadStarted': '文件下载已开始：{name}，请在浏览器下载列表中查看（刷新页面可重新下载）',
-    'banner.coiRequired': '该应用需要开启浏览器的多线程隔离模式（SharedArrayBuffer）。点击右侧按钮切换将重载页面并需重新输入一次网关访问密码（应用 Cookie 会自动续用）。',
+    'banner.coiRequired': '该应用需要开启浏览器的多线程隔离模式（SharedArrayBuffer）。点击「切换至隔离模式」将重载页面并需重新输入一次网关访问密码（应用 Cookie 会自动续用）。',
     'banner.coiRequiredCap': '该应用需要多线程隔离模式，请联系分享链接的管理员在 Agent 开启跨源隔离后重新打开链接。',
     'banner.coiSwitchBtn': '切换至隔离模式',
     'pill.share': '分享链接',
@@ -113,6 +114,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'auth.capRevokedOrFull': '此临时分享链接已被管理员撤销，或已达到同时访问人数上限。',
     'auth.capMaxConns': '此分享链接已达到同时访问人数上限，请稍后再试。',
     'auth.capInvalid': '分享链接无效或已被损坏，请重新复制完整链接。',
+    'auth.capReopenNote': '为防令牌残留，地址栏中的临时令牌已自动清除；如需重试请重新打开原始分享链接（直接刷新将进入管理员密码登录）。',
     'auth.rateLimited': '验证失败次数过多，请等待 {sec} 秒后重试。',
     'tofu.title': '警告：节点身份密钥已发生变化',
     'tofu.pinnedDesc': '链接中绑定的节点身份指纹与当前服务器不匹配，连接已强制拦截。请联系发给你链接的管理员确认，切勿继续访问。',
@@ -173,6 +175,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'status.authenticating': 'Verifying access...',
     'status.auth_required': 'Password Required',
     'status.connected': 'Connected (E2E)',
+    'status.connectedRelay': 'Connected (Relay)',
     'status.disconnected': 'Disconnected',
     'status.error': 'Connection Error',
     'stage.connectingTitle': 'Establishing Encrypted Connection...',
@@ -215,7 +218,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'banner.fixedSandbox': 'Fixed sandbox mode (tabs share one sandbox origin; use a wildcard sandbox domain for full isolation)',
     'banner.dismiss': 'Dismiss banner for this session',
     'banner.downloadStarted': 'Download started: {name} — check your browser downloads (reload to download again)',
-    'banner.coiRequired': 'This app requires browser Cross-Origin Isolation (SharedArrayBuffer). Clicking Enable reloads the page and asks for the gateway password once (app cookies auto-resume).',
+    'banner.coiRequired': 'This app requires browser Cross-Origin Isolation (SharedArrayBuffer). Clicking "Enable Isolated Mode" reloads the page and asks for the gateway password once (app cookies auto-resume).',
     'banner.coiRequiredCap': 'This app requires Cross-Origin Isolation. Ask the link owner to enable it on the Agent and reopen this link.',
     'banner.coiSwitchBtn': 'Enable Isolated Mode',
     'pill.share': 'Share Link',
@@ -253,6 +256,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     'auth.capRevokedOrFull': 'This share link has been revoked or has reached its concurrent visitor limit.',
     'auth.capMaxConns': 'This share link has reached its concurrent visitor limit. Please try again later.',
     'auth.capInvalid': 'This share link is invalid or incomplete. Please reopen the original link.',
+    'auth.capReopenNote': 'For security, the temporary token was automatically cleared from the address bar; to retry, reopen the original share link (refreshing falls back to owner password login).',
     'auth.rateLimited': 'Too many failed attempts. Please retry in {sec}s.',
     'tofu.title': 'Warning: Node Identity Key Changed',
     'tofu.pinnedDesc': 'The identity key pinned in this link does not match the remote node, so the connection was blocked. Confirm with the link owner before proceeding.',
@@ -458,6 +462,12 @@ export function localizeStatusNotice(status: string, nodeId: string, rawDetail?:
   };
 }
 
+function withCapReopenGuidance(summary: string, append: boolean): string {
+  if (!append) return summary;
+  const note = t('auth.capReopenNote');
+  return currentLang === 'zh' ? `${summary}${note}` : `${summary} ${note}`;
+}
+
 export function localizeAuthError(
   code: string,
   rawMessage: string,
@@ -467,22 +477,40 @@ export function localizeAuthError(
   const normCode = (code || '').toUpperCase();
   const raw = (rawMessage || '').trim();
   if (normCode === 'RATE_LIMITED' && retryAfterSec) {
-    return { summary: t('auth.rateLimited', { sec: retryAfterSec }), detail: raw || undefined };
+    return {
+      summary: withCapReopenGuidance(t('auth.rateLimited', { sec: retryAfterSec }), isCap),
+      detail: raw || undefined,
+    };
   }
   if (normCode === 'CAP_REVOKED_OR_FULL' || (/revoked/i.test(raw) && /max_conns|limit/i.test(raw))) {
-    return { summary: t('auth.capRevokedOrFull'), detail: raw || undefined };
+    return {
+      summary: withCapReopenGuidance(t('auth.capRevokedOrFull'), true),
+      detail: raw || undefined,
+    };
   }
   if (/revoked/i.test(raw) || normCode === 'CAP_REVOKED') {
-    return { summary: t('auth.capRevoked'), detail: raw || undefined };
+    return {
+      summary: withCapReopenGuidance(t('auth.capRevoked'), true),
+      detail: raw || undefined,
+    };
   }
   if (/expired/i.test(raw) || normCode === 'CAP_EXPIRED') {
-    return { summary: t('auth.capExpired'), detail: raw || undefined };
+    return {
+      summary: withCapReopenGuidance(t('auth.capExpired'), true),
+      detail: raw || undefined,
+    };
   }
   if (/max_conns|limit/i.test(raw)) {
-    return { summary: t('auth.capMaxConns'), detail: raw || undefined };
+    return {
+      summary: withCapReopenGuidance(t('auth.capMaxConns'), true),
+      detail: raw || undefined,
+    };
   }
   if (isCap || normCode === 'CAP_INVALID') {
-    return { summary: t('auth.capInvalid'), detail: raw || undefined };
+    return {
+      summary: withCapReopenGuidance(t('auth.capInvalid'), true),
+      detail: raw || undefined,
+    };
   }
   if (normCode === 'AUTH_FAILED' || /invalid access password|password|auth failed/i.test(raw)) {
     return { summary: t('auth.wrongPassword'), detail: raw || undefined };

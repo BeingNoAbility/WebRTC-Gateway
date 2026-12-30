@@ -10,27 +10,18 @@
 
 ---
 
-## Track A: `v5.2+` Opportunistic Frontend Decomposition and Type Hygiene
+## Track A: `v5.2+` Opportunistic Frontend Type Hygiene and Helper Deduplication
 
-> Goal: With **zero wire-protocol changes and zero behavior regressions**, defer remaining single-file frontend splits and helper-type cleanups to opportunistic `v5.2+` touchpoints (`fetch_router.ts` decomposition with path-preserving CSP rewriting, `PortalController` / `SandboxMountManager` extraction and core unit suites, and domain-modularized web/E2E/mobile-a11y tests shipped in `v5.1`).
+> Context: All pre-`v5.2.0` frontend and config-generator ratchet debt (`TD-DOCS-01`, `TD-FE-02`, `TD-FE-03`, `TD-FE-04`, and all 8 legacy giant JS test files) has been retired (`.code-ratchet.json` `files=0, functions=0, goLint=0`); the remaining low-priority cleanup stays opportunistic for `v5.2+`.
 
-### 1. Opportunistic Single-File Decomposition
-
-- **`TD-FE-02` (Deferred / Opportunistic `v5.2+`) Decompose `web/src/sw/session_registry.ts` (~1,950 lines)**: Opportunistically extract `enter_nonce_store.ts`, `download_token_store.ts`, `child_nav_queue.ts`, and `client_pruner.ts` with a shared bounded TTL eviction helper.
-- **`TD-FE-03` (Deferred / Opportunistic `v5.2+`) Decompose patch files (`object_embed_patch.ts`, `cookie_patch.ts`, `child_iframe_patch.ts`, `nav_patch.ts`)**: Opportunistically extract focused sub-modules (MIME/CSP allowlist, W3C CookieStore polyfill, `ChildRealmBridge` class, and download/form/worker sub-patches) when touching those files for bugs or features.
-- **`TD-FE-04` (Deferred / Opportunistic `v5.2+`) Decompose `portal/core/bridge.ts`, `sw/stream_bridge.ts`, and `portal/ui/modals.ts`**: Opportunistically split `http_bridge.ts` / `ws_bridge.ts`, `request_body.ts`, and per-dialog view modules when modifying those areas.
-
-### 2. Remaining Type Hygiene and Helper Deduplication
-
-- **`TD-FE-06` (Deferred / Opportunistic `v5.2+`) Remaining frontend helper deduplication and `RealmWindow` typing**: Following delivery of `shared/csp.ts`, `env.d.ts`, `GATEWAY_INTERNAL_HEADERS`, shared cookie path hygiene, and core IPC discriminated unions, fold remaining helper deduplication (`MessageChannel` timeout RPC wrapper, descriptor save/restore, `setIdlHandler`, and a `RealmWindow` type eliminating remaining `as unknown as` casts) into hotspot refactors.
+- **`TD-FE-06` (Deferred / Opportunistic `v5.2+`) Remaining frontend helper deduplication and `RealmWindow` typing**: Following delivery of `shared/csp.ts`, `env.d.ts`, `GATEWAY_INTERNAL_HEADERS`, shared cookie path hygiene, and core IPC discriminated unions, fold remaining helper deduplication (`MessageChannel` timeout RPC wrapper, descriptor save/restore, `setIdlHandler`, and a `RealmWindow` type eliminating remaining `as unknown as` casts) into future hotspot work.
 
 ---
 
-## Track B: `v5.2+` Opportunistic Go Backend Decomposition and Decoupling
+## Track B: `v5.2+` Opportunistic Go Backend Decoupling
 
-> Goal: While preserving the acyclic `pkg/` DAG and lock-ordering invariants, defer lower-return cosmetic splits to opportunistic `v5.2+` touchpoints (entrypoint decomposition, daemon readiness/lifecycle contracts, `log/slog` structured logging, and expanded Prometheus metrics shipped in `v5.1` Wave 2).
+> Context: Pre-`v5.2.0` Go ratchet debt (over-limit files/functions, B-tier lint items, and `>= 80%` coverage across all 6 core security packages) has been retired and folded into `.golangci.yml`; the remaining low-urgency decoupling item stays opportunistic for `v5.2+`.
 
-- **`TD-GO-02` (Deferred / Opportunistic `v5.2+`) Decompose high-complexity `pkg/proxy/` files**: Opportunistically refactor `ws_proxy.go`'s `HandleStream` into `wsBridge` methods, extract request preparation and encoding negotiation from `http_proxy.go`, split `policy.go` by concern, and move `SessionCookieManager` into `cookie_sessions.go`.
 - **`TD-GO-03` (Deferred / Opportunistic `v5.2+`) Decouple `pkg/agent` and `cmd/agent` from `pkg/signaling` HTTP server**: Following the explicit `*Key` fix on `AuthLockoutTable`, opportunistically sink shared DTOs, transcript helpers, `AuthLockoutTable`, `RateLimitKey`, and `IsLoopbackBindAddr` into a lightweight shared package (e.g. `pkg/sigproto`) so the Agent binary no longer links the signaling HTTP server or asset pre-renderer; merge `CapabilityStore.Track` / `applyRevokeAndPersist` disk locking helpers and clean up stale `V7` / `p2pws` / `WS_CONT` comments.
 
 ---
@@ -39,7 +30,7 @@
 
 - **`TD-SEC-01` (Trigger: `pion/webrtc/v5` GA) Upgrade P2P data-plane transport to DTLS 1.3 with hybrid post-quantum key exchange**: Upgrade `go.mod` to `pion/webrtc/v5` (bringing in `pion/dtls/v4`) so Agent negotiates **DTLS 1.3 + hybrid `X25519MLKEM768`** with modern browsers while preserving zero wire-protocol changes, zero frontend changes, and automatic DTLS 1.2 fallback to close the data-plane Harvest-Now-Decrypt-Later (HNDL) gap; add Chrome CDP E2E and `coturn` relay regression tests verifying fragmented PQ DTLS handshakes under constrained MTUs, and expose negotiated DTLS version metrics (keeping Go's default hybrid ML-KEM `CurvePreferences` intact).
 - **`TD-COMPAT-02` (Deferred / Opportunistic `v5.2+`) Extend P2PMux Response Cookie TLV with `SameSite` flags**: Current V8 Response Cookie TLV `opFlags` carry `Secure` and `HttpOnly` only, causing browser `window.cookieStore.getAll()` to report default `sameSite: 'lax'` for server-authored cookies even though the Go `ProxyCookieJar` enforces the upstream's exact `SameSite` attribute; use reserved `opFlags` bits in a future wire-protocol revision to convey `Strict`/`Lax`/`None`.
-- **`TD-COMPAT-04` (Deferred / Opportunistic `v5.2+`) Extend `<form>` and `<a>` navigation patch coverage to dynamic `about:blank` / `about:srcdoc` child frames**: Touches `web/src/patch/child_iframe_patch.ts` and `web/src/patch/nav_patch.ts`; when decomposing `child_iframe_patch.ts` (`TD-FE-03`), extend the cross-realm bridge beyond scripted requests, Workers, and cookies to cover `<form>`, `<a>`, and `window.open` target classification and leak prevention inside dynamic `about:blank` / `about:srcdoc` child frames, with cross-engine regression tests.
+- **`TD-COMPAT-04` (Deferred / Opportunistic `v5.2+`) Extend `<form>` and `<a>` navigation patch coverage to dynamic `about:blank` / `about:srcdoc` child frames**: Touches `web/src/patch/child_iframe_patch.ts` and `web/src/patch/nav_patch.ts`; extend the cross-realm bridge beyond scripted requests, Workers, and cookies to cover `<form>`, `<a>`, and `window.open` target classification and leak prevention inside dynamic `about:blank` / `about:srcdoc` child frames, with cross-engine regression tests.
 
 ---
 

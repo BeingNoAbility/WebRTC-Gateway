@@ -35,7 +35,7 @@ Whether running binaries directly or in standalone containers (export exact file
 
 1. **Preserve `Host`, WebSocket upgrade, and client IP**:
    - When terminating TLS in Nginx or Caddy, forward the original `Host` (use `proxy_set_header Host $http_host;` in Nginx and `header_up Host {http.request.hostport}` on non-443 Caddy listeners) along with `X-Forwarded-For` and WebSocket `Upgrade` headers.
-   - Add your proxy subnet to `-trusted-proxies` — when publishing a container with Docker `-p`, the container sees the Docker bridge gateway IP as the peer address, so include that bridge CIDR (such as `172.17.0.0/16`) for `-client-ip-header` and `X-Forwarded-For` to work cleanly.
+   - Add your proxy subnet to `-trusted-proxies` — when publishing a container with Docker `-p`, the container sees the Docker Compose bridge gateway IP (allocated from Docker's `172.16.0.0/12` bridge pool rather than only `172.17.0.0/16`), so include `172.16.0.0/12` (or narrow to the exact bridge gateway via `docker network inspect`) for `-client-ip-header` and `X-Forwarded-For` to work cleanly.
    - Enable TLS 1.3 with hybrid post-quantum key exchange (such as `X25519MLKEM768`) on the reverse proxy to match the built-in Go 1.26 TLS HNDL baseline.
 2. **Persist node bindings and identities**: Configure `bound_keys_file` (e.g. `/var/lib/webrtc-gateway/bound-keys.json`) on Signal so restarts preserve node ownership, and persist `identity_key` and `state_file` on each Agent so browser key pins and share-link revocations survive restarts.
 3. **Unprivileged ports, CLI-aware `HEALTHCHECK`, Compose profiles, and `deploy/` templates**:

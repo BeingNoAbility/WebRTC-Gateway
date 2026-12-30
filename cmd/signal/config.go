@@ -116,38 +116,176 @@ func signalStartupHint(err error) string {
 	}
 }
 
+type rawSignalFlags struct {
+	vShort          *bool
+	vLong           *bool
+	check           *bool
+	cfgPath         *string
+	addr            *string
+	staticDir       *string
+	tlsAuto         *bool
+	tlsCert         *string
+	tlsKey          *string
+	signalSecret    *string
+	nodeSecretsFile *string
+	allowForceRekey *bool
+	allowAnon       *bool
+	boundKeysFile   *string
+	portalOrigin    *string
+	sandboxOrigin   *string
+	dev             *bool
+	allowSameSite   *bool
+	allowAllOrigins *bool
+	maxIPConns      *int
+	maxIPMsgs       *int
+	trustedProxies  *string
+	clientIPHeader  *string
+	metricsAddr     *string
+	readyFile       *string
+	exitOnStdinEOF  *bool
+	logLevel        *string
+	logFormat       *string
+	health          *bool
+	healthURL       *string
+}
+
+func registerSignalFlags(fs *flag.FlagSet) *rawSignalFlags {
+	return &rawSignalFlags{
+		vShort:          fs.Bool("v", false, "Print version and exit"),
+		vLong:           fs.Bool("version", false, "Print version and exit"),
+		check:           fs.Bool("check", false, "Validate configuration, origins, and TLS setup, print resolved summary, and exit"),
+		cfgPath:         fs.String("config", "", "Explicit YAML/JSON config file path (also CONFIG_FILE; never auto-loaded from CWD)"),
+		addr:            fs.String("addr", "", "Listen address (default 127.0.0.1:8888; non-loopback requires explicit origins)"),
+		staticDir:       fs.String("static", "", "Optional external static directory (overrides embedded web assets)"),
+		tlsAuto:         fs.Bool("tls-auto", false, "Generate self-signed loopback/domain TLS certificate"),
+		tlsCert:         fs.String("tls-cert", "", "TLS certificate PEM path (hot-reloaded)"),
+		tlsKey:          fs.String("tls-key", "", "TLS private key PEM path (hot-reloaded)"),
+		signalSecret:    fs.String("signal-secret", "", "Shared secret (>=16 bytes) for Agent HTTP Upgrade Bearer auth (prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET)"),
+		nodeSecretsFile: fs.String("node-secrets-file", "", "Optional YAML/JSON map of node_id -> per-node registration secret (>=16 bytes)"),
+		allowForceRekey: fs.Bool("allow-force-rekey", false, "Allow authenticated agents to rotate bound node keys via force_rekey (default false for shared secret)"),
+		allowAnon:       fs.Bool("allow-anonymous-agents", false, "[DEV/DANGER] Explicitly permit anonymous Agent registration without SIGNAL_SECRET"),
+		boundKeysFile:   fs.String("bound-keys-file", "", "Optional JSON file path to persist Ed25519 node bindings across restarts"),
+		portalOrigin:    fs.String("portal-origin", "", "Explicit Portal origin (e.g. https://portal.example.com)"),
+		sandboxOrigin:   fs.String("sandbox-origin", "", "Explicit Sandbox origin: wildcard https://*.sandbox.example.net (Tier 1) or fixed https://app.example.net (Tier 2 restricted)"),
+		dev:             fs.Bool("dev", false, "Explicit local loopback dev mode (*.localhost; requires loopback -addr)"),
+		allowSameSite:   fs.Bool("allow-same-site-sandbox", false, "Allow Tier 2 same-site wildcard sandbox with Origin-Agent-Cluster isolation"),
+		allowAllOrigins: fs.Bool("allow-all-origins", false, "[DEV/DANGER] Disable WebSocket Origin CSWSH checks (allow all origins; dev/testing only)"),
+		maxIPConns:      fs.Int("max-ip-conns", 0, "Max concurrent WebSocket connections per IP (default 64)"),
+		maxIPMsgs:       fs.Int("max-ip-msgs", 0, "Max signaling messages per IP per 10s (default 120)"),
+		trustedProxies:  fs.String("trusted-proxies", "", "Comma-separated trusted proxy IPs/CIDRs (default loopback only)"),
+		clientIPHeader:  fs.String("client-ip-header", "", "Optional single-value client IP header from trusted proxies (e.g. CF-Connecting-IP, Fastly-Client-IP, CloudFront-Viewer-Address, X-Real-IP)"),
+		metricsAddr:     fs.String("metrics-addr", "", "Optional Prometheus /metrics + /healthz listen address (prefer loopback)"),
+		readyFile:       fs.String("ready-file", "", "Optional path to write compact 0600 JSON readiness payload after binding listeners (removed on graceful exit)"),
+		exitOnStdinEOF:  fs.Bool("exit-on-stdin-eof", false, "Exit cleanly (code 0) when stdin reaches EOF (for supervisor/GUI integration; CLI-only)"),
+		logLevel:        fs.String("log-level", "", "Log level: debug, info, warn, or error (default info)"),
+		logFormat:       fs.String("log-format", "", "Log format: text or json (default text)"),
+		health:          fs.Bool("health", false, "Run health probe against /healthz and exit"),
+		healthURL:       fs.String("health-url", "", "Optional custom URL for -health"),
+	}
+}
+
+func validateSignalFlagCombinations(raw *rawSignalFlags, explicit map[string]bool) error {
+	if *raw.check && *raw.health {
+		return errors.New("-check and -health are mutually exclusive (Fail-Closed)")
+	}
+	if !*raw.health && explicit["health-url"] {
+		return errors.New("-health-url requires -health (Fail-Closed)")
+	}
+	if (*raw.check || *raw.health) && explicit["ready-file"] {
+		return errors.New("-ready-file cannot be used with -check or -health (Fail-Closed)")
+	}
+	if (*raw.check || *raw.health) && explicit["exit-on-stdin-eof"] {
+		return errors.New("-exit-on-stdin-eof cannot be used with -check or -health (Fail-Closed)")
+	}
+	return nil
+}
+
+func resolveSignalConfig(raw *rawSignalFlags, explicit map[string]bool) (*signalConfig, error) {
+	var fileCfg serverFileConfig
+	if cfgPath := config.ResolveExplicitConfigPath(*raw.cfgPath); cfgPath != "" {
+		if err := config.LoadYAMLFile(cfgPath, &fileCfg); err != nil {
+			return nil, fmt.Errorf("failed to load config: %w", err)
+		}
+	}
+
+	tlsAuto, _, err := config.ResolveBool(*raw.tlsAuto, explicit["tls-auto"], "TLS_AUTO", nil, fileCfg.TLSAuto, false)
+	if err != nil {
+		return nil, err
+	}
+	allowForceRekey, allowForceRekeySet, err := config.ResolveBool(*raw.allowForceRekey, explicit["allow-force-rekey"], "ALLOW_FORCE_REKEY", fileCfg.AllowForceRekey, false, false)
+	if err != nil {
+		return nil, err
+	}
+	allowAnon, _, err := config.ResolveBool(*raw.allowAnon, explicit["allow-anonymous-agents"], "ALLOW_ANONYMOUS_AGENTS", nil, fileCfg.AllowAnonymousAgents, false)
+	if err != nil {
+		return nil, err
+	}
+	devMode, _, err := config.ResolveBool(*raw.dev, explicit["dev"], "DEV_MODE", nil, fileCfg.DevMode, false)
+	if err != nil {
+		return nil, err
+	}
+	allowSameSite, _, err := config.ResolveBool(*raw.allowSameSite, explicit["allow-same-site-sandbox"], "ALLOW_SAME_SITE_SANDBOX", nil, fileCfg.AllowSameSiteSandbox, false)
+	if err != nil {
+		return nil, err
+	}
+	allowAllOrigins, _, err := config.ResolveBool(*raw.allowAllOrigins, explicit["allow-all-origins"], "ALLOW_ALL_ORIGINS", nil, fileCfg.AllowAllOrigins, false)
+	if err != nil {
+		return nil, err
+	}
+	maxIPConns, err := config.ResolveIntPtr(*raw.maxIPConns, explicit["max-ip-conns"], "MAX_IP_CONNS", fileCfg.MaxIPConns, signaling.DefaultMaxIPConns, 1, 10000)
+	if err != nil {
+		return nil, err
+	}
+	maxIPMsgs, err := config.ResolveIntPtr(*raw.maxIPMsgs, explicit["max-ip-msgs"], "MAX_IP_MSGS", fileCfg.MaxIPMessages, signaling.DefaultMaxIPMessages, 1, 100000)
+	if err != nil {
+		return nil, err
+	}
+	logLevel, err := config.ParseLogLevel(config.ResolveString(*raw.logLevel, explicit["log-level"], "LOG_LEVEL", fileCfg.LogLevel, "info"))
+	if err != nil {
+		return nil, err
+	}
+	logFormat, err := config.ParseLogFormat(config.ResolveString(*raw.logFormat, explicit["log-format"], "LOG_FORMAT", fileCfg.LogFormat, "text"))
+	if err != nil {
+		return nil, err
+	}
+
+	return &signalConfig{
+		checkFlag:          *raw.check,
+		healthFlag:         *raw.health,
+		healthURL:          *raw.healthURL,
+		addr:               config.ResolveString(*raw.addr, explicit["addr"], "ADDR", fileCfg.Addr, "127.0.0.1:8888"),
+		staticDir:          config.ResolveString(*raw.staticDir, explicit["static"], "STATIC_DIR", fileCfg.StaticDir, ""),
+		tlsAuto:            tlsAuto,
+		tlsCert:            strings.TrimSpace(config.ResolveString(*raw.tlsCert, explicit["tls-cert"], "TLS_CERT", fileCfg.TLSCert, "")),
+		tlsKey:             strings.TrimSpace(config.ResolveString(*raw.tlsKey, explicit["tls-key"], "TLS_KEY", fileCfg.TLSKey, "")),
+		signalSecretRaw:    *raw.signalSecret,
+		nodeSecretsFile:    strings.TrimSpace(config.ResolveString(*raw.nodeSecretsFile, explicit["node-secrets-file"], "NODE_SECRETS_FILE", fileCfg.NodeSecretsFile, "")),
+		allowForceRekey:    allowForceRekey,
+		allowForceRekeySet: allowForceRekeySet,
+		allowAnon:          allowAnon,
+		boundKeysFile:      strings.TrimSpace(config.ResolveString(*raw.boundKeysFile, explicit["bound-keys-file"], "BOUND_KEYS_FILE", fileCfg.BoundKeysFile, "")),
+		portalOrigin:       config.ResolveString(*raw.portalOrigin, explicit["portal-origin"], "PORTAL_ORIGIN", fileCfg.PortalOrigin, ""),
+		sandboxOrigin:      config.ResolveString(*raw.sandboxOrigin, explicit["sandbox-origin"], "SANDBOX_ORIGIN", fileCfg.SandboxOrigin, ""),
+		devMode:            devMode,
+		allowSameSite:      allowSameSite,
+		allowAllOrigins:    allowAllOrigins,
+		maxIPConns:         maxIPConns,
+		maxIPMsgs:          maxIPMsgs,
+		trustedProxies:     config.ResolveString(*raw.trustedProxies, explicit["trusted-proxies"], "TRUSTED_PROXIES", fileCfg.TrustedProxies, ""),
+		clientIPHeader:     config.ResolveString(*raw.clientIPHeader, explicit["client-ip-header"], "CLIENT_IP_HEADER", fileCfg.ClientIPHeader, ""),
+		metricsAddr:        config.ResolveString(*raw.metricsAddr, explicit["metrics-addr"], "METRICS_ADDR", fileCfg.MetricsAddr, ""),
+		readyFile:          strings.TrimSpace(config.ResolveString(*raw.readyFile, explicit["ready-file"], "READY_FILE", fileCfg.ReadyFile, "")),
+		exitOnStdinEOF:     *raw.exitOnStdinEOF,
+		logLevel:           logLevel,
+		logFormat:          logFormat,
+		explicit:           explicit,
+		fileCfg:            fileCfg,
+	}, nil
+}
+
 func parseSignalConfig(args []string) (*signalConfig, error) {
 	fs := flag.NewFlagSet("signal", flag.ContinueOnError)
-	vShort := fs.Bool("v", false, "Print version and exit")
-	vLong := fs.Bool("version", false, "Print version and exit")
-	checkFlag := fs.Bool("check", false, "Validate configuration, origins, and TLS setup, print resolved summary, and exit")
-	cfgFlag := fs.String("config", "", "Explicit YAML/JSON config file path (also CONFIG_FILE; never auto-loaded from CWD)")
-	addrFlag := fs.String("addr", "", "Listen address (default 127.0.0.1:8888; non-loopback requires explicit origins)")
-	staticFlag := fs.String("static", "", "Optional external static directory (overrides embedded web assets)")
-	tlsAutoFlag := fs.Bool("tls-auto", false, "Generate self-signed loopback/domain TLS certificate")
-	tlsCertFlag := fs.String("tls-cert", "", "TLS certificate PEM path (hot-reloaded)")
-	tlsKeyFlag := fs.String("tls-key", "", "TLS private key PEM path (hot-reloaded)")
-	signalSecretFlag := fs.String("signal-secret", "", "Shared secret (>=16 bytes) for Agent HTTP Upgrade Bearer auth (prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET)")
-	nodeSecretsFlag := fs.String("node-secrets-file", "", "Optional YAML/JSON map of node_id -> per-node registration secret (>=16 bytes)")
-	allowForceRekeyFlag := fs.Bool("allow-force-rekey", false, "Allow authenticated agents to rotate bound node keys via force_rekey (default false for shared secret)")
-	allowAnonFlag := fs.Bool("allow-anonymous-agents", false, "[DEV/DANGER] Explicitly permit anonymous Agent registration without SIGNAL_SECRET")
-	boundKeysFlag := fs.String("bound-keys-file", "", "Optional JSON file path to persist Ed25519 node bindings across restarts")
-	portalOriginFlag := fs.String("portal-origin", "", "Explicit Portal origin (e.g. https://portal.example.com)")
-	sandboxOriginFlag := fs.String("sandbox-origin", "", "Explicit Sandbox origin: wildcard https://*.sandbox.example.net (Tier 1) or fixed https://app.example.net (Tier 2 restricted)")
-	devFlag := fs.Bool("dev", false, "Explicit local loopback dev mode (*.localhost; requires loopback -addr)")
-	allowSameSiteFlag := fs.Bool("allow-same-site-sandbox", false, "Allow Tier 2 same-site wildcard sandbox with Origin-Agent-Cluster isolation")
-	allowAllOriginsFlag := fs.Bool("allow-all-origins", false, "[DEV/DANGER] Disable WebSocket Origin CSWSH checks (allow all origins; dev/testing only)")
-	maxIPConnsFlag := fs.Int("max-ip-conns", 0, "Max concurrent WebSocket connections per IP (default 64)")
-	maxIPMsgsFlag := fs.Int("max-ip-msgs", 0, "Max signaling messages per IP per 10s (default 120)")
-	trustedProxiesFlag := fs.String("trusted-proxies", "", "Comma-separated trusted proxy IPs/CIDRs (default loopback only)")
-	clientIPHeaderFlag := fs.String("client-ip-header", "", "Optional single-value client IP header from trusted proxies (e.g. CF-Connecting-IP, Fastly-Client-IP, CloudFront-Viewer-Address, X-Real-IP)")
-	metricsAddrFlag := fs.String("metrics-addr", "", "Optional Prometheus /metrics + /healthz listen address (prefer loopback)")
-	readyFileFlag := fs.String("ready-file", "", "Optional path to write compact 0600 JSON readiness payload after binding listeners (removed on graceful exit)")
-	exitOnStdinEOFFlag := fs.Bool("exit-on-stdin-eof", false, "Exit cleanly (code 0) when stdin reaches EOF (for supervisor/GUI integration; CLI-only)")
-	logLevelFlag := fs.String("log-level", "", "Log level: debug, info, warn, or error (default info)")
-	logFormatFlag := fs.String("log-format", "", "Log format: text or json (default text)")
-	healthFlag := fs.Bool("health", false, "Run health probe against /healthz and exit")
-	healthURLFlag := fs.String("health-url", "", "Optional custom URL for -health")
+	raw := registerSignalFlags(fs)
 	fs.Usage = func() {
 		config.PrintGroupedFlagUsage(
 			fs.Output(),
@@ -166,120 +304,16 @@ func parseSignalConfig(args []string) (*signalConfig, error) {
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("unexpected positional arguments: %v (did you forget a leading '-' on a flag?)", fs.Args())
 	}
-	if *vShort || *vLong {
+	if *raw.vShort || *raw.vLong {
 		return &signalConfig{showVersion: true}, nil
-	}
-	if *checkFlag && *healthFlag {
-		return nil, errors.New("-check and -health are mutually exclusive (Fail-Closed)")
 	}
 
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	if !*healthFlag && explicit["health-url"] {
-		return nil, errors.New("-health-url requires -health (Fail-Closed)")
-	}
-	if (*checkFlag || *healthFlag) && explicit["ready-file"] {
-		return nil, errors.New("-ready-file cannot be used with -check or -health (Fail-Closed)")
-	}
-	if (*checkFlag || *healthFlag) && explicit["exit-on-stdin-eof"] {
-		return nil, errors.New("-exit-on-stdin-eof cannot be used with -check or -health (Fail-Closed)")
-	}
-
-	var fileCfg serverFileConfig
-	if cfgPath := config.ResolveExplicitConfigPath(*cfgFlag); cfgPath != "" {
-		if err := config.LoadYAMLFile(cfgPath, &fileCfg); err != nil {
-			return nil, fmt.Errorf("failed to load config: %w", err)
-		}
-	}
-
-	addr := config.ResolveString(*addrFlag, explicit["addr"], "ADDR", fileCfg.Addr, "127.0.0.1:8888")
-	staticDir := config.ResolveString(*staticFlag, explicit["static"], "STATIC_DIR", fileCfg.StaticDir, "")
-	tlsAuto, _, err := config.ResolveBool(*tlsAutoFlag, explicit["tls-auto"], "TLS_AUTO", nil, fileCfg.TLSAuto, false)
-	if err != nil {
+	if err := validateSignalFlagCombinations(raw, explicit); err != nil {
 		return nil, err
 	}
-	tlsCert := strings.TrimSpace(config.ResolveString(*tlsCertFlag, explicit["tls-cert"], "TLS_CERT", fileCfg.TLSCert, ""))
-	tlsKey := strings.TrimSpace(config.ResolveString(*tlsKeyFlag, explicit["tls-key"], "TLS_KEY", fileCfg.TLSKey, ""))
-	nodeSecretsFile := strings.TrimSpace(config.ResolveString(*nodeSecretsFlag, explicit["node-secrets-file"], "NODE_SECRETS_FILE", fileCfg.NodeSecretsFile, ""))
-	allowForceRekey, allowForceRekeySet, err := config.ResolveBool(*allowForceRekeyFlag, explicit["allow-force-rekey"], "ALLOW_FORCE_REKEY", fileCfg.AllowForceRekey, false, false)
-	if err != nil {
-		return nil, err
-	}
-	allowAnon, _, err := config.ResolveBool(*allowAnonFlag, explicit["allow-anonymous-agents"], "ALLOW_ANONYMOUS_AGENTS", nil, fileCfg.AllowAnonymousAgents, false)
-	if err != nil {
-		return nil, err
-	}
-	boundKeysFile := strings.TrimSpace(config.ResolveString(*boundKeysFlag, explicit["bound-keys-file"], "BOUND_KEYS_FILE", fileCfg.BoundKeysFile, ""))
-	portalOrigin := config.ResolveString(*portalOriginFlag, explicit["portal-origin"], "PORTAL_ORIGIN", fileCfg.PortalOrigin, "")
-	sandboxOrigin := config.ResolveString(*sandboxOriginFlag, explicit["sandbox-origin"], "SANDBOX_ORIGIN", fileCfg.SandboxOrigin, "")
-	devMode, _, err := config.ResolveBool(*devFlag, explicit["dev"], "DEV_MODE", nil, fileCfg.DevMode, false)
-	if err != nil {
-		return nil, err
-	}
-	allowSameSite, _, err := config.ResolveBool(*allowSameSiteFlag, explicit["allow-same-site-sandbox"], "ALLOW_SAME_SITE_SANDBOX", nil, fileCfg.AllowSameSiteSandbox, false)
-	if err != nil {
-		return nil, err
-	}
-	allowAllOrigins, _, err := config.ResolveBool(*allowAllOriginsFlag, explicit["allow-all-origins"], "ALLOW_ALL_ORIGINS", nil, fileCfg.AllowAllOrigins, false)
-	if err != nil {
-		return nil, err
-	}
-	maxIPConns, err := config.ResolveIntPtr(*maxIPConnsFlag, explicit["max-ip-conns"], "MAX_IP_CONNS", fileCfg.MaxIPConns, signaling.DefaultMaxIPConns, 1, 10000)
-	if err != nil {
-		return nil, err
-	}
-	maxIPMsgs, err := config.ResolveIntPtr(*maxIPMsgsFlag, explicit["max-ip-msgs"], "MAX_IP_MSGS", fileCfg.MaxIPMessages, signaling.DefaultMaxIPMessages, 1, 100000)
-	if err != nil {
-		return nil, err
-	}
-	trustedProxies := config.ResolveString(*trustedProxiesFlag, explicit["trusted-proxies"], "TRUSTED_PROXIES", fileCfg.TrustedProxies, "")
-	clientIPHeader := config.ResolveString(*clientIPHeaderFlag, explicit["client-ip-header"], "CLIENT_IP_HEADER", fileCfg.ClientIPHeader, "")
-	metricsAddr := config.ResolveString(*metricsAddrFlag, explicit["metrics-addr"], "METRICS_ADDR", fileCfg.MetricsAddr, "")
-	readyFile := strings.TrimSpace(config.ResolveString(*readyFileFlag, explicit["ready-file"], "READY_FILE", fileCfg.ReadyFile, ""))
-	logLevelRaw := config.ResolveString(*logLevelFlag, explicit["log-level"], "LOG_LEVEL", fileCfg.LogLevel, "info")
-	logFormatRaw := config.ResolveString(*logFormatFlag, explicit["log-format"], "LOG_FORMAT", fileCfg.LogFormat, "text")
-
-	logLevel, err := config.ParseLogLevel(logLevelRaw)
-	if err != nil {
-		return nil, err
-	}
-	logFormat, err := config.ParseLogFormat(logFormatRaw)
-	if err != nil {
-		return nil, err
-	}
-
-	return &signalConfig{
-		checkFlag:          *checkFlag,
-		healthFlag:         *healthFlag,
-		healthURL:          *healthURLFlag,
-		addr:               addr,
-		staticDir:          staticDir,
-		tlsAuto:            tlsAuto,
-		tlsCert:            tlsCert,
-		tlsKey:             tlsKey,
-		signalSecretRaw:    *signalSecretFlag,
-		nodeSecretsFile:    nodeSecretsFile,
-		allowForceRekey:    allowForceRekey,
-		allowForceRekeySet: allowForceRekeySet,
-		allowAnon:          allowAnon,
-		boundKeysFile:      boundKeysFile,
-		portalOrigin:       portalOrigin,
-		sandboxOrigin:      sandboxOrigin,
-		devMode:            devMode,
-		allowSameSite:      allowSameSite,
-		allowAllOrigins:    allowAllOrigins,
-		maxIPConns:         maxIPConns,
-		maxIPMsgs:          maxIPMsgs,
-		trustedProxies:     trustedProxies,
-		clientIPHeader:     clientIPHeader,
-		metricsAddr:        metricsAddr,
-		readyFile:          readyFile,
-		exitOnStdinEOF:     *exitOnStdinEOFFlag,
-		logLevel:           logLevel,
-		logFormat:          logFormat,
-		explicit:           explicit,
-		fileCfg:            fileCfg,
-	}, nil
+	return resolveSignalConfig(raw, explicit)
 }
 
 func signalFlagGroups() []config.FlagGroup {

@@ -92,7 +92,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 	select {
 	case a.offerSem <- struct{}{}:
 	default:
-		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
+		if ok, sup := a.errLogOfferReject.allow(); ok {
 			slog.Warn("Offer rejected", "component", "agent", "code", "AGENT_BUSY", "session", sanitizeLogField(msg.SessionID), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "AGENT_BUSY", "too many concurrent offers")
@@ -107,7 +107,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 	}()
 
 	if msg.SessionID == "" || msg.Desc == nil || msg.Desc.Validate(true) != nil || len(msg.Nonce) < 16 || len(msg.Nonce) > 128 {
-		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
+		if ok, sup := a.errLogOfferReject.allow(); ok {
 			slog.Warn("Offer rejected", "component", "agent", "code", "INVALID_OFFER", "session", sanitizeLogField(msg.SessionID), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "INVALID_OFFER", "invalid offer descriptor or nonce")
@@ -119,7 +119,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 		if retrySec < 1 {
 			retrySec = 1
 		}
-		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
+		if ok, sup := a.errLogOfferReject.allow(); ok {
 			slog.Warn("Offer rejected", "component", "agent", "code", "RATE_LIMITED", "ip", sanitizeLogField(clientIP), "retry_after", fmt.Sprintf("%ds", retrySec), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "RATE_LIMITED", fmt.Sprintf("too many failed authentication attempts (retry after %ds)", retrySec))
@@ -128,7 +128,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 
 	offerSDP, err := SynthesizeSDP(msg.Desc, true)
 	if err != nil {
-		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
+		if ok, sup := a.errLogOfferReject.allow(); ok {
 			slog.Warn("Offer rejected", "component", "agent", "code", "INVALID_OFFER", "session", sanitizeLogField(msg.SessionID), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "INVALID_OFFER", err.Error())
@@ -137,7 +137,7 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 
 	sess, err := a.createHandshakingSession(msg.SessionID, clientIP, msg.Desc.FP, msg.Nonce)
 	if err != nil {
-		if ok, sup := a.errLogOfferReject.allow(agentErrorLogInterval); ok {
+		if ok, sup := a.errLogOfferReject.allow(); ok {
 			slog.Warn("Offer rejected", "component", "agent", "code", "AGENT_BUSY", "ip", sanitizeLogField(clientIP), "reason", sanitizeLogMessage(err.Error(), 80), "suppressed", sup)
 		}
 		a.sendSignalError(msg.SessionID, "AGENT_BUSY", err.Error())
@@ -148,16 +148,19 @@ func (a *Agent) prepareOffer(msg signaling.OfferRelayDTO) (string, *VisitorSessi
 	return offerSDP, sess, true
 }
 
-func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess *VisitorSession) {
-	defer func() { <-a.offerSem }()
+type agentSettingsEnvelope struct {
+	MaxFramePayload int `json:"max_frame_payload"`
+	PoolSize        int `json:"pool_size"`
+	MaxConcurrentWS int `json:"max_concurrent_ws"`
+}
 
-	pc, err := a.webrtcAPI.NewPeerConnection(a.webrtcConfig)
-	if err != nil {
-		a.closeSession(sess)
-		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "failed to create peer connection")
-		return
-	}
+type authChallengeEnvelope struct {
+	AgentNonce  string   `json:"agent_nonce"`
+	AuthMethods []string `json:"auth_methods"`
+	ShareV      string   `json:"share_v,omitempty"`
+}
 
+func (a *Agent) newSessionMux(sess *VisitorSession, sessionID string, maxMsgSize int) *mux.Mux {
 	m := mux.New(mux.Config{
 		PoolSize:            a.cfg.PoolSize,
 		MaxGlobalStreams:    a.cfg.MaxGlobalStream,
@@ -169,15 +172,18 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 			a.handleControlFrame(sess, f)
 		},
 		OnGoAway: func(code protocol.ErrorCode) {
-			slog.Info("Received GOAWAY", "component", "agent", "code", code.String(), "session", sanitizeLogField(msg.SessionID))
+			slog.Info("Received GOAWAY", "component", "agent", "code", code.String(), "session", sanitizeLogField(sessionID))
 		},
 		OnProtocolError: func(perr error) {
-			slog.Warn("Protocol error; closing session", "component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(perr.Error(), 120))
+			slog.Warn("Protocol error; closing session", "component", "agent", "session", sanitizeLogField(sessionID), "err", sanitizeLogMessage(perr.Error(), 120))
 			go a.closeSession(sess)
 		},
 	})
-	m.SetMaxMessageSize(msg.Desc.MaxMsgSize)
+	m.SetMaxMessageSize(maxMsgSize)
+	return m
+}
 
+func (a *Agent) setupPreNegotiatedChannels(sess *VisitorSession, pc *webrtc.PeerConnection, m *mux.Mux) (*webrtc.DataChannel, error) {
 	// Pre-negotiate 1 Control DC (id=0) + N Multiplexed Ordered Data Lanes (id=1..N, default 12).
 	ordered := true
 	negotiated := true
@@ -188,10 +194,7 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 		ID:         &ctrlID,
 	})
 	if err != nil {
-		_ = pc.Close()
-		m.Close()
-		a.closeSession(sess)
-		return
+		return nil, err
 	}
 	m.AttachControlDC(ctrlDC)
 
@@ -204,10 +207,7 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 			ID:         &chID,
 		})
 		if dcErr != nil {
-			_ = pc.Close()
-			m.Close()
-			a.closeSession(sess)
-			return
+			return nil, dcErr
 		}
 		m.AttachLaneDC(laneIdx, dc)
 		dc.OnMessage(func(dm webrtc.DataChannelMessage) {
@@ -231,6 +231,178 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 			go a.closeSession(sess)
 		}
 	})
+	return ctrlDC, nil
+}
+
+func (a *Agent) attachPeerConnectionCallbacks(sess *VisitorSession, pc *webrtc.PeerConnection) {
+	var emittedCands atomic.Int32
+	var droppedMDNSHosts atomic.Int32
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil {
+			if a.cfg.ICEMDNS && emittedCands.Load() == 0 && droppedMDNSHosts.Load() > 0 {
+				slog.Warn("ICE gathering produced 0 usable candidates (non-.local host candidates filtered by -ice-mdns=true); in pure LAN/Docker/offline environments without working mDNS, set -ice-mdns=false or configure -turn-url",
+					"component", "agent", "filtered_hosts", droppedMDNSHosts.Load())
+			}
+			return
+		}
+		a.forwardOutboundCandidate(sess, c, &emittedCands, &droppedMDNSHosts)
+	})
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		a.handlePeerConnectionState(sess, state)
+	})
+}
+
+func (a *Agent) forwardOutboundCandidate(sess *VisitorSession, c *webrtc.ICECandidate, emittedCands, droppedMDNSHosts *atomic.Int32) {
+	init := c.ToJSON()
+	scrubbedCand, allow := sanitizeOutboundICECandidate(init.Candidate, a.cfg.ICEMDNS)
+	if !allow {
+		droppedMDNSHosts.Add(1)
+		return
+	}
+	emittedCands.Add(1)
+	var idxPtr *int
+	if init.SDPMLineIndex != nil {
+		v := int(*init.SDPMLineIndex)
+		idxPtr = &v
+	}
+	var mid string
+	if init.SDPMid != nil {
+		mid = *init.SDPMid
+	}
+	sess.mu.Lock()
+	sigID := sess.signalSessionID
+	closed := sess.state == StateClosed
+	sess.mu.Unlock()
+	if closed {
+		return
+	}
+	_ = a.sendSignal(signaling.CandidateRelayDTO{
+		Type:          signaling.TypeCandidate,
+		NodeID:        a.cfg.NodeID,
+		SessionID:     sigID,
+		Candidate:     scrubbedCand,
+		SDPMid:        mid,
+		SDPMLineIndex: idxPtr,
+	})
+}
+
+func (a *Agent) handlePeerConnectionState(sess *VisitorSession, state webrtc.PeerConnectionState) {
+	switch state {
+	case webrtc.PeerConnectionStateUnknown,
+		webrtc.PeerConnectionStateNew,
+		webrtc.PeerConnectionStateConnecting:
+		// Handshake still in progress; wait for connected or terminal state.
+	case webrtc.PeerConnectionStateConnected:
+		sess.mu.Lock()
+		if sess.discTimer != nil {
+			sess.discTimer.Stop()
+			sess.discTimer = nil
+		}
+		sess.mu.Unlock()
+	case webrtc.PeerConnectionStateDisconnected:
+		sess.mu.Lock()
+		if sess.state != StateClosed && sess.discTimer == nil {
+			sess.discTimer = time.AfterFunc(DisconnectGraceTimeout, func() {
+				if ok, sup := a.errLogHandshakeFail.allow(); ok {
+					slog.Warn("PeerConnection disconnected grace timeout",
+						"component", "agent", "timeout", DisconnectGraceTimeout.String(), "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
+				}
+				a.closeSession(sess)
+			})
+		}
+		sess.mu.Unlock()
+	case webrtc.PeerConnectionStateFailed:
+		a.metrics.ICEFailedTotal.Add(1)
+		if ok, sup := a.errLogHandshakeFail.allow(); ok {
+			slog.Warn("PeerConnection ICE/DTLS failed (if behind symmetric NAT, configure -turn-url)",
+				"component", "agent", "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
+		}
+		a.closeSession(sess)
+	case webrtc.PeerConnectionStateClosed:
+		a.closeSession(sess)
+	}
+}
+
+func (a *Agent) negotiateAndSendAnswer(msg signaling.OfferRelayDTO, offerSDP string, sess *VisitorSession, pc *webrtc.PeerConnection) bool {
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offerSDP}); err != nil {
+		if ok, sup := a.errLogHandshakeFail.allow(); ok {
+			slog.Warn("SetRemoteDescription failed",
+				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
+		}
+		a.closeSession(sess)
+		a.sendSignalError(msg.SessionID, "INVALID_OFFER", "SetRemoteDescription failed")
+		return false
+	}
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		if ok, sup := a.errLogHandshakeFail.allow(); ok {
+			slog.Warn("CreateAnswer failed",
+				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
+		}
+		a.closeSession(sess)
+		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "CreateAnswer failed")
+		return false
+	}
+	if err := pc.SetLocalDescription(answer); err != nil {
+		if ok, sup := a.errLogHandshakeFail.allow(); ok {
+			slog.Warn("SetLocalDescription failed",
+				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
+		}
+		a.closeSession(sess)
+		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "SetLocalDescription failed")
+		return false
+	}
+	ansDesc, err := ExtractSessionDescriptor(answer.SDP, msg.Desc.SDPVer)
+	if err != nil {
+		a.closeSession(sess)
+		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "invalid local answer descriptor")
+		return false
+	}
+	ansDesc.Mid = msg.Desc.Mid
+
+	sess.mu.Lock()
+	sess.agentFP = ansDesc.FP
+	sess.mu.Unlock()
+
+	sigB64, err := a.cfg.Identity.SignAnswerTranscript(a.cfg.NodeID, msg.Nonce, msg.Desc, ansDesc)
+	if err != nil {
+		a.closeSession(sess)
+		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "sign answer failed")
+		return false
+	}
+	if err := a.sendSignal(signaling.AnswerRelayDTO{
+		Type:      signaling.TypeAnswer,
+		NodeID:    a.cfg.NodeID,
+		SessionID: msg.SessionID,
+		Desc:      ansDesc,
+		PK:        a.cfg.Identity.PublicKeyBase64(),
+		Sig:       sigB64,
+	}); err != nil {
+		a.closeSession(sess)
+		return false
+	}
+	return true
+}
+
+func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess *VisitorSession) {
+	defer func() { <-a.offerSem }()
+
+	pc, err := a.webrtcAPI.NewPeerConnection(a.webrtcConfig)
+	if err != nil {
+		a.closeSession(sess)
+		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "failed to create peer connection")
+		return
+	}
+
+	m := a.newSessionMux(sess, msg.SessionID, msg.Desc.MaxMsgSize)
+	ctrlDC, err := a.setupPreNegotiatedChannels(sess, pc, m)
+	if err != nil {
+		_ = pc.Close()
+		m.Close()
+		a.closeSession(sess)
+		return
+	}
 
 	sess.mu.Lock()
 	if sess.state == StateClosed {
@@ -243,6 +415,17 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 	sess.mux = m
 	sess.mu.Unlock()
 
+	a.attachControlChannelHandlers(sess, pc, m, ctrlDC)
+	a.attachPeerConnectionCallbacks(sess, pc)
+	if !a.negotiateAndSendAnswer(msg, offerSDP, sess, pc) {
+		return
+	}
+
+	a.completeOfferAndDrainCandidates(sess)
+	go a.serveMuxStreams(sess, m)
+}
+
+func (a *Agent) attachControlChannelHandlers(sess *VisitorSession, pc *webrtc.PeerConnection, m *mux.Mux, ctrlDC *webrtc.DataChannel) {
 	ctrlDC.OnMessage(func(dm webrtc.DataChannelMessage) {
 		a.metrics.RxBytesTotal.Add(uint64(len(dm.Data)))
 		m.HandleControlMessage(dm.Data)
@@ -250,146 +433,9 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 	ctrlDC.OnOpen(func() {
 		a.onControlChannelOpen(sess, pc, m)
 	})
-
-	var emittedCands atomic.Int32
-	var droppedMDNSHosts atomic.Int32
-	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c == nil {
-			if a.cfg.ICEMDNS && emittedCands.Load() == 0 && droppedMDNSHosts.Load() > 0 {
-				slog.Warn("ICE gathering produced 0 usable candidates (non-.local host candidates filtered by -ice-mdns=true); in pure LAN/Docker/offline environments without working mDNS, set -ice-mdns=false or configure -turn-url",
-					"component", "agent", "filtered_hosts", droppedMDNSHosts.Load())
-			}
-			return
-		}
-		init := c.ToJSON()
-		scrubbedCand, allow := sanitizeOutboundICECandidate(init.Candidate, a.cfg.ICEMDNS)
-		if !allow {
-			droppedMDNSHosts.Add(1)
-			return
-		}
-		emittedCands.Add(1)
-		var idxPtr *int
-		if init.SDPMLineIndex != nil {
-			v := int(*init.SDPMLineIndex)
-			idxPtr = &v
-		}
-		var mid string
-		if init.SDPMid != nil {
-			mid = *init.SDPMid
-		}
-		sess.mu.Lock()
-		sigID := sess.signalSessionID
-		closed := sess.state == StateClosed
-		sess.mu.Unlock()
-		if closed {
-			return
-		}
-		_ = a.sendSignal(signaling.CandidateRelayDTO{
-			Type:          signaling.TypeCandidate,
-			NodeID:        a.cfg.NodeID,
-			SessionID:     sigID,
-			Candidate:     scrubbedCand,
-			SDPMid:        mid,
-			SDPMLineIndex: idxPtr,
-		})
+	ctrlDC.OnClose(func() {
+		go a.closeSession(sess)
 	})
-
-	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		switch state {
-		case webrtc.PeerConnectionStateConnected:
-			sess.mu.Lock()
-			if sess.discTimer != nil {
-				sess.discTimer.Stop()
-				sess.discTimer = nil
-			}
-			sess.mu.Unlock()
-		case webrtc.PeerConnectionStateDisconnected:
-			sess.mu.Lock()
-			if sess.state != StateClosed && sess.discTimer == nil {
-				sess.discTimer = time.AfterFunc(DisconnectGraceTimeout, func() {
-					if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-						slog.Warn("PeerConnection disconnected grace timeout",
-							"component", "agent", "timeout", DisconnectGraceTimeout.String(), "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
-					}
-					a.closeSession(sess)
-				})
-			}
-			sess.mu.Unlock()
-		case webrtc.PeerConnectionStateFailed:
-			a.metrics.ICEFailedTotal.Add(1)
-			if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-				slog.Warn("PeerConnection ICE/DTLS failed (if behind symmetric NAT, configure -turn-url)",
-					"component", "agent", "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
-			}
-			a.closeSession(sess)
-		case webrtc.PeerConnectionStateClosed:
-			a.closeSession(sess)
-		}
-	})
-
-	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offerSDP}); err != nil {
-		if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-			slog.Warn("SetRemoteDescription failed",
-				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
-		}
-		a.closeSession(sess)
-		a.sendSignalError(msg.SessionID, "INVALID_OFFER", "SetRemoteDescription failed")
-		return
-	}
-
-	answer, err := pc.CreateAnswer(nil)
-	if err != nil {
-		if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-			slog.Warn("CreateAnswer failed",
-				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
-		}
-		a.closeSession(sess)
-		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "CreateAnswer failed")
-		return
-	}
-	if err := pc.SetLocalDescription(answer); err != nil {
-		if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
-			slog.Warn("SetLocalDescription failed",
-				"component", "agent", "session", sanitizeLogField(msg.SessionID), "err", sanitizeLogMessage(err.Error(), 120), "suppressed", sup)
-		}
-		a.closeSession(sess)
-		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "SetLocalDescription failed")
-		return
-	}
-
-	ansDesc, err := ExtractSessionDescriptor(answer.SDP, msg.Desc.SDPVer)
-	if err != nil {
-		a.closeSession(sess)
-		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "invalid local answer descriptor")
-		return
-	}
-	ansDesc.Mid = msg.Desc.Mid
-
-	sess.mu.Lock()
-	sess.agentFP = ansDesc.FP
-	sess.mu.Unlock()
-
-	sigB64, err := a.cfg.Identity.SignAnswerTranscript(a.cfg.NodeID, msg.Nonce, msg.Desc, ansDesc)
-	if err != nil {
-		a.closeSession(sess)
-		a.sendSignalError(msg.SessionID, "INTERNAL_ERROR", "sign answer failed")
-		return
-	}
-
-	if err := a.sendSignal(signaling.AnswerRelayDTO{
-		Type:      signaling.TypeAnswer,
-		NodeID:    a.cfg.NodeID,
-		SessionID: msg.SessionID,
-		Desc:      ansDesc,
-		PK:        a.cfg.Identity.PublicKeyBase64(),
-		Sig:       sigB64,
-	}); err != nil {
-		a.closeSession(sess)
-		return
-	}
-
-	a.completeOfferAndDrainCandidates(sess)
-	go a.serveMuxStreams(sess, m)
 }
 
 func (a *Agent) onControlChannelOpen(sess *VisitorSession, pc *webrtc.PeerConnection, m *mux.Mux) {
@@ -419,12 +465,12 @@ func (a *Agent) onControlChannelOpen(sess *VisitorSession, pc *webrtc.PeerConnec
 		return
 	}
 
-	settingsPayload, _ := json.Marshal(map[string]any{
-		"max_frame_payload": m.ChunkSize(),
-		"pool_size":         a.cfg.PoolSize,
-		"max_concurrent_ws": protocol.DefaultMaxWSConns,
+	settingsPayload, err := json.Marshal(agentSettingsEnvelope{
+		MaxFramePayload: m.ChunkSize(),
+		PoolSize:        a.cfg.PoolSize,
+		MaxConcurrentWS: protocol.DefaultMaxWSConns,
 	})
-	if err := m.SendControlFrame(protocol.TypeSettings, settingsPayload); err != nil {
+	if err != nil || m.SendControlFrame(protocol.TypeSettings, settingsPayload) != nil {
 		a.closeSession(sess)
 		return
 	}
@@ -458,15 +504,12 @@ func (a *Agent) onControlChannelOpen(sess *VisitorSession, pc *webrtc.PeerConnec
 	} else if a.cfg.AllowPublic {
 		authMethods = []string{"public", "cap"}
 	}
-	chal := map[string]any{
-		"agent_nonce":  agentNonce,
-		"auth_methods": authMethods,
-	}
-	if shareVB64 != "" {
-		chal["share_v"] = shareVB64
-	}
-	chalPayload, _ := json.Marshal(chal)
-	if err := m.SendControlFrame(protocol.TypeAuthChallenge, chalPayload); err != nil {
+	chalPayload, err := json.Marshal(authChallengeEnvelope{
+		AgentNonce:  agentNonce,
+		AuthMethods: authMethods,
+		ShareV:      shareVB64,
+	})
+	if err != nil || m.SendControlFrame(protocol.TypeAuthChallenge, chalPayload) != nil {
 		a.closeSession(sess)
 		return
 	}
@@ -642,7 +685,7 @@ func (a *Agent) createHandshakingSession(signalSessionID, clientIP, visitorFP, v
 			// Do NOT record unauthenticated signaling-only handshake timeouts into
 			// VisitorAuthLimiter.globalRing (prevents global lockout DoS from spoofed Offers).
 			// Per-IP handshake flooding is already bounded by MaxHandshakingPerIP & MaxHandshakingSessions.
-			if ok, sup := a.errLogHandshakeFail.allow(agentErrorLogInterval); ok {
+			if ok, sup := a.errLogHandshakeFail.allow(); ok {
 				slog.Warn("Handshake/auth timed out (check ICE/NAT or -turn-url)",
 					"component", "agent", "timeout", UnauthSessionTimeout.String(), "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)
 			}

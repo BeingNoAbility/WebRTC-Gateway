@@ -306,7 +306,7 @@ export function registerMobileA11ySuites(ctx) {
       })`);
       assert.deepEqual(postAuthInert, { modalExists: false, hudInert: false, frameInert: false });
 
-      // 16C. Expanded Owner SmartPill at 390x844 + Settings Modal Escape close & focus restore
+      // 16C. Expanded Owner SmartPill at 390x844 + Settings Modal closes drawer, Escape restores focus to visible .p2p-pill-btn
       await ownerTab.eval(`document.querySelector('.p2p-pill-btn').click()`);
       await waitFor(
         () => ownerTab.eval(`document.querySelector('.p2p-pill-btn')?.getAttribute('aria-expanded') === 'true'`),
@@ -315,9 +315,19 @@ export function registerMobileA11ySuites(ctx) {
       );
       await assertMobileLayout(ownerTab, 'Expanded Owner SmartPill (390x844)', [
         '.p2p-pill-drawer',
+        '.p2p-pill-fp',
         '.p2p-pill-diag-toggle',
         '#p2pPillDiag',
       ]);
+      const fpStyle = await ownerTab.eval(`(() => {
+        const fp = document.querySelector('.p2p-pill-fp');
+        if (!fp) return null;
+        return {
+          whiteSpace: getComputedStyle(fp).whiteSpace,
+          rects: fp.getClientRects().length,
+        };
+      })()`);
+      assert.deepEqual(fpStyle, { whiteSpace: 'nowrap', rects: 1 }, 'BB-003: fingerprint must render on a single unbroken line');
       const ownerDiagState = await ownerTab.eval(`({
         expanded: document.querySelector('.p2p-pill-diag-toggle')?.getAttribute('aria-expanded'),
         panelVisible: getComputedStyle(document.getElementById('p2pPillDiag')).display !== 'none',
@@ -328,7 +338,6 @@ export function registerMobileA11ySuites(ctx) {
       await ownerTab.eval(`(() => {
         const btns = Array.from(document.querySelectorAll('.p2p-pill-actions button'));
         const settingsBtn = btns[1];
-        settingsBtn.setAttribute('data-a11y-trigger', 'settings');
         settingsBtn.focus();
         settingsBtn.click();
       })()`);
@@ -341,10 +350,17 @@ export function registerMobileA11ySuites(ctx) {
       const settingsInert = await ownerTab.eval(`({
         hudInert: Boolean(document.getElementById('hudHost')?.inert),
         frameInert: Boolean(document.querySelector('iframe.p2p-app-frame')?.inert),
+        drawerExpanded: document.querySelector('.p2p-pill-btn')?.getAttribute('aria-expanded'),
+        drawerVisible: getComputedStyle(document.querySelector('.p2p-pill-drawer')).display !== 'none',
       })`);
-      assert.deepEqual(settingsInert, { hudInert: true, frameInert: true });
+      assert.deepEqual(settingsInert, {
+        hudInert: true,
+        frameInert: true,
+        drawerExpanded: 'false',
+        drawerVisible: false,
+      });
 
-      // Escape MUST close Settings modal, clear inert, and restore focus to exact trigger button in #hudHost
+      // Escape MUST close Settings modal, clear inert, and restore focus to visible .p2p-pill-btn trigger
       await dispatchKey(chrome.client, ownerTab.sessionId, 'Escape');
       await waitFor(
         () => ownerTab.eval(`!document.querySelector('.p2p-modal-card')`),
@@ -354,18 +370,23 @@ export function registerMobileA11ySuites(ctx) {
       const afterSettingsEsc = await ownerTab.eval(`({
         hudInert: Boolean(document.getElementById('hudHost')?.inert),
         frameInert: Boolean(document.querySelector('iframe.p2p-app-frame')?.inert),
-        focusRestoredToTrigger: document.activeElement?.getAttribute?.('data-a11y-trigger') === 'settings',
+        focusRestoredToPillBtn: document.activeElement === document.querySelector('.p2p-pill-btn'),
       })`);
       assert.deepEqual(afterSettingsEsc, {
         hudInert: false,
         frameInert: false,
-        focusRestoredToTrigger: true,
+        focusRestoredToPillBtn: true,
       });
 
-      // 16D. Share Link Modal + SVG QR Code at 390x844 + Escape close
+      // 16D. Re-expand SmartPill drawer -> Share Link Modal closes drawer + SVG QR Code at 390x844 + Escape restores focus to .p2p-pill-btn
+      await ownerTab.eval(`document.querySelector('.p2p-pill-btn').click()`);
+      await waitFor(
+        () => ownerTab.eval(`document.querySelector('.p2p-pill-btn')?.getAttribute('aria-expanded') === 'true'`),
+        5_000,
+        'Owner SmartPill re-expanded before Share'
+      );
       await ownerTab.eval(`(() => {
         const shareBtn = document.querySelector('.p2p-pill-actions button');
-        shareBtn.setAttribute('data-a11y-trigger', 'share');
         shareBtn.focus();
         shareBtn.click();
       })()`);
@@ -374,6 +395,11 @@ export function registerMobileA11ySuites(ctx) {
         5_000,
         'Share modal open'
       );
+      const shareDrawerClosed = await ownerTab.eval(`({
+        drawerExpanded: document.querySelector('.p2p-pill-btn')?.getAttribute('aria-expanded'),
+        drawerVisible: getComputedStyle(document.querySelector('.p2p-pill-drawer')).display !== 'none',
+      })`);
+      assert.deepEqual(shareDrawerClosed, { drawerExpanded: 'false', drawerVisible: false });
       await ownerTab.eval(`document.querySelector('.p2p-modal-card .p2p-modal-form button[type="submit"]').click()`);
       const shareData = await waitFor(
         () =>
@@ -402,7 +428,7 @@ export function registerMobileA11ySuites(ctx) {
         `QR SVG must fit inside modal card bounds: svg=${JSON.stringify(shareData.svg)}, card=${JSON.stringify(shareData.card)}`
       );
 
-      // Escape closes Share modal cleanly & restores inert=false + focus
+      // Escape closes Share modal cleanly & restores inert=false + focus to visible .p2p-pill-btn
       await dispatchKey(chrome.client, ownerTab.sessionId, 'Escape');
       await waitFor(
         () => ownerTab.eval(`!document.querySelector('.p2p-modal-card')`),
@@ -412,12 +438,12 @@ export function registerMobileA11ySuites(ctx) {
       const afterShareEsc = await ownerTab.eval(`({
         hudInert: Boolean(document.getElementById('hudHost')?.inert),
         frameInert: Boolean(document.querySelector('iframe.p2p-app-frame')?.inert),
-        focusRestoredToTrigger: document.activeElement?.getAttribute?.('data-a11y-trigger') === 'share',
+        focusRestoredToPillBtn: document.activeElement === document.querySelector('.p2p-pill-btn'),
       })`);
       assert.deepEqual(afterShareEsc, {
         hudInert: false,
         frameInert: false,
-        focusRestoredToTrigger: true,
+        focusRestoredToPillBtn: true,
       });
 
       // 16E. Capability Guest SmartPill at 390x844 + Enter / Space diagnostics keyboard toggle

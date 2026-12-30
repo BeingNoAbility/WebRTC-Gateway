@@ -8,84 +8,23 @@
  *   back to SW over the trusted `bridgePort`.
  */
 
-import { ErrorCode, MAX_WS_MESSAGE_BYTES } from '../../protocol/frame';
-import type { PoolMux, PoolStream, WSStream } from '../../protocol/mux';
+import type { PoolMux } from '../../protocol/mux';
 import {
-  CookieOp,
-  FETCH_CTX_VALID_MASK,
-  MAX_HEADER_COUNT,
-  MAX_REQUEST_COOKIE_MUTATIONS,
-  StreamKind,
-  decodeResponseHeaders,
-  encodeRequestHeaders,
-  type CookieTLVEntry,
-  type HeaderField,
-} from '../../protocol/tlv';
-import { buildAcceptLanguageHeader, buildUserAgentHeader } from '../../shared/accept_language';
-import { GATEWAY_INTERNAL_HEADERS } from '../../shared/http_headers';
-import {
-  isClientCookieMutation,
   isCookieDelta,
   isRecord,
   parseTunnelFetchRequestMsg,
   parseTunnelWsOpenMsg,
   type BackendMeta,
   type CookieDelta,
-  type RequestPortUpMsg,
   type TunnelFetchRequestMsg,
   type TunnelWsOpenMsg,
-  type WsPortToPortalMsg,
 } from '../../shared/ipc';
-import {
-  ChunkedPortUploadWriter,
-  pipePoolStreamToPort,
-  startTransferredUploadPump,
-  type UploadPumpHandle,
-} from '../../shared/port_stream';
+import { runBridgeFetchRequest, type BridgeFetchHost } from './bridge_http';
+import { runBridgeWsOpen, type BridgeWsHost } from './bridge_ws';
 
-const MAX_CONCURRENT_REQ_PORTS = 256;
-const MAX_CONCURRENT_WS_STREAMS = 64;
-const MAX_PENDING_WS_WRITE_BYTES = MAX_WS_MESSAGE_BYTES; // 16 MiB strict per-WS outbound buffer cap
-const WS_CLOSE_ACK_TIMEOUT_MS = 2_000;
+export { sanitizeSandboxHeaders } from './bridge_http';
+
 const MAX_ROUTE_SYNC_LEN = 4096;
-// RFC 6455 §4.1 / RFC 9110 §5.6.2 token characters for Sec-WebSocket-Protocol entries.
-const WS_SUBPROTOCOL_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-
-const FORBIDDEN_SANDBOX_REQ_HEADERS = new Set([
-  'host',
-  'cookie',
-  'x-client-cookie',
-  'connection',
-  'keep-alive',
-  'transfer-encoding',
-  'upgrade',
-  'te',
-  'trailer',
-  'proxy-authorization',
-  'proxy-authenticate',
-  'x-forwarded-for',
-  'x-forwarded-host',
-  'x-forwarded-proto',
-  'x-forwarded-port',
-  'x-forwarded-prefix',
-  'x-original-host',
-  'x-host',
-  'x-forwarded-ssl',
-  'front-end-https',
-  'x-client-ip',
-  'x-real-ip',
-  'cf-connecting-ip',
-  'true-client-ip',
-  'x-original-url',
-  'x-rewrite-url',
-  'forwarded',
-  GATEWAY_INTERNAL_HEADERS.DEST_HOST,
-  GATEWAY_INTERNAL_HEADERS.DEST_SCHEME,
-  GATEWAY_INTERNAL_HEADERS.UPLOAD_ID,
-  GATEWAY_INTERNAL_HEADERS.BODY_LENGTH,
-]);
-
-const textEncoder = new TextEncoder();
 
 export interface TunnelBridgeCallbacks {
   onRouteSync?: (path: string) => void;
@@ -97,74 +36,31 @@ export interface TunnelBridgeCallbacks {
   onLog?: (line: string) => void;
 }
 
-export function sanitizeSandboxHeaders(raw: unknown): HeaderField[] {
-  if (!Array.isArray(raw)) return [];
-  const out: HeaderField[] = [];
-  for (const item of raw) {
-    if (!isRecord(item) || typeof item.name !== 'string' || typeof item.value !== 'string') continue;
-    const name = item.name.trim().toLowerCase();
-    if (!name || FORBIDDEN_SANDBOX_REQ_HEADERS.has(name)) continue;
-    out.push({ name, value: item.value });
-    // Cap at MAX_HEADER_COUNT + 1 so memory stays bounded while encodeRequestHeaders()
-    // still detects the overflow and fails closed with HTTP 400 instead of silently truncating.
-    if (out.length > MAX_HEADER_COUNT) break;
+function parseSafeRecoveryPath(raw: unknown): string | undefined {
+  if (
+    typeof raw === 'string' &&
+    raw.startsWith('/') &&
+    !raw.startsWith('//') &&
+    raw.length <= MAX_ROUTE_SYNC_LEN &&
+    !/[\x00-\x1f\x7f\\]/.test(raw)
+  ) {
+    return raw;
   }
-  return out;
+  return undefined;
 }
 
-function toCookieTLVEntries(raw: unknown): CookieTLVEntry[] {
-  if (!Array.isArray(raw)) return [];
-  const out: CookieTLVEntry[] = [];
-  for (const item of raw) {
-    if (!isClientCookieMutation(item)) continue;
-    const rawExp =
-      typeof item.expires === 'number' && Number.isFinite(item.expires) && item.expires >= 0
-        ? Math.min(Math.trunc(item.expires), Number.MAX_SAFE_INTEGER)
-        : 0;
-    const entry: CookieTLVEntry = {
-      op: item.op === 'del' ? CookieOp.DEL : CookieOp.SET,
-      name: item.name,
-      value: item.value ?? '',
-      path: item.path ?? '/',
-      expiresMs: rawExp,
-    };
-    if (item.secure) entry.secure = true;
-    out.push(entry);
-    if (out.length >= MAX_REQUEST_COOKIE_MUTATIONS) break;
-  }
-  return out;
-}
-
-function fromCookieTLVEntries(entries: CookieTLVEntry[] | undefined): CookieDelta[] {
-  if (!entries || entries.length === 0) return [];
-  return entries.map((e) => {
-    const out: CookieDelta = {
-      op: e.op === CookieOp.DEL ? 'del' : 'set',
-      name: e.name,
-      path: e.path || '/',
-    };
-    if (e.httpOnly) {
-      out.httpOnly = true;
-    } else if (out.op === 'set') {
-      out.value = e.value;
-    }
-    if (e.expiresMs > 0) {
-      out.expires = e.expiresMs;
-    }
-    if (e.secure) {
-      out.secure = true;
-    }
-    return out;
-  });
-}
-
-function sanitizeClientWSCloseCode(code: unknown): number {
-  if (typeof code === 'number' && Number.isInteger(code)) {
-    if (code === 1000 || code === 1001 || code === 1005 || (code >= 3000 && code <= 4999)) {
-      return code;
+function cancelUnknownStream(rawBody: unknown): void {
+  if (
+    rawBody &&
+    typeof rawBody === 'object' &&
+    typeof (rawBody as { cancel?: unknown }).cancel === 'function'
+  ) {
+    try {
+      void Promise.resolve((rawBody as ReadableStream).cancel()).catch(() => {});
+    } catch {
+      // ignore
     }
   }
-  return 1000;
 }
 
 export class TunnelBridge {
@@ -186,9 +82,31 @@ export class TunnelBridge {
     { resolve: (res: { uncontrolled: boolean; recoveryPath?: string }) => void; timer: ReturnType<typeof setTimeout> }
   >();
   private readonly boundWindowMsg: (ev: MessageEvent) => void;
+  private readonly fetchHost: BridgeFetchHost;
+  private readonly wsHost: BridgeWsHost;
 
   constructor(private readonly callbacks: TunnelBridgeCallbacks = {}) {
     this.boundWindowMsg = (ev: MessageEvent) => this.handleWindowMessage(ev);
+    this.fetchHost = {
+      getMux: () => this.mux,
+      getMeta: () => this.meta,
+      activePorts: this.activePorts,
+      callbacks: this.callbacks,
+      failReqPort: (port, status, message, transient) =>
+        this.failReqPort(port, status, message, transient),
+      closePort: (port) => this.closePort(port),
+    };
+    this.wsHost = {
+      getMux: () => this.mux,
+      getBridgePort: () => this.bridgePort,
+      activePorts: this.activePorts,
+      activeWSStreams: this.activeWSStreams,
+      wsAliasToKey: this.wsAliasToKey,
+      nextWsKey: () => ++this.wsKeySeq,
+      callbacks: this.callbacks,
+      rejectWsPort: (port, message) => this.rejectWsPort(port, message),
+      closePort: (port) => this.closePort(port),
+    };
   }
 
   attachWindowListener(): void {
@@ -303,145 +221,138 @@ export class TunnelBridge {
     }
     this.bridgePort = port;
     port.onmessage = (ev: MessageEvent) => {
-      const data = ev.data;
-      if (!isRecord(data) || typeof data.type !== 'string') return;
-
-      switch (data.type) {
-        case 'BRIDGE_PING':
-          if (typeof data.pingId === 'string') {
-            try {
-              port.postMessage({ type: 'BRIDGE_PONG', pingId: data.pingId });
-            } catch {
-              // ignore
-            }
-          }
-          break;
-
-        case 'PORTAL_PONG':
-          if (typeof data.pingId === 'string') {
-            const w = this.swPingWaiters.get(data.pingId);
-            if (w) {
-              this.swPingWaiters.delete(data.pingId);
-              clearTimeout(w.timer);
-              w.resolve(true);
-            }
-          }
-          break;
-
-        case 'BRIDGE_ENTER_NONCE_ACK':
-          if (typeof data.nonce === 'string') {
-            const w = this.enterNonceWaiters.get(data.nonce);
-            if (w) {
-              this.enterNonceWaiters.delete(data.nonce);
-              clearTimeout(w.timer);
-              w.resolve();
-            }
-          }
-          break;
-
-        case 'BRIDGE_UNCONTROLLED_NAV_RESULT':
-          if (typeof data.probeId === 'string') {
-            const w = this.uncontrolledNavWaiters.get(data.probeId);
-            if (w) {
-              this.uncontrolledNavWaiters.delete(data.probeId);
-              clearTimeout(w.timer);
-              let recoveryPath: string | undefined;
-              if (
-                typeof data.recoveryPath === 'string' &&
-                data.recoveryPath.startsWith('/') &&
-                !data.recoveryPath.startsWith('//') &&
-                data.recoveryPath.length <= MAX_ROUTE_SYNC_LEN &&
-                !/[\x00-\x1f\x7f\\]/.test(data.recoveryPath)
-              ) {
-                recoveryPath = data.recoveryPath;
-              }
-              w.resolve(
-                data.uncontrolled === true
-                  ? recoveryPath
-                    ? { uncontrolled: true, recoveryPath }
-                    : { uncontrolled: true }
-                  : { uncontrolled: false }
-              );
-            }
-          }
-          break;
-
-        case 'BRIDGE_CLIENT_COOKIE_DELTAS':
-          if (Array.isArray(data.deltas)) {
-            const valid = data.deltas.filter(isCookieDelta);
-            if (valid.length > 0) {
-              this.callbacks.onCookieDeltas?.(valid);
-            }
-          }
-          break;
-
-        case 'PORTAL_DOWNLOAD_STARTED': {
-          const fname =
-            typeof data.filename === 'string'
-              ? data.filename.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 180)
-              : '';
-          this.callbacks.onRootDownloadStarted?.(fname);
-          break;
-        }
-
-        case 'PORTAL_COI_REQUIRED':
-          this.callbacks.onCoiRequired?.();
-          break;
-
-        case 'TUNNEL_FETCH_REQUEST': {
-          const reqPort = ev.ports?.[0];
-          const fetchMsg = reqPort ? parseTunnelFetchRequestMsg(data) : null;
-          if (!reqPort || !fetchMsg) {
-            const rawBody = data.bodyStream;
-            if (
-              rawBody &&
-              typeof rawBody === 'object' &&
-              typeof (rawBody as { cancel?: unknown }).cancel === 'function'
-            ) {
-              try {
-                void Promise.resolve((rawBody as ReadableStream).cancel()).catch(() => {});
-              } catch {
-                // ignore
-              }
-            }
-            if (reqPort) {
-              this.failReqPort(reqPort, 400, 'Malformed tunnel fetch request');
-            }
-            return;
-          }
-          void this.handleFetchRequest(fetchMsg, reqPort);
-          break;
-        }
-
-        case 'TUNNEL_WS_OPEN': {
-          const wsPort = ev.ports?.[0];
-          if (!wsPort) return;
-          const wsMsg = parseTunnelWsOpenMsg(data);
-          if (!wsMsg) {
-            this.rejectWsPort(wsPort, 'Malformed tunnel WebSocket request');
-            return;
-          }
-          void this.handleWsOpen(wsMsg, wsPort);
-          break;
-        }
-
-        case 'TUNNEL_WS_ABORT': {
-          const wsId = typeof data.wsId === 'string' ? data.wsId : '';
-          if (!wsId) break;
-          const key = this.wsAliasToKey.get(wsId);
-          if (key !== undefined) {
-            this.wsAliasToKey.delete(wsId);
-            const abortFn = this.activeWSStreams.get(key);
-            if (abortFn) {
-              this.activeWSStreams.delete(key);
-              abortFn();
-            }
-          }
-          break;
-        }
-      }
+      this.handleBridgePortMessage(port, ev);
     };
     port.start?.();
+  }
+
+  private handleBridgePortMessage(port: MessagePort, ev: MessageEvent): void {
+    const data = ev.data;
+    if (!isRecord(data) || typeof data.type !== 'string') return;
+
+    switch (data.type) {
+      case 'BRIDGE_PING':
+        if (typeof data.pingId === 'string') {
+          try {
+            port.postMessage({ type: 'BRIDGE_PONG', pingId: data.pingId });
+          } catch {
+            // ignore
+          }
+        }
+        break;
+      case 'PORTAL_PONG':
+        this.resolveSwPing(data.pingId);
+        break;
+      case 'BRIDGE_ENTER_NONCE_ACK':
+        this.resolveEnterNonce(data.nonce);
+        break;
+      case 'BRIDGE_UNCONTROLLED_NAV_RESULT':
+        this.resolveUncontrolledNav(data);
+        break;
+      case 'BRIDGE_CLIENT_COOKIE_DELTAS':
+        this.forwardClientCookieDeltas(data.deltas);
+        break;
+      case 'PORTAL_DOWNLOAD_STARTED':
+        this.notifyRootDownloadStarted(data.filename);
+        break;
+      case 'PORTAL_COI_REQUIRED':
+        this.callbacks.onCoiRequired?.();
+        break;
+      case 'TUNNEL_FETCH_REQUEST':
+        this.dispatchBridgeFetch(data, ev.ports?.[0]);
+        break;
+      case 'TUNNEL_WS_OPEN':
+        this.dispatchBridgeWsOpen(data, ev.ports?.[0]);
+        break;
+      case 'TUNNEL_WS_ABORT':
+        this.abortWsById(data.wsId);
+        break;
+    }
+  }
+
+  private resolveSwPing(pingId: unknown): void {
+    if (typeof pingId !== 'string') return;
+    const w = this.swPingWaiters.get(pingId);
+    if (!w) return;
+    this.swPingWaiters.delete(pingId);
+    clearTimeout(w.timer);
+    w.resolve(true);
+  }
+
+  private resolveEnterNonce(nonce: unknown): void {
+    if (typeof nonce !== 'string') return;
+    const w = this.enterNonceWaiters.get(nonce);
+    if (!w) return;
+    this.enterNonceWaiters.delete(nonce);
+    clearTimeout(w.timer);
+    w.resolve();
+  }
+
+  private resolveUncontrolledNav(data: Record<string, unknown>): void {
+    if (typeof data.probeId !== 'string') return;
+    const w = this.uncontrolledNavWaiters.get(data.probeId);
+    if (!w) return;
+    this.uncontrolledNavWaiters.delete(data.probeId);
+    clearTimeout(w.timer);
+    const recoveryPath = parseSafeRecoveryPath(data.recoveryPath);
+    w.resolve(
+      data.uncontrolled === true
+        ? recoveryPath
+          ? { uncontrolled: true, recoveryPath }
+          : { uncontrolled: true }
+        : { uncontrolled: false }
+    );
+  }
+
+  private forwardClientCookieDeltas(deltas: unknown): void {
+    if (!Array.isArray(deltas)) return;
+    const valid = deltas.filter(isCookieDelta);
+    if (valid.length > 0) {
+      this.callbacks.onCookieDeltas?.(valid);
+    }
+  }
+
+  private notifyRootDownloadStarted(filename: unknown): void {
+    const fname =
+      typeof filename === 'string'
+        ? filename.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 180)
+        : '';
+    this.callbacks.onRootDownloadStarted?.(fname);
+  }
+
+  private dispatchBridgeFetch(data: Record<string, unknown>, reqPort: MessagePort | undefined): void {
+    const fetchMsg = reqPort ? parseTunnelFetchRequestMsg(data) : null;
+    if (!reqPort || !fetchMsg) {
+      cancelUnknownStream(data.bodyStream);
+      if (reqPort) {
+        this.failReqPort(reqPort, 400, 'Malformed tunnel fetch request');
+      }
+      return;
+    }
+    void this.handleFetchRequest(fetchMsg, reqPort);
+  }
+
+  private dispatchBridgeWsOpen(data: Record<string, unknown>, wsPort: MessagePort | undefined): void {
+    if (!wsPort) return;
+    const wsMsg = parseTunnelWsOpenMsg(data);
+    if (!wsMsg) {
+      this.rejectWsPort(wsPort, 'Malformed tunnel WebSocket request');
+      return;
+    }
+    void this.handleWsOpen(wsMsg, wsPort);
+  }
+
+  private abortWsById(rawWsId: unknown): void {
+    const wsId = typeof rawWsId === 'string' ? rawWsId : '';
+    if (!wsId) return;
+    const key = this.wsAliasToKey.get(wsId);
+    if (key === undefined) return;
+    this.wsAliasToKey.delete(wsId);
+    const abortFn = this.activeWSStreams.get(key);
+    if (abortFn) {
+      this.activeWSStreams.delete(key);
+      abortFn();
+    }
   }
 
   handleWindowMessage(ev: MessageEvent): void {
@@ -484,581 +395,12 @@ export class TunnelBridge {
     }
   }
 
-  async handleFetchRequest(msg: TunnelFetchRequestMsg, reqPort: MessagePort): Promise<void> {
-    if (!msg.hasBody && msg.bodyStream && typeof msg.bodyStream.cancel === 'function') {
-      try {
-        void Promise.resolve(msg.bodyStream.cancel()).catch(() => {});
-      } catch {
-        // ignore
-      }
-    }
-    const reqBodyStream = msg.hasBody && msg.bodyStream ? msg.bodyStream : null;
-
-    if (!this.mux || !this.meta) {
-      void reqBodyStream?.cancel().catch(() => {});
-      this.failReqPort(reqPort, 503, 'P2P tunnel is not connected', true);
-      return;
-    }
-    if (this.activePorts.size >= MAX_CONCURRENT_REQ_PORTS) {
-      void reqBodyStream?.cancel().catch(() => {});
-      this.failReqPort(reqPort, 503, 'Too many concurrent tunnel requests', true);
-      return;
-    }
-    if (typeof msg.target !== 'string' || !msg.target.startsWith('/')) {
-      void reqBodyStream?.cancel().catch(() => {});
-      this.failReqPort(reqPort, 400, 'Invalid request target');
-      return;
-    }
-
-    const reqMethod = (msg.method || 'GET').toUpperCase();
-    const fetchCtx =
-      typeof msg.fetchCtx === 'number' && Number.isInteger(msg.fetchCtx)
-        ? msg.fetchCtx & FETCH_CTX_VALID_MASK
-        : 0;
-    const cookieMutations = toCookieTLVEntries(msg.cookieMutations);
-    let reqTLV: Uint8Array;
-    try {
-      reqTLV = encodeRequestHeaders({
-        kind: StreamKind.HTTP,
-        fetchCtx,
-        method: reqMethod,
-        target: msg.target,
-        headers: sanitizeSandboxHeaders(msg.headers),
-        cookieMutations,
-      });
-    } catch (err) {
-      void reqBodyStream?.cancel().catch(() => {});
-      const reason = err instanceof Error ? err.message : 'Invalid request headers';
-      this.failReqPort(reqPort, 400, reason);
-      return;
-    }
-
-    this.activePorts.add(reqPort);
-    let portClosed = false;
-    let activeStream: PoolStream | null = null;
-    let transferredUpload: UploadPumpHandle | null = null;
-    let chunkedUpload: ChunkedPortUploadWriter | null = null;
-    let onRespPull: ((bytes: number, chunks: number) => void) | null = null;
-
-    const closeBoth = (resetCode?: number, sendDone = false) => {
-      if (portClosed) return;
-      portClosed = true;
-      onRespPull = null;
-      if (transferredUpload) {
-        transferredUpload.cancel();
-        transferredUpload = null;
-      } else if (reqBodyStream) {
-        void reqBodyStream.cancel().catch(() => {});
-      }
-      if (chunkedUpload) {
-        chunkedUpload.cancel();
-        chunkedUpload = null;
-      }
-      if (sendDone) {
-        try {
-          reqPort.postMessage({ type: 'RESP_DONE' });
-        } catch {
-          // ignore
-        }
-      }
-      this.closePort(reqPort);
-      if (activeStream && !activeStream.isClosed) {
-        activeStream.reset(resetCode ?? ErrorCode.CANCEL);
-      }
-    };
-
-    const failUpload = (status: number, reason: string, resetCode: number) => {
-      if (portClosed) return;
-      this.callbacks.onLog?.(`[Bridge] HTTP upload failed (${status}): ${reason}`);
-      const publicMsg = status === 400 ? reason : 'Gateway upload error';
-      this.failReqPort(reqPort, status, publicMsg);
-      closeBoth(resetCode);
-    };
-
-    const hasChunkedUpload = Boolean(msg.hasBody && !reqBodyStream && msg.chunkedBody);
-    const hasBody = Boolean(msg.hasBody && (reqBodyStream || hasChunkedUpload));
-
-    reqPort.onmessage = (ev: MessageEvent) => {
-      if (portClosed) return;
-      const up = ev.data as RequestPortUpMsg;
-      if (!isRecord(up) || typeof up.type !== 'string') return;
-      switch (up.type) {
-        case 'RESP_CANCEL':
-          closeBoth(ErrorCode.CANCEL);
-          break;
-        case 'RESP_PULL':
-          if (typeof up.bytes === 'number' && up.bytes > 0 && onRespPull) {
-            const chunks = typeof up.chunks === 'number' && up.chunks > 0 ? Math.trunc(up.chunks) : 1;
-            onRespPull(Math.trunc(up.bytes), chunks);
-          }
-          break;
-        case 'REQ_CHUNK':
-          chunkedUpload?.pushChunk(up.data);
-          break;
-        case 'REQ_END':
-          chunkedUpload?.finish();
-          break;
-        case 'REQ_ERROR':
-          if (hasChunkedUpload) {
-            const reason =
-              typeof up.message === 'string' && up.message ? up.message : 'Upload stream error';
-            failUpload(502, reason, ErrorCode.INTERNAL_ERROR);
-          }
-          break;
-      }
-    };
-    reqPort.start?.();
-
-    let stream: PoolStream;
-    try {
-      stream = await this.mux.openHTTPStream(reqTLV, hasBody);
-    } catch (err) {
-      if (!portClosed) {
-        const raw = err instanceof Error ? err.message : 'Unable to open P2P HTTP stream';
-        this.callbacks.onLog?.(`[Bridge] HTTP stream open failed: ${raw}`);
-        this.failReqPort(reqPort, 503, 'Gateway tunnel unavailable', true);
-        closeBoth();
-      }
-      return;
-    }
-
-    if (portClosed) {
-      stream.reset(ErrorCode.CANCEL);
-      return;
-    }
-    activeStream = stream;
-
-    // Emit REQ_ACK strictly AFTER openHTTPStream put HEADERS (with cookieMutations) on the wire!
-    try {
-      reqPort.postMessage({ type: 'REQ_ACK', reqId: msg.reqId });
-    } catch {
-      closeBoth(ErrorCode.CANCEL);
-      return;
-    }
-
-    if (hasChunkedUpload) {
-      chunkedUpload = new ChunkedPortUploadWriter(stream, reqPort, () => portClosed, failUpload);
-      if (!chunkedUpload.requestInitialChunk()) {
-        closeBoth(ErrorCode.CANCEL);
-        return;
-      }
-    } else if (hasBody && reqBodyStream) {
-      transferredUpload = startTransferredUploadPump(reqBodyStream, stream, () => portClosed, failUpload);
-    }
-
-    // Await response headers on P2PMux V8 stream.
-    let rawRespHeaders: Uint8Array;
-    try {
-      rawRespHeaders = await stream.waitResponseHeaders();
-    } catch (err) {
-      if (!portClosed) {
-        const raw = err instanceof Error ? err.message : 'P2P stream reset before response headers';
-        this.callbacks.onLog?.(`[Bridge] HTTP response headers failed: ${raw}`);
-        this.failReqPort(reqPort, 502, 'Gateway stream error', true);
-        closeBoth();
-      }
-      return;
-    }
-
-    if (portClosed) return;
-
-    let resp;
-    try {
-      resp = decodeResponseHeaders(rawRespHeaders);
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Malformed response headers';
-      this.callbacks.onLog?.(`[Bridge] Invalid upstream response headers: ${raw}`);
-      this.failReqPort(reqPort, 502, 'Invalid upstream response headers');
-      closeBoth(ErrorCode.PROTOCOL_ERROR);
-      return;
-    }
-
-    const isNullBody =
-      reqMethod === 'HEAD' ||
-      resp.status === 204 ||
-      resp.status === 205 ||
-      resp.status === 304 ||
-      (resp.status >= 100 && resp.status < 200);
-    const hasRespBody = !isNullBody && stream.hasResponseBody;
-    const cookieDeltas = fromCookieTLVEntries(resp.cookieDeltas);
-    if (cookieDeltas.length > 0) {
-      this.callbacks.onCookieDeltas?.(cookieDeltas);
-    }
-
-    if (!hasRespBody) {
-      try {
-        reqPort.postMessage({
-          type: 'RESP_START',
-          status: resp.status,
-          respFlags: resp.respFlags ?? 0,
-          headers: resp.headers,
-          cookieDeltas,
-          hasBody: false,
-        });
-      } catch {
-        // ignore
-      }
-      // Unconditionally reset half-open upload stream on early 204/3xx/4xx responses!
-      closeBoth(ErrorCode.CANCEL, false);
-      return;
-    }
-
-    pipePoolStreamToPort(
-      stream,
-      reqPort,
-      {
-        status: resp.status,
-        respFlags: resp.respFlags ?? 0,
-        headers: resp.headers,
-        cookieDeltas,
-      },
-      {
-        isClosed: () => portClosed,
-        closeBoth,
-        failReqPort: (status, message) => this.failReqPort(reqPort, status, message),
-        setOnRespPull: (fn) => {
-          onRespPull = fn;
-        },
-        onLog: this.callbacks.onLog,
-      }
-    );
+  handleFetchRequest(msg: TunnelFetchRequestMsg, reqPort: MessagePort): Promise<void> {
+    return runBridgeFetchRequest(this.fetchHost, msg, reqPort);
   }
 
-  async handleWsOpen(msg: TunnelWsOpenMsg, wsPort: MessagePort): Promise<void> {
-    if (!this.mux) {
-      this.rejectWsPort(wsPort, 'P2P tunnel is not connected');
-      return;
-    }
-    if (
-      this.activeWSStreams.size >= MAX_CONCURRENT_WS_STREAMS ||
-      this.activePorts.size >= MAX_CONCURRENT_REQ_PORTS
-    ) {
-      this.rejectWsPort(wsPort, 'Too many concurrent WebSocket connections');
-      return;
-    }
-    if (typeof msg.target !== 'string' || !msg.target.startsWith('/')) {
-      this.rejectWsPort(wsPort, 'Invalid WebSocket target');
-      return;
-    }
-
-    const headers: HeaderField[] = [];
-    const protocols: string[] = [];
-    if (Array.isArray(msg.protocols)) {
-      const seenProtos = new Set<string>();
-      for (const rawProto of msg.protocols.slice(0, 16)) {
-        if (typeof rawProto !== 'string' || !WS_SUBPROTOCOL_TOKEN_RE.test(rawProto) || seenProtos.has(rawProto)) {
-          this.rejectWsPort(wsPort, 'Invalid or duplicate WebSocket subprotocol');
-          return;
-        }
-        seenProtos.add(rawProto);
-        protocols.push(rawProto);
-      }
-    }
-    if (protocols.length > 0) {
-      headers.push({ name: 'sec-websocket-protocol', value: protocols.join(', ') });
-    }
-    const acceptLang = buildAcceptLanguageHeader();
-    if (acceptLang) {
-      headers.push({ name: 'accept-language', value: acceptLang });
-    }
-    const userAgent = buildUserAgentHeader();
-    if (userAgent) {
-      headers.push({ name: 'user-agent', value: userAgent });
-    }
-    const cookieMutations = toCookieTLVEntries(msg.cookieMutations);
-    const fetchCtx =
-      typeof msg.fetchCtx === 'number' && Number.isInteger(msg.fetchCtx)
-        ? msg.fetchCtx & FETCH_CTX_VALID_MASK
-        : 0;
-
-    let reqTLV: Uint8Array;
-    try {
-      reqTLV = encodeRequestHeaders({
-        kind: StreamKind.WS,
-        fetchCtx,
-        method: 'GET',
-        target: msg.target,
-        headers,
-        cookieMutations,
-      });
-    } catch (err) {
-      this.rejectWsPort(wsPort, err instanceof Error ? err.message : 'Invalid WS headers');
-      return;
-    }
-
-    this.activePorts.add(wsPort);
-    const internalKey = ++this.wsKeySeq;
-    let closed = false;
-    let opened = false;
-    let wsStream: WSStream | null = null;
-    let pendingWsWriteBytes = 0;
-    let queuedWsBytes = 0;
-    let writeChain: Promise<void> = Promise.resolve();
-    let closeAckTimer: ReturnType<typeof setTimeout> | null = null;
-    const queuedWsMsgs: WsPortToPortalMsg[] = [];
-    const wsId = typeof msg.wsId === 'string' && msg.wsId.length > 0 ? msg.wsId : '';
-
-    const finishWs = (
-      code: number,
-      reason: string,
-      notifyPort: boolean,
-      resetStream: boolean,
-      wasClean: boolean = code !== 1006
-    ) => {
-      if (closed) return;
-      closed = true;
-      if (closeAckTimer) {
-        clearTimeout(closeAckTimer);
-        closeAckTimer = null;
-      }
-      this.activeWSStreams.delete(internalKey);
-      if (wsId) {
-        if (this.wsAliasToKey.get(wsId) === internalKey) {
-          this.wsAliasToKey.delete(wsId);
-        }
-        try {
-          this.bridgePort?.postMessage({ type: 'BRIDGE_WS_CLOSED', wsId });
-        } catch {
-          // ignore
-        }
-      }
-      if (notifyPort) {
-        try {
-          wsPort.postMessage({ type: 'WS_CLOSE', code, reason, wasClean });
-        } catch {
-          // ignore
-        }
-      }
-      this.closePort(wsPort);
-      if (resetStream && wsStream && !wsStream.isClosed) {
-        wsStream.reset(ErrorCode.CANCEL);
-      }
-    };
-
-    const estimateWsMsgBytes = (m: WsPortToPortalMsg): number => {
-      if (m.type !== 'WS_SEND') return 0;
-      if (m.opcode === 2) {
-        return m.data instanceof ArrayBuffer ? m.data.byteLength : 0;
-      }
-      return typeof m.data === 'string' ? m.data.length * 3 : 0;
-    };
-
-    const dispatchWsPortMsg = (m: WsPortToPortalMsg, activeWS: WSStream) => {
-      switch (m.type) {
-        case 'WS_SEND': {
-          const isBinary = m.opcode === 2;
-          const rawBytes = isBinary
-            ? m.data instanceof ArrayBuffer
-              ? new Uint8Array(m.data)
-              : new Uint8Array(0)
-            : textEncoder.encode(typeof m.data === 'string' ? m.data : '');
-          const ackLen = rawBytes.byteLength;
-          if (ackLen > MAX_WS_MESSAGE_BYTES) {
-            finishWs(1009, 'Outbound WebSocket frame exceeds 16 MiB limit', true, true, false);
-            return;
-          }
-          if (pendingWsWriteBytes + ackLen > MAX_PENDING_WS_WRITE_BYTES) {
-            finishWs(1008, 'Outbound WebSocket send queue limit exceeded', true, true, false);
-            return;
-          }
-          pendingWsWriteBytes += ackLen;
-          writeChain = writeChain.then(async () => {
-            try {
-              if (closed || activeWS.isClosed) return;
-              if (isBinary) {
-                await activeWS.sendMessage(rawBytes);
-              } else {
-                await activeWS.sendTextBytes(rawBytes);
-              }
-              if (!closed) {
-                wsPort.postMessage({ type: 'WS_ACK', bytes: ackLen });
-              }
-            } catch (err) {
-              const raw = err instanceof Error ? err.message : 'WS write failed';
-              this.callbacks.onLog?.(`[Bridge] WS send failed: ${raw}`);
-              finishWs(1006, '', true, true, false);
-            } finally {
-              pendingWsWriteBytes = Math.max(0, pendingWsWriteBytes - ackLen);
-            }
-          });
-          break;
-        }
-        case 'WS_CLOSE': {
-          const safeCode = sanitizeClientWSCloseCode(m.code);
-          const safeReason =
-            safeCode === 1005 ? '' : typeof m.reason === 'string' ? m.reason.slice(0, 256) : '';
-          writeChain = writeChain.then(() => {
-            if (closed) return;
-            if (!activeWS.isClosed) {
-              activeWS.close(safeCode, safeReason);
-            }
-            if (!closeAckTimer) {
-              closeAckTimer = setTimeout(() => {
-                // RFC 6455 §7.1.5: peer did not echo Close within timeout -> abnormal closure (1006, wasClean: false).
-                finishWs(1006, '', true, true, false);
-              }, WS_CLOSE_ACK_TIMEOUT_MS);
-            }
-          });
-          break;
-        }
-      }
-    };
-
-    wsPort.onmessage = (ev: MessageEvent) => {
-      if (closed) return;
-      const m = ev.data as WsPortToPortalMsg;
-      if (!isRecord(m) || typeof m.type !== 'string') return;
-      if (!wsStream || !opened) {
-        if (m.type === 'WS_CLOSE') {
-          const safeCode = sanitizeClientWSCloseCode(m.code);
-          const safeReason =
-            safeCode === 1005 ? '' : typeof m.reason === 'string' ? m.reason.slice(0, 256) : '';
-          finishWs(safeCode, safeReason, false, Boolean(wsStream));
-        } else {
-          const est = estimateWsMsgBytes(m);
-          if (queuedWsMsgs.length >= 64 || queuedWsBytes + est > MAX_PENDING_WS_WRITE_BYTES) {
-            finishWs(1008, 'WebSocket pre-open queue limit exceeded', true, Boolean(wsStream), false);
-            return;
-          }
-          queuedWsBytes += est;
-          queuedWsMsgs.push(m);
-        }
-        return;
-      }
-      dispatchWsPortMsg(m, wsStream);
-    };
-    wsPort.start?.();
-
-    this.activeWSStreams.set(internalKey, () => finishWs(1001, 'client navigated away', false, true));
-    if (wsId) {
-      this.wsAliasToKey.set(wsId, internalKey);
-    }
-
-    try {
-      wsStream = await this.mux.openWSStream(reqTLV);
-    } catch (err) {
-      if (!closed) {
-        const raw = err instanceof Error ? err.message : 'Unable to open WS stream';
-        this.callbacks.onLog?.(`[Bridge] WS stream open failed: ${raw}`);
-        this.rejectWsPort(wsPort, 'Gateway WebSocket unavailable');
-        finishWs(1006, '', false, false);
-      }
-      return;
-    }
-
-    if (closed) {
-      wsStream.reset(ErrorCode.CANCEL);
-      return;
-    }
-
-    const activeWS = wsStream;
-    let rawRespHeaders: Uint8Array;
-    try {
-      rawRespHeaders = await activeWS.waitResponseHeaders();
-    } catch (err) {
-      if (!closed) {
-        const raw = err instanceof Error ? err.message : 'WebSocket handshake failed';
-        this.callbacks.onLog?.(`[Bridge] WS handshake failed: ${raw}`);
-        this.rejectWsPort(wsPort, 'WebSocket handshake failed');
-        finishWs(1006, '', false, false);
-      }
-      return;
-    }
-
-    if (closed) return;
-
-    let resp;
-    try {
-      resp = decodeResponseHeaders(rawRespHeaders);
-    } catch {
-      this.rejectWsPort(wsPort, 'Malformed WS handshake response');
-      finishWs(1006, 'malformed ws headers', false, true);
-      return;
-    }
-    const cookieDeltas = fromCookieTLVEntries(resp.cookieDeltas);
-    if (cookieDeltas.length > 0) {
-      this.callbacks.onCookieDeltas?.(cookieDeltas);
-      // H-18c / A2-03: Push authoritative WS cookie deltas (including rollbackDeltas on failed
-      // upgrades) directly to SW over trusted bridgePort BEFORE any early failure return.
-      try {
-        this.bridgePort?.postMessage({ type: 'BRIDGE_COOKIE_DELTAS', deltas: cookieDeltas });
-      } catch {
-        // ignore
-      }
-    }
-    if (resp.status !== 101) {
-      this.rejectWsPort(wsPort, `WebSocket handshake failed (HTTP ${resp.status})`);
-      finishWs(1006, `HTTP ${resp.status}`, false, true);
-      return;
-    }
-
-    const protoVals: string[] = [];
-    for (const h of resp.headers) {
-      if (h.name.toLowerCase() === 'sec-websocket-protocol') {
-        protoVals.push(h.value);
-      }
-    }
-    // WHATWG WebSockets / Fetch §4.5 & RFC 6455 §4.1: offered subprotocols require a single
-    // exact selected match; duplicate or unrequested Sec-WebSocket-Protocol headers must fail.
-    let negotiatedProto = '';
-    if (protocols.length > 0) {
-      if (protoVals.length !== 1 || !protoVals[0] || !protocols.includes(protoVals[0])) {
-        const reason = 'WebSocket handshake failed: server did not select a requested subprotocol';
-        this.rejectWsPort(wsPort, reason);
-        finishWs(1006, reason, false, true);
-        return;
-      }
-      negotiatedProto = protoVals[0];
-    } else if (protoVals.length > 0) {
-      const reason = 'WebSocket handshake failed: unexpected Sec-WebSocket-Protocol header';
-      this.rejectWsPort(wsPort, reason);
-      finishWs(1006, reason, false, true);
-      return;
-    }
-
-    opened = true;
-    try {
-      wsPort.postMessage({
-        type: 'WS_OPEN',
-        protocol: negotiatedProto,
-        cookieDeltas,
-      });
-    } catch {
-      finishWs(1006, 'ws port closed', false, true);
-      return;
-    }
-
-    activeWS.onMessage((delivered) => {
-      if (closed) return;
-      try {
-        if (delivered.isBinary) {
-          const bytes = delivered.data as Uint8Array;
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          wsPort.postMessage({ type: 'WS_MSG', opcode: 2, data: copy.buffer }, [copy.buffer]);
-        } else {
-          wsPort.postMessage({ type: 'WS_MSG', opcode: 1, data: delivered.data as string });
-        }
-      } catch {
-        finishWs(1006, 'ws port closed', false, true);
-      }
-    });
-
-    activeWS.onClose((code, reason, wasClean) => {
-      if (!wasClean && code === 1006) {
-        if (reason) {
-          this.callbacks.onLog?.(`[Bridge] WS stream closed abnormally: ${reason}`);
-        }
-        finishWs(1006, '', true, false, false);
-        return;
-      }
-      finishWs(code || 1000, reason || '', true, false, wasClean);
-    });
-
-    for (const queued of queuedWsMsgs.splice(0)) {
-      if (closed) break;
-      dispatchWsPortMsg(queued, activeWS);
-    }
+  handleWsOpen(msg: TunnelWsOpenMsg, wsPort: MessagePort): Promise<void> {
+    return runBridgeWsOpen(this.wsHost, msg, wsPort);
   }
 
   destroy(): void {
