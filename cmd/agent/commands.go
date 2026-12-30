@@ -97,6 +97,10 @@ func formatShareLink(portalURL, nodeID, pkHash, tok, pathPrefix string) (link st
 }
 
 func runMintLink(cfg *agentConfig, normNodeID string, identity *agent.Identity, mintDur time.Duration, normMintPath string) error {
+	return runMintLinkWithIO(cfg, normNodeID, identity, mintDur, normMintPath, os.Stdout, os.Stderr)
+}
+
+func runMintLinkWithIO(cfg *agentConfig, normNodeID string, identity *agent.Identity, mintDur time.Duration, normMintPath string, stdout, stderr io.Writer) error {
 	var jtiBuf [12]byte
 	if _, err := rand.Read(jtiBuf[:]); err != nil {
 		return fmt.Errorf("CSPRNG failure generating capability JTI: %w", err)
@@ -130,9 +134,19 @@ func runMintLink(cfg *agentConfig, normNodeID string, identity *agent.Identity, 
 	}
 	shareLink, usedPlaceholder := formatShareLink(cfg.portalURL, normNodeID, identity.PKHash(), tok, payload.PathPrefix)
 	if usedPlaceholder {
-		fmt.Fprintln(os.Stderr, "[Agent] WARNING: -portal-url is not set; using placeholder https://portal.example.com (pass -portal-url with your Portal origin)")
+		_, _ = fmt.Fprintln(stderr, "[Agent] WARNING: -portal-url is not set; using placeholder https://portal.example.com (pass -portal-url with your Portal origin)")
 	}
-	fmt.Println(shareLink)
+	pathDisplay := payload.PathPrefix
+	if pathDisplay == "" {
+		pathDisplay = "/"
+	}
+	_, _ = fmt.Fprintf(stderr, "[Agent] minted capability jti=%s expires=%s readonly=%t path=%s\n",
+		payload.JTI,
+		time.Unix(payload.Exp, 0).UTC().Format(time.RFC3339),
+		payload.Readonly,
+		pathDisplay,
+	)
+	_, _ = fmt.Fprintln(stdout, shareLink)
 	return nil
 }
 

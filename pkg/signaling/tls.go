@@ -227,6 +227,17 @@ func (p *ReloadingCertProvider) GetCertificate(*tls.ClientHelloInfo) (*tls.Certi
 		p.mu.RLock()
 		cur = p.cert
 		p.mu.RUnlock()
+		if cur != nil && cur.Leaf != nil {
+			serial := ""
+			if cur.Leaf.SerialNumber != nil {
+				serial = cur.Leaf.SerialNumber.Text(16)
+			}
+			slog.Info("TLS cert hot-reloaded",
+				"component", "signal",
+				"serial", serial,
+				"not_after", cur.Leaf.NotAfter.UTC().Format(time.RFC3339),
+			)
+		}
 		return cur, nil
 	}
 

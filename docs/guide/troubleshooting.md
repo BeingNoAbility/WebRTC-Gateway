@@ -82,7 +82,7 @@ TURN_PASS=replace-with-strong-turn-secret \
 
 - **`421 Misdirected Request`**：反代没有透传原始 `Host` 头，或直接用裸 IP 访问了服务。检查 Nginx 是否写了 `proxy_set_header Host $http_host;`。
 - **`403 Forbidden`（反代后方）**：浏览器地址栏的协议/域名/端口与信令端配置的 `-portal-origin` 不完全一致；另记得把反代网段填进 `-trusted-proxies`。
-- **`403 Forbidden`（直接打开沙箱域名）**：沙箱域名只供门户内嵌使用，请始终通过门户链接（`https://portal.example.com/#节点名`）打开。
+- **直接打开沙箱域名返回 `404 Not Found` 或 `403 Forbidden`**：沙箱域名只供门户内嵌使用，采用两阶段拦截——浏览器尚未激活沙箱 Service Worker 时，裸请求直达信令端并返回 `404 Not Found`（`Cache-Control: no-store`）；沙箱 Service Worker 激活后，顶层导航直开由 SW 拦截并返回 `403 Forbidden`。请始终通过门户链接（`https://portal.example.com/#节点名`）打开。
 
 ### 5. Docker 容器内 Agent 无法访问宿主机 `127.0.0.1:8080`
 
@@ -128,7 +128,7 @@ TURN_PASS=replace-with-strong-turn-secret \
 
 ### Q: 为什么刷新浏览器或 `window.open(..., '_blank')` 会重新问网关密码？目标应用的登录态会丢吗？
 - **为什么重输网关密码**：出于安全考虑，网关密码只在当前标签页内存中保存，刷新或新开标签页会清空它（因此新标签下载建议用普通链接或 `<a download>`，可直接流式下载不弹窗）；
-- **目标应用的登录态不会丢**：只要内网 Agent 进程没重启，**在同一标签页刷新后**，输入网关密码即可自动恢复目标应用的所有登录 Cookie（只有点“重置节点沙箱”或重启 Agent 才会清空登录态）。
+- **存活标签页内目标应用的登录态会自动续用与共享**：对于管理员或公开会话，只要内网 Agent 进程未重启且同浏览器中仍有该节点的存活标签页，**同标签刷新或新开标签页**都会共享内存 `ProxyCookieJar` 并恢复目标应用的登录 Cookie（能力分享链接绝不跨链接共享）；但若**关闭该节点的全部标签页**、点击“重置节点沙箱”或**重启 Agent**，内存 CookieJar 会清空（混合使用 `localStorage` 与 `HttpOnly` Cookie 的应用可能需要重新登录）。
 
 ### Q: 提示“浏览器阻止了隔离沙箱”或 Linux 发行版 `chromium` 包连接失败怎么办？
 微信/App 内置浏览器、隐私无痕模式以及部分 Linux 发行版打包的 `chromium` 会默认禁用跨站 iframe 内的 Service Worker。请改用官方 Google Chrome、Microsoft Edge、Safari 或 Firefox 正常窗口打开，或在浏览器设置中允许站点数据权限。

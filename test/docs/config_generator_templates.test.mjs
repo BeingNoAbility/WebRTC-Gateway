@@ -175,7 +175,7 @@ test('ConfigGenerator: intranet reverse-proxy templates (Nginx, Caddy, Apache) &
 
 test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, Caddy non-443, and escaping invariants', () => {
   const dockerDirectTls = generateConfigBundle(
-    withTestSecrets('tier1-dual-domain', { tlsMode: 'direct_tls', serverRuntime: 'docker' }),
+    withTestSecrets('file-share', { tlsMode: 'direct_tls', serverRuntime: 'docker' }),
   )
   assert.match(dockerDirectTls.server.yaml, /addr: "0\.0\.0\.0:8443"/)
   assert.match(dockerDirectTls.server.dockerCompose, /"443:8443"/)
@@ -872,7 +872,7 @@ test('OA-03: Docker direct-TLS parent-directory bind mounts, Certbot layout & Fa
   // 1. Default same non-root parent dir (/etc/webrtc-gateway/certs) in direct_tls & cdn modes
   for (const tlsMode of ['direct_tls', 'cdn']) {
     const out = generateConfigBundle(
-      withTestSecrets('tier1-dual-domain', { tlsMode, serverRuntime: 'docker' }),
+      withTestSecrets('file-share', { tlsMode, serverRuntime: 'docker' }),
     )
     assert.deepEqual(out.issues.filter((i) => i.level === 'error'), [], `${tlsMode} default must have zero errors`)
     assert.match(out.server.dockerCompose, /- \/etc\/webrtc-gateway\/certs:\/etc\/webrtc-gateway\/certs:ro/)
@@ -977,7 +977,7 @@ test('OA-03: Docker direct-TLS parent-directory bind mounts, Certbot layout & Fa
   ]
   for (const badPath of invalidPaths) {
     const badCert = generateConfigBundle(
-      withTestSecrets('tier1-dual-domain', {
+      withTestSecrets('file-share', {
         tlsMode: 'direct_tls',
         serverRuntime: 'docker',
         tlsCertPath: badPath,
@@ -990,7 +990,7 @@ test('OA-03: Docker direct-TLS parent-directory bind mounts, Certbot layout & Fa
     assert.doesNotMatch(badCert.server.dockerCompose, /:\/etc\/webrtc-gateway\/certs/, `invalid path must not emit broken certs mount`)
 
     const badKey = generateConfigBundle(
-      withTestSecrets('tier1-dual-domain', {
+      withTestSecrets('file-share', {
         tlsMode: 'direct_tls',
         serverRuntime: 'docker',
         tlsKeyPath: badPath,

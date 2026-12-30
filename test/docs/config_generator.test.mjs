@@ -625,3 +625,114 @@ test('ConfigGenerator i18n: strict zh <-> en structural parity and 100% issue co
     'MESSAGES.en.issues keys must match emittedCodes symmetrically (zero missing or orphan keys)',
   )
 })
+
+test('BB-004: Nginx separateCerts WYSIWYG (explicit default path verbatim, blank -> Let\'s Encrypt) and Compose healthcheck/logging parity', () => {
+  // 1. Preset defaults: separateCerts Nginx presets default blank (WYSIWYG), while direct_tls / single-cert Nginx keep /etc/webrtc-gateway/certs/*.pem
+  for (const blankPreset of ['tier1-dual-domain', 'signal-tier1', 'signal-multi-node', 'tier2-no-wildcard']) {
+    const d = createDefaultInput(blankPreset)
+    assert.equal(d.tlsCertPath, '', `${blankPreset} must default tlsCertPath to blank`)
+    assert.equal(d.tlsKeyPath, '', `${blankPreset} must default tlsKeyPath to blank`)
+  }
+  for (const singlePreset of ['file-share', 'tier2-single-domain', 'signal-tier2-samesite']) {
+    const d = createDefaultInput(singlePreset)
+    assert.equal(d.tlsCertPath, '/etc/webrtc-gateway/certs/fullchain.pem', `${singlePreset} must keep default cert path`)
+    assert.equal(d.tlsKeyPath, '/etc/webrtc-gateway/certs/privkey.pem', `${singlePreset} must keep default key path`)
+  }
+
+  // 2. Positive WYSIWYG: explicit /etc/webrtc-gateway/certs/*.pem in separateCerts Nginx MUST be emitted verbatim (never rewritten to Let's Encrypt)
+  for (const [preset, tierOverrides] of [
+    ['tier1-dual-domain', { tlsMode: 'nginx' }],
+    ['tier2-no-wildcard', { tlsMode: 'nginx', domainTier: 'tier2_fixed' }],
+  ]) {
+    const explicitDefault = generateConfigBundle(
+      withTestSecrets(preset, {
+        ...tierOverrides,
+        tlsCertPath: '/etc/webrtc-gateway/certs/fullchain.pem',
+        tlsKeyPath: '/etc/webrtc-gateway/certs/privkey.pem',
+        sandboxTlsCertPath: '/etc/webrtc-gateway/certs/sandbox-fullchain.pem',
+        sandboxTlsKeyPath: '/etc/webrtc-gateway/certs/sandbox-privkey.pem',
+      }),
+    )
+    assert.deepEqual(explicitDefault.issues.filter((i) => i.level === 'error'), [])
+    assert.match(explicitDefault.server.reverseProxyConfig, /ssl_certificate\s+\/etc\/webrtc-gateway\/certs\/fullchain\.pem;/)
+    assert.match(explicitDefault.server.reverseProxyConfig, /ssl_certificate_key\s+\/etc\/webrtc-gateway\/certs\/privkey\.pem;/)
+    assert.match(explicitDefault.server.reverseProxyConfig, /ssl_certificate\s+\/etc\/webrtc-gateway\/certs\/sandbox-fullchain\.pem;/)
+    assert.match(explicitDefault.server.reverseProxyConfig, /ssl_certificate_key\s+\/etc\/webrtc-gateway\/certs\/sandbox-privkey\.pem;/)
+    assert.doesNotMatch(explicitDefault.server.reverseProxyConfig, /\/etc\/letsencrypt\/live\//)
+  }
+
+  // 3. Blank or whitespace-only input in separateCerts Nginx falls back to Let's Encrypt
+  const whitespaceFallback = generateConfigBundle(
+    withTestSecrets('tier1-dual-domain', {
+      tlsMode: 'nginx',
+      portalDomain: 'gw.example.org',
+      sandboxBaseDomain: 'sbx.example.net',
+      tlsCertPath: '   ',
+      tlsKeyPath: '',
+      sandboxTlsCertPath: '  ',
+      sandboxTlsKeyPath: '',
+    }),
+  )
+  assert.deepEqual(whitespaceFallback.issues.filter((i) => i.level === 'error'), [])
+  assert.match(whitespaceFallback.server.reverseProxyConfig, /ssl_certificate\s+\/etc\/letsencrypt\/live\/gw\.example\.org\/fullchain\.pem;/)
+  assert.match(whitespaceFallback.server.reverseProxyConfig, /ssl_certificate_key\s+\/etc\/letsencrypt\/live\/gw\.example\.org\/privkey\.pem;/)
+  assert.match(whitespaceFallback.server.reverseProxyConfig, /ssl_certificate\s+\/etc\/letsencrypt\/live\/sbx\.example\.net\/fullchain\.pem;/)
+  assert.match(whitespaceFallback.server.reverseProxyConfig, /ssl_certificate_key\s+\/etc\/letsencrypt\/live\/sbx\.example\.net\/privkey\.pem;/)
+
+  // 4. Omitting tlsCertPath/tlsKeyPath directly in direct_tls/cdn still defaults safely, while explicit empty fails closed in Docker
+  const omittedDirectTls = generateConfigBundle({
+    ...TEST_SECRETS,
+    tlsMode: 'direct_tls',
+    serverRuntime: 'docker',
+  })
+  assert.deepEqual(omittedDirectTls.issues.filter((i) => i.level === 'error'), [])
+  assert.match(omittedDirectTls.server.yaml, /tls_cert: "\/etc\/webrtc-gateway\/certs\/fullchain\.pem"/)
+  const explicitEmptyDirectTls = generateConfigBundle({
+    ...TEST_SECRETS,
+    tlsMode: 'direct_tls',
+    serverRuntime: 'docker',
+    tlsCertPath: '',
+    tlsKeyPath: '',
+  })
+  assert.ok(explicitEmptyDirectTls.issues.some((i) => i.level === 'error' && i.code === 'invalid_tls_cert_path'))
+  assert.ok(explicitEmptyDirectTls.issues.some((i) => i.level === 'error' && i.code === 'invalid_tls_key_path'))
+
+  // 5. Docker Compose healthcheck: and logging: parity with root docker-compose.yml
+  const rootCompose = fs.readFileSync(path.join(repoRoot, 'docker-compose.yml'), 'utf8')
+  const serverHealthBlock = [
+    '    healthcheck:',
+    '      test: ["CMD", "/app/healthcheck.sh", "server"]',
+    '      interval: 30s',
+    '      timeout: 5s',
+    '      retries: 3',
+    '      start_period: 5s',
+  ].join('\n')
+  const agentHealthBlock = [
+    '    healthcheck:',
+    '      test: ["CMD", "/app/healthcheck.sh", "agent"]',
+    '      interval: 30s',
+    '      timeout: 5s',
+    '      retries: 3',
+    '      start_period: 5s',
+  ].join('\n')
+  const loggingBlock = [
+    '    logging:',
+    '      driver: "json-file"',
+    '      options:',
+    '        max-size: "10m"',
+    '        max-file: "3"',
+  ].join('\n')
+
+  assert.ok(rootCompose.includes(serverHealthBlock), 'root docker-compose.yml server healthcheck drift')
+  assert.ok(rootCompose.includes(loggingBlock), 'root docker-compose.yml logging drift')
+
+  const bothBundle = generateConfigBundle(withTestSecrets('tier1-dual-domain', { serverRuntime: 'docker', agentRuntime: 'docker' }))
+  assert.ok(bothBundle.server.dockerCompose.includes(serverHealthBlock), 'generated server docker-compose.yml missing healthcheck matching root')
+  assert.ok(bothBundle.server.dockerCompose.includes(loggingBlock), 'generated server docker-compose.yml missing logging matching root')
+  assert.ok(bothBundle.agent.dockerCompose.includes(agentHealthBlock), 'generated agent docker-compose.yml missing healthcheck')
+  assert.ok(bothBundle.agent.dockerCompose.includes(loggingBlock), 'generated agent docker-compose.yml missing logging matching root')
+
+  const sigBundle = generateConfigBundle(withTestSecrets('signal-tier1', { serverRuntime: 'docker' }))
+  assert.ok(sigBundle.agentTemplate.dockerCompose.includes(agentHealthBlock), 'generated agentTemplate docker-compose.yml missing healthcheck')
+  assert.ok(sigBundle.agentTemplate.dockerCompose.includes(loggingBlock), 'generated agentTemplate docker-compose.yml missing logging')
+})

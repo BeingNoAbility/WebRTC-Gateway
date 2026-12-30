@@ -82,7 +82,7 @@ Visitors can also enter a TURN URI in the bottom-right status pill → **Network
 
 - **`421 Misdirected Request`**: Your reverse proxy is not forwarding the original `Host` header, or you connected via raw IP. In Nginx, ensure `proxy_set_header Host $http_host;`.
 - **`403 Forbidden` (behind a reverse proxy)**: The browser's scheme, domain, or port does not match `-portal-origin` on Signal; also add your proxy subnet to `-trusted-proxies`.
-- **`403 Forbidden` (visiting sandbox URL directly)**: Sandbox domains are only for embedded Portal sessions; always open the Portal URL (`https://portal.example.com/#node`).
+- **Visiting the sandbox domain directly returns `404 Not Found` or `403 Forbidden`**: Sandbox domains are strictly for embedded Portal sessions and enforce a two-phase block — bare requests before the sandbox Service Worker is activated reach `signal` and return `404 Not Found` (`Cache-Control: no-store`), whereas top-level navigations after SW activation are intercepted by the SW and return `403 Forbidden`. Always open the Portal URL (`https://portal.example.com/#node`).
 
 ### 5. Agent Inside Docker Cannot Reach Host `127.0.0.1:8080`
 
@@ -128,7 +128,7 @@ No. Portal silently builds a new encrypted connection in the background and re-a
 
 ### Q: Why does refreshing the browser or `window.open(..., '_blank')` ask for the gateway password again? Will my app login cookies be lost?
 - **Why the gateway password is requested again**: For safety, gateway passwords stay strictly in the current tab's memory and are cleared on reload or new tabs (prefer normal links or `<a download>` for seamless downloads without re-prompting).
-- **Your app login cookies stay intact**: As long as the intranet Agent keeps running, **reloading the same tab** automatically restores the target app's login cookies once you unlock the gateway (only clicking "Reset Sandbox" or restarting the Agent clears them).
+- **Your app login cookies resume and share across live tabs**: For Owner or Public sessions, as long as the intranet Agent keeps running and at least one tab for that node remains open in the same browser, **reloading the tab or opening another tab** shares the in-memory `ProxyCookieJar` and restores the target app's login cookies once you unlock the gateway (never shared across capability links). Closing **all tabs for the node**, clicking "Reset Sandbox", or **restarting the Agent** clears the in-memory CookieJar (hybrid `localStorage` + `HttpOnly` apps may require re-login).
 
 ### Q: Why does Portal say "Browser Blocked the Isolation Sandbox" or fail on distro-packaged `chromium`?
 In-app browsers (WeChat/Telegram), Private Browsing windows, and certain Linux distro `chromium` packages block cross-site iframe Service Workers by default. Open the link in standard Google Chrome, Microsoft Edge, Safari, or Firefox, or allow site data permissions in browser settings.

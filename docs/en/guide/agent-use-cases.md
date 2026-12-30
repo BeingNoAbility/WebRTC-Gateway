@@ -236,6 +236,8 @@ SHARE_URL=$(./bin/agent \
 printf '%s\n' "$SHARE_URL"
 ```
 
+`-mint-link` always writes only the pure share URL to `stdout` (safe for `SHARE_URL=$(...)` shell capture) while printing one sanitized, machine-readable line to `stderr` (`[Agent] minted capability jti=<jti> expires=<RFC3339> readonly=<bool> path=<path>`, never logging the raw signature or `cap=` token), making it easy to record the `jti` for later revocation with `-revoke-cap <jti>`.
+
 With Docker Compose, run a one-shot container sharing the persistent `agent_identity` volume:
 
 ```bash

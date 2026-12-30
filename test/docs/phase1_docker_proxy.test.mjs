@@ -332,7 +332,7 @@ test('OA-02: ConfigGenerator emits 172.16.0.0/12 + narrowing comment for Dockeri
   const nonBridgeCases = [
     ['tier1-dual-domain', { tlsMode: 'nginx', serverRuntime: 'systemd' }],
     ['tier1-dual-domain', { tlsMode: 'caddy', serverRuntime: 'cli' }],
-    ['tier1-dual-domain', { tlsMode: 'direct_tls', serverRuntime: 'docker' }],
+    ['file-share', { tlsMode: 'direct_tls', serverRuntime: 'docker' }],
     ['local-try', {}],
   ]
   for (const [preset, overrides] of nonBridgeCases) {
@@ -343,12 +343,12 @@ test('OA-02: ConfigGenerator emits 172.16.0.0/12 + narrowing comment for Dockeri
   }
 
   // 3. CDN mode emits bridge comment ONLY when cdnTrustedProxies includes 172.16.0.0/12
-  const cdnDefault = generateConfigBundle(withTestSecrets('tier1-dual-domain', { tlsMode: 'cdn', serverRuntime: 'docker' }))
+  const cdnDefault = generateConfigBundle(withTestSecrets('file-share', { tlsMode: 'cdn', serverRuntime: 'docker' }))
   assert.match(cdnDefault.server.yaml, /trusted_proxies: "192\.0\.2\.0\/24,198\.51\.100\.0\/24"/)
   assert.doesNotMatch(cdnDefault.server.yaml, /docker network inspect/)
 
   const cdnWithBridge = generateConfigBundle(
-    withTestSecrets('tier1-dual-domain', {
+    withTestSecrets('file-share', {
       tlsMode: 'cdn',
       serverRuntime: 'docker',
       cdnTrustedProxies: '192.0.2.0/24,172.16.0.0/12',

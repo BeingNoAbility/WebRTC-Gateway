@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { splitHostAndPort } from '../../config-generator/generator.mjs'
+import { DEFAULT_TLS_CERT_PATH, DEFAULT_TLS_KEY_PATH } from '../../config-generator/presets.mjs'
 import type { ConfigFormState, ConfigMessages, LocaleKind } from './types'
 
 const props = defineProps<{
@@ -27,6 +28,26 @@ const showSingleTlsInputs = computed(
     props.form.tlsMode === 'cdn' ||
     (props.form.tlsMode === 'nginx' && props.form.domainTier === 'tier2_samesite'),
 )
+
+watch(showSingleTlsInputs, (show) => {
+  if (!show) return
+  if (!props.form.tlsCertPath.trim()) {
+    props.form.tlsCertPath = DEFAULT_TLS_CERT_PATH
+  }
+  if (!props.form.tlsKeyPath.trim()) {
+    props.form.tlsKeyPath = DEFAULT_TLS_KEY_PATH
+  }
+})
+
+watch(isSeparateNginxCerts, (separate) => {
+  if (!separate) return
+  if (props.form.tlsCertPath.trim() === DEFAULT_TLS_CERT_PATH) {
+    props.form.tlsCertPath = ''
+  }
+  if (props.form.tlsKeyPath.trim() === DEFAULT_TLS_KEY_PATH) {
+    props.form.tlsKeyPath = ''
+  }
+})
 
 const portalCertHost = computed(
   () => splitHostAndPort(props.form.portalDomain).host || 'portal.example.com',
@@ -224,11 +245,21 @@ const sandboxTlsKeyPlaceholder = computed(
     <div v-else-if="showSingleTlsInputs" class="wg-field-grid wg-mt">
       <div class="wg-field">
         <label for="wg-cert-path">{{ t.tlsCertPathLabel }}</label>
-        <input id="wg-cert-path" v-model="form.tlsCertPath" type="text" />
+        <input
+          id="wg-cert-path"
+          v-model="form.tlsCertPath"
+          type="text"
+          :placeholder="DEFAULT_TLS_CERT_PATH"
+        />
       </div>
       <div class="wg-field">
         <label for="wg-key-path">{{ t.tlsKeyPathLabel }}</label>
-        <input id="wg-key-path" v-model="form.tlsKeyPath" type="text" />
+        <input
+          id="wg-key-path"
+          v-model="form.tlsKeyPath"
+          type="text"
+          :placeholder="DEFAULT_TLS_KEY_PATH"
+        />
       </div>
     </div>
 

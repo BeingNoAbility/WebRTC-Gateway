@@ -212,6 +212,10 @@ export function createDefaultInputWithTag(presetKey, defaultImageTag) {
     (hasOwn(PRESETS, presetKey) && PRESETS[presetKey]) ||
     (hasOwn(ROLE_PRESETS, presetKey) && ROLE_PRESETS[presetKey]) ||
     PRESETS['tier1-dual-domain']
+  const usesSingleDefaultCert =
+    base.tlsMode === 'direct_tls' ||
+    base.tlsMode === 'cdn' ||
+    (base.tlsMode === 'nginx' && base.domainTier === 'tier2_samesite')
   return {
     ...base,
     // Never ship static placeholder secrets — browser UI populates high-entropy Web Crypto values on mount.
@@ -219,8 +223,8 @@ export function createDefaultInputWithTag(presetKey, defaultImageTag) {
     accessSecret: '',
     turnPass: '',
     localPort: '8888',
-    tlsCertPath: DEFAULT_TLS_CERT_PATH,
-    tlsKeyPath: DEFAULT_TLS_KEY_PATH,
+    tlsCertPath: usesSingleDefaultCert ? DEFAULT_TLS_CERT_PATH : '',
+    tlsKeyPath: usesSingleDefaultCert ? DEFAULT_TLS_KEY_PATH : '',
     sandboxTlsCertPath: '',
     sandboxTlsKeyPath: '',
     imageTag: defaultImageTag,

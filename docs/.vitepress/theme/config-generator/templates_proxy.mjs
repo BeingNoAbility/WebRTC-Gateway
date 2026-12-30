@@ -40,14 +40,8 @@ function resolveNginxSplitCertPaths({
   }
   const customSbxCert = String(sandboxTlsCertPath ?? '').trim()
   const customSbxKey = String(sandboxTlsKeyPath ?? '').trim()
-  const portalCert =
-    customCert && customCert !== DEFAULT_TLS_CERT_PATH
-      ? customCert
-      : `/etc/letsencrypt/live/${portalHost}/fullchain.pem`
-  const portalKey =
-    customKey && customKey !== DEFAULT_TLS_KEY_PATH
-      ? customKey
-      : `/etc/letsencrypt/live/${portalHost}/privkey.pem`
+  const portalCert = customCert || `/etc/letsencrypt/live/${portalHost}/fullchain.pem`
+  const portalKey = customKey || `/etc/letsencrypt/live/${portalHost}/privkey.pem`
   const sandboxCert = customSbxCert || `/etc/letsencrypt/live/${sandboxCertHost}/fullchain.pem`
   const sandboxKey = customSbxKey || `/etc/letsencrypt/live/${sandboxCertHost}/privkey.pem`
   return { portalCert, portalKey, sandboxCert, sandboxKey }

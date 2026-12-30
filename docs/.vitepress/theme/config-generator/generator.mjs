@@ -16,7 +16,11 @@ import {
   validateServerOps,
   validateSignalSecret,
 } from './bundle_validate.mjs'
-import { createDefaultInputWithTag } from './presets.mjs'
+import {
+  DEFAULT_TLS_CERT_PATH,
+  DEFAULT_TLS_KEY_PATH,
+  createDefaultInputWithTag,
+} from './presets.mjs'
 import { normalizeLocalPort, normalizeNodeId } from './validators.mjs'
 
 export const DEFAULT_IMAGE_TAG = 'v5.1.0'
@@ -43,6 +47,16 @@ export function createDefaultInput(presetKey = 'tier1-dual-domain') {
 
 function normalizeBundleContext(rawInput) {
   const input = { ...createDefaultInput(), ...rawInput }
+  const usesSingleDefaultCert =
+    input.tlsMode === 'direct_tls' ||
+    input.tlsMode === 'cdn' ||
+    (input.tlsMode === 'nginx' && input.domainTier === 'tier2_samesite')
+  if (rawInput.tlsCertPath === undefined && usesSingleDefaultCert) {
+    input.tlsCertPath = DEFAULT_TLS_CERT_PATH
+  }
+  if (rawInput.tlsKeyPath === undefined && usesSingleDefaultCert) {
+    input.tlsKeyPath = DEFAULT_TLS_KEY_PATH
+  }
   const scope = input.scope === 'signal' || input.scope === 'agent' ? input.scope : 'both'
   const profile = input.profile === 'ops' ? 'ops' : 'simple'
   // Enforce local mode strictly for `scope === 'both'` so switching roles from `local-try` never leaks local state.

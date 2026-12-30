@@ -11,6 +11,25 @@ import { safeDockerFileBasename, validateDockerTlsFilePath } from './validators.
 const DOCKER_TLS_MOUNT_COMMENT =
   '      # Mount parent dir (not single files) to preserve ACME atomic-rename hot-reload & symlinks; files must be readable by container UID 10001'
 
+const DOCKER_LOGGING_LINES = [
+  '    logging:',
+  '      driver: "json-file"',
+  '      options:',
+  '        max-size: "10m"',
+  '        max-file: "3"',
+]
+
+function buildDockerHealthcheckLines(role) {
+  return [
+    '    healthcheck:',
+    `      test: ["CMD", "/app/healthcheck.sh", "${role}"]`,
+    '      interval: 30s',
+    '      timeout: 5s',
+    '      retries: 3',
+    '      start_period: 5s',
+  ]
+}
+
 const SYSTEMD_HARDENING_LINES = [
   '# Security hardening (least privilege)',
   'NoNewPrivileges=true',
@@ -156,6 +175,7 @@ export function buildServerDockerCompose({
     '        limits:',
     '          memory: 256M',
     '          cpus: "1.0"',
+    ...buildDockerHealthcheckLines('server'),
     '    ports:',
     ...ports,
     '    environment:',
@@ -165,6 +185,7 @@ export function buildServerDockerCompose({
     '      - ./server.yaml:/etc/webrtc-gateway/server.yaml:ro',
     '      - signal_state:/var/lib/webrtc-gateway',
     ...extraVolumes,
+    ...DOCKER_LOGGING_LINES,
     '',
     'volumes:',
     '  signal_state:',
@@ -227,12 +248,14 @@ export function buildAgentDockerCompose({
     '        limits:',
     '          memory: 512M',
     '          cpus: "2.0"',
+    ...buildDockerHealthcheckLines('agent'),
     ...netLines,
     '    environment:',
     '      - CONFIG_FILE=/etc/webrtc-gateway/agent.yaml',
     ...envFileLines,
     '    volumes:',
     ...volumes,
+    ...DOCKER_LOGGING_LINES,
     '',
     'volumes:',
     '  agent_identity:',

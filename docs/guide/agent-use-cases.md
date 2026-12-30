@@ -236,6 +236,8 @@ SHARE_URL=$(./bin/agent \
 printf '%s\n' "$SHARE_URL"
 ```
 
+`-mint-link` 始终仅向 `stdout` 输出纯净的分享 URL（可直接供 `SHARE_URL=$(...)` 等脚本捕获），同时向 `stderr` 输出一行脱敏的可机读元数据（`[Agent] minted capability jti=<jti> expires=<RFC3339> readonly=<bool> path=<path>`，绝不打印签名或 `cap=` 令牌原文），便于运维记录 `jti` 并在需要时配合 `-revoke-cap <jti>` 吊销。
+
 在容器化部署下，可直接复用挂载了持久化身份卷 `agent_identity` 的服务定义执行一次性出链：
 
 ```bash
