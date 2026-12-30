@@ -105,11 +105,11 @@ type signalLogGate struct {
 	suppressed   atomic.Int64
 }
 
-func (g *signalLogGate) allow(interval time.Duration) (bool, int64) {
+func (g *signalLogGate) allow() (bool, int64) {
 	now := time.Since(signalLogGateEpoch).Nanoseconds() + 1
 	for {
 		prev := g.lastMonoNano.Load()
-		if prev != 0 && now >= prev && now-prev < interval.Nanoseconds() {
+		if prev != 0 && now >= prev && now-prev < signalErrorLogInterval.Nanoseconds() {
 			g.suppressed.Add(1)
 			return false, 0
 		}
@@ -154,6 +154,9 @@ func NewSignalServer(opts ServerOptions) (*SignalServer, error) {
 	}
 	if opts.AllowAnonymousAgents && (opts.SignalSecret != "" || len(normNodeSecrets) > 0) {
 		return nil, errors.New("signaling: -allow-anonymous-agents cannot be combined with SIGNAL_SECRET or -node-secrets-file (Fail-Closed)")
+	}
+	if opts.AllowAnonymousAgents && opts.AllowForceRekey != nil && *opts.AllowForceRekey {
+		return nil, errors.New("signaling: -allow-anonymous-agents cannot be combined with -allow-force-rekey (Fail-Closed)")
 	}
 	trusted, err := ParseTrustedProxies(opts.TrustedProxies)
 	if err != nil {
@@ -214,6 +217,11 @@ func (s *SignalServer) Handler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
 }
 
+type healthzResponse struct {
+	Status  string `json:"status"`
+	Version string `json:"version"`
+}
+
 // ServeHealthz serves the JSON /healthz endpoint (GET/HEAD only) for both the main listener
 // and the optional -metrics-addr observability listener.
 func (s *SignalServer) ServeHealthz(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +238,9 @@ func (s *SignalServer) ServeHealthz(w http.ResponseWriter, r *http.Request) {
 		if ver == "" {
 			ver = "dev"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": ver})
+		if err := json.NewEncoder(w).Encode(healthzResponse{Status: "ok", Version: ver}); err != nil {
+			slog.Debug("Write /healthz response failed", "component", "signal", "err", err)
+		}
 	}
 }
 
@@ -342,7 +352,7 @@ func (s *SignalServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Step 3: Strict Host allowlist (blocks DNS rebinding, direct IP bypass, sibling subdomain bypass).
 	hostClass := s.Policy.ClassifyHost(r.Host)
 	if hostClass == HostRejected {
-		if ok, sup := s.errLogHost.allow(signalErrorLogInterval); ok {
+		if ok, sup := s.errLogHost.allow(); ok {
 			ip := ExtractClientIP(r, s.trustedProxies, s.clientIPHeader)
 			slog.Warn("Rejected 421 Misdirected Request (check reverse proxy Host forwarding and -portal-origin/-sandbox-origin)",
 				"component", "signal", "host", sanitizeLogField(r.Host), "ip", sanitizeLogField(ip), "suppressed", sup)
@@ -382,6 +392,8 @@ func (s *SignalServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.servePortalAsset(w, r, canonPath)
 	case HostSandbox:
 		s.serveSandboxAsset(w, r, canonPath)
+	case HostRejected:
+		http.Error(w, "Misdirected Request: unauthorized Host header", http.StatusMisdirectedRequest)
 	}
 }
 
@@ -410,7 +422,7 @@ func (s *SignalServer) handleWSRoute(w http.ResponseWriter, r *http.Request, can
 	// burning AllowUpgrade or auth lockout quotas so cross-origin no-cors fetch floods
 	// cannot exhaust a victim's NAT rate limit.
 	if !s.Policy.CheckWSOrigin(r) {
-		if ok, sup := s.errLogOrigin.allow(signalErrorLogInterval); ok {
+		if ok, sup := s.errLogOrigin.allow(); ok {
 			ip := ExtractClientIP(r, s.trustedProxies, s.clientIPHeader)
 			slog.Warn("Rejected 403 WS Origin (verify -portal-origin matches browser Origin)",
 				"component", "signal", "origin", sanitizeLogField(r.Header.Get("Origin")), "host", sanitizeLogField(r.Host), "ip", sanitizeLogField(ip), "suppressed", sup)
@@ -528,7 +540,7 @@ func (s *SignalServer) NewHTTPServer() (*http.Server, error) {
 }
 
 // RunHealthCheck probes /healthz locally (IPv4 & IPv6 :: safe, bypassing HTTP_PROXY) or a custom URL.
-func RunHealthCheck(addr string, tlsEnabled bool, customURL string) error {
+func RunHealthCheck(addr string, tlsEnabled bool, customURL string) (retErr error) {
 	targetURL := strings.TrimSpace(customURL)
 	isLocal := false
 	if targetURL == "" {
@@ -569,11 +581,21 @@ func RunHealthCheck(addr string, tlsEnabled bool, customURL string) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Get(targetURL)
+	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil && retErr == nil {
+			retErr = fmt.Errorf("close health check response: %w", cerr)
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("health check returned HTTP %d", resp.StatusCode)
 	}

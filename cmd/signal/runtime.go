@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -48,60 +49,14 @@ func runSignalWithIO(args []string, stdin io.Reader, logOut io.Writer) error {
 		return nil
 	}
 
-	if hasTrailingPathSeparator(cfg.boundKeysFile) {
-		return fmt.Errorf("invalid -bound-keys-file %q: must be a file path, not a directory", cfg.boundKeysFile)
-	}
-	if hasTrailingPathSeparator(cfg.nodeSecretsFile) {
-		return fmt.Errorf("invalid -node-secrets-file %q: must be a file path, not a directory", cfg.nodeSecretsFile)
-	}
-	if hasTrailingPathSeparator(cfg.tlsCert) {
-		return fmt.Errorf("invalid -tls-cert %q: must be a file path, not a directory", cfg.tlsCert)
-	}
-	if hasTrailingPathSeparator(cfg.tlsKey) {
-		return fmt.Errorf("invalid -tls-key %q: must be a file path, not a directory", cfg.tlsKey)
-	}
-	if err := config.ValidateReadyFilePath(cfg.readyFile); err != nil {
+	if err := validateSignalPathsAndAddrs(cfg); err != nil {
 		return err
 	}
-	if _, err := parseTCPListenPort(cfg.addr); err != nil {
-		return fmt.Errorf("invalid -addr %q: %w", cfg.addr, err)
-	}
-	if cfg.metricsAddr != "" {
-		if _, err := parseTCPListenPort(cfg.metricsAddr); err != nil {
-			return fmt.Errorf("invalid -metrics-addr %q: %w", cfg.metricsAddr, err)
-		}
-		if listenAddrsConflict(cfg.addr, cfg.metricsAddr) {
-			return fmt.Errorf("-addr (%q) and -metrics-addr (%q) listen on conflicting endpoints (Fail-Closed)", cfg.addr, cfg.metricsAddr)
-		}
-	}
 
-	resolvedSecret, fromCLI, err := config.ResolveSecret(
-		cfg.signalSecretRaw, cfg.explicit["signal-secret"],
-		"SIGNAL_SECRET", "SIGNAL_SECRET_FILE", cfg.fileCfg.SignalSecret,
-	)
+	resolvedSecret, nodeSecrets, allowForceRekeyPtr, err := loadSignalAuthInputs(cfg)
 	if err != nil {
 		return err
 	}
-	if fromCLI {
-		slog.Warn("-signal-secret passed via CLI args (visible in process list); prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env", "component", "signal")
-	}
-
-	var nodeSecrets map[string]string
-	if cfg.nodeSecretsFile != "" {
-		if err := config.LoadYAMLFile(cfg.nodeSecretsFile, &nodeSecrets); err != nil {
-			return fmt.Errorf("failed to load node-secrets-file: %w", err)
-		}
-		if len(nodeSecrets) == 0 {
-			return fmt.Errorf("node-secrets-file %q is empty (Fail-Closed)", cfg.nodeSecretsFile)
-		}
-	}
-
-	var allowForceRekeyPtr *bool
-	if cfg.allowForceRekeySet {
-		v := cfg.allowForceRekey
-		allowForceRekeyPtr = &v
-	}
-
 	srv, err := signaling.NewSignalServer(signaling.ServerOptions{
 		Addr:                 cfg.addr,
 		StaticDir:            cfg.staticDir,
@@ -148,42 +103,128 @@ func runSignalWithIO(args []string, stdin io.Reader, logOut io.Writer) error {
 	ctx, stop := config.WithGracefulShutdown(context.Background(), cfg.exitOnStdinEOF, stdin)
 	defer stop()
 
-	var metricsSrv *http.Server
-	var metricsLn net.Listener
-	boundMetricsAddr := ""
+	return serveSignalUntilShutdown(ctx, cfg, srv, httpSrv)
+}
+
+func validateSignalPathsAndAddrs(cfg *signalConfig) error {
+	fileFlags := []struct {
+		flagName string
+		path     string
+	}{
+		{"-bound-keys-file", cfg.boundKeysFile},
+		{"-node-secrets-file", cfg.nodeSecretsFile},
+		{"-tls-cert", cfg.tlsCert},
+		{"-tls-key", cfg.tlsKey},
+	}
+	for _, f := range fileFlags {
+		if hasTrailingPathSeparator(f.path) {
+			return fmt.Errorf("invalid %s %q: must be a file path, not a directory", f.flagName, f.path)
+		}
+	}
+	if err := config.ValidateReadyFilePath(cfg.readyFile); err != nil {
+		return err
+	}
+	if _, err := parseTCPListenPort(cfg.addr); err != nil {
+		return fmt.Errorf("invalid -addr %q: %w", cfg.addr, err)
+	}
+	if cfg.metricsAddr != "" {
+		if _, err := parseTCPListenPort(cfg.metricsAddr); err != nil {
+			return fmt.Errorf("invalid -metrics-addr %q: %w", cfg.metricsAddr, err)
+		}
+		if listenAddrsConflict(cfg.addr, cfg.metricsAddr) {
+			return fmt.Errorf("-addr (%q) and -metrics-addr (%q) listen on conflicting endpoints (Fail-Closed)", cfg.addr, cfg.metricsAddr)
+		}
+	}
+	return nil
+}
+
+func loadSignalAuthInputs(cfg *signalConfig) (string, map[string]string, *bool, error) {
+	resolvedSecret, fromCLI, err := config.ResolveSecret(
+		cfg.signalSecretRaw, cfg.explicit["signal-secret"],
+		"SIGNAL_SECRET", "SIGNAL_SECRET_FILE", cfg.fileCfg.SignalSecret,
+	)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if fromCLI {
+		slog.Warn("-signal-secret passed via CLI args (visible in process list); prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET env", "component", "signal")
+	}
+
+	var nodeSecrets map[string]string
+	if cfg.nodeSecretsFile != "" {
+		if err := config.LoadYAMLFile(cfg.nodeSecretsFile, &nodeSecrets); err != nil {
+			return "", nil, nil, fmt.Errorf("failed to load node-secrets-file: %w", err)
+		}
+		if len(nodeSecrets) == 0 {
+			return "", nil, nil, fmt.Errorf("node-secrets-file %q is empty (Fail-Closed)", cfg.nodeSecretsFile)
+		}
+	}
+
+	var allowForceRekeyPtr *bool
+	if cfg.allowForceRekeySet {
+		v := cfg.allowForceRekey
+		allowForceRekeyPtr = &v
+	}
+	return resolvedSecret, nodeSecrets, allowForceRekeyPtr, nil
+}
+
+func bindSignalListeners(ctx context.Context, cfg *signalConfig, srv *signaling.SignalServer) (mainLn, metricsLn net.Listener, metricsSrv *http.Server, err error) {
+	var lc net.ListenConfig
 	if cfg.metricsAddr != "" {
 		if !signaling.IsLoopbackBindAddr(cfg.metricsAddr) {
 			slog.Warn("metrics-addr binds non-loopback; restrict access via firewall", "component", "signal", "metrics_addr", cfg.metricsAddr)
 		}
-		var lerr error
-		metricsLn, lerr = net.Listen("tcp", cfg.metricsAddr)
-		if lerr != nil {
-			srv.Shutdown()
-			return fmt.Errorf("metrics listener on %q failed: %w", cfg.metricsAddr, lerr)
+		metricsLn, err = lc.Listen(ctx, "tcp", cfg.metricsAddr)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("metrics listener on %q failed: %w", cfg.metricsAddr, err)
 		}
-		boundMetricsAddr = metricsLn.Addr().String()
 		metricsSrv = newSignalMetricsServer(cfg.metricsAddr, srv)
 	}
 
 	// Synchronously bind the main HTTP/HTTPS listener BEFORE writing -ready-file so ephemeral ":0"
 	// ports resolve deterministically and fail-fast on port conflicts.
-	mainLn, err := net.Listen("tcp", cfg.addr)
+	mainLn, err = lc.Listen(ctx, "tcp", cfg.addr)
 	if err != nil {
 		if metricsLn != nil {
 			_ = metricsLn.Close()
 		}
-		srv.Shutdown()
-		return fmt.Errorf("listen on %q failed: %w", cfg.addr, err)
+		return nil, nil, nil, fmt.Errorf("listen on %q failed: %w", cfg.addr, err)
 	}
-	boundAddr := mainLn.Addr().String()
+	return mainLn, metricsLn, metricsSrv, nil
+}
 
+func serveSignalUntilShutdown(ctx context.Context, cfg *signalConfig, srv *signaling.SignalServer, httpSrv *http.Server) error {
 	if ctx.Err() != nil {
+		srv.Shutdown()
+		return nil
+	}
+
+	mainLn, metricsLn, metricsSrv, err := bindSignalListeners(ctx, cfg, srv)
+	if err != nil {
+		srv.Shutdown()
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+
+	closeListeners := func() {
 		_ = mainLn.Close()
 		if metricsLn != nil {
 			_ = metricsLn.Close()
 		}
+	}
+
+	if ctx.Err() != nil {
+		closeListeners()
 		srv.Shutdown()
 		return nil
+	}
+
+	boundAddr := mainLn.Addr().String()
+	boundMetricsAddr := ""
+	if metricsLn != nil {
+		boundMetricsAddr = metricsLn.Addr().String()
 	}
 
 	if cfg.readyFile != "" {
@@ -195,10 +236,7 @@ func runSignalWithIO(args []string, stdin io.Reader, logOut io.Writer) error {
 			TLS:         httpSrv.TLSConfig != nil,
 			MetricsAddr: boundMetricsAddr,
 		}); err != nil {
-			_ = mainLn.Close()
-			if metricsLn != nil {
-				_ = metricsLn.Close()
-			}
+			closeListeners()
 			srv.Shutdown()
 			return err
 		}
@@ -208,7 +246,7 @@ func runSignalWithIO(args []string, stdin io.Reader, logOut io.Writer) error {
 	if metricsSrv != nil && metricsLn != nil {
 		go func(ln net.Listener) {
 			slog.Info("Metrics listening", "component", "signal", "addr", ln.Addr().String())
-			if err := metricsSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if err := metricsSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				slog.Error("Metrics server error", "component", "signal", "err", err)
 			}
 		}(metricsLn)
@@ -230,27 +268,28 @@ func runSignalWithIO(args []string, stdin io.Reader, logOut io.Writer) error {
 	case <-ctx.Done():
 		slog.Info("Shutdown signal received, draining listeners and WebSockets", "component", "signal")
 	case serveErr := <-errCh:
-		if serveErr != nil && serveErr != http.ErrServerClosed {
-			srv.Shutdown()
-			if metricsSrv != nil {
-				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = metricsSrv.Shutdown(shutCtx)
-				shutCancel()
-			}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			shutdownSignalServers(nil, metricsSrv, srv)
 			return fmt.Errorf("server error: %w", serveErr)
 		}
 	}
 
 	// Stop accepting new HTTP/WS connections BEFORE draining active WebSockets so no new
 	// upgrades slip in during shutdown.
+	shutdownSignalServers(httpSrv, metricsSrv, srv)
+	return nil
+}
+
+func shutdownSignalServers(httpSrv, metricsSrv *http.Server, srv *signaling.SignalServer) {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
-	_ = httpSrv.Shutdown(shutCtx)
+	if httpSrv != nil {
+		_ = httpSrv.Shutdown(shutCtx)
+	}
 	srv.Shutdown()
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(shutCtx)
 	}
-	return nil
 }
 
 func newSignalMetricsServer(addr string, srv *signaling.SignalServer) *http.Server {
@@ -261,6 +300,7 @@ func newSignalMetricsServer(addr string, srv *signaling.SignalServer) *http.Serv
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		if r.Method == http.MethodGet {
 			_, _ = fmt.Fprint(w, srv.ExportMetrics())

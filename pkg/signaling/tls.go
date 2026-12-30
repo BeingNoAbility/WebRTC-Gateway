@@ -130,12 +130,16 @@ func NewReloadingCertProvider(certPath, keyPath string, expectedHosts ...string)
 	return p, nil
 }
 
-func readFileWithStat(path string) ([]byte, os.FileInfo, error) {
+func readFileWithStat(path string) (_ []byte, _ os.FileInfo, retErr error) {
 	f, err := os.Open(path) // #nosec G304 -- operator-configured TLS cert/key path
 	if err != nil {
 		return nil, nil, err
 	}
-	defer f.Close()
+	defer func() {
+		if cerr := f.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, nil, err

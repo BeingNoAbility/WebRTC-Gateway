@@ -772,3 +772,153 @@ func TestV51Wave2_SignalDaemonContractsAndLogging(t *testing.T) {
 		t.Fatalf("expected signal ready-file to be removed after shutdown, stat err=%v", err)
 	}
 }
+
+func TestNS05_AnonymousAgentsWithForceRekeyRejected(t *testing.T) {
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("SIGNAL_SECRET", "")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	t.Setenv("ALLOW_FORCE_REKEY", "")
+	t.Setenv("ALLOW_ANONYMOUS_AGENTS", "")
+
+	// 1. CLI flags: -allow-anonymous-agents + -allow-force-rekey MUST fail closed.
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18130",
+		"-dev",
+		"-allow-anonymous-agents",
+		"-allow-force-rekey",
+		"-check",
+	}); err == nil || !strings.Contains(err.Error(), "-allow-force-rekey") {
+		t.Fatalf("NS-05 regression: expected CLI -allow-anonymous-agents + -allow-force-rekey to fail closed, got: %v", err)
+	}
+
+	// 2. Env var: ALLOW_FORCE_REKEY=true + -allow-anonymous-agents MUST fail closed.
+	t.Setenv("ALLOW_FORCE_REKEY", "true")
+	if err := runSignal([]string{
+		"-addr", "127.0.0.1:18131",
+		"-dev",
+		"-allow-anonymous-agents",
+		"-check",
+	}); err == nil || !strings.Contains(err.Error(), "-allow-force-rekey") {
+		t.Fatalf("NS-05 regression: expected ALLOW_FORCE_REKEY=true + -allow-anonymous-agents to fail closed, got: %v", err)
+	}
+	t.Setenv("ALLOW_FORCE_REKEY", "")
+
+	// 3. YAML: allow_anonymous_agents: true + allow_force_rekey: true MUST fail closed.
+	dir := t.TempDir()
+	badYAML := filepath.Join(dir, "anon-rekey-true.yaml")
+	if err := os.WriteFile(badYAML, []byte("addr: 127.0.0.1:18132\ndev: true\nallow_anonymous_agents: true\nallow_force_rekey: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-config", badYAML, "-check"}); err == nil || !strings.Contains(err.Error(), "-allow-force-rekey") {
+		t.Fatalf("NS-05 regression: expected YAML allow_anonymous_agents + allow_force_rekey:true to fail closed, got: %v", err)
+	}
+
+	// 4. Positive control: YAML allow_anonymous_agents: true + allow_force_rekey: false passes -check.
+	okYAML := filepath.Join(dir, "anon-rekey-false.yaml")
+	if err := os.WriteFile(okYAML, []byte("addr: 127.0.0.1:18133\ndev: true\nallow_anonymous_agents: true\nallow_force_rekey: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSignal([]string{"-config", okYAML, "-check"}); err != nil {
+		t.Fatalf("expected YAML allow_anonymous_agents + allow_force_rekey:false to pass -check, got: %v", err)
+	}
+}
+
+func TestSignalCLI_HelpersAndHealthProbe(t *testing.T) {
+	// formatCLIError strips newlines and capitalizes lowercase start.
+	if got := formatCLIError(os.ErrNotExist); got == "" || strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("unexpected formatCLIError: %q", got)
+	}
+	if got := formatCLIError(io.ErrUnexpectedEOF); got[0] < 'A' || got[0] > 'Z' {
+		t.Fatalf("expected capitalized formatCLIError, got %q", got)
+	}
+	if got := signalStartupHint(nil); got != "" {
+		t.Fatalf("expected empty hint for nil, got %q", got)
+	}
+	if got := signalStartupHint(os.ErrInvalid); got != "" {
+		t.Fatalf("expected empty hint for generic err, got %q", got)
+	}
+
+	// listenAddrsConflict non-conflicting and edge pairs.
+	if listenAddrsConflict("127.0.0.1:18140", "192.0.2.1:18140") {
+		t.Fatal("distinct IPv4 addresses must not conflict")
+	}
+	if !listenAddrsConflict("localhost:18140", "[::1]:18140") {
+		t.Fatal("localhost and [::1] on same port must conflict")
+	}
+	if !listenAddrsConflict("127.0.0.1:18140", "0.0.0.0:18140") {
+		t.Fatal("127.0.0.1 and 0.0.0.0 on same port must conflict")
+	}
+
+	// Live -health probe against running signal daemon + metrics HEAD/405.
+	t.Setenv("CONFIG_FILE", "")
+	t.Setenv("SIGNAL_SECRET", "signal-health-secret-16b")
+	t.Setenv("SIGNAL_SECRET_FILE", "")
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "health.ready.json")
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	var logs syncSignalTestBuf
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runSignalWithIO([]string{
+			"-addr", "127.0.0.1:0",
+			"-dev",
+			"-metrics-addr", "127.0.0.1:0",
+			"-ready-file", readyPath,
+			"-exit-on-stdin-eof",
+		}, pr, &logs)
+	}()
+
+	var rp signalReadyPayload
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(readyPath); rerr == nil && len(b) > 0 {
+			if err := json.Unmarshal(b, &rp); err == nil && rp.Addr != "" {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if rp.Addr == "" {
+		t.Fatalf("timed out waiting for ready file; logs:\n%s", logs.String())
+	}
+
+	if err := runSignal([]string{"-health", "-addr", rp.Addr}); err != nil {
+		t.Fatalf("-health -addr failed: %v", err)
+	}
+	if err := runSignal([]string{"-health", "-health-url", "http://" + rp.Addr + "/healthz"}); err != nil {
+		t.Fatalf("-health -health-url failed: %v", err)
+	}
+	if err := runSignal([]string{"-health", "-health-url", "http://" + rp.Addr + "/nonexistent"}); err == nil {
+		t.Fatal("expected -health against 404 endpoint to fail")
+	}
+
+	headResp, err := http.Head("http://" + rp.MetricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("HEAD /metrics failed: %v", err)
+	}
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /metrics status = %d, want 200", headResp.StatusCode)
+	}
+	postResp, err := http.Post("http://"+rp.MetricsAddr+"/metrics", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("POST /metrics failed: %v", err)
+	}
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /metrics status = %d, want 405", postResp.StatusCode)
+	}
+
+	_ = pw.Close()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil {
+			t.Fatalf("expected clean exit on stdin EOF, got: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for daemon exit")
+	}
+}
