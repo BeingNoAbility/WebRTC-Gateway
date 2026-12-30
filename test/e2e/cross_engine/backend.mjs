@@ -89,6 +89,98 @@ export function startCrossEngineBackend() {
         return;
       }
 
+      if (u.pathname === '/api/srcdoc-bb007') {
+        const tag = u.searchParams.get('tag') || 'inline';
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': `bb007_srv=${tag}; Path=/`,
+        });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            tag,
+            reqCookie: req.headers.cookie || '',
+          })
+        );
+        return;
+      }
+
+      if (u.pathname === '/srcdoc-parser') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        const srcdocBody = `<!doctype html><script>(async () => {
+          const hasChildBridgeBeforeFetch = Boolean(window.__P2P_GW_CHILD_BRIDGE__);
+          const childChanges = [];
+          const hasChildCookieStore = Boolean(window.cookieStore && typeof window.cookieStore.addEventListener === 'function');
+          if (hasChildCookieStore) {
+            window.cookieStore.addEventListener('change', (ev) => {
+              for (const c of ev.changed || []) {
+                childChanges.push({ name: c.name, value: c.value });
+              }
+            });
+          }
+          try {
+            const resp = await fetch('/api/srcdoc-bb007?tag=parser');
+            const body = await resp.json().catch(() => null);
+            window.parent.postMessage({
+              type: 'BB007_PARSER_RES',
+              tag: 'parser',
+              status: resp.status,
+              body,
+              childCookie: document.cookie,
+              hasChildBridgeBeforeFetch,
+              hasChildBridge: Boolean(window.__P2P_GW_CHILD_BRIDGE__),
+              hasChildCookieStore,
+              childChanges,
+            }, window.origin);
+          } catch (err) {
+            window.parent.postMessage({
+              type: 'BB007_PARSER_RES',
+              tag: 'parser',
+              status: -1,
+              error: String(err),
+            }, window.origin);
+          }
+        })();</script>`;
+        const escaped = srcdocBody.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+        res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Srcdoc Parser BB-007</title>
+  <script>
+    window.__BB007_PARSER_CHANGES__ = [];
+    window.__BB007_HAS_CS__ = Boolean(window.cookieStore && typeof window.cookieStore.addEventListener === 'function');
+    if (window.__BB007_HAS_CS__) {
+      window.cookieStore.addEventListener('change', (ev) => {
+        for (const c of ev.changed || []) {
+          window.__BB007_PARSER_CHANGES__.push({ name: c.name, value: c.value });
+        }
+      });
+    }
+    window.addEventListener('message', (ev) => {
+      if (ev.data && ev.data.type === 'BB007_PARSER_RES') {
+        window.__BB007_PARSER_RESULT__ = {
+          ...ev.data,
+          parentCookie: document.cookie,
+          hasParentCookieStore: window.__BB007_HAS_CS__,
+          parentStoreChanges: window.__BB007_PARSER_CHANGES__.slice(),
+        };
+      }
+    });
+  </script>
+</head>
+<body>
+  <div id="srcdoc-parser-ready">SRCDOC-PARSER-READY</div>
+  <iframe id="parser-srcdoc-frame" srcdoc="${escaped}"></iframe>
+</body>
+</html>`);
+        return;
+      }
+
       if (u.pathname === '/classic-worker.js') {
         res.writeHead(200, {
           'Content-Type': 'application/javascript; charset=utf-8',

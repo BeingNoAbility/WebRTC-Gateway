@@ -8,6 +8,243 @@ import fs from 'node:fs';
 import { waitFor } from '../cdp_harness.mjs';
 import { assertZeroSignalLeaks } from './harness.mjs';
 
+async function runBb007SrcdocChecks({ engineLabel, findAppFrame, signalSpy }) {
+  const spyBefore = signalSpy.requests.length;
+
+  // 0. Server-rendered HTML parser `<iframe srcdoc="<script>fetch('/api/srcdoc-bb007?tag=parser')...</script>">`
+  const startFrame = findAppFrame();
+  assert.ok(startFrame, `${engineLabel}: appFrame missing before BB-007 srcdoc checks`);
+  await startFrame.evaluate(() => {
+    window.location.assign('/srcdoc-parser');
+  });
+  const parserFrame = await waitFor(
+    async () => {
+      const f = findAppFrame();
+      if (!f) return null;
+      const ready = await f
+        .evaluate(() => document.getElementById('srcdoc-parser-ready')?.textContent === 'SRCDOC-PARSER-READY')
+        .catch(() => false);
+      return ready ? f : null;
+    },
+    15_000,
+    `${engineLabel} /srcdoc-parser ready`
+  );
+  const parserRes = await waitFor(
+    () => parserFrame.evaluate(() => window.__BB007_PARSER_RESULT__ || null).catch(() => null),
+    15_000,
+    `${engineLabel} BB-007 parser <iframe srcdoc> result`
+  );
+
+  const res = await parserFrame.evaluate(async () => {
+    const hasParentCookieStore = Boolean(window.cookieStore && typeof window.cookieStore.addEventListener === 'function');
+    const parentStoreChanges = [];
+    const onParentChange = (ev) => {
+      for (const c of ev.changed || []) {
+        parentStoreChanges.push({ name: c.name, value: c.value });
+      }
+    };
+    if (hasParentCookieStore) {
+      window.cookieStore.addEventListener('change', onParentChange);
+    }
+
+    const waitSrcdocMessage = (expectedType, expectedTag) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => {
+            window.removeEventListener('message', onMsg);
+            reject(new Error(`BB-007 timed out waiting for ${expectedType}:${expectedTag}`));
+          },
+          15_000
+        );
+        const onMsg = (ev) => {
+          const d = ev.data;
+          if (!d || d.type !== expectedType) return;
+          if (expectedTag !== undefined && d.tag !== expectedTag) return;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          resolve(d);
+        };
+        window.addEventListener('message', onMsg);
+      });
+
+    const makeSrcdocHtml = (tag) =>
+      `<!doctype html><script>(async () => {
+        const hasChildBridgeBeforeFetch = Boolean(window.__P2P_GW_CHILD_BRIDGE__);
+        const childChanges = [];
+        const hasChildCookieStore = Boolean(window.cookieStore && typeof window.cookieStore.addEventListener === 'function');
+        if (hasChildCookieStore) {
+          window.cookieStore.addEventListener('change', (ev) => {
+            for (const c of ev.changed || []) {
+              childChanges.push({ name: c.name, value: c.value });
+            }
+          });
+        }
+        try {
+          const resp = await fetch('/api/srcdoc-bb007?tag=${tag}');
+          const body = await resp.json().catch(() => null);
+          window.parent.postMessage({
+            type: 'BB007_SRCDOC_RES',
+            tag: '${tag}',
+            status: resp.status,
+            body,
+            childCookie: document.cookie,
+            hasChildBridgeBeforeFetch,
+            hasChildBridge: Boolean(window.__P2P_GW_CHILD_BRIDGE__),
+            hasChildCookieStore,
+            childChanges,
+          }, window.origin);
+        } catch (err) {
+          window.parent.postMessage({
+            type: 'BB007_SRCDOC_RES',
+            tag: '${tag}',
+            status: -1,
+            error: String(err),
+          }, window.origin);
+        }
+      })();<` + `/script>`;
+
+    const created = [];
+    try {
+      // 1. Direct appendChild(<iframe srcdoc>) WITHOUT reading .contentWindow beforehand!
+      const pDirect = waitSrcdocMessage('BB007_SRCDOC_RES', 'direct');
+      const fDirect = document.createElement('iframe');
+      fDirect.setAttribute('srcdoc', makeSrcdocHtml('direct'));
+      document.body.appendChild(fDirect);
+      created.push(fDirect);
+      const direct = await pDirect;
+      const parentCookieAfterDirect = document.cookie;
+
+      // 2. Nested innerHTML subtree containing <iframe srcdoc> WITHOUT reading .contentWindow!
+      const pNested = waitSrcdocMessage('BB007_SRCDOC_RES', 'innerhtml');
+      const hostDiv = document.createElement('div');
+      document.body.appendChild(hostDiv);
+      created.push(hostDiv);
+      hostDiv.innerHTML = `<div><iframe srcdoc="${makeSrcdocHtml('innerhtml').replace(/"/g, '&quot;')}"></iframe></div>`;
+      const nested = await pNested;
+      const parentCookieAfterNested = document.cookie;
+
+      // 3. insertAdjacentHTML('<iframe srcdoc>') WITHOUT reading .contentWindow!
+      const pAdj = waitSrcdocMessage('BB007_SRCDOC_RES', 'adjacent');
+      const adjDiv = document.createElement('div');
+      document.body.appendChild(adjDiv);
+      created.push(adjDiv);
+      adjDiv.insertAdjacentHTML(
+        'beforeend',
+        `<iframe srcdoc="${makeSrcdocHtml('adjacent').replace(/"/g, '&quot;')}"></iframe>`
+      );
+      const adjacent = await pAdj;
+      const parentCookieAfterAdjacent = document.cookie;
+
+      // 4. Fail-Closed negative check: sandbox="allow-scripts" (opaque origin, NO allow-same-origin) MUST NOT be bridged!
+      const pOpaque = waitSrcdocMessage('BB007_OPAQUE_RES', 'opaque');
+      const fOpaque = document.createElement('iframe');
+      fOpaque.setAttribute('sandbox', 'allow-scripts');
+      fOpaque.setAttribute(
+        'srcdoc',
+        '<!doctype html><script>window.parent.postMessage({ type: "BB007_OPAQUE_RES", tag: "opaque", origin: window.origin, hasBridge: Boolean(window.__P2P_GW_CHILD_BRIDGE__) }, "*");</' +
+          'script>'
+      );
+      document.body.appendChild(fOpaque);
+      created.push(fOpaque);
+      const opaque = await pOpaque;
+
+      return {
+        hasParentCookieStore,
+        parentStoreChanges,
+        direct,
+        parentCookieAfterDirect,
+        nested,
+        parentCookieAfterNested,
+        adjacent,
+        parentCookieAfterAdjacent,
+        opaque,
+      };
+    } finally {
+      if (hasParentCookieStore) {
+        window.cookieStore.removeEventListener('change', onParentChange);
+      }
+      for (const el of created) {
+        try {
+          el.remove();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  const assertSrcdocCase = (label, item, parentCookie, tag, hasParentCS, parentChanges) => {
+    assert.equal(
+      item.status,
+      200,
+      `${engineLabel} BB-007 (${label}): expected 200, got ${JSON.stringify(item)}`
+    );
+    assert.equal(item.body?.ok, true, `${engineLabel} BB-007 (${label}): invalid JSON body ${JSON.stringify(item)}`);
+    assert.equal(item.body?.tag, tag);
+    assert.ok(
+      parentCookie.includes(`bb007_srv=${tag}`),
+      `${engineLabel} BB-007 (${label}): Set-Cookie must sync to parent document.cookie, got "${parentCookie}"`
+    );
+    if (engineLabel === 'Chromium' || engineLabel === 'Firefox') {
+      assert.equal(
+        item.hasChildBridgeBeforeFetch,
+        true,
+        `${engineLabel} BB-007 (${label}): child bridge must be installed BEFORE inline script fetch() runs`
+      );
+      assert.equal(
+        item.hasChildBridge,
+        true,
+        `${engineLabel} BB-007 (${label}): child bridge must survive through inline script completion`
+      );
+      assert.ok(
+        item.childCookie.includes(`bb007_srv=${tag}`),
+        `${engineLabel} BB-007 (${label}): Set-Cookie must sync to child document.cookie, got "${item.childCookie}"`
+      );
+      assert.equal(
+        item.hasChildCookieStore,
+        true,
+        `${engineLabel} BB-007 (${label}): expected cookieStore on ${engineLabel}`
+      );
+      assert.ok(
+        item.childChanges.some((c) => c.name === 'bb007_srv' && c.value === tag),
+        `${engineLabel} BB-007 (${label}): child cookieStore 'change' missing bb007_srv=${tag}: ${JSON.stringify(item.childChanges)}`
+      );
+    }
+    if (hasParentCS) {
+      assert.ok(
+        parentChanges.some((c) => c.name === 'bb007_srv' && c.value === tag),
+        `${engineLabel} BB-007 (${label}): parent cookieStore 'change' missing bb007_srv=${tag}: ${JSON.stringify(parentChanges)}`
+      );
+    }
+  };
+
+  assertSrcdocCase(
+    'HTML parser <iframe srcdoc>',
+    parserRes,
+    parserRes.parentCookie,
+    'parser',
+    parserRes.hasParentCookieStore,
+    parserRes.parentStoreChanges
+  );
+  for (const [label, item, parentCookie, tag] of [
+    ['direct appendChild', res.direct, res.parentCookieAfterDirect, 'direct'],
+    ['nested innerHTML', res.nested, res.parentCookieAfterNested, 'innerhtml'],
+    ['insertAdjacentHTML', res.adjacent, res.parentCookieAfterAdjacent, 'adjacent'],
+  ]) {
+    assertSrcdocCase(label, item, parentCookie, tag, res.hasParentCookieStore, res.parentStoreChanges);
+  }
+
+  assert.equal(res.opaque.origin, 'null', `${engineLabel} BB-007 opaque sandbox iframe must stay opaque`);
+  assert.equal(
+    res.opaque.hasBridge,
+    false,
+    `${engineLabel} BB-007 opaque sandbox iframe MUST NOT receive child bridge`
+  );
+
+  // Hard Zero-Leak check specifically for BB-007 srcdoc inline fetches!
+  assertZeroSignalLeaks(signalSpy.requests, spyBefore, `${engineLabel} (BB-007 srcdoc)`);
+}
+
 export async function runV51SweepChecks({
   engineLabel,
   context,
@@ -552,8 +789,11 @@ export async function runV51SweepChecks({
       `${engineLabel} backend wsOpenCount drops to 0 after unload`
     );
 
+    // --- 4. BB-007: about:srcdoc inline <script>fetch('/api/srcdoc-bb007')</script> zero-leak & Cookie sync ---
+    await runBb007SrcdocChecks({ engineLabel, findAppFrame, signalSpy });
+
     // Hard Zero-Leak assertion on the engine-agnostic signal reverse-proxy Spy!
-    assertZeroSignalLeaks(signalSpy.requests, spyStart, `${engineLabel} (F-V51-03/01/04)`);
+    assertZeroSignalLeaks(signalSpy.requests, spyStart, `${engineLabel} (F-V51-03/01/04/BB-007)`);
   } finally {
     context.off('page', onPage);
   }
