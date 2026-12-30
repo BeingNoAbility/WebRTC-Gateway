@@ -123,7 +123,7 @@ jobs:
         env:
           AGENT_BIN: ${{ github.workspace }}/bin/agent
           SIGNAL_BIN: ${{ github.workspace }}/bin/signal
-        run: node --test test/docs/config_generator.test.mjs
+        run: node --test test/docs/*.test.mjs
 
       - name: Run Chrome CDP Browser E2E Suites (Embedded DistFS)
         timeout-minutes: 5
@@ -178,14 +178,14 @@ jobs:
             /tmp/pw/node_modules/.bin/playwright-core install --with-deps chromium firefox webkit
           fi
 
-      - name: Run 3-Engine Playwright Smoke Suite
+      - name: Run 3-Engine Playwright Smoke & Phase 1 Regression Suites
         timeout-minutes: 5
         env:
           PLAYWRIGHT_CORE_PATH: /tmp/pw/node_modules/playwright-core
           REQUIRE_CROSS_ENGINE: '1'
           AGENT_BIN: ${{ github.workspace }}/bin/agent
           SIGNAL_BIN: ${{ github.workspace }}/bin/signal
-        run: node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs
+        run: node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs test/e2e/phase1_cross_engine.test.mjs
 
   cross-compile:
     name: Cross-Compile Release Targets

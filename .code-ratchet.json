@@ -22,7 +22,7 @@
   },
   "files": {
     "docs/.vitepress/theme/components/ConfigGenerator.vue": 2311,
-    "docs/.vitepress/theme/config-generator/generator.mjs": 2203,
+    "docs/.vitepress/theme/config-generator/generator.mjs": 2200,
     "pkg/proxy/cookie_jar.go": 1276,
     "pkg/proxy/policy.go": 1034,
     "test/docs/config_generator.test.mjs": 2295,
@@ -34,7 +34,7 @@
     "test/web/sw_router_security.test.mjs": 2351,
     "test/web/v505_regressions.test.mjs": 3491,
     "web/src/patch/cookie_patch.ts": 1021,
-    "web/src/patch/nav_patch.ts": 1678,
+    "web/src/patch/nav_patch.ts": 1645,
     "web/src/patch/object_embed_patch.ts": 1542,
     "web/src/portal/core/bridge.ts": 1030,
     "web/src/portal/portal_controller.ts": 1003,
@@ -61,8 +61,8 @@
       "cog": 66
     },
     "docs/.vitepress/theme/config-generator/generator.mjs::generateConfigBundle": {
-      "sloc": 892,
-      "cog": 463
+      "sloc": 888,
+      "cog": 452
     },
     "pkg/agent/agent.go::New": {
       "cog": 48
@@ -72,7 +72,7 @@
       "cog": 48
     },
     "pkg/agent/handshake.go::(*Agent).completeOffer": {
-      "sloc": 238,
+      "sloc": 232,
       "cog": 54
     },
     "pkg/agent/sdp.go::ExtractSessionDescriptor": {
@@ -127,9 +127,6 @@
     "pkg/signaling/ws_client.go::(*SignalServer).handleClientWS": {
       "cog": 51
     },
-    "web/src/patch/child_iframe_patch.ts::installChildIframePatch > patchChildWindow": {
-      "sloc": 153
-    },
     "web/src/patch/cookie_patch.ts::parseDocumentCookieAssignment": {
       "cog": 80
     },
@@ -146,7 +143,7 @@
       "cog": 57
     },
     "web/src/patch/nav_patch.ts::installNavigationPatch": {
-      "sloc": 217
+      "sloc": 211
     },
     "web/src/patch/nav_patch.ts::installNavigationPatch > handleAnchorNavigation": {
       "cog": 50
@@ -217,15 +214,12 @@
       "cog": 53
     },
     "web/src/sw/fetch_auth.ts::resolveAuthorizedFetchSession": {
-      "sloc": 186,
-      "cog": 94
+      "sloc": 177,
+      "cog": 92
     },
     "web/src/sw/fetch_router.ts::handleFetchEvent": {
       "sloc": 377,
       "cog": 155
-    },
-    "web/src/sw/html_injector.ts::StreamingHtmlInjector.onTagClosed": {
-      "cog": 53
     },
     "web/src/sw/html_injector.ts::StreamingHtmlInjector.push": {
       "cog": 48
@@ -237,7 +231,7 @@
       "cog": 48
     },
     "web/src/sw/response_headers.ts::buildSafeResponseHeaders": {
-      "cog": 58
+      "cog": 57
     },
     "web/src/sw/response_headers.ts::parseContentDispositionParams": {
       "cog": 87

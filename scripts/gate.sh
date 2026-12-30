@@ -204,7 +204,7 @@ node -e '
 ' "$embedded_files"
 
 step "Docs Config Generator <-> Go (-check) parity tests"
-SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/docs/config_generator.test.mjs
+SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test test/docs/*.test.mjs
 
 if [ "$FULL" -eq 1 ]; then
   step "Unified Chrome CDP browser E2E suite (embedded web.DistFS)"
@@ -212,8 +212,8 @@ if [ "$FULL" -eq 1 ]; then
 fi
 
 if [ "$CROSS_ENGINE" -eq 1 ]; then
-  step "Cross-engine Playwright smoke suite (Chromium + Firefox + WebKit)"
-  REQUIRE_CROSS_ENGINE=1 SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs
+  step "Cross-engine Playwright smoke & Phase 1 regression suites (Chromium + Firefox + WebKit)"
+  REQUIRE_CROSS_ENGINE=1 SIGNAL_BIN="$PWD/bin/signal" AGENT_BIN="$PWD/bin/agent" node --test --test-timeout=180000 test/e2e/cross_engine_smoke.test.mjs test/e2e/phase1_cross_engine.test.mjs
 fi
 
 if [ "${#SKIPPED_TOOLS[@]}" -gt 0 ]; then
