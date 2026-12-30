@@ -15,15 +15,24 @@ linters:
     - bodyclose
     - copyloopvar
     - durationcheck
+    - errcheck
+    - errchkjson
+    - errorlint
+    - exhaustive
     - fatcontext
     - gosec
     - govet
     - makezero
+    - noctx
     - nolintlint
     - recvcheck
     - sloglint
     - staticcheck
+    - unparam
   settings:
+    errcheck:
+      check-blank: false
+      check-type-assertions: false
     govet:
       enable-all: true
       disable:
@@ -48,5 +57,11 @@ linters:
       - path: _test\.go
         linters:
           - bodyclose
+          - errcheck
+          - errchkjson
+          - errorlint
+          - exhaustive
           - gosec
           - makezero
+          - noctx
+          - unparam

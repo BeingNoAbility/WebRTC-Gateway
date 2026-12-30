@@ -26,11 +26,10 @@
 
 ---
 
-## Track B: `< v5.2.0` Go Backend Ratchet Burn-Down and Decoupling
+## Track B: `v5.2+` Opportunistic Go Backend Decoupling
 
-> Goal: While preserving the acyclic `pkg/` DAG and lock-ordering invariants, retire all Go file/function debt, Go B-tier lint items in `.code-ratchet.json`, and raise all 6 core security packages to `>= 80%` coverage **before `v5.2.0`** (`TD-GO-03` remains opportunistic for `v5.2+`).
+> Context: Pre-`v5.2.0` Go ratchet debt (over-limit files/functions, B-tier lint items, and `>= 80%` coverage across all 6 core security packages) has been retired and folded into `.golangci.yml`; the remaining low-urgency decoupling item stays opportunistic for `v5.2+`.
 
-- **`TD-GO-02` (`< v5.2.0` Ratchet Burn-Down) Decompose high-complexity `pkg/proxy/` files and retire Go B-tier lint & coverage targets**: Refactor `ws_proxy.go`'s `HandleStream` into `wsBridge` methods, extract request preparation and encoding negotiation from `http_proxy.go`, split `policy.go` by concern, and move `SessionCookieManager` into `cookie_sessions.go`; retire all `.golangci.ratchet.yml` B-tier lint items and remaining over-limit functions, bring all 6 core security packages to `>= 80%` measured coverage, and fold the linters into `.golangci.yml`.
 - **`TD-GO-03` (Deferred / Opportunistic `v5.2+`) Decouple `pkg/agent` and `cmd/agent` from `pkg/signaling` HTTP server**: Following the explicit `*Key` fix on `AuthLockoutTable`, opportunistically sink shared DTOs, transcript helpers, `AuthLockoutTable`, `RateLimitKey`, and `IsLoopbackBindAddr` into a lightweight shared package (e.g. `pkg/sigproto`) so the Agent binary no longer links the signaling HTTP server or asset pre-renderer; merge `CapabilityStore.Track` / `applyRevokeAndPersist` disk locking helpers and clean up stale `V7` / `p2pws` / `WS_CONT` comments.
 
 ---

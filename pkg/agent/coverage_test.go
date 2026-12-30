@@ -849,10 +849,10 @@ func TestSignalingClientHandshakeAndErrorPaths(t *testing.T) {
 		t.Fatal("nil response must have empty hint")
 	}
 	for code, substr := range map[int]string{
-		http.StatusUnauthorized:       "SIGNAL_SECRET",
-		http.StatusForbidden:          "-portal-origin",
-		http.StatusMisdirectedRequest: "-portal-origin",
-		http.StatusTooManyRequests:    "rate-limited",
+		http.StatusUnauthorized:        "SIGNAL_SECRET",
+		http.StatusForbidden:           "-portal-origin",
+		http.StatusMisdirectedRequest:  "-portal-origin",
+		http.StatusTooManyRequests:     "rate-limited",
 		http.StatusInternalServerError: "",
 	} {
 		got := signalingDialErrorHint(&http.Response{StatusCode: code})

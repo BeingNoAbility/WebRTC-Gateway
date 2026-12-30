@@ -21,8 +21,6 @@
     ]
   },
   "files": {
-    "pkg/proxy/cookie_jar.go": 1276,
-    "pkg/proxy/policy.go": 1034,
     "test/e2e/cross_engine_smoke.test.mjs": 2526,
     "test/e2e/suites/blackbox_regressions.mjs": 2727,
     "test/web/dom_patches.test.mjs": 5754,
@@ -39,84 +37,6 @@
     "web/src/sw/session_registry.ts": 1732
   },
   "functions": {
-    "cmd/agent/config.go::parseAgentConfig": {
-      "sloc": 257,
-      "cog": 48
-    },
-    "cmd/agent/runtime.go::runAgentWithIO": {
-      "sloc": 442,
-      "cog": 150
-    },
-    "cmd/signal/config.go::parseSignalConfig": {
-      "sloc": 163
-    },
-    "cmd/signal/runtime.go::runSignalWithIO": {
-      "sloc": 222,
-      "cog": 64
-    },
-    "pkg/agent/agent.go::New": {
-      "cog": 48
-    },
-    "pkg/agent/ctrl_auth.go::(*Agent).handleDTLSAuthResponse": {
-      "sloc": 222,
-      "cog": 48
-    },
-    "pkg/agent/handshake.go::(*Agent).completeOffer": {
-      "sloc": 232,
-      "cog": 54
-    },
-    "pkg/agent/sdp.go::ExtractSessionDescriptor": {
-      "cog": 57
-    },
-    "pkg/agent/signaling_client.go::(*Agent).runOneSignalingConn": {
-      "sloc": 218,
-      "cog": 78
-    },
-    "pkg/protocol/frame.go::ValidateFrameMeta": {
-      "cog": 58
-    },
-    "pkg/proxy/cookie_jar.go::(*ProxyCookieJar).ApplyClientMutations": {
-      "sloc": 217,
-      "cog": 163
-    },
-    "pkg/proxy/cookie_jar.go::(*ProxyCookieJar).BuildCookieHeaderWithContext": {
-      "cog": 66
-    },
-    "pkg/proxy/cookie_jar.go::(*ProxyCookieJar).SaveResponseCookies": {
-      "sloc": 326,
-      "cog": 197
-    },
-    "pkg/proxy/http_proxy.go::(*HTTPProxy).HandleStream": {
-      "sloc": 315,
-      "cog": 146
-    },
-    "pkg/proxy/policy.go::(*DestinationPolicy).AllowsDestinationHeader": {
-      "cog": 87
-    },
-    "pkg/proxy/policy.go::(*DestinationPolicy).SanitizeRequestHeaders": {
-      "cog": 51
-    },
-    "pkg/proxy/static_fs.go::(*StaticFSHandler).openSafeRootPath": {
-      "sloc": 165,
-      "cog": 138
-    },
-    "pkg/proxy/static_fs.go::(*StaticFSHandler).serveDirListing": {
-      "cog": 57
-    },
-    "pkg/proxy/ws_proxy.go::(*WSProxy).HandleStream": {
-      "sloc": 466,
-      "cog": 259
-    },
-    "pkg/signaling/assets.go::(*SignalServer).loadAndPreRenderAssets": {
-      "cog": 63
-    },
-    "pkg/signaling/ws_agent.go::(*SignalServer).handleAgentWS": {
-      "sloc": 255,
-      "cog": 87
-    },
-    "pkg/signaling/ws_client.go::(*SignalServer).handleClientWS": {
-      "cog": 51
-    },
     "web/src/patch/cookie_patch.ts::parseDocumentCookieAssignment": {
       "cog": 80
     },
@@ -240,44 +160,16 @@
       "cog": 75
     }
   },
-  "goLint": {
-    "cmd/agent/commands.go::errcheck": 4,
-    "cmd/agent/commands.go::noctx": 1,
-    "cmd/agent/runtime.go::errcheck": 1,
-    "cmd/agent/runtime.go::errchkjson": 1,
-    "cmd/agent/runtime.go::noctx": 1,
-    "cmd/signal/runtime.go::errorlint": 1,
-    "cmd/signal/runtime.go::noctx": 2,
-    "pkg/agent/agent.go::unparam": 1,
-    "pkg/agent/auth.go::errcheck": 1,
-    "pkg/agent/auth.go::errorlint": 2,
-    "pkg/agent/ctrl_auth.go::errchkjson": 1,
-    "pkg/agent/handshake.go::errchkjson": 2,
-    "pkg/agent/handshake.go::exhaustive": 1,
-    "pkg/agent/identity.go::errcheck": 1,
-    "pkg/config/usage.go::errcheck": 4,
-    "pkg/mux/stream.go::unparam": 1,
-    "pkg/proxy/cookie_jar.go::exhaustive": 3,
-    "pkg/proxy/log_gate.go::errorlint": 1,
-    "pkg/proxy/static_fs.go::errcheck": 3,
-    "pkg/proxy/ws_proxy.go::errorlint": 5,
-    "pkg/signaling/assets.go::errchkjson": 5,
-    "pkg/signaling/server.go::errcheck": 1,
-    "pkg/signaling/server.go::errchkjson": 1,
-    "pkg/signaling/server.go::exhaustive": 1,
-    "pkg/signaling/server.go::noctx": 1,
-    "pkg/signaling/server.go::unparam": 1,
-    "pkg/signaling/tls.go::errcheck": 1
-  },
+  "goLint": {},
   "goCoverageFloors": {
     "cmd/agent": 83,
-    "cmd/signal": 75,
-    "pkg/agent": 73,
+    "cmd/signal": 81,
+    "pkg/agent": 82,
     "pkg/config": 86,
-    "pkg/mux": 75,
-    "pkg/protocol": 76,
-    "pkg/proxy": 82,
-    "pkg/signaling": 78,
-    "pkg/state": 76
+    "pkg/mux": 84,
+    "pkg/protocol": 96,
+    "pkg/proxy": 84,
+    "pkg/signaling": 87,
+    "pkg/state": 92
   }
 }

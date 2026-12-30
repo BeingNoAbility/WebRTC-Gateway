@@ -26,11 +26,10 @@
 
 ---
 
-## Track B：`< v5.2.0` Go 后端棘轮清零拆解与解耦
+## Track B：`v5.2+` Go 后端按需解耦
 
-> 目标：在保持 `pkg/` 无环 DAG 与既有锁序不变量的前提下，于 **`v5.2.0` 之前**清零 `.code-ratchet.json` 登记的 Go 超限文件/函数、B 类 lint 债并将 6 个核心安全包覆盖率提升至 `>= 80%`（`TD-GO-03` 低收益解耦可顺延 `v5.2+` 按需进行）。
+> 背景：`< v5.2.0` Go 后端棘轮债（超限文件/函数、B 类 lint 与 6 个核心安全包 `>= 80%` 覆盖率）已清零并合入 `.golangci.yml`；以下低收益解耦项保留至 `v5.2+` 按需推进。
 
-- **`TD-GO-02`（`< v5.2.0` 棘轮清零）拆解 `pkg/proxy/` 高复杂度文件并清零 Go B 类 lint 与覆盖率目标**：将 `ws_proxy.go` 中的 `HandleStream` 重构为 `wsBridge` 方法组、拆解 `http_proxy.go` 请求准备与编码协商、按关注点拆分 `policy.go` 并将 `SessionCookieManager` 独立为 `cookie_sessions.go`；同步清零 `.golangci.ratchet.yml` 全部 B 类告警与剩余超限函数，将 6 个核心安全包实测覆盖率推进至 `>= 80%` 后合并规则至 `.golangci.yml`。
 - **`TD-GO-03`（延后 / 按需 `v5.2+`）解除 `pkg/agent` / `cmd/agent` 对 `pkg/signaling` HTTP 服务包的耦合**：在 `AuthLockoutTable` 显式 `*Key` 方法修复后，择机将共享线 DTO、转录辅助函数、`AuthLockoutTable`、`RateLimitKey` 与 `IsLoopbackBindAddr` 下沉至轻量共享包（如 `pkg/sigproto`），避免 Agent 二进制链接信令 HTTP 服务与前端资产预渲染器；顺带合并 `CapabilityStore.Track` 与 `applyRevokeAndPersist` 重复锁盘流程并清理过时 `V7` / `p2pws` / `WS_CONT` 注释。
 
 ---
