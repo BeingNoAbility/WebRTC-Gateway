@@ -22,6 +22,7 @@ import {
   type SPAKE2PProverCreds,
 } from '../../shared/spake2p';
 import { normalizeTargetSubpath } from './config';
+import { CookieResumeBus, type CookieResumeRole } from './cookie_resume_bus';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -188,6 +189,9 @@ export class AuthClient {
   private cookieResumeToken = '';
   private cookieResumePkHash = '';
   private cookieResumeRole: 'owner' | 'public' | 'capability' | '' = '';
+  private lastSharedResumePkHash = '';
+  private lastSharedResumeRole: CookieResumeRole | '' = '';
+  private readonly cookieResumeBus: CookieResumeBus | null;
 
   // Per-handshake ephemeral state.
   private expectedConfirmV: Uint8Array | null = null;
@@ -203,7 +207,18 @@ export class AuthClient {
     readonly pinnedPkHash: string,
     readonly capToken: string,
     private readonly callbacks: AuthClientCallbacks
-  ) {}
+  ) {
+    // Capability sessions MUST NEVER participate in cross-tab cookie resume handoff.
+    this.cookieResumeBus = capToken
+      ? null
+      : new CookieResumeBus(portalOrigin, nodeId, {
+          getActiveToken: (verifiedPkHash, role) =>
+            this.lookupLocalResumeTokenForSibling(verifiedPkHash, role),
+          onRemoteClear: (verifiedPkHash, role) => {
+            this.applyRemoteResumeClear(verifiedPkHash, role);
+          },
+        });
+  }
 
   getState(): AuthFsmState {
     return this.state;
@@ -247,10 +262,43 @@ export class AuthClient {
   }
 
   clearCookieResumeToken(): void {
+    const broadcastPkHash =
+      this.cookieResumePkHash || this.lastSharedResumePkHash || this.channelCtx?.verifiedPkHash || '';
+    const broadcastRole: CookieResumeRole | '' =
+      this.cookieResumeRole === 'owner' || this.cookieResumeRole === 'public'
+        ? this.cookieResumeRole
+        : this.lastSharedResumeRole;
     this.cookieResumeToken = '';
     this.cookieResumePkHash = '';
     this.cookieResumeRole = '';
     clearTabCookieResumeTokens(this.nodeId);
+    if (!this.capToken && broadcastPkHash && broadcastRole) {
+      this.cookieResumeBus?.broadcastClear(broadcastPkHash, broadcastRole);
+    }
+  }
+
+  private lookupLocalResumeTokenForSibling(
+    verifiedPkHash: string,
+    role: CookieResumeRole
+  ): string {
+    if (this.capToken || !verifiedPkHash) return '';
+    if (
+      this.cookieResumeToken &&
+      this.cookieResumePkHash === verifiedPkHash &&
+      this.cookieResumeRole === role
+    ) {
+      return this.cookieResumeToken;
+    }
+    return loadTabCookieResumeToken(this.nodeId, verifiedPkHash, role);
+  }
+
+  private applyRemoteResumeClear(verifiedPkHash: string, role: CookieResumeRole): void {
+    if (this.cookieResumePkHash === verifiedPkHash && this.cookieResumeRole === role) {
+      this.cookieResumeToken = '';
+      this.cookieResumePkHash = '';
+      this.cookieResumeRole = '';
+    }
+    removeTabCookieResumeToken(this.nodeId, verifiedPkHash, role);
   }
 
   resetChannel(reason: string): void {
@@ -387,6 +435,10 @@ export class AuthClient {
     expectedRole: 'owner' | 'capability' | 'public',
     rawToken: unknown
   ): void {
+    if ((expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
+      this.lastSharedResumePkHash = ctx.verifiedPkHash;
+      this.lastSharedResumeRole = expectedRole;
+    }
     if (typeof rawToken === 'string' && rawToken) {
       this.cookieResumeToken = rawToken;
       this.cookieResumePkHash = ctx.verifiedPkHash;
@@ -401,6 +453,7 @@ export class AuthClient {
       this.cookieResumePkHash = '';
       this.cookieResumeRole = '';
       removeTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
+      this.cookieResumeBus?.broadcastClear(ctx.verifiedPkHash, expectedRole);
     }
   }
 
@@ -572,27 +625,57 @@ export class AuthClient {
 
   destroy(): void {
     this.resetChannel('client destroyed');
+    this.cookieResumeBus?.close();
     this.spakeCreds = null;
     this.spakeCredsAgentPk = '';
     this.cookieResumeToken = '';
     this.cookieResumePkHash = '';
     this.cookieResumeRole = '';
+    this.lastSharedResumePkHash = '';
+    this.lastSharedResumeRole = '';
+  }
+
+  private async resolveCookieResumeToken(
+    gen: number,
+    ctx: AuthChannelContext,
+    expectedRole: 'owner' | 'public' | 'capability'
+  ): Promise<string> {
+    if (
+      this.cookieResumeToken &&
+      this.cookieResumePkHash === ctx.verifiedPkHash &&
+      this.cookieResumeRole === expectedRole
+    ) {
+      return this.cookieResumeToken;
+    }
+    if ((expectedRole !== 'owner' && expectedRole !== 'public') || !ctx.verifiedPkHash) {
+      return '';
+    }
+    const tabToken = loadTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
+    if (tabToken) {
+      return tabToken;
+    }
+    const busToken = (await this.cookieResumeBus?.queryToken(ctx.verifiedPkHash, expectedRole)) ?? '';
+    if (gen !== this.channelGen || this.channelCtx !== ctx || this.state !== 'WAIT_CHALLENGE') {
+      return '';
+    }
+    return busToken;
   }
 
   private async sendAuthResponse(gen: number, method: AuthMethod): Promise<void> {
     if (gen !== this.channelGen || !this.channelCtx || this.state !== 'WAIT_CHALLENGE') return;
     const ctx = this.channelCtx;
+    if (
+      method === 'spake2p' &&
+      (!this.spakeCreds || this.spakeCredsAgentPk !== ctx.agentPkB64 || !this.currentShareVB64)
+    ) {
+      return;
+    }
     const resp: Record<string, unknown> = { method };
     const expectedRole: 'owner' | 'public' | 'capability' =
       method === 'spake2p' ? 'owner' : method === 'cap' ? 'capability' : 'public';
-    let resumeToken =
-      this.cookieResumeToken &&
-      this.cookieResumePkHash === ctx.verifiedPkHash &&
-      this.cookieResumeRole === expectedRole
-        ? this.cookieResumeToken
-        : '';
-    if (!resumeToken && (expectedRole === 'owner' || expectedRole === 'public') && ctx.verifiedPkHash) {
-      resumeToken = loadTabCookieResumeToken(this.nodeId, ctx.verifiedPkHash, expectedRole);
+    const resumeToken = await this.resolveCookieResumeToken(gen, ctx, expectedRole);
+    if (gen !== this.channelGen || this.channelCtx !== ctx || this.state !== 'WAIT_CHALLENGE') {
+      return;
     }
     if (resumeToken) {
       resp.cookie_resume_token = resumeToken;

@@ -20,6 +20,13 @@ import {
   runEvictedSwRecovery,
   syncAppFrameInert,
 } from './core/stage_recovery';
+import {
+  clearTabAppPaths,
+  loadTabAppPath,
+  resolveMountAppPath,
+  saveTabAppPath,
+  type TabPathStorageLike,
+} from './core/tab_path_store';
 
 export class BridgeInitError extends Error {
   readonly code: string;
@@ -87,6 +94,7 @@ export interface SandboxMountManagerOptions {
   tabId: string;
   metaCfg: PortalMetaConfig;
   callbacks: SandboxMountCallbacks;
+  storage?: TabPathStorageLike | null;
   createBridge?: (callbacks: TunnelBridgeCallbacks) => SandboxBridgeLike;
   computeOrigin?: typeof computeSandboxOrigin;
   isGecko?: () => boolean;
@@ -112,6 +120,7 @@ export class SandboxMountManager {
   private readonly isGeckoFn: () => boolean;
   private readonly nowFn: () => number;
   private readonly bridgeReadyTimeoutMs: number;
+  private readonly storage: TabPathStorageLike | null;
 
   private readonly liveCookieSnapshot = new CookieMirrorStore();
   private mountAbort: AbortController | null = null;
@@ -124,6 +133,9 @@ export class SandboxMountManager {
   private activeAuthInfo: AuthSuccessInfo | null = null;
   private activeIsCap = false;
   private currentAppPath = '/';
+  private routeHasExplicitPath = false;
+  private routeCapPathPrefix = '';
+  private routePathResolved = false;
   private mountGeneration = 0;
   private recoveringSw = false;
   private recoveringUncontrolledNav = false;
@@ -145,6 +157,18 @@ export class SandboxMountManager {
     this.isGeckoFn = opts.isGecko ?? (() => defaultIsGecko(this.win));
     this.nowFn = opts.now ?? (() => Date.now());
     this.bridgeReadyTimeoutMs = opts.bridgeReadyTimeoutMs ?? DEFAULT_BRIDGE_READY_TIMEOUT_MS;
+    this.storage = this.resolveTabStorage(opts.storage);
+  }
+
+  private resolveTabStorage(
+    explicit: SandboxMountManagerOptions['storage']
+  ): TabPathStorageLike | null {
+    if (explicit !== undefined) return explicit;
+    try {
+      return this.win.sessionStorage ?? null;
+    } catch {
+      return null;
+    }
   }
 
   getAppFrame(): HTMLIFrameElement | null {
@@ -173,6 +197,39 @@ export class SandboxMountManager {
 
   setCurrentAppPath(path: string): void {
     this.currentAppPath = path;
+  }
+
+  setRoutePathContext(initialPath: string, hasExplicitPath: boolean, capPathPrefix: string): void {
+    this.currentAppPath = initialPath;
+    this.routeHasExplicitPath = hasExplicitPath;
+    this.routeCapPathPrefix = capPathPrefix;
+    this.routePathResolved = false;
+  }
+
+  private resolveEntryPath(info: AuthSuccessInfo, isCap: boolean): string {
+    if (this.routePathResolved) {
+      return resolveInitialAppPath(this.currentAppPath, this.activeMeta?.targetSubpath);
+    }
+    this.routePathResolved = true;
+    const storedPath =
+      !this.routeHasExplicitPath && info.pkHash
+        ? loadTabAppPath(this.storage, info.meta.nodeId, info.pkHash)
+        : '';
+    return resolveMountAppPath({
+      requestedPath: this.currentAppPath,
+      hasExplicitPath: this.routeHasExplicitPath,
+      storedPath,
+      targetSubpath: this.activeMeta?.targetSubpath,
+      capPathPrefix: isCap ? this.routeCapPathPrefix : '',
+    });
+  }
+
+  private persistTabAppPath(path: string): void {
+    const auth = this.activeAuthInfo;
+    if (this.activeIsCap || !auth || auth.role === 'capability' || !auth.pkHash || !auth.meta.nodeId) {
+      return;
+    }
+    saveTabAppPath(this.storage, auth.meta.nodeId, auth.pkHash, path);
   }
 
   getMountGeneration(): number {
@@ -214,6 +271,13 @@ export class SandboxMountManager {
 
   resetForSandboxRotation(): void {
     this.abortPendingMount();
+    const nodeId = this.activeAuthInfo?.meta.nodeId || this.callbacks.getNodeId();
+    if (nodeId) {
+      clearTabAppPaths(this.storage, nodeId, this.activeAuthInfo?.pkHash);
+    }
+    this.currentAppPath = '/';
+    this.routeHasExplicitPath = false;
+    this.routePathResolved = false;
     this.activeSandboxOrigin = '';
     this.liveCookieSnapshot.clear();
     if (this.appFrame) {
@@ -251,6 +315,9 @@ export class SandboxMountManager {
     this.activeMeta = null;
     this.activeAuthInfo = null;
     this.activeIsCap = false;
+    this.routeHasExplicitPath = false;
+    this.routeCapPathPrefix = '';
+    this.routePathResolved = false;
     this.liveCookieSnapshot.clear();
     this.recoveringSw = false;
     this.recoveringUncontrolledNav = false;
@@ -555,6 +622,7 @@ export class SandboxMountManager {
           onRouteSync: (path) => {
             this.currentAppPath = path;
             this.appFrameCommitted = true;
+            this.persistTabAppPath(path);
             this.callbacks.onRouteSync(path);
             this.callbacks.onClearDownloadBanner();
           },
@@ -633,7 +701,7 @@ export class SandboxMountManager {
         return;
       }
 
-      const safePath = resolveInitialAppPath(this.currentAppPath, this.activeMeta.targetSubpath);
+      const safePath = this.resolveEntryPath(info, isCap);
       this.currentAppPath = safePath;
       const enterNonce = randomHex(16);
       try {

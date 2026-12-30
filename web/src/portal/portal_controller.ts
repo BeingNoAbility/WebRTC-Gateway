@@ -35,6 +35,7 @@ import {
 } from './core/peer_session';
 import { syncPortalModalInert } from './core/stage_recovery';
 import { StatsCollector, type TunnelStatsSnapshot } from './core/stats_collector';
+import { extractCapPathPrefix } from './core/tab_path_store';
 import {
   getLang,
   localizeAuthError,
@@ -125,6 +126,8 @@ export interface PortalModalsLike {
 export interface SmartPillLike {
   getViewMode(): SmartPillViewMode;
   setViewMode(mode: SmartPillViewMode): void;
+  setExpanded?(open: boolean): void;
+  focusTrigger?(): void;
   setStatus(status: string, nodeId: string): void;
   setSessionInfo(info: {
     nodeId: string;
@@ -252,6 +255,7 @@ export class PortalController {
 
     this.view = new PortalView(this.doc, this.metaCfg, this.restrictedSandbox, {
       hasAppFrame: () => Boolean(this.mountManager?.getAppFrame()),
+      isModalOpen: () => Boolean(this.modals?.isOpen()),
       getActiveNodeId: () => this.activeNodeId,
       canSwitchToCoi: () =>
         canSwitchToCoiFromBanner(
@@ -270,6 +274,10 @@ export class PortalController {
 
     this.modals = createModals(this.view.modalHostEl, {
       onOpenChange: (isOpen) => {
+        if (isOpen) {
+          this.view.hideFloatingBannerIfCovered();
+          this.pill?.setExpanded?.(false);
+        }
         syncPortalModalInert(
           this.view.modalHostEl,
           this.mountManager?.getAppFrame() ?? null,
@@ -287,6 +295,7 @@ export class PortalController {
       stageEl: this.view.stageEl,
       tabId: this.tabId,
       metaCfg: this.metaCfg,
+      storage: this.storage,
       createBridge: opts.createBridge,
       computeOrigin: opts.computeOrigin,
       isGecko: opts.isGecko,
@@ -307,10 +316,16 @@ export class PortalController {
     }
   }
 
+  private collapsePillForModal(): void {
+    this.pill.setExpanded?.(false);
+    this.pill.focusTrigger?.();
+  }
+
   private buildPillHandlers(): SmartPillHandlers {
     return {
       onShare: () => {
         if (!this.transport || !this.activeNodeId) return;
+        this.collapsePillForModal();
         const activeTransport = this.transport;
         this.modals.showShareModal(this.activeNodeId, this.win.location.origin, {
           mint: (mintOpts) => activeTransport.requestCapabilityOp({ action: 'mint', ...mintOpts }),
@@ -319,6 +334,7 @@ export class PortalController {
         });
       },
       onSettings: () => {
+        this.collapsePillForModal();
         this.openSettingsDialog();
       },
       onReconnect: () => {
@@ -577,6 +593,7 @@ export class PortalController {
       },
       onAuthRequired: (nodeId) => {
         if (!isCurrentSession()) return;
+        this.view.setBanner(false);
         this.view.renderStageNotice(() => localizeStatusNotice('auth_required', nodeId));
         this.modals.showAuthModal(
           nodeId,
@@ -724,7 +741,11 @@ export class PortalController {
     this.activePinnedPk = parsed.pinnedPk;
     this.pendingRawRouteHash =
       this.isPortalCrossOriginIsolated() || this.hasCoiQueryParam() ? '' : rawHash;
-    this.mountManager.setCurrentAppPath(parsed.initialPath || '/');
+    this.mountManager.setRoutePathContext(
+      parsed.initialPath || '/',
+      parsed.hasExplicitPath,
+      extractCapPathPrefix(parsed.capToken)
+    );
     this.view.landingEl.style.display = 'none';
     this.view.stageEl.style.display = 'block';
 
@@ -794,6 +815,7 @@ export class PortalController {
       }
     });
     this.addListener(this.view.stageSettingsBtnEl, 'click', () => {
+      this.pill.setExpanded?.(false);
       this.openSettingsDialog();
     });
     this.addListener(this.view.stageHomeBtnEl, 'click', () => {

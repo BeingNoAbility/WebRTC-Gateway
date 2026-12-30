@@ -621,14 +621,25 @@ export function registerSecuritySandboxSuites(ctx) {
       const capTabAfterRestart = await openPageTab(chrome.client, `${shareLink}&path=%2Fpublic%2Fok`);
       const restartErrorShown = await waitFor(
         () => capTabAfterRestart.eval(`(() => {
-          const b = document.querySelector('#statusBanner, .p2p-status-banner');
-          const txt = (b && b.style.display !== 'none') ? (b.textContent || '') : '';
-          return /revok|denied|auth|failed|reject|403|error|撤销|拒绝|失败|错误/i.test(txt) ? txt : null;
+          const overlay = document.getElementById('stageOverlay');
+          if (!overlay || getComputedStyle(overlay).display === 'none') return null;
+          const title = document.getElementById('stageTitle')?.textContent || '';
+          const desc = document.getElementById('stageDesc')?.textContent || '';
+          const txt = title + ' ' + desc;
+          if (!/revok|denied|auth|failed|reject|403|error|撤销|拒绝|失败|错误/i.test(txt)) return null;
+          const banner = document.getElementById('statusBanner');
+          const bannerHidden = !banner || getComputedStyle(banner).display === 'none';
+          return { txt, bannerHidden };
         })()`),
         15_000,
-        'revoked token rejection banner after Agent restart'
+        'revoked token rejection stageOverlay card after Agent restart'
       );
       assert.ok(restartErrorShown, 'Revoked capability must stay rejected after Agent restart');
+      assert.equal(
+        restartErrorShown.bannerHidden,
+        true,
+        'BB-006: floating #statusBanner MUST stay hidden while #stageOverlay revoked card is visible'
+      );
       assert.equal(
         await capTabAfterRestart.eval(`Boolean(document.querySelector('iframe.p2p-app-frame'))`),
         false,

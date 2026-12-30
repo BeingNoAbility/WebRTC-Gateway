@@ -23,6 +23,7 @@ export interface ParsedRouteHash {
   pinnedPk: string;
   capToken: string;
   initialPath: string;
+  hasExplicitPath: boolean;
 }
 
 export interface IcePreferences {
@@ -365,7 +366,7 @@ export function resolveInitialAppPath(requestedPath: string, targetSubpath?: str
 export function parseRouteHash(rawHash: string): ParsedRouteHash {
   const stripped = rawHash.replace(/^#\/?/, '');
   if (!stripped) {
-    return { nodeId: '', pinnedPk: '', capToken: '', initialPath: '/' };
+    return { nodeId: '', pinnedPk: '', capToken: '', initialPath: '/', hasExplicitPath: false };
   }
 
   const qIdx = stripped.indexOf('?');
@@ -383,6 +384,7 @@ export function parseRouteHash(rawHash: string): ParsedRouteHash {
   let pinnedPk = '';
   let capToken = '';
   let initialPath = '/';
+  let hasExplicitPath = false;
 
   if (queryPart) {
     for (const segment of queryPart.split('&')) {
@@ -406,13 +408,16 @@ export function parseRouteHash(rawHash: string): ParsedRouteHash {
           capToken = val.trim();
           break;
         case 'path':
-          if (val.startsWith('/')) initialPath = val;
+          if (val.startsWith('/')) {
+            initialPath = val;
+            hasExplicitPath = true;
+          }
           break;
       }
     }
   }
 
-  return { nodeId, pinnedPk, capToken, initialPath };
+  return { nodeId, pinnedPk, capToken, initialPath, hasExplicitPath };
 }
 
 export function scrubSensitiveHashParams(rawHash: string): string {

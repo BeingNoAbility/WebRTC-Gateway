@@ -9,6 +9,7 @@ import { localizeStatusNotice, t, type LocalizedNotice } from './i18n';
 
 export interface PortalViewCallbacks {
   hasAppFrame: () => boolean;
+  isModalOpen: () => boolean;
   getActiveNodeId: () => string;
   canSwitchToCoi: () => boolean;
   onSwitchToCoi: () => void;
@@ -45,6 +46,7 @@ export class PortalView {
   private downloadBannerFilename = '';
   private coiNoticeActive = false;
   private tier2BannerDismissed = false;
+  private stageOverlayVisible = false;
   private lastStageRender: (() => void) | null = null;
 
   constructor(
@@ -151,13 +153,35 @@ export class PortalView {
       this.stageHomeBtnEl.textContent = t('stage.backHome');
       this.stageHomeBtnEl.style.display = 'inline-flex';
     }
+    this.stageOverlayVisible = true;
     this.stageOverlayEl.style.display = 'flex';
+    this.hideFloatingBannerIfCovered();
   }
 
   hideStageOverlay(): void {
     this.lastStageRender = null;
+    this.stageOverlayVisible = false;
     if (this.stageOverlayEl) {
       this.stageOverlayEl.style.display = 'none';
+    }
+  }
+
+  /**
+   * Unified single-banner presentation (BB-003 / BB-006): when `appFrame` is not mounted and
+   * `#stageOverlay` or a modal is already displaying the status/error, keep the floating
+   * `#statusBanner` hidden so copy is never duplicated (COI and download banners stay visible).
+   */
+  hideFloatingBannerIfCovered(): void {
+    if (
+      this.coiNoticeActive ||
+      this.downloadBannerFilename ||
+      this.callbacks.hasAppFrame()
+    ) {
+      return;
+    }
+    if (this.stageOverlayVisible || this.callbacks.isModalOpen()) {
+      this.statusBannerEl.style.display = 'none';
+      this.statusBannerEl.textContent = '';
     }
   }
 
@@ -241,7 +265,7 @@ export class PortalView {
     } else {
       this.statusBannerEl.append(msgSpan, closeBtn);
     }
-    this.statusBannerEl.style.display = 'inline-flex';
+    this.statusBannerEl.style.display = 'flex';
   }
 
   setBanner(
@@ -254,8 +278,13 @@ export class PortalView {
     if (!visible || isError || !isDownloadNotice) {
       this.downloadBannerFilename = '';
     }
-    this.statusBannerEl.style.display = visible ? 'block' : 'none';
-    this.statusBannerEl.textContent = text;
+    const suppress =
+      visible &&
+      !isDownloadNotice &&
+      !this.callbacks.hasAppFrame() &&
+      (this.stageOverlayVisible || this.callbacks.isModalOpen());
+    this.statusBannerEl.style.display = visible && !suppress ? 'block' : 'none';
+    this.statusBannerEl.textContent = suppress ? '' : text;
     this.statusBannerEl.className = isError
       ? 'p2p-status-banner p2p-status-error'
       : 'p2p-status-banner';

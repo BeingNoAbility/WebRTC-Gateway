@@ -263,9 +263,11 @@ test('Round 2 black-box regressions (Tickets 4, 5, 8a, 9, 10, 11 & 12-A): multi-
         undefined,
         'P1-2: cross-Agent public cookie_resume_token MUST NOT leak across different verifiedPkHash'
       );
+      runEvilB.ac.destroy();
 
       const runNodeB = await makeAuthRun('nodeB', 'pkHashNodeB', '', 'public', 'resume-tok-B1');
       assert.equal(runNodeB.sentResponses[0]?.cookie_resume_token, undefined);
+      runNodeB.ac.destroy();
 
       const runCap = await makeAuthRun('nodeA', 'pkHashA', 'cap-token-xyz', 'cap', 'cap-resume-ignored');
       assert.equal(runCap.sentResponses[0]?.cookie_resume_token, undefined);
@@ -274,32 +276,39 @@ test('Round 2 black-box regressions (Tickets 4, 5, 8a, 9, 10, 11 & 12-A): multi-
         false,
         'capability cookie_resume_token must never persist in sessionStorage'
       );
+      runCap.ac.destroy();
 
       // P1-2: Reset Sandbox must wipe ALL pkHash entries for nodeA, leaving nodeB intact.
       run2.ac.clearCookieResumeToken();
+      run2.ac.destroy();
       const run3 = await makeAuthRun('nodeA', 'pkHashA', '', 'public', 'resume-tok-A2');
       assert.equal(
         run3.sentResponses[0]?.cookie_resume_token,
         undefined,
         'Reset Sandbox must clear sessionStorage cookie_resume_token'
       );
+      run3.ac.destroy();
       const run3Evil = await makeAuthRun('nodeA', 'pkHashEvilB', '', 'public', '', 'https://portal-reset.example');
       assert.equal(
         run3Evil.sentResponses[0]?.cookie_resume_token,
         undefined,
         'Reset Sandbox must clear all pkHash keys under nodeA'
       );
+      run3Evil.ac.destroy();
       const runNodeBReload = await makeAuthRun('nodeB', 'pkHashNodeB', '', 'public', 'resume-tok-B1');
       assert.equal(
         runNodeBReload.sentResponses[0]?.cookie_resume_token,
         'resume-tok-B1',
         'Reset Sandbox on nodeA must NOT wipe nodeB resume token'
       );
+      runNodeBReload.ac.destroy();
       // Empty cookie_resume_token in AUTH_RESULT must purge stale stored entry.
       const runEmpty = await makeAuthRun('nodeA', 'pkHashA', '', 'public', '');
       assert.equal(runEmpty.sentResponses[0]?.cookie_resume_token, 'resume-tok-A2');
+      runEmpty.ac.destroy();
       const runAfterEmpty = await makeAuthRun('nodeA', 'pkHashA', '', 'public', 'resume-tok-A3');
       assert.equal(runAfterEmpty.sentResponses[0]?.cookie_resume_token, undefined, 'empty AUTH_RESULT token must purge stale entry');
+      runAfterEmpty.ac.destroy();
     } finally {
       identityMod.clearMemoryTofuStoreForTests();
       if (origSessionStorage) Object.defineProperty(globalThis, 'sessionStorage', origSessionStorage);
