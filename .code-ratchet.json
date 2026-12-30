@@ -21,11 +21,8 @@
     ]
   },
   "files": {
-    "docs/.vitepress/theme/components/ConfigGenerator.vue": 2311,
-    "docs/.vitepress/theme/config-generator/generator.mjs": 2200,
     "pkg/proxy/cookie_jar.go": 1276,
     "pkg/proxy/policy.go": 1034,
-    "test/docs/config_generator.test.mjs": 2295,
     "test/e2e/cross_engine_smoke.test.mjs": 2526,
     "test/e2e/suites/blackbox_regressions.mjs": 2727,
     "test/web/dom_patches.test.mjs": 5754,
@@ -56,13 +53,6 @@
     "cmd/signal/runtime.go::runSignalWithIO": {
       "sloc": 222,
       "cog": 64
-    },
-    "docs/.vitepress/theme/components/ConfigGenerator.vue::<call:computed>#17": {
-      "cog": 66
-    },
-    "docs/.vitepress/theme/config-generator/generator.mjs::generateConfigBundle": {
-      "sloc": 888,
-      "cog": 452
     },
     "pkg/agent/agent.go::New": {
       "cog": 48
