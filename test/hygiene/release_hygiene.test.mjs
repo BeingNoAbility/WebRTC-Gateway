@@ -798,6 +798,12 @@ test('TD-OPS-01: CI workflows deduplicate tag gates, bundle deploy/, pin attest-
     'release.yml must pin actions/attest-build-provenance by commit SHA'
   );
   assert.ok(releaseYml.includes('id-token: write') && releaseYml.includes('attestations: write'));
+  const glIdx = releaseYml.indexOf('golangci/golangci-lint-action@cc093231b8ee9ab1ca0dcfd8cd421bed99bc4d2d');
+  const gateIdx = releaseYml.indexOf('bash scripts/gate.sh --full');
+  assert.ok(
+    glIdx >= 0 && gateIdx > glIdx && releaseYml.includes('version: v2.16.0') && releaseYml.includes('install-only: true'),
+    'release.yml must install golangci-lint v2.16.0 (install-only: true) before running scripts/gate.sh --full'
+  );
 
   // docker.yml assertions: workflow_dispatch-only (no duplicate push: tags: v*)
   assert.ok(!/push:\s*\n\s*tags:/m.test(dockerYml), 'docker.yml must not duplicate tag-push trigger');

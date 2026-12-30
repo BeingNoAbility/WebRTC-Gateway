@@ -69,11 +69,15 @@ jobs:
           git rev-parse --verify "refs/tags/${RELEASE_TAG}" >/dev/null
           node scripts/verify-release-hygiene.mjs --check-tag "$RELEASE_TAG"
 
+      - name: Install golangci-lint v2
+        uses: golangci/golangci-lint-action@cc093231b8ee9ab1ca0dcfd8cd421bed99bc4d2d # v10
+        with:
+          version: v2.16.0
+          install-only: true
+
       - name: Run Full Machine Gate (Hygiene, Web, Conformance, Go -race & Chrome E2E)
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
           bash scripts/gate.sh --full
 
       - name: Upload Verified Web Frontend Bundle
