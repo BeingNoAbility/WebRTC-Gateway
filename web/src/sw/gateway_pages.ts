@@ -56,6 +56,36 @@ export function buildGatewayErrorResponse(
   return new Response(body, { status, headers });
 }
 
+function sanitizeAllowedPortalOrigins(
+  portalOrigin?: string | readonly string[]
+): string[] {
+  const rawList =
+    typeof portalOrigin === 'string'
+      ? [portalOrigin]
+      : Array.isArray(portalOrigin)
+        ? portalOrigin
+        : [];
+  const seen = new Set<string>();
+  const origins: string[] = [];
+  for (const rawOrigin of rawList) {
+    if (typeof rawOrigin !== 'string' || !rawOrigin) continue;
+    try {
+      const u = new URL(rawOrigin);
+      if (
+        (u.protocol === 'http:' || u.protocol === 'https:') &&
+        u.origin === rawOrigin &&
+        !seen.has(u.origin)
+      ) {
+        seen.add(u.origin);
+        origins.push(u.origin);
+      }
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  return origins;
+}
+
 /**
  * Renders a zero-script, sandbox-CSP bilingual HTML card for navigation-mode (`request.mode === 'navigate'`)
  * gateway errors (`403`, `502`, `503`, `504`), avoiding raw `text/plain` developer messages in `appFrame`
@@ -65,7 +95,7 @@ export function buildGatewayNavErrorResponse(
   status: number,
   techDetail: string,
   coiIframe: boolean,
-  portalOrigin?: string,
+  portalOrigin?: string | readonly string[],
   retryPath?: string
 ): Response {
   const safeDetail = escapeHtmlText(techDetail.slice(0, 512));
@@ -136,7 +166,9 @@ export function buildGatewayNavErrorResponse(
     `<details><summary>技术详情 / Technical details</summary><code>${safeDetail}</code></details>` +
     '</main></body></html>';
 
-  const frameAncestors = portalOrigin ? `'self' ${portalOrigin}` : "'none'";
+  const allowedOrigins = sanitizeAllowedPortalOrigins(portalOrigin);
+  const frameAncestors =
+    allowedOrigins.length > 0 ? `'self' ${allowedOrigins.join(' ')}` : "'none'";
   const headers = new Headers({
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
@@ -250,18 +282,7 @@ export function buildSwEvictedResponse(
   allowedPortalOrigins: readonly string[] = []
 ): Response {
   if (isNavigate) {
-    const origins: string[] = [];
-    for (const rawOrigin of allowedPortalOrigins) {
-      if (typeof rawOrigin !== 'string') continue;
-      try {
-        const u = new URL(rawOrigin);
-        if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin === rawOrigin) {
-          origins.push(u.origin);
-        }
-      } catch {
-        // ignore invalid origin
-      }
-    }
+    const origins = sanitizeAllowedPortalOrigins(allowedPortalOrigins);
     const frameAncestors = origins.length > 0 ? `'self' ${origins.join(' ')}` : "'none'";
     const originsJson = JSON.stringify(origins).replace(/</g, '\\u003c');
     const html =

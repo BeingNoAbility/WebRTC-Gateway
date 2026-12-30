@@ -133,6 +133,33 @@ export function authorizeFetchRequest(
   };
 }
 
+function buildForbiddenFetchResponse(
+  req: Request,
+  registry: SessionRegistry,
+  reason: string
+): Response {
+  if (req.mode !== 'navigate') {
+    return new Response(`Forbidden: ${reason}`, {
+      status: 403,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+  const isIframeNav =
+    req.destination !== 'document' &&
+    (req.destination === 'iframe' ||
+      (req.headers.get('sec-fetch-dest') || '').toLowerCase() === 'iframe');
+  const allowedPortalOrigins = isIframeNav ? registry.getAllowedPortalOrigins() : [];
+  const singleSess = isIframeNav ? registry.getSingleActiveSession() : null;
+  const coiIframe =
+    isIframeNav && (singleSess ? Boolean(singleSess.meta.portalCrossOriginIsolated) : true);
+  return buildGatewayNavErrorResponse(
+    403,
+    `Forbidden: ${reason}`,
+    coiIframe,
+    allowedPortalOrigins
+  );
+}
+
 /**
  * Full async fetch-event session resolution encapsulating:
  *  - dead-session pruning retry when multiple sessions are active,
@@ -330,18 +357,9 @@ export async function resolveAuthorizedFetchSession(
         };
       }
     }
-    if (req.mode === 'navigate') {
-      return {
-        ok: false,
-        response: buildGatewayNavErrorResponse(403, `Forbidden: ${auth.reason}`, false),
-      };
-    }
     return {
       ok: false,
-      response: new Response(`Forbidden: ${auth.reason}`, {
-        status: 403,
-        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-      }),
+      response: buildForbiddenFetchResponse(req, registry, auth.reason),
     };
   }
 

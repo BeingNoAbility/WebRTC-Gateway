@@ -450,6 +450,50 @@ export function resolveEffectiveContentDisposition(values: string[]): string | n
   return firstValidAttachment ? sanitizeContentDisposition(firstValidAttachment) : 'attachment';
 }
 
+const VALID_HTTP_REFERRER_POLICIES = new Set([
+  'no-referrer',
+  'no-referrer-when-downgrade',
+  'same-origin',
+  'origin',
+  'strict-origin',
+  'origin-when-cross-origin',
+  'strict-origin-when-cross-origin',
+  'unsafe-url',
+]);
+
+/**
+ * Resolves the effective HTTP `Referrer-Policy` across all upstream header fields per
+ * W3C Referrer Policy §8.1 (comma-separated list, ASCII case-insensitive, last recognized
+ * non-empty token wins; unknown and empty tokens are ignored).
+ */
+export function parseEffectiveHttpReferrerPolicy(values: readonly string[]): string {
+  let effective = '';
+  for (const raw of values) {
+    const clean = stripHeaderControlChars(raw);
+    for (const part of clean.split(',')) {
+      const token = toAsciiLower(trimAscii(part));
+      if (token && VALID_HTTP_REFERRER_POLICIES.has(token)) {
+        effective = token;
+      }
+    }
+  }
+  return effective;
+}
+
+function normalizeSandboxReferrerPolicy(headers: Headers): void {
+  const raw = headers.get('referrer-policy');
+  if (raw === null) {
+    headers.set('referrer-policy', 'same-origin');
+    return;
+  }
+  // W3C Referrer Policy §8.1 + WHATWG Fetch: normalizing effective `no-referrer` -> `same-origin`
+  // on sandbox responses keeps `Origin: "null"` and omits `Referer` on all cross-origin POSTs
+  // across Blink/Gecko/WebKit while supplying browser-enforced same-origin proof to the local SW.
+  if (parseEffectiveHttpReferrerPolicy([raw]) === 'no-referrer') {
+    headers.set('referrer-policy', 'same-origin');
+  }
+}
+
 export function stripHeaderControlChars(value: string): string {
   return value.replace(/[\x00-\x08\x0a-\x1f\x7f]/g, '');
 }
@@ -619,9 +663,7 @@ export function buildSafeResponseHeaders(
     headers.set('origin-agent-cluster', '?1');
   }
 
-  if (!headers.has('referrer-policy')) {
-    headers.set('referrer-policy', 'same-origin');
-  }
+  normalizeSandboxReferrerPolicy(headers);
 
   return {
     headers,

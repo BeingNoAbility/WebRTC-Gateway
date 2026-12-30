@@ -7,6 +7,10 @@ import {
   rewriteBackendUrl,
 } from '../shared/url_rewrite';
 import {
+  applySameOriginPostGuards,
+  createTempAttrManager,
+} from './form_referrer_guard';
+import {
   PATCHED_WORKER_SYM,
   makeRewriteCtx,
   type PrivateSWHandle,
@@ -1373,56 +1377,8 @@ export function installNavigationPatch(
     }
   }
 
-  const pendingTempAttrs = new WeakMap<
-    Element,
-    Map<string, { prev: string | null; temp: string | null; gen: number }>
-  >();
-
-  const getLogicalAttr = (el: Element, attrName: string): string | null => {
-    const curVal = attrOps.getAttr(el, attrName);
-    const pending = pendingTempAttrs.get(el)?.get(attrName);
-    if (pending && curVal === pending.temp) {
-      return pending.prev;
-    }
-    return curVal;
-  };
-
-  const setTemporaryAttr = (el: Element, attrName: string, nextVal: string | null): number => {
-    let map = pendingTempAttrs.get(el);
-    if (!map) {
-      map = new Map();
-      pendingTempAttrs.set(el, map);
-    }
-    const existing = map.get(attrName);
-    const curVal = attrOps.getAttr(el, attrName);
-    const prev = existing && curVal === existing.temp ? existing.prev : curVal;
-    const gen = (existing?.gen ?? 0) + 1;
-    if (nextVal === null) {
-      attrOps.removeAttr(el, attrName);
-    } else {
-      attrOps.setAttr(el, attrName, nextVal);
-    }
-    map.set(attrName, { prev, temp: nextVal, gen });
-    return gen;
-  };
-
-  const restoreTemporaryAttr = (el: Element, attrName: string, expectedGen: number): void => {
-    try {
-      const map = pendingTempAttrs.get(el);
-      const entry = map?.get(attrName);
-      if (!entry || entry.gen !== expectedGen) return;
-      map!.delete(attrName);
-      if (attrOps.getAttr(el, attrName) === entry.temp) {
-        if (entry.prev === null) {
-          attrOps.removeAttr(el, attrName);
-        } else {
-          attrOps.setAttr(el, attrName, entry.prev);
-        }
-      }
-    } catch {
-      // ignore
-    }
-  };
+  const tempAttrs = createTempAttrManager(attrOps);
+  const { getLogicalAttr } = tempAttrs;
 
   const resolveEffectiveFormAction = (
     form: HTMLFormElement,
@@ -1468,109 +1424,35 @@ export function installNavigationPatch(
     return norm === 'post' ? 'POST' : 'GET';
   };
 
-  const prepareFormSubmission = (
+  const prepareGetFormNavigation = (
     form: HTMLFormElement,
     submitter: HTMLElement | null,
-    submitEv: SubmitEvent | null
+    submitEv: SubmitEvent | null,
+    kind: NavigableTargetKind,
+    rawTarget: string,
+    effectiveAction: string,
+    ctx: ReturnType<typeof makeRewriteCtx>,
+    targetEl: Element,
+    targetAttrName: 'target' | 'formtarget'
   ): boolean => {
-    const method = getEffectiveFormMethod(form, submitter);
-    if (method === 'dialog') return true;
-
-    const ctx = makeRewriteCtx(cfg);
-    const subTargetAttr = submitter ? getLogicalAttr(submitter, 'formtarget') : null;
-    const hasSubTarget = subTargetAttr !== null && submitter !== null;
-    const ownTarget = hasSubTarget ? subTargetAttr : getLogicalAttr(form, 'target') || '';
-    const rawTarget = ownTarget || resolveBaseTarget();
-    const kind = resolveNavigableTargetKind(
-      rawTarget,
-      hasExistingNamedAppFrame(rawTarget, undefined, attrOps)
-    );
-
-    if (kind === 'escape_parent') {
-      if (hasSubTarget && submitter) {
-        pendingTempAttrs.get(submitter)?.delete('formtarget');
-        attrOps.setAttr(submitter, 'formtarget', '_self');
-      } else {
-        pendingTempAttrs.get(form)?.delete('target');
-        attrOps.setAttr(form, 'target', '_self');
-      }
-    }
-
-    const effectiveAction = resolveEffectiveFormAction(form, submitter, ctx, true);
-
-    const subTarget = toSameOriginGatewaySubTarget(effectiveAction, cfg, true);
-    if (subTarget === null) {
-      return true; // External cross-origin or non-HTTP(S): pass through natively
-    }
-
-    const applyTemporarySelfTarget = (stripNoReferrer: boolean): void => {
-      const targetEl: Element = hasSubTarget && submitter ? submitter : form;
-      const targetAttrName = hasSubTarget && submitter ? 'formtarget' : 'target';
-      const targetGen = setTemporaryAttr(targetEl, targetAttrName, '_self');
-
-      let relGen: number | null = null;
-      if (stripNoReferrer) {
-        const logicalRel = getLogicalAttr(form, 'rel');
-        if (hasRelToken(logicalRel, 'noreferrer')) {
-          const stripped = stripRelToken(logicalRel, 'noreferrer');
-          relGen = setTemporaryAttr(form, 'rel', stripped || null);
-        }
-      }
-
-      // Generation-guarded two-turn macrotask restore (`setTimeout(() => setTimeout(restore, 0), 0)`):
-      // - Never `queueMicrotask`, which fires before native submit reads `target`/`rel`.
-      // - A single `setTimeout(..., 0)` scheduled inside a `submit` handler still runs BEFORE
-      //   Gecko's asynchronously enqueued form-submission runnable reads `form[rel]`, which would
-      //   restore `noreferrer` too early and strip same-origin `Referer` on Firefox.
-      // - Per-(element, attr) generation guards ensure back-to-back submissions coalesce cleanly
-      //   without premature restore, and immediate app mutations are never clobbered.
-      const restore = () => {
-        restoreTemporaryAttr(targetEl, targetAttrName, targetGen);
-        if (relGen !== null) {
-          restoreTemporaryAttr(form, 'rel', relGen);
-        }
-      };
-      setTimeout(() => setTimeout(restore, 0), 0);
-    };
-
     if (kind === 'new_context') {
-      if (method === 'GET') {
-        // Pre-check Portal popup availability BEFORE `new FormData(form)` so a Fail-Closed
-        // `_self` fallback never fires the `formdata` event twice.
-        if (resolvePortalPopupUrl(effectiveAction, ctx) !== null) {
-          const baseHref = ctx.baseHref || location.href;
-          const serializedUrl = serializeGetFormActionUrl(form, submitter, effectiveAction, baseHref);
-          const popup = serializedUrl ? resolvePortalPopupUrl(serializedUrl, ctx) : null;
-          if (popup) {
-            submitEv?.preventDefault();
-            origWindowOpen(popup, '_blank', 'noopener');
-            return false;
-          }
+      // Pre-check Portal popup availability BEFORE `new FormData(form)` so a Fail-Closed
+      // `_self` fallback never fires the `formdata` event twice.
+      if (resolvePortalPopupUrl(effectiveAction, ctx) !== null) {
+        const baseHref = ctx.baseHref || location.href;
+        const serializedUrl = serializeGetFormActionUrl(form, submitter, effectiveAction, baseHref);
+        const popup = serializedUrl ? resolvePortalPopupUrl(serializedUrl, ctx) : null;
+        if (popup) {
+          submitEv?.preventDefault();
+          origWindowOpen(popup, '_blank', 'noopener');
+          return false;
         }
-        applyTemporarySelfTarget(false);
-        return true;
       }
-
-      // Same-origin POST targeting a new context (`_blank`, `_`-prefixed, or unmatched name):
-      // redirect to `_self` during submission and strip `rel="noreferrer"` ONLY on this path so
-      // engines without `Origin` attach browser-enforced same-origin `Referer` without relaxing
-      // SW anti-CSRF gates. Zero bytes hit the signaling server.
-      applyTemporarySelfTarget(true);
-      if (swHandle) {
-        void sendChildNavExpectation(subTarget, 'POST', false, true);
-      }
-      return true;
-    }
-
-    if (method === 'POST') {
-      if (swHandle) {
-        const isSameFrame =
-          kind === 'same_frame' || kind === 'escape_parent' || isNamedSelf(kind, rawTarget);
-        // Synchronously notify SW without calling `ev.preventDefault()` / `requestSubmit()`,
-        // preserving submitter fields, `multipart/form-data`, and submit-button disable handlers.
-        // SW's bounded event-driven waiter handles any IPC ordering race with the navigation fetch.
-        void sendChildNavExpectation(subTarget, 'POST', false, isSameFrame);
-      }
+      const targetGen = tempAttrs.setTemporaryAttr(targetEl, targetAttrName, '_self');
+      setTimeout(
+        () => setTimeout(() => tempAttrs.restoreTemporaryAttr(targetEl, targetAttrName, targetGen), 0),
+        0
+      );
       return true;
     }
 
@@ -1598,6 +1480,73 @@ export function installNavigationPatch(
         });
         return false;
       }
+    }
+    return true;
+  };
+
+  const prepareFormSubmission = (
+    form: HTMLFormElement,
+    submitter: HTMLElement | null,
+    submitEv: SubmitEvent | null
+  ): boolean => {
+    const method = getEffectiveFormMethod(form, submitter);
+    if (method === 'dialog') return true;
+
+    const ctx = makeRewriteCtx(cfg);
+    const subTargetAttr = submitter ? getLogicalAttr(submitter, 'formtarget') : null;
+    const hasSubTarget = subTargetAttr !== null && submitter !== null;
+    const targetEl: Element = hasSubTarget && submitter ? submitter : form;
+    const targetAttrName: 'target' | 'formtarget' = hasSubTarget && submitter ? 'formtarget' : 'target';
+    const ownTarget = hasSubTarget ? subTargetAttr : getLogicalAttr(form, 'target') || '';
+    const rawTarget = ownTarget || resolveBaseTarget();
+    const kind = resolveNavigableTargetKind(
+      rawTarget,
+      hasExistingNamedAppFrame(rawTarget, undefined, attrOps)
+    );
+
+    if (kind === 'escape_parent') {
+      tempAttrs.clearTemporaryAttr(targetEl, targetAttrName);
+      attrOps.setAttr(targetEl, targetAttrName, '_self');
+    }
+
+    const effectiveAction = resolveEffectiveFormAction(form, submitter, ctx, true);
+    const subTarget = toSameOriginGatewaySubTarget(effectiveAction, cfg, true);
+    if (subTarget === null) {
+      return true; // External cross-origin or non-HTTP(S): pass through natively
+    }
+
+    if (method === 'GET') {
+      return prepareGetFormNavigation(
+        form,
+        submitter,
+        submitEv,
+        kind,
+        rawTarget,
+        effectiveAction,
+        ctx,
+        targetEl,
+        targetAttrName
+      );
+    }
+
+    // Same-origin POST across ALL targets (`new_context`, `same_frame`, `escape_parent`,
+    // `existing_named_frame`): redirect `new_context` to `_self`, strip `rel="noreferrer"`,
+    // and lift `<meta name="referrer" content="no-referrer|never">` during submission before
+    // restoring attributes on a generation-guarded two-turn macrotask.
+    applySameOriginPostGuards({
+      form,
+      attrOps,
+      tempAttrs,
+      overrideTarget: kind === 'new_context' ? { el: targetEl, attrName: targetAttrName } : undefined,
+      namedFrameTarget: kind === 'existing_named_frame' ? rawTarget : undefined,
+    });
+    if (swHandle) {
+      const isSameFrame =
+        kind === 'new_context' ||
+        kind === 'same_frame' ||
+        kind === 'escape_parent' ||
+        isNamedSelf(kind, rawTarget);
+      void sendChildNavExpectation(subTarget, 'POST', false, isSameFrame);
     }
     return true;
   };

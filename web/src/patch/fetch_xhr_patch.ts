@@ -1,6 +1,14 @@
 import { GATEWAY_INTERNAL_HEADERS } from '../shared/http_headers';
 import { rewriteBackendUrl } from '../shared/url_rewrite';
 import { BODY_LENGTH_HEADER, UPLOAD_PROGRESS_HEADER } from '../shared/upload_progress';
+import {
+  MAX_BEACON_BYTES,
+  computeBeaconBodyByteLength,
+  createBeaconQuotaTracker,
+  installBeaconPatch,
+  type BeaconPatchOptions,
+  type BeaconQuotaTracker,
+} from './beacon_patch';
 import type { CookieBridgeState } from './cookie_patch';
 import { makeRewriteCtx, type RuntimePatchConfig } from './types';
 import {
@@ -17,15 +25,21 @@ import {
 import { XhrUploadProgressTracker, computeXhrBodyByteLength } from './xhr_upload_progress';
 
 export {
+  MAX_BEACON_BYTES,
   buildPatchedRequestInit,
+  computeBeaconBodyByteLength,
   computeExactFetchBodyLength,
+  createBeaconQuotaTracker,
   headersInitHasBodyLength,
+  installBeaconPatch,
   installWorkerFetchPatch,
   isGeckoEngine,
   isGeckoFetchKeepaliveSwBypass,
   isRequestLike,
   isSameCanonicalRequestUrl,
   rebuildPatchedRequest,
+  type BeaconPatchOptions,
+  type BeaconQuotaTracker,
 };
 
 /**

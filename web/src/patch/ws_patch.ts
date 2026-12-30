@@ -23,13 +23,18 @@ import {
   installEventSourcePatch,
 } from './eventsource_patch';
 import {
+  MAX_BEACON_BYTES,
   buildPatchedRequestInit,
+  computeBeaconBodyByteLength,
+  createBeaconQuotaTracker,
+  installBeaconPatch,
   installFetchAndXhrPatch,
   installWorkerFetchAndXhrPatch,
   installXhrPatch,
   isGeckoFetchKeepaliveSwBypass,
   isSameCanonicalRequestUrl,
 } from './fetch_xhr_patch';
+import { parseMetaReferrerPolicyValue } from './form_referrer_guard';
 import { installNavigationPatch } from './nav_patch';
 import {
   installObjectEmbedPatch,
@@ -43,10 +48,14 @@ import { installVirtualWebSocket } from './ws_client_patch';
 import { XhrUploadProgressTracker, computeXhrBodyByteLength } from './xhr_upload_progress';
 
 export {
+  MAX_BEACON_BYTES,
   buildPatchedRequestInit,
+  computeBeaconBodyByteLength,
   computeXhrBodyByteLength,
+  createBeaconQuotaTracker,
   createVirtualCookieStore,
   createVirtualEventSourceClass,
+  installBeaconPatch,
   installChildIframePatch,
   installEventSourcePatch,
   installNavigationPatch,
@@ -59,6 +68,7 @@ export {
   MAX_OBJECT_EMBED_BYTES,
   MAX_TOTAL_OBJECT_EMBED_BYTES,
   parseDocumentCookieAssignment,
+  parseMetaReferrerPolicyValue,
   resolveEffectiveCookiePathname,
   resolveObjectEmbedUrl,
   XhrUploadProgressTracker,
@@ -255,6 +265,9 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
         };
         const cookieState = installCookiePatch(cfg, swHandle, notifyPortalSwEvicted);
         installFetchAndXhrPatch(cfg, cookieState, notifyPortalSwEvicted);
+        const gatewayFetch = window.fetch.bind(window);
+        const beaconQuota = createBeaconQuotaTracker();
+        installBeaconPatch(cfg, { fetchImpl: gatewayFetch, quotaTracker: beaconQuota });
         installEventSourcePatch(cfg, { notifyPortalSwEvicted });
         installVirtualWebSocket(
           cfg,
@@ -270,6 +283,8 @@ if (typeof window !== 'undefined' || typeof self !== 'undefined') {
           notifyPortalSwEvicted,
           stubServiceWorker: (childWin) => stubServiceWorkerOnWindow(childWin)?.restore,
           onSocketCountChange,
+          gatewayFetch,
+          beaconQuota,
         });
         installNavigationPatch(cfg, swHandle, notifyPortalSwEvicted);
         installObjectEmbedPatch(cfg);

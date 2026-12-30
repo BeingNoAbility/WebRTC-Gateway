@@ -22,6 +22,7 @@ import {
   isNonHttpScheme,
   rewriteBackendUrl,
 } from '../shared/url_rewrite';
+import { installBeaconPatch, type BeaconQuotaTracker } from './beacon_patch';
 import type { AttachedCookieWindowHandle, CookieBridgeState } from './cookie_patch';
 import { installEventSourcePatch } from './eventsource_patch';
 import {
@@ -52,11 +53,21 @@ export interface ChildIframePatchDeps {
   notifyPortalSwEvicted: () => void;
   stubServiceWorker: (targetWin: Window) => (() => void) | void;
   onSocketCountChange?: (delta: number) => void;
+  gatewayFetch?: typeof fetch;
+  beaconQuota?: BeaconQuotaTracker;
 }
 
 interface SavedDescriptor {
   hadOwn: boolean;
   desc: PropertyDescriptor | undefined;
+}
+
+function runQuiet(fn?: (() => void) | null): void {
+  try {
+    fn?.();
+  } catch {
+    // ignore
+  }
 }
 
 function captureOwnDescriptor(obj: object, prop: string): SavedDescriptor {
@@ -504,6 +515,32 @@ function installChildWorkerBridge(
   };
 }
 
+function installChildCoreNetworkBridges(
+  cfg: RuntimePatchConfig,
+  childWin: Window,
+  rootWin: Window,
+  deps: ChildIframePatchDeps
+): ChildWorkerBridgeHandle {
+  const restoreFetch = installChildFetchBridge(cfg, childWin, rootWin);
+  const restoreXhr = installChildXhrBridge(childWin, rootWin);
+  const restoreBeacon = installBeaconPatch(cfg, {
+    targetWin: childWin,
+    parentWin: rootWin,
+    fetchImpl: deps.gatewayFetch,
+    quotaTracker: deps.beaconQuota,
+  });
+  const workerHandle = installChildWorkerBridge(cfg, childWin, rootWin, deps.swHandle);
+  return {
+    cleanup: () => workerHandle.cleanup(),
+    restore: () => {
+      runQuiet(restoreFetch);
+      runQuiet(restoreXhr);
+      runQuiet(restoreBeacon);
+      runQuiet(workerHandle.restore);
+    },
+  };
+}
+
 export function installChildIframePatch(
   cfg: RuntimePatchConfig,
   deps: ChildIframePatchDeps
@@ -690,9 +727,7 @@ export function installChildIframePatch(
     let wsHandle: VirtualWebSocketHandle | null = null;
     let cookieHandle: AttachedCookieWindowHandle | null = null;
     let restoreSw: (() => void) | null = null;
-    let restoreFetch: (() => void) | null = null;
-    let restoreXhr: (() => void) | null = null;
-    let workerHandle: ChildWorkerBridgeHandle | null = null;
+    let coreNetHandle: ChildWorkerBridgeHandle | null = null;
     let restoreDocOpen: (() => void) | null = null;
     let restoreProto: (() => void) | null = null;
     let origEsDesc: SavedDescriptor | null = null;
@@ -717,26 +752,10 @@ export function installChildIframePatch(
         transitionVerifyTimer = null;
       }
       activeChildBridges.delete(entry);
-      try {
-        esCleanupFn?.();
-      } catch {
-        // ignore
-      }
-      try {
-        wsHandle?.closeAll();
-      } catch {
-        // ignore
-      }
-      try {
-        workerHandle?.cleanup();
-      } catch {
-        // ignore
-      }
-      try {
-        cookieHandle?.detach();
-      } catch {
-        // ignore
-      }
+      runQuiet(esCleanupFn);
+      runQuiet(() => wsHandle?.closeAll());
+      runQuiet(() => coreNetHandle?.cleanup());
+      runQuiet(() => cookieHandle?.detach());
       const w = getChildWin();
       if (w) {
         try {
@@ -864,54 +883,14 @@ export function installChildIframePatch(
     const teardown = (): void => {
       cleanup();
       const w = getChildWin();
-      try {
-        restoreDocOpen?.();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreProto?.();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreFetch?.();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreXhr?.();
-      } catch {
-        // ignore
-      }
-      try {
-        workerHandle?.restore();
-      } catch {
-        // ignore
-      }
-      if (w && origEsDesc) {
-        restoreOwnDescriptor(w, 'EventSource', origEsDesc);
-      }
-      if (w && origWsDesc) {
-        restoreOwnDescriptor(w, 'WebSocket', origWsDesc);
-      }
-      try {
-        cookieHandle?.restore();
-      } catch {
-        // ignore
-      }
-      try {
-        restoreSw?.();
-      } catch {
-        // ignore
-      }
-      if (w) {
-        try {
-          delete (w as unknown as Record<string, unknown>)[CHILD_BRIDGE_KEY];
-        } catch {
-          // ignore
-        }
-      }
+      runQuiet(restoreDocOpen);
+      runQuiet(restoreProto);
+      runQuiet(() => coreNetHandle?.restore());
+      if (w && origEsDesc) restoreOwnDescriptor(w, 'EventSource', origEsDesc);
+      if (w && origWsDesc) restoreOwnDescriptor(w, 'WebSocket', origWsDesc);
+      runQuiet(() => cookieHandle?.restore());
+      runQuiet(restoreSw);
+      if (w) runQuiet(() => { delete (w as unknown as Record<string, unknown>)[CHILD_BRIDGE_KEY]; });
     };
 
     bridgeControl = { teardown, reattachListeners, isCleanedUp: () => cleanedUp };
@@ -940,9 +919,7 @@ export function installChildIframePatch(
       cookieHandle = attachedCookie;
     }
 
-    restoreFetch = installChildFetchBridge(cfg, childWin, rootWin);
-    restoreXhr = installChildXhrBridge(childWin, rootWin);
-    workerHandle = installChildWorkerBridge(cfg, childWin, rootWin, deps.swHandle);
+    coreNetHandle = installChildCoreNetworkBridges(cfg, childWin, rootWin, deps);
 
     origEsDesc = captureOwnDescriptor(childWin, 'EventSource');
     installEventSourcePatch(cfg, {

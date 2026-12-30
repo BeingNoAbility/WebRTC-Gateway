@@ -186,6 +186,7 @@ export class StreamingHtmlInjector {
   private curAttrName = '';
   private curAttrVal = '';
   private metaIsCharset = false;
+  private metaIsCsp = false;
 
   private pendingChunks: Uint8Array[] = [];
   private pendingBytes = 0;
@@ -340,16 +341,16 @@ export class StreamingHtmlInjector {
   }
 
   private commitAttr(): void {
-    if (
-      this.inHeadPrescan &&
-      this.skipStack.length === 0 &&
-      !this.isEndTag &&
-      this.tagName === 'meta'
-    ) {
+    if (this.skipStack.length === 0 && !this.isEndTag && this.tagName === 'meta') {
       const name = this.curAttrName.toLowerCase();
-      if (name === 'charset') {
-        this.metaIsCharset = true;
-      } else if (name === 'http-equiv' && this.curAttrVal.trim().toLowerCase() === 'content-type') {
+      if (name === 'http-equiv') {
+        const val = this.curAttrVal.trim().toLowerCase();
+        if (val === 'content-security-policy') {
+          this.metaIsCsp = true;
+        } else if (this.inHeadPrescan && val === 'content-type') {
+          this.metaIsCharset = true;
+        }
+      } else if (this.inHeadPrescan && name === 'charset') {
         this.metaIsCharset = true;
       }
     }
@@ -366,6 +367,7 @@ export class StreamingHtmlInjector {
     this.curAttrName = '';
     this.curAttrVal = '';
     this.metaIsCharset = false;
+    this.metaIsCsp = false;
   }
 
   private scanChunkForInsertGlobalOffset(data: Uint8Array, baseOffset: number): number {
@@ -664,6 +666,33 @@ export class StreamingHtmlInjector {
     this.state = State.RAWTEXT;
   }
 
+  private onHeadPrescanTagClosed(tag: string, closeBracketGlobalOffset: number): number {
+    if (!this.isEndTag && tag === 'meta') {
+      if (this.metaIsCsp) {
+        return this.tagOpenGlobalOffset;
+      }
+      if (this.metaIsCharset) {
+        return closeBracketGlobalOffset + 1;
+      }
+    }
+    if ((!this.isEndTag && tag === 'body') || (this.isEndTag && tag === 'head')) {
+      return this.headCloseEndGlobalOffset;
+    }
+    if (!this.isEndTag && (tag === 'script' || FOREIGN_CONTAINER_TAGS.has(tag))) {
+      return this.tagOpenGlobalOffset >= this.headCloseEndGlobalOffset
+        ? this.tagOpenGlobalOffset
+        : this.headCloseEndGlobalOffset;
+    }
+    if (!this.isEndTag && NESTED_SKIP_TAGS.has(tag)) {
+      this.skipStack.push(tag);
+      return -1;
+    }
+    if (!this.isEndTag && RAWTEXT_TAGS.has(tag)) {
+      this.enterRawtext(tag);
+    }
+    return -1;
+  }
+
   private onTagClosed(closeBracketGlobalOffset: number): number {
     this.state = State.DATA;
     const tag = this.tagName;
@@ -689,25 +718,7 @@ export class StreamingHtmlInjector {
     }
 
     if (this.inHeadPrescan) {
-      if (!this.isEndTag && tag === 'meta' && this.metaIsCharset) {
-        return closeBracketGlobalOffset + 1;
-      }
-      if (
-        (!this.isEndTag && (tag === 'script' || tag === 'body' || FOREIGN_CONTAINER_TAGS.has(tag))) ||
-        (this.isEndTag && tag === 'head')
-      ) {
-        return this.tagOpenGlobalOffset >= this.headCloseEndGlobalOffset
-          ? this.tagOpenGlobalOffset
-          : this.headCloseEndGlobalOffset;
-      }
-      if (!this.isEndTag && NESTED_SKIP_TAGS.has(tag)) {
-        this.skipStack.push(tag);
-        return -1;
-      }
-      if (!this.isEndTag && RAWTEXT_TAGS.has(tag)) {
-        this.enterRawtext(tag);
-      }
-      return -1;
+      return this.onHeadPrescanTagClosed(tag, closeBracketGlobalOffset);
     }
 
     if (this.isEndTag) return -1;
@@ -732,7 +743,7 @@ export class StreamingHtmlInjector {
       return -1;
     }
 
-    if (tag === 'script' || FOREIGN_CONTAINER_TAGS.has(tag)) {
+    if (tag === 'script' || FOREIGN_CONTAINER_TAGS.has(tag) || (tag === 'meta' && this.metaIsCsp)) {
       return this.tagOpenGlobalOffset;
     }
 
