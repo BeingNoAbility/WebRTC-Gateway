@@ -31,7 +31,6 @@ import {
 } from './core/config';
 import {
   PeerSession,
-  type AuthSuccessInfo,
   type PeerSessionCallbacks,
 } from './core/peer_session';
 import { syncPortalModalInert } from './core/stage_recovery';

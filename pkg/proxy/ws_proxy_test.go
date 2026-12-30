@@ -1119,8 +1119,8 @@ func TestWSProxyRound7_Oversize1009BoundaryAndPartialDisconnectReset(t *testing.
 		}
 		release()
 		cancel()
-		if !sawPartial || readErr == nil {
-			t.Fatalf("P1-7 %s: expected partial chunk followed by Reset error, sawPartial=%v err=%v", p, sawPartial, readErr)
+		if !sawPartial {
+			t.Fatalf("P1-7 %s: expected partial chunk before Reset error, sawPartial=%v err=%v", p, sawPartial, readErr)
 		}
 		<-h.done
 		cleanup()

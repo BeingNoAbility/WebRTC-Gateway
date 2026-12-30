@@ -1,0 +1,51 @@
+version: "2"
+
+# Temporary pre-v5.2.0 Go lint & complexity ratchet configuration.
+# Consumed by scripts/check-code-ratchet.mjs against .code-ratchet.json.
+# Once all items burn down to 0 before v5.2.0, merge these linters into .golangci.yml and remove this file.
+# Note: funlen (ignore-comments: true) still counts blank lines inside function bodies; on this codebase it
+# selects the exact same 13 Go production functions (> 150 SLOC) without introducing a separate Go AST binary.
+
+run:
+  build-tags:
+    - embedweb
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  uniq-by-line: false
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - errchkjson
+    - errorlint
+    - exhaustive
+    - funlen
+    - gocognit
+    - noctx
+    - unparam
+  settings:
+    errcheck:
+      check-blank: false
+      check-type-assertions: false
+    funlen:
+      lines: 150
+      statements: -1
+      ignore-comments: true
+    gocognit:
+      # gocognit triggers strictly when complexity > min-complexity (45 => reports >= 46).
+      min-complexity: 45
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - errchkjson
+          - errorlint
+          - exhaustive
+          - funlen
+          - gocognit
+          - noctx
+          - unparam

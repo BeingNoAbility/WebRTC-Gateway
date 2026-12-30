@@ -148,7 +148,7 @@ export function installVirtualWebSocket(
     readonly CLOSED = 3;
 
     // Support `ws instanceof window.WebSocket` for BOTH virtual and pass-through native WebSockets.
-    static [Symbol.hasInstance](instance: unknown): boolean {
+    static override [Symbol.hasInstance](instance: unknown): boolean {
       if (instance === null || typeof instance !== 'object') return false;
       return (
         Object.prototype.isPrototypeOf.call(VirtualWebSocket.prototype, instance) ||

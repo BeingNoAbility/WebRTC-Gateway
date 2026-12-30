@@ -38,7 +38,7 @@ Always uphold `docs/CONSTITUTION.md`. For targeted changes, read only the docume
 
 ## Machine gate & AI accountability
 
-Run `scripts/gate.sh` before every commit/PR (mirrors `.github/workflows/ci.yml`: release hygiene, web build & `node --test`, signaling conformance, bilingual doc lint & VitePress build, Go static checks & `go test -race -short -tags embedweb`, fuzz smoke, `make build`, and config-generator parity). Run `scripts/gate.sh --full` for protocol, signaling, auth, proxy, or browser sandbox changes to include headless Chrome CDP E2E against embedded binaries. Enable git hooks via `git config core.hooksPath scripts/git-hooks`.
+Run `scripts/gate.sh` before every commit/PR (mirrors `.github/workflows/ci.yml`: release hygiene & `v5.2.0` sunset fuse, `shellcheck`, `oxlint` & strict web build/`node --test`, signaling conformance, bilingual doc lint & VitePress build, `golangci-lint` v2 & `govulncheck`, `go test -race -short -shuffle=on -tags embedweb`, `.code-ratchet.json` SLOC/complexity/coverage ratchet, fuzz smoke, `make build`, and config-generator parity). Run `scripts/gate.sh --full` for protocol, signaling, auth, proxy, or browser sandbox changes to include headless Chrome CDP E2E against embedded binaries (add `--cross-engine` for 3-engine Playwright smoke). Enable git hooks via `git config core.hooksPath scripts/git-hooks`.
 
 For core transport, crypto/auth, concurrency, signaling, or sandbox changes, also meet the substantive standards in [AI Development Guide](docs/AI_DEVELOPMENT_GUIDE.md) (independent adversarial review + deterministic negative tests + line-by-line human review).
 

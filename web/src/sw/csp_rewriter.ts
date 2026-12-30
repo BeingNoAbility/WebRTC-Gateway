@@ -268,6 +268,7 @@ export function hasSandboxCspDirective(cspValue: string): boolean {
       found = true;
       return false;
     }
+    return;
   });
   return found;
 }
@@ -327,6 +328,7 @@ export function stripFrameAncestorsFromSandboxCsp(rawValue: string, isHttpSw: bo
       needsStrip = true;
       return false;
     }
+    return;
   });
   if (!needsStrip) {
     return rawValue;
@@ -466,6 +468,7 @@ export function extractPreferredCspNonce(cspValues: string[], forWorker = false)
           }
         }
       }
+      return;
     });
     if (found !== undefined) return found;
   }
@@ -638,6 +641,7 @@ export function anyPolicyBlocksSameOriginObjects(
       blocked = true;
       return false;
     }
+    return;
   });
   return blocked;
 }

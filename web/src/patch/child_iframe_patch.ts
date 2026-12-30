@@ -246,7 +246,7 @@ function installChildXhrBridge(childWin: Window, parentWin: Window): () => void 
   // child scripts/libraries monkey-patching `XMLHttpRequest.prototype.{open,send}` never
   // pollute `parentWin.XMLHttpRequest.prototype` and prototype interceptors are never shadowed.
   class ChildXMLHttpRequest extends ParentXHR {
-    open(
+    override open(
       method: string,
       url: string | URL,
       async?: boolean,

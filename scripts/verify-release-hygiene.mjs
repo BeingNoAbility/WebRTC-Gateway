@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { validateRatchetForVersion } from './lib/ratchet_sunset.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,6 +72,16 @@ if (checkTag !== null) {
     checkTag === expectedTag,
     `Requested tag (${checkTag}) matches VERSION (${expectedTag})`
   );
+}
+
+// 1b. O(1) .code-ratchet.json schema, state-machine quota & v5.2.0 hard-sunset fuse
+const ratchetRes = validateRatchetForVersion(rootDir, baseVersion);
+if (ratchetRes.ok) {
+  check(true, `.code-ratchet.json schema, exemption quota & v5.2.0 sunset fuse satisfied for ${baseVersion}`);
+} else {
+  for (const rErr of ratchetRes.errors) {
+    check(false, rErr);
+  }
 }
 
 // 2. Check package manifests align with VERSION

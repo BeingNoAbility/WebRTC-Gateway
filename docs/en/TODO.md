@@ -10,15 +10,16 @@
 
 ---
 
-## Track A: `v5.2+` Opportunistic Frontend Decomposition and Type Hygiene
+## Track A: `< v5.2.0` Frontend & Config Generator Ratchet Burn-Down and Type Hygiene
 
-> Goal: With **zero wire-protocol changes and zero behavior regressions**, defer remaining single-file frontend splits and helper-type cleanups to opportunistic `v5.2+` touchpoints (`fetch_router.ts` decomposition with path-preserving CSP rewriting, `PortalController` / `SandboxMountManager` extraction and core unit suites, and domain-modularized web/E2E/mobile-a11y tests shipped in `v5.1`).
+> Goal: With **zero wire-protocol changes and zero behavior regressions**, burn down all `.code-ratchet.json` debt entries (`prod-logic` `900` SLOC, `data-ui` `1,500` SLOC, functions `150` SLOC / Cognitive Complexity `45`, and legacy giant test files `2,000` SLOC) across focused waves **before `v5.2.0`** under the enforced hard-sunset fuse.
 
-### 1. Opportunistic Single-File Decomposition
+### 1. Mandatory `< v5.2.0` Ratchet Burn-Down Decomposition
 
-- **`TD-FE-02` (Deferred / Opportunistic `v5.2+`) Decompose `web/src/sw/session_registry.ts` (~1,950 lines)**: Opportunistically extract `enter_nonce_store.ts`, `download_token_store.ts`, `child_nav_queue.ts`, and `client_pruner.ts` with a shared bounded TTL eviction helper.
-- **`TD-FE-03` (Deferred / Opportunistic `v5.2+`) Decompose patch files (`object_embed_patch.ts`, `cookie_patch.ts`, `child_iframe_patch.ts`, `nav_patch.ts`)**: Opportunistically extract focused sub-modules (MIME/CSP allowlist, W3C CookieStore polyfill, `ChildRealmBridge` class, and download/form/worker sub-patches) when touching those files for bugs or features.
-- **`TD-FE-04` (Deferred / Opportunistic `v5.2+`) Decompose `portal/core/bridge.ts`, `sw/stream_bridge.ts`, and `portal/ui/modals.ts`**: Opportunistically split `http_bridge.ts` / `ws_bridge.ts`, `request_body.ts`, and per-dialog view modules when modifying those areas.
+- **`TD-DOCS-01` (`< v5.2.0` Ratchet Burn-Down) Decompose Config Generator `docs/.vitepress/theme/config-generator/generator.mjs` (2,203 SLOC) and `ConfigGenerator.vue` (2,311 SLOC)**: Split the 892 SLOC / Cog 463 `generateConfigBundle` into validation, YAML/CLI rendering, reverse-proxy templates, and Compose/systemd builders, and extract focused child components from `ConfigGenerator.vue`.
+- **`TD-FE-02` (`< v5.2.0` Ratchet Burn-Down) Decompose `web/src/sw/session_registry.ts` (1,732 SLOC)**: Extract `enter_nonce_store.ts`, `download_token_store.ts`, `child_nav_queue.ts`, and `client_pruner.ts` with a shared bounded TTL eviction helper.
+- **`TD-FE-03` (`< v5.2.0` Ratchet Burn-Down) Decompose patch files (`object_embed_patch.ts`, `cookie_patch.ts`, `nav_patch.ts`, plus over-limit functions in `child_iframe_patch.ts`) and 8 legacy `> 2,000` SLOC JS test files**: Extract focused sub-modules (MIME/CSP allowlist, W3C CookieStore polyfill, `ChildRealmBridge` class, and download/form/worker sub-patches) and split the legacy giant test files by domain.
+- **`TD-FE-04` (`< v5.2.0` Ratchet Burn-Down) Decompose `portal/core/bridge.ts`, `portal/portal_controller.ts`, `protocol/mux.ts` (mirroring Go `stream.ts` + `mux.ts`), and over-limit SW/Portal functions**: Bring `bridge.ts`, `portal_controller.ts`, `protocol/mux.ts`, and remaining `.code-ratchet.json` frontend functions within `<= 900` SLOC / `<= 150` SLOC / `Cog <= 45`.
 
 ### 2. Remaining Type Hygiene and Helper Deduplication
 
@@ -26,11 +27,11 @@
 
 ---
 
-## Track B: `v5.2+` Opportunistic Go Backend Decomposition and Decoupling
+## Track B: `< v5.2.0` Go Backend Ratchet Burn-Down and Decoupling
 
-> Goal: While preserving the acyclic `pkg/` DAG and lock-ordering invariants, defer lower-return cosmetic splits to opportunistic `v5.2+` touchpoints (entrypoint decomposition, daemon readiness/lifecycle contracts, `log/slog` structured logging, and expanded Prometheus metrics shipped in `v5.1` Wave 2).
+> Goal: While preserving the acyclic `pkg/` DAG and lock-ordering invariants, retire all Go file/function debt, Go B-tier lint items in `.code-ratchet.json`, and raise all 6 core security packages to `>= 80%` coverage **before `v5.2.0`** (`TD-GO-03` remains opportunistic for `v5.2+`).
 
-- **`TD-GO-02` (Deferred / Opportunistic `v5.2+`) Decompose high-complexity `pkg/proxy/` files**: Opportunistically refactor `ws_proxy.go`'s `HandleStream` into `wsBridge` methods, extract request preparation and encoding negotiation from `http_proxy.go`, split `policy.go` by concern, and move `SessionCookieManager` into `cookie_sessions.go`.
+- **`TD-GO-02` (`< v5.2.0` Ratchet Burn-Down) Decompose high-complexity `pkg/proxy/` files and retire Go B-tier lint & coverage targets**: Refactor `ws_proxy.go`'s `HandleStream` into `wsBridge` methods, extract request preparation and encoding negotiation from `http_proxy.go`, split `policy.go` by concern, and move `SessionCookieManager` into `cookie_sessions.go`; retire all `.golangci.ratchet.yml` B-tier lint items and remaining over-limit functions, bring all 6 core security packages to `>= 80%` measured coverage, and fold the linters into `.golangci.yml`.
 - **`TD-GO-03` (Deferred / Opportunistic `v5.2+`) Decouple `pkg/agent` and `cmd/agent` from `pkg/signaling` HTTP server**: Following the explicit `*Key` fix on `AuthLockoutTable`, opportunistically sink shared DTOs, transcript helpers, `AuthLockoutTable`, `RateLimitKey`, and `IsLoopbackBindAddr` into a lightweight shared package (e.g. `pkg/sigproto`) so the Agent binary no longer links the signaling HTTP server or asset pre-renderer; merge `CapabilityStore.Track` / `applyRevokeAndPersist` disk locking helpers and clean up stale `V7` / `p2pws` / `WS_CONT` comments.
 
 ---

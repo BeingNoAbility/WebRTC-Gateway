@@ -89,7 +89,7 @@ export function createVirtualEventSourceClass(
     declare readonly OPEN: 1;
     declare readonly CLOSED: 2;
 
-    static [Symbol.hasInstance](instance: unknown): boolean {
+    static override [Symbol.hasInstance](instance: unknown): boolean {
       if (instance === null || typeof instance !== 'object') return false;
       if (Object.prototype.isPrototypeOf.call(VirtualEventSource.prototype, instance)) return true;
       return Boolean(NativeES && instance instanceof NativeES);

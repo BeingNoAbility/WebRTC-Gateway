@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validateRatchetForVersion } from './lib/ratchet_sunset.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -66,6 +67,11 @@ if (!SEMVER_RE.test(oldVersion)) {
 
 const plannedWrites = []; // { rel, full, content, changed }
 const errors = [];
+
+const ratchetSunset = validateRatchetForVersion(rootDir, newVersion);
+if (!ratchetSunset.ok) {
+  errors.push(...ratchetSunset.errors);
+}
 
 function planTextReplace(rel, required, rules) {
   const full = path.join(rootDir, rel);

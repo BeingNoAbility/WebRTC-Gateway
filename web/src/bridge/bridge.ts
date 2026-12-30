@@ -180,7 +180,7 @@ function initBridgeRuntime(): void {
     });
   }
 
-  window.addEventListener('message', async (ev: MessageEvent) => {
+  window.addEventListener('message', (ev: MessageEvent) => {
     if (!ev.isTrusted || ev.source !== window.parent) return;
     if (!isAllowedPortalOrigin(ev.origin, allowedPortalOrigins)) {
       ev.ports?.[0]?.close();
@@ -199,41 +199,46 @@ function initBridgeRuntime(): void {
     const bridgePort = ev.ports?.[0];
     if (!bridgePort) return;
 
-    try {
-      const sw = await ensureServiceWorkerReady();
-      const acked = await attachPortWithAck(sw, data.tabId, ev.origin, data.meta, bridgePort);
-      if (!acked) {
-        throw new Error('Service Worker rejected or timed out on SW_ATTACH_PORT');
-      }
-      window.parent.postMessage({ type: 'P2P_BRIDGE_READY', tabId: data.tabId }, ev.origin);
-    } catch (err) {
+    const tabId = data.tabId;
+    const meta = data.meta;
+    const origin = ev.origin;
+    void (async () => {
       try {
-        bridgePort.close();
-      } catch {
-        // ignore
+        const sw = await ensureServiceWorkerReady();
+        const acked = await attachPortWithAck(sw, tabId, origin, meta, bridgePort);
+        if (!acked) {
+          throw new Error('Service Worker rejected or timed out on SW_ATTACH_PORT');
+        }
+        window.parent.postMessage({ type: 'P2P_BRIDGE_READY', tabId }, origin);
+      } catch (err) {
+        try {
+          bridgePort.close();
+        } catch {
+          // ignore
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        let code = 'SW_ATTACH_FAILED';
+        if (!('serviceWorker' in navigator)) {
+          code = 'SW_UNSUPPORTED';
+        } else if (/denied|SecurityError|permission|storage|blocked/i.test(rawMsg)) {
+          code = 'SW_DENIED';
+        }
+        try {
+          window.parent.postMessage(
+            {
+              type: 'P2P_BRIDGE_ERROR',
+              tabId,
+              code,
+              message: rawMsg.slice(0, 240),
+            },
+            origin
+          );
+        } catch {
+          // ignore
+        }
+        console.error('[P2P Bridge] Failed to attach Service Worker port:', err);
       }
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      let code = 'SW_ATTACH_FAILED';
-      if (!('serviceWorker' in navigator)) {
-        code = 'SW_UNSUPPORTED';
-      } else if (/denied|SecurityError|permission|storage|blocked/i.test(rawMsg)) {
-        code = 'SW_DENIED';
-      }
-      try {
-        window.parent.postMessage(
-          {
-            type: 'P2P_BRIDGE_ERROR',
-            tabId: data.tabId,
-            code,
-            message: rawMsg.slice(0, 240),
-          },
-          ev.origin
-        );
-      } catch {
-        // ignore
-      }
-      console.error('[P2P Bridge] Failed to attach Service Worker port:', err);
-    }
+    })();
   });
 
   if ('serviceWorker' in navigator) {

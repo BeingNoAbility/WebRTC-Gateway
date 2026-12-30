@@ -16,6 +16,7 @@ function createIsolatedFixtureRoot() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webrtc-hygiene-'));
   const relFiles = [
     'VERSION',
+    '.code-ratchet.json',
     'web/package.json',
     'docs/package.json',
     'web/package-lock.json',
@@ -226,8 +227,10 @@ test('Release hygiene gate: rejects secrets/ and *.secret in workspace scan and 
   const gitUnreadableSecret = path.join(tmpGit, 'secrets', 'unreadable.secret');
   try {
     const tmpScript = path.join(tmpGit, 'scripts', 'verify-release-hygiene.mjs');
-    fs.mkdirSync(path.dirname(tmpScript), { recursive: true });
+    const tmpSunset = path.join(tmpGit, 'scripts', 'lib', 'ratchet_sunset.mjs');
+    fs.mkdirSync(path.dirname(tmpSunset), { recursive: true });
     fs.copyFileSync(gateScript, tmpScript);
+    fs.copyFileSync(path.join(rootDir, 'scripts', 'lib', 'ratchet_sunset.mjs'), tmpSunset);
     fs.copyFileSync(path.join(rootDir, '.gitignore'), path.join(tmpGit, '.gitignore'));
     fs.copyFileSync(
       path.join(rootDir, 'docker-compose.secrets.example.yml'),
@@ -421,7 +424,7 @@ test('bump-version: --dry-run does not modify workspace files', () => {
   try {
     const beforeVer = fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8');
     const beforeCompose = fs.readFileSync(path.join(tmpRoot, 'docker-compose.yml'), 'utf8');
-    const out = runBump(['5.2.0', '--dry-run'], { BUMP_ROOT_DIR: tmpRoot });
+    const out = runBump(['5.1.9', '--dry-run'], { BUMP_ROOT_DIR: tmpRoot });
     assert.ok(out.includes('[DRY-RUN]'));
     assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
     assert.equal(fs.readFileSync(path.join(tmpRoot, 'docker-compose.yml'), 'utf8'), beforeCompose);
@@ -437,7 +440,7 @@ test('bump-version: fails closed with zero partial writes when an expected marke
     const genPath = path.join(tmpRoot, 'docs', '.vitepress', 'theme', 'config-generator', 'generator.mjs');
     fs.writeFileSync(genPath, '// corrupted file without DEFAULT_IMAGE_TAG\n');
     assert.throws(
-      () => runBump(['5.3.0'], { BUMP_ROOT_DIR: tmpRoot }),
+      () => runBump(['5.1.9'], { BUMP_ROOT_DIR: tmpRoot }),
       (err) => ((err.stdout || '') + (err.stderr || '')).includes('0 files modified')
     );
     assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
@@ -510,19 +513,91 @@ test('Release hygiene gate (A5-05 & A5-08): rejects unknown/incomplete CLI args,
     const readmePath = path.join(tmpRoot, 'README.md');
     const readmeEnPath = path.join(tmpRoot, 'README_en.md');
     fs.appendFileSync(readmePath, '\nNote: historical milestone **v5.0.0** must not be overwritten.\n');
-    runBump(['5.9.0'], { BUMP_ROOT_DIR: tmpRoot });
+    runBump(['5.1.9'], { BUMP_ROOT_DIR: tmpRoot });
     const bumpedReadme = fs.readFileSync(readmePath, 'utf8');
     const bumpedReadmeEn = fs.readFileSync(readmeEnPath, 'utf8');
     assert.ok(bumpedReadme.includes('> **版本状态**：'), 'README.md must preserve status callout prefix');
     assert.ok(!bumpedReadme.includes('$1'), 'README.md must not contain literal $1 placeholder');
-    assert.ok(bumpedReadme.includes('**v5.9.0**'), 'status callout must update to v5.9.0');
+    assert.ok(bumpedReadme.includes('**v5.1.9**'), 'status callout must update to v5.1.9');
     assert.ok(bumpedReadme.includes('historical milestone **v5.0.0**'), 'non-status bold version must NOT be mutated');
     assert.ok(bumpedReadmeEn.includes('> **Release Status**:'), 'README_en.md must preserve status callout prefix');
     assert.ok(!bumpedReadmeEn.includes('$1'), 'README_en.md must not contain literal $1 placeholder');
     // Consecutive second bump must also succeed idempotently against the preserved callout line
-    runBump(['5.9.1'], { BUMP_ROOT_DIR: tmpRoot });
-    assert.ok(fs.readFileSync(readmePath, 'utf8').includes('**v5.9.1**'));
-    assert.ok(fs.readFileSync(readmeEnPath, 'utf8').includes('**v5.9.1**'));
+    runBump(['5.1.10'], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(fs.readFileSync(readmePath, 'utf8').includes('**v5.1.10**'));
+    assert.ok(fs.readFileSync(readmeEnPath, 'utf8').includes('**v5.1.10**'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Release hygiene & bump-version: enforce v5.2.0 hard-sunset fuse Fail-Closed', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  try {
+    const ratchetPath = path.join(tmpRoot, '.code-ratchet.json');
+    const beforeVer = fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8');
+
+    // 1. Missing .code-ratchet.json fails release hygiene closed.
+    fs.unlinkSync(ratchetPath);
+    assert.throws(
+      () => runGate([], { HYGIENE_ROOT_DIR: tmpRoot }),
+      (err) => ((err.stdout || '') + (err.stderr || '')).includes('Missing required .code-ratchet.json')
+    );
+
+    // 2. Restore current non-empty baseline: bump-version to 5.2.0-rc.1, 5.2.0, and 5.9.0 must fail closed.
+    fs.copyFileSync(path.join(rootDir, '.code-ratchet.json'), ratchetPath);
+    for (const target of ['5.2.0-rc.1', '5.2.0', '5.9.0']) {
+      assert.throws(
+        () => runBump([target], { BUMP_ROOT_DIR: tmpRoot }),
+        (err) => ((err.stdout || '') + (err.stderr || '')).includes('v5.2.0 sunset fuse')
+      );
+    }
+    assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
+
+    // 3. Retired baseline with all 6 core security package coverage floors >= 79 allows bump to 5.2.0 & passes gate.
+    fs.writeFileSync(
+      ratchetPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          sunsetVersion: '5.2.0',
+          coreSecurityPackages: [
+            'pkg/protocol',
+            'pkg/mux',
+            'pkg/agent',
+            'pkg/proxy',
+            'pkg/signaling',
+            'pkg/state',
+          ],
+          exemptions: { stateMachines: [] },
+          files: {},
+          functions: {},
+          goLint: {},
+          goCoverageFloors: {
+            'pkg/protocol': 79,
+            'pkg/mux': 79,
+            'pkg/agent': 79,
+            'pkg/proxy': 82,
+            'pkg/signaling': 79,
+            'pkg/state': 79,
+          },
+        },
+        null,
+        2
+      ) + '\n'
+    );
+    const out = runBump(['5.2.0'], { BUMP_ROOT_DIR: tmpRoot });
+    assert.ok(out.includes('-> 5.2.0 (v5.2.0)'));
+    fs.writeFileSync(
+      path.join(tmpRoot, 'CHANGELOG.md'),
+      '# Changelog\n\n## [Unreleased]\n\n## [v5.2.0] - 2026-12-30\n- Sunset achieved.\n'
+    );
+    fs.writeFileSync(
+      path.join(tmpRoot, 'docs', 'RELEASE_NOTES.md'),
+      '## [v5.2.0]\n\ndocker pull ghcr.io/beingnoability/webrtc-p2p-server:v5.2.0\ndocker pull ghcr.io/beingnoability/webrtc-p2p-agent:v5.2.0\n'
+    );
+    const gateOut = runGate(['--check-tag', 'v5.2.0'], { HYGIENE_ROOT_DIR: tmpRoot });
+    assert.ok(gateOut.includes('All release hygiene and version parity checks PASSED'));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

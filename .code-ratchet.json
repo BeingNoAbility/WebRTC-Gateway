@@ -1,0 +1,299 @@
+{
+  "schemaVersion": 1,
+  "sunsetVersion": "5.2.0",
+  "coreSecurityPackages": [
+    "pkg/protocol",
+    "pkg/mux",
+    "pkg/agent",
+    "pkg/proxy",
+    "pkg/signaling",
+    "pkg/state"
+  ],
+  "exemptions": {
+    "stateMachines": [
+      {
+        "file": "web/src/sw/html_injector.ts",
+        "func": "StreamingHtmlInjector.scanChunkForInsertGlobalOffset",
+        "maxSloc": 265,
+        "maxCog": 215,
+        "justification": "Single-pass 26-state WHATWG HTML5 streaming byte tokenizer; splitting across helper calls breaks tight byte-switch readability and hot-path latency."
+      }
+    ]
+  },
+  "files": {
+    "docs/.vitepress/theme/components/ConfigGenerator.vue": 2311,
+    "docs/.vitepress/theme/config-generator/generator.mjs": 2203,
+    "pkg/proxy/cookie_jar.go": 1276,
+    "pkg/proxy/policy.go": 1034,
+    "test/docs/config_generator.test.mjs": 2295,
+    "test/e2e/cross_engine_smoke.test.mjs": 2526,
+    "test/e2e/suites/blackbox_regressions.mjs": 2727,
+    "test/web/dom_patches.test.mjs": 5754,
+    "test/web/portal_transport.test.mjs": 2432,
+    "test/web/sw_csp_headers.test.mjs": 2320,
+    "test/web/sw_router_security.test.mjs": 2351,
+    "test/web/v505_regressions.test.mjs": 3491,
+    "web/src/patch/cookie_patch.ts": 1021,
+    "web/src/patch/nav_patch.ts": 1678,
+    "web/src/patch/object_embed_patch.ts": 1542,
+    "web/src/portal/core/bridge.ts": 1030,
+    "web/src/portal/portal_controller.ts": 1003,
+    "web/src/protocol/mux.ts": 1233,
+    "web/src/sw/session_registry.ts": 1732
+  },
+  "functions": {
+    "cmd/agent/config.go::parseAgentConfig": {
+      "sloc": 257,
+      "cog": 48
+    },
+    "cmd/agent/runtime.go::runAgentWithIO": {
+      "sloc": 442,
+      "cog": 150
+    },
+    "cmd/signal/config.go::parseSignalConfig": {
+      "sloc": 163
+    },
+    "cmd/signal/runtime.go::runSignalWithIO": {
+      "sloc": 222,
+      "cog": 64
+    },
+    "docs/.vitepress/theme/components/ConfigGenerator.vue::<call:computed>#17": {
+      "cog": 66
+    },
+    "docs/.vitepress/theme/config-generator/generator.mjs::generateConfigBundle": {
+      "sloc": 892,
+      "cog": 463
+    },
+    "pkg/agent/agent.go::New": {
+      "cog": 48
+    },
+    "pkg/agent/ctrl_auth.go::(*Agent).handleDTLSAuthResponse": {
+      "sloc": 222,
+      "cog": 48
+    },
+    "pkg/agent/handshake.go::(*Agent).completeOffer": {
+      "sloc": 238,
+      "cog": 54
+    },
+    "pkg/agent/sdp.go::ExtractSessionDescriptor": {
+      "cog": 57
+    },
+    "pkg/agent/signaling_client.go::(*Agent).runOneSignalingConn": {
+      "sloc": 218,
+      "cog": 78
+    },
+    "pkg/protocol/frame.go::ValidateFrameMeta": {
+      "cog": 58
+    },
+    "pkg/proxy/cookie_jar.go::(*ProxyCookieJar).ApplyClientMutations": {
+      "sloc": 217,
+      "cog": 163
+    },
+    "pkg/proxy/cookie_jar.go::(*ProxyCookieJar).BuildCookieHeaderWithContext": {
+      "cog": 66
+    },
+    "pkg/proxy/cookie_jar.go::(*ProxyCookieJar).SaveResponseCookies": {
+      "sloc": 326,
+      "cog": 197
+    },
+    "pkg/proxy/http_proxy.go::(*HTTPProxy).HandleStream": {
+      "sloc": 315,
+      "cog": 146
+    },
+    "pkg/proxy/policy.go::(*DestinationPolicy).AllowsDestinationHeader": {
+      "cog": 87
+    },
+    "pkg/proxy/policy.go::(*DestinationPolicy).SanitizeRequestHeaders": {
+      "cog": 51
+    },
+    "pkg/proxy/static_fs.go::(*StaticFSHandler).openSafeRootPath": {
+      "sloc": 165,
+      "cog": 138
+    },
+    "pkg/proxy/static_fs.go::(*StaticFSHandler).serveDirListing": {
+      "cog": 57
+    },
+    "pkg/proxy/ws_proxy.go::(*WSProxy).HandleStream": {
+      "sloc": 466,
+      "cog": 259
+    },
+    "pkg/signaling/assets.go::(*SignalServer).loadAndPreRenderAssets": {
+      "cog": 63
+    },
+    "pkg/signaling/ws_agent.go::(*SignalServer).handleAgentWS": {
+      "sloc": 255,
+      "cog": 87
+    },
+    "pkg/signaling/ws_client.go::(*SignalServer).handleClientWS": {
+      "cog": 51
+    },
+    "web/src/patch/child_iframe_patch.ts::installChildIframePatch > patchChildWindow": {
+      "sloc": 153
+    },
+    "web/src/patch/cookie_patch.ts::parseDocumentCookieAssignment": {
+      "cog": 80
+    },
+    "web/src/patch/eventsource_patch.ts::createVirtualEventSourceClass > VirtualEventSource.connect": {
+      "cog": 60
+    },
+    "web/src/patch/fetch_xhr_patch.ts::installFetchAndXhrPatch > <anon>": {
+      "cog": 68
+    },
+    "web/src/patch/fetch_xhr_patch.ts::installXhrPatch > <anon>#3": {
+      "cog": 60
+    },
+    "web/src/patch/nav_patch.ts::hasExistingNamedAppFrame > search": {
+      "cog": 57
+    },
+    "web/src/patch/nav_patch.ts::installNavigationPatch": {
+      "sloc": 217
+    },
+    "web/src/patch/nav_patch.ts::installNavigationPatch > handleAnchorNavigation": {
+      "cog": 50
+    },
+    "web/src/patch/nav_patch.ts::installNavigationPatch > installLinkDispatchEventPatch > wrappedDispatch": {
+      "cog": 59
+    },
+    "web/src/patch/object_embed_patch.ts::installObjectEmbedPatch": {
+      "sloc": 185,
+      "cog": 47
+    },
+    "web/src/patch/object_embed_patch.ts::installObjectEmbedPatch > handleInterceptedSet": {
+      "cog": 50
+    },
+    "web/src/patch/object_embed_patch.ts::readBoundedBlob": {
+      "cog": 47
+    },
+    "web/src/patch/worker_fetch_patch.ts::installWorkerFetchPatch > <anon>": {
+      "cog": 49
+    },
+    "web/src/portal/core/auth_client.ts::AuthClient.handleControlFrame": {
+      "sloc": 192,
+      "cog": 140
+    },
+    "web/src/portal/core/bridge.ts::TunnelBridge.attachBridgePort > <anon>": {
+      "cog": 73
+    },
+    "web/src/portal/core/bridge.ts::TunnelBridge.handleFetchRequest": {
+      "sloc": 160,
+      "cog": 54
+    },
+    "web/src/portal/core/bridge.ts::TunnelBridge.handleWsOpen": {
+      "sloc": 174,
+      "cog": 54
+    },
+    "web/src/portal/core/signaling_client.ts::SignalingClient.connect > <anon> > <anon>": {
+      "cog": 47
+    },
+    "web/src/portal/ui/qr_svg.ts::evaluatePenalty": {
+      "cog": 48
+    },
+    "web/src/protocol/frame.ts::validateFrameMeta": {
+      "cog": 49
+    },
+    "web/src/shared/http_headers.ts::parseCharsetParam": {
+      "cog": 55
+    },
+    "web/src/shared/http_headers.ts::parseEffectiveMime": {
+      "cog": 50
+    },
+    "web/src/shared/http_headers.ts::resolveEffectiveContentType": {
+      "cog": 48
+    },
+    "web/src/shared/sdp.ts::extractSessionDescriptor": {
+      "cog": 57
+    },
+    "web/src/sw/csp_rewriter.ts::rewriteScriptDirectiveTokens": {
+      "cog": 47
+    },
+    "web/src/sw/csp_rewriter.ts::rewriteUpstreamCsp > <call:forEachCspPolicy>": {
+      "cog": 71
+    },
+    "web/src/sw/decompress_pipeline.ts::pipeThroughBoundedDecompression > pull": {
+      "cog": 77
+    },
+    "web/src/sw/download_handler.ts::handleDownloadRequest": {
+      "sloc": 212,
+      "cog": 53
+    },
+    "web/src/sw/fetch_auth.ts::resolveAuthorizedFetchSession": {
+      "sloc": 186,
+      "cog": 94
+    },
+    "web/src/sw/fetch_router.ts::handleFetchEvent": {
+      "sloc": 377,
+      "cog": 155
+    },
+    "web/src/sw/html_injector.ts::StreamingHtmlInjector.onTagClosed": {
+      "cog": 53
+    },
+    "web/src/sw/html_injector.ts::StreamingHtmlInjector.push": {
+      "cog": 48
+    },
+    "web/src/sw/html_injector.ts::findWorkerBootstrapInsertOffset": {
+      "cog": 71
+    },
+    "web/src/sw/request_headers.ts::collectRequestHeaders": {
+      "cog": 48
+    },
+    "web/src/sw/response_headers.ts::buildSafeResponseHeaders": {
+      "cog": 58
+    },
+    "web/src/sw/response_headers.ts::parseContentDispositionParams": {
+      "cog": 87
+    },
+    "web/src/sw/session_registry.ts::SessionRegistry.getBoundSession": {
+      "cog": 82
+    },
+    "web/src/sw/stream_bridge.ts::createTransferableRequestBody": {
+      "sloc": 173,
+      "cog": 76
+    },
+    "web/src/sw/stream_bridge.ts::createTransferableRequestBody > pull": {
+      "cog": 58
+    },
+    "web/src/sw/sw.ts::createServiceWorkerRuntime > handleMessage": {
+      "cog": 75
+    }
+  },
+  "goLint": {
+    "cmd/agent/commands.go::errcheck": 4,
+    "cmd/agent/commands.go::noctx": 1,
+    "cmd/agent/runtime.go::errcheck": 1,
+    "cmd/agent/runtime.go::errchkjson": 1,
+    "cmd/agent/runtime.go::noctx": 1,
+    "cmd/signal/runtime.go::errorlint": 1,
+    "cmd/signal/runtime.go::noctx": 2,
+    "pkg/agent/agent.go::unparam": 1,
+    "pkg/agent/auth.go::errcheck": 1,
+    "pkg/agent/auth.go::errorlint": 2,
+    "pkg/agent/ctrl_auth.go::errchkjson": 1,
+    "pkg/agent/handshake.go::errchkjson": 2,
+    "pkg/agent/handshake.go::exhaustive": 1,
+    "pkg/agent/identity.go::errcheck": 1,
+    "pkg/config/usage.go::errcheck": 4,
+    "pkg/mux/stream.go::unparam": 1,
+    "pkg/proxy/cookie_jar.go::exhaustive": 3,
+    "pkg/proxy/log_gate.go::errorlint": 1,
+    "pkg/proxy/static_fs.go::errcheck": 3,
+    "pkg/proxy/ws_proxy.go::errorlint": 5,
+    "pkg/signaling/assets.go::errchkjson": 5,
+    "pkg/signaling/server.go::errcheck": 1,
+    "pkg/signaling/server.go::errchkjson": 1,
+    "pkg/signaling/server.go::exhaustive": 1,
+    "pkg/signaling/server.go::noctx": 1,
+    "pkg/signaling/server.go::unparam": 1,
+    "pkg/signaling/tls.go::errcheck": 1
+  },
+  "goCoverageFloors": {
+    "cmd/agent": 83,
+    "cmd/signal": 75,
+    "pkg/agent": 73,
+    "pkg/config": 86,
+    "pkg/mux": 75,
+    "pkg/protocol": 76,
+    "pkg/proxy": 82,
+    "pkg/signaling": 78,
+    "pkg/state": 76
+  }
+}

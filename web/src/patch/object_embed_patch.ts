@@ -247,6 +247,7 @@ export function cspRestrictsFrameAncestors(
         }
       }
     }
+    return;
   });
   return restricted;
 }
@@ -290,6 +291,7 @@ export function cspRestrictsActiveObjectBlob(
       restricted = true;
       return false;
     }
+    return;
   });
   return restricted;
 }
