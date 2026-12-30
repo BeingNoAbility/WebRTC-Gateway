@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"html"
@@ -142,7 +143,7 @@ func (h *StaticFSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	defer f.Close()
+	defer closeQuietly(f)
 
 	fi, err := f.Stat()
 	if err != nil {
@@ -173,7 +174,7 @@ func (h *StaticFSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if idxFile, _, ierr := h.openSafeRootPath(idxRel, scopePrefix, false); ierr == nil {
 			if idxInfo, serr := idxFile.Stat(); serr == nil && idxInfo.Mode().IsRegular() {
-				defer idxFile.Close()
+				defer closeQuietly(idxFile)
 				http.ServeContent(w, r, "index.html", idxInfo.ModTime(), idxFile)
 				return
 			}
@@ -204,7 +205,7 @@ func (h *StaticFSHandler) serveSingleFile(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
-	defer f.Close()
+	defer closeQuietly(f)
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
 		http.Error(w, "Forbidden", http.StatusForbidden)
@@ -310,6 +311,170 @@ func validateSymlinkTarget(target string) error {
 	return nil
 }
 
+func closeQuietly(c io.Closer) {
+	_ = c.Close()
+}
+
+func hasDotfileSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg != "" && seg != "." && strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *StaticFSHandler) openRootDir() (*os.File, string, error) {
+	f, err := openRootNoFollowNoBlock(h.root, ".")
+	if err != nil {
+		return nil, "", err
+	}
+	fi, serr := f.Stat()
+	if serr != nil || !fi.IsDir() {
+		_ = f.Close()
+		return nil, "", os.ErrPermission
+	}
+	return f, ".", nil
+}
+
+func (h *StaticFSHandler) resolveSymlinkStep(
+	curRoot *os.Root,
+	seg, prefix string,
+	rest []string,
+	scopePrefix string,
+) (string, error) {
+	target, rerr := curRoot.Readlink(seg)
+	if rerr != nil || validateSymlinkTarget(target) != nil {
+		return "", os.ErrPermission
+	}
+	parent := path.Dir(prefix)
+	resolved := path.Clean(target)
+	if parent != "." {
+		resolved = path.Clean(parent + "/" + target)
+	}
+	if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
+		return "", os.ErrPermission
+	}
+	if h.hideDotfiles && hasDotfileSegment(resolved) {
+		return "", os.ErrPermission
+	}
+	nextPath := resolved
+	if len(rest) > 0 {
+		if resolved == "." {
+			nextPath = path.Clean(strings.Join(rest, "/"))
+		} else {
+			nextPath = path.Clean(resolved + "/" + strings.Join(rest, "/"))
+		}
+	}
+	if !isWithinScopePrefix(nextPath, scopePrefix) {
+		return "", os.ErrPermission
+	}
+	return nextPath, nil
+}
+
+func openNextRootDir(curRoot *os.Root, seg string, li os.FileInfo) (*os.Root, error) {
+	if !li.IsDir() {
+		return nil, os.ErrNotExist
+	}
+	nextRoot, oerr := curRoot.OpenRoot(seg)
+	if oerr != nil {
+		return nil, oerr
+	}
+	nextFi, serr := nextRoot.Stat(".")
+	if serr != nil || !nextFi.IsDir() || !os.SameFile(li, nextFi) {
+		_ = nextRoot.Close()
+		return nil, os.ErrPermission
+	}
+	return nextRoot, nil
+}
+
+func openFinalRootEntry(curRoot *os.Root, seg string, li os.FileInfo) (*os.File, error) {
+	if !li.Mode().IsRegular() && !li.IsDir() {
+		return nil, os.ErrPermission
+	}
+	f, oerr := openRootNoFollowNoBlock(curRoot, seg)
+	if oerr != nil {
+		return nil, oerr
+	}
+	fi, serr := f.Stat()
+	if serr != nil || (!fi.Mode().IsRegular() && !fi.IsDir()) || !os.SameFile(li, fi) {
+		_ = f.Close()
+		return nil, os.ErrPermission
+	}
+	return f, nil
+}
+
+func (h *StaticFSHandler) walkRootPath(
+	curPath, scopePrefix string,
+	allowSingleDotfile bool,
+	hops *int,
+) (f *os.File, resolvedRel string, nextPath string, restarted bool, err error) {
+	parts := strings.Split(curPath, "/")
+	curRoot := h.root
+	defer func() {
+		if curRoot != h.root {
+			_ = curRoot.Close()
+		}
+	}()
+
+	prefix := ""
+	for i, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." || strings.ContainsRune(seg, '\\') || strings.ContainsRune(seg, '\x00') {
+			return nil, "", "", false, os.ErrPermission
+		}
+		allowDot := allowSingleDotfile && *hops == 0 && len(parts) == 1 && seg == h.singleName
+		if h.hideDotfiles && strings.HasPrefix(seg, ".") && !allowDot {
+			return nil, "", "", false, os.ErrPermission
+		}
+		if prefix == "" {
+			prefix = seg
+		} else {
+			prefix = prefix + "/" + seg
+		}
+
+		li, lerr := curRoot.Lstat(seg)
+		if lerr != nil {
+			return nil, "", "", false, lerr
+		}
+		if li.Mode()&os.ModeSymlink != 0 {
+			if !h.followSymlinks {
+				return nil, "", "", false, os.ErrPermission
+			}
+			*hops++
+			if *hops > maxSymlinkHops {
+				return nil, "", "", false, os.ErrPermission
+			}
+			resolved, serr := h.resolveSymlinkStep(curRoot, seg, prefix, parts[i+1:], scopePrefix)
+			if serr != nil {
+				return nil, "", "", false, serr
+			}
+			return nil, "", resolved, true, nil
+		}
+
+		if i < len(parts)-1 {
+			nextRoot, oerr := openNextRootDir(curRoot, seg, li)
+			if oerr != nil {
+				return nil, "", "", false, oerr
+			}
+			if curRoot != h.root {
+				_ = curRoot.Close()
+			}
+			curRoot = nextRoot
+			continue
+		}
+
+		opened, oerr := openFinalRootEntry(curRoot, seg, li)
+		if oerr != nil {
+			return nil, "", "", false, oerr
+		}
+		return opened, prefix, "", false, nil
+	}
+	return nil, "", "", false, os.ErrPermission
+}
+
 // openSafeRootPath descends stepwise via os.Root.OpenRoot(seg) with SameFile verification and
 // O_NOFOLLOW|O_NONBLOCK. When followSymlinks is false (default Fail-Closed), ALL symlinks are
 // rejected immediately. When followSymlinks is true, multi-hop symlinks are resolved strictly
@@ -320,16 +485,7 @@ func (h *StaticFSHandler) openSafeRootPath(rel, scopePrefix string, allowSingleD
 		return nil, "", os.ErrPermission
 	}
 	if curPath == "." || curPath == "" {
-		f, err := openRootNoFollowNoBlock(h.root, ".")
-		if err != nil {
-			return nil, "", err
-		}
-		fi, serr := f.Stat()
-		if serr != nil || !fi.IsDir() {
-			_ = f.Close()
-			return nil, "", os.ErrPermission
-		}
-		return f, ".", nil
+		return h.openRootDir()
 	}
 	if strings.HasPrefix(curPath, "/") || curPath == ".." || strings.HasPrefix(curPath, "../") {
 		return nil, "", os.ErrPermission
@@ -337,148 +493,17 @@ func (h *StaticFSHandler) openSafeRootPath(rel, scopePrefix string, allowSingleD
 
 	hops := 0
 	for {
-		parts := strings.Split(curPath, "/")
-		curRoot := h.root
-		closeCur := func() {
-			if curRoot != h.root {
-				_ = curRoot.Close()
-				curRoot = h.root
-			}
+		f, resolvedRel, nextPath, restarted, err := h.walkRootPath(curPath, scopePrefix, allowSingleDotfile, &hops)
+		if err != nil {
+			return nil, "", err
 		}
-
-		prefix := ""
-		restarted := false
-
-		for i, seg := range parts {
-			if seg == "" || seg == "." {
-				continue
-			}
-			if seg == ".." || strings.ContainsRune(seg, '\\') || strings.ContainsRune(seg, '\x00') {
-				closeCur()
-				return nil, "", os.ErrPermission
-			}
-			allowDot := allowSingleDotfile && hops == 0 && len(parts) == 1 && seg == h.singleName
-			if h.hideDotfiles && strings.HasPrefix(seg, ".") && !allowDot {
-				closeCur()
-				return nil, "", os.ErrPermission
-			}
-			if prefix == "" {
-				prefix = seg
-			} else {
-				prefix = prefix + "/" + seg
-			}
-
-			li, err := curRoot.Lstat(seg)
-			if err != nil {
-				closeCur()
-				return nil, "", err
-			}
-			if li.Mode()&os.ModeSymlink != 0 {
-				if !h.followSymlinks {
-					closeCur()
-					return nil, "", os.ErrPermission
-				}
-				hops++
-				if hops > maxSymlinkHops {
-					closeCur()
-					return nil, "", os.ErrPermission
-				}
-				target, rerr := curRoot.Readlink(seg)
-				if rerr != nil || validateSymlinkTarget(target) != nil {
-					closeCur()
-					return nil, "", os.ErrPermission
-				}
-				parent := path.Dir(prefix)
-				resolved := path.Clean(target)
-				if parent != "." {
-					resolved = path.Clean(parent + "/" + target)
-				}
-				if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
-					closeCur()
-					return nil, "", os.ErrPermission
-				}
-				if h.hideDotfiles {
-					for _, tSeg := range strings.Split(resolved, "/") {
-						if tSeg != "" && tSeg != "." && strings.HasPrefix(tSeg, ".") {
-							closeCur()
-							return nil, "", os.ErrPermission
-						}
-					}
-				}
-				rest := parts[i+1:]
-				if len(rest) > 0 {
-					if resolved == "." {
-						curPath = path.Clean(strings.Join(rest, "/"))
-					} else {
-						curPath = path.Clean(resolved + "/" + strings.Join(rest, "/"))
-					}
-				} else {
-					curPath = resolved
-				}
-				closeCur()
-				if !isWithinScopePrefix(curPath, scopePrefix) {
-					return nil, "", os.ErrPermission
-				}
-				if curPath == "." {
-					f, oerr := openRootNoFollowNoBlock(h.root, ".")
-					if oerr != nil {
-						return nil, "", oerr
-					}
-					fi, serr := f.Stat()
-					if serr != nil || !fi.IsDir() {
-						_ = f.Close()
-						return nil, "", os.ErrPermission
-					}
-					return f, ".", nil
-				}
-				restarted = true
-				break
-			}
-
-			if i < len(parts)-1 {
-				if !li.IsDir() {
-					closeCur()
-					return nil, "", os.ErrNotExist
-				}
-				nextRoot, oerr := curRoot.OpenRoot(seg)
-				if oerr != nil {
-					closeCur()
-					return nil, "", oerr
-				}
-				nextFi, serr := nextRoot.Stat(".")
-				if serr != nil || !nextFi.IsDir() || !os.SameFile(li, nextFi) {
-					_ = nextRoot.Close()
-					closeCur()
-					return nil, "", os.ErrPermission
-				}
-				closeCur()
-				curRoot = nextRoot
-				continue
-			}
-
-			if !li.Mode().IsRegular() && !li.IsDir() {
-				closeCur()
-				return nil, "", os.ErrPermission
-			}
-			f, oerr := openRootNoFollowNoBlock(curRoot, seg)
-			if oerr != nil {
-				closeCur()
-				return nil, "", oerr
-			}
-			fi, serr := f.Stat()
-			if serr != nil || (!fi.Mode().IsRegular() && !fi.IsDir()) || !os.SameFile(li, fi) {
-				_ = f.Close()
-				closeCur()
-				return nil, "", os.ErrPermission
-			}
-			closeCur()
-			return f, prefix, nil
-		}
-
 		if !restarted {
-			closeCur()
-			return nil, "", os.ErrPermission
+			return f, resolvedRel, nil
 		}
+		if nextPath == "." {
+			return h.openRootDir()
+		}
+		curPath = nextPath
 	}
 }
 
@@ -489,76 +514,94 @@ func (h *StaticFSHandler) applyFileSecurityHeaders(w http.ResponseWriter) {
 	}
 }
 
-func (h *StaticFSHandler) serveDirListing(
-	w http.ResponseWriter,
-	r *http.Request,
-	dir *os.File,
-	resolvedRel, displayPath, scopePrefix string,
-) {
-	type item struct {
-		name  string
-		isDir bool
+type staticDirItem struct {
+	name  string
+	isDir bool
+}
+
+func (h *StaticFSHandler) resolveDirListingSymlink(name, resolvedRel, scopePrefix string) (isDir, ok bool) {
+	childRel := name
+	if resolvedRel != "." {
+		childRel = resolvedRel + "/" + name
 	}
-	var items []item
+	cf, _, cerr := h.openSafeRootPath(childRel, scopePrefix, false)
+	if cerr != nil {
+		return false, false
+	}
+	cfi, serr := cf.Stat()
+	_ = cf.Close()
+	if serr != nil || (!cfi.Mode().IsRegular() && !cfi.IsDir()) {
+		return false, false
+	}
+	return cfi.IsDir(), true
+}
+
+func (h *StaticFSHandler) classifyDirEntry(
+	de os.DirEntry,
+	resolvedRel, scopePrefix string,
+	symlinksResolved *int,
+) (staticDirItem, bool) {
+	name := de.Name()
+	if h.hideDotfiles && strings.HasPrefix(name, ".") {
+		return staticDirItem{}, false
+	}
+	typ := de.Type()
+	// Note: in Go io/fs.FileMode, 0 denotes a regular file (NOT DT_UNKNOWN); os.ReadDir
+	// already falls back to lstatat internally for DT_UNKNOWN / os.Root entries.
+	if typ&os.ModeSymlink != 0 {
+		if !h.followSymlinks || *symlinksResolved >= maxDirListingSymlinks {
+			return staticDirItem{}, false
+		}
+		*symlinksResolved++
+		isDir, ok := h.resolveDirListingSymlink(name, resolvedRel, scopePrefix)
+		if !ok {
+			return staticDirItem{}, false
+		}
+		return staticDirItem{name: name, isDir: isDir}, true
+	}
+	if typ.IsDir() {
+		return staticDirItem{name: name, isDir: true}, true
+	}
+	if !typ.IsRegular() {
+		return staticDirItem{}, false
+	}
+	return staticDirItem{name: name, isDir: false}, true
+}
+
+func (h *StaticFSHandler) collectDirEntries(
+	ctx context.Context,
+	dir *os.File,
+	resolvedRel, scopePrefix string,
+) (items []staticDirItem, truncated bool, err error) {
 	scanned := 0
 	symlinksResolved := 0
-	truncated := false
 
 	for len(items) < maxStaticDirEntries && scanned < maxStaticDirScanned {
-		if r.Context().Err() != nil {
-			return
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
 		}
-		batch, err := dir.ReadDir(dirReadBatchSize)
+		batch, rerr := dir.ReadDir(dirReadBatchSize)
 		for _, de := range batch {
 			scanned++
 			if scanned > maxStaticDirScanned {
 				truncated = true
 				break
 			}
-			name := de.Name()
-			if h.hideDotfiles && strings.HasPrefix(name, ".") {
+			it, ok := h.classifyDirEntry(de, resolvedRel, scopePrefix, &symlinksResolved)
+			if !ok {
 				continue
 			}
-			isDir := false
-			typ := de.Type()
-			// Note: in Go io/fs.FileMode, 0 denotes a regular file (NOT DT_UNKNOWN); os.ReadDir
-			// already falls back to lstatat internally for DT_UNKNOWN / os.Root entries.
-			if typ&os.ModeSymlink != 0 {
-				if !h.followSymlinks || symlinksResolved >= maxDirListingSymlinks {
-					continue
-				}
-				symlinksResolved++
-				childRel := name
-				if resolvedRel != "." {
-					childRel = resolvedRel + "/" + name
-				}
-				cf, _, cerr := h.openSafeRootPath(childRel, scopePrefix, false)
-				if cerr != nil {
-					continue
-				}
-				cfi, serr := cf.Stat()
-				_ = cf.Close()
-				if serr != nil || (!cfi.Mode().IsRegular() && !cfi.IsDir()) {
-					continue
-				}
-				isDir = cfi.IsDir()
-			} else if typ.IsDir() {
-				isDir = true
-			} else if !typ.IsRegular() {
-				continue
-			}
-			items = append(items, item{name: name, isDir: isDir})
+			items = append(items, it)
 			if len(items) >= maxStaticDirEntries {
 				truncated = true
 				break
 			}
 		}
-		if err == io.EOF || truncated {
+		if errors.Is(rerr, io.EOF) || truncated {
 			break
 		}
-		if err != nil {
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
+		if rerr != nil {
+			return nil, false, rerr
 		}
 	}
 
@@ -568,7 +611,10 @@ func (h *StaticFSHandler) serveDirListing(
 		}
 		return strings.ToLower(items[i].name) < strings.ToLower(items[j].name)
 	})
+	return items, truncated, nil
+}
 
+func renderDirListingHTML(displayPath string, items []staticDirItem, truncated bool) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of ")
 	buf.WriteString(html.EscapeString(displayPath))
@@ -604,14 +650,32 @@ func (h *StaticFSHandler) serveDirListing(
 		buf.WriteString("</li>")
 	}
 	buf.WriteString("</ul></body></html>\n")
+	return buf.Bytes()
+}
 
+func (h *StaticFSHandler) serveDirListing(
+	w http.ResponseWriter,
+	r *http.Request,
+	dir *os.File,
+	resolvedRel, displayPath, scopePrefix string,
+) {
+	items, truncated, err := h.collectDirEntries(r.Context(), dir, resolvedRel, scopePrefix)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	body := renderDirListingHTML(displayPath, items, truncated)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.Header().Set("Content-Security-Policy", staticDirSandboxCSP)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(buf.Bytes())
+		_, _ = w.Write(body)
 	}
 }
 

@@ -136,6 +136,32 @@ func (wp *WSProxy) HandleStream(
 	}
 
 	credentialsOmit := (reqHdr.FetchCtx & protocol.FetchCtxCredentialsOmit) != 0
+	upstreamHeaders, subprotocols, rollbackDeltas := wp.prepareWSUpgradeHeaders(
+		reqHdr, dest, clientIP, jar, capScope, credentialsOmit,
+	)
+
+	conn, setCookies, rawCapture, ok := wp.dialBackendWS(stream, dest, upstreamHeaders, subprotocols, rollbackDeltas)
+	if !ok {
+		return
+	}
+	if !wp.sendWSUpgradeResponse(stream, dest, setCookies, conn.Subprotocol(), credentialsOmit, jar, rollbackDeltas) {
+		_ = conn.CloseNow()
+		stream.Reset(protocol.ErrCodeInternalError)
+		return
+	}
+
+	bridge := newWSBridge(stream, conn, rawCapture)
+	bridge.run()
+}
+
+func (wp *WSProxy) prepareWSUpgradeHeaders(
+	reqHdr *protocol.RequestHeaders,
+	dest *ResolvedDestination,
+	clientIP string,
+	jar *ProxyCookieJar,
+	capScope *CapabilityScope,
+	credentialsOmit bool,
+) (http.Header, []string, []CookieDelta) {
 	var rollbackDeltas []CookieDelta
 	if jar != nil && !credentialsOmit && len(reqHdr.CookieMutations) > 0 {
 		rollbackDeltas = jar.ApplyClientMutations(wp.policy.CookieURL(dest.URL), cookieEntriesToMutations(reqHdr.CookieMutations))
@@ -160,7 +186,16 @@ func (wp *WSProxy) HandleStream(
 		}
 	}
 	upstreamHeaders.Del("Sec-WebSocket-Protocol")
+	return upstreamHeaders, subprotocols, rollbackDeltas
+}
 
+func (wp *WSProxy) dialBackendWS(
+	stream *mux.Stream,
+	dest *ResolvedDestination,
+	upstreamHeaders http.Header,
+	subprotocols []string,
+	rollbackDeltas []CookieDelta,
+) (*websocket.Conn, []string, *wsRawConnCapture, bool) {
 	rawCapture := &wsRawConnCapture{}
 	dialCtx, dialCancel := context.WithTimeout(withWSRawConnCapture(stream.Context(), rawCapture), wsDialTimeout)
 	conn, resp, err := websocket.Dial(dialCtx, dest.URL.String(), &websocket.DialOptions{
@@ -186,46 +221,55 @@ func (wp *WSProxy) HandleStream(
 		}
 		wp.writeError(stream, status, rollbackDeltas)
 		_ = stream.Close()
-		return
+		return nil, nil, nil, false
 	}
-	// WHATWG WebSockets / Fetch §4.5 & RFC 6455 §4.1: validate raw Sec-WebSocket-Protocol
-	// response header cardinality and exact token match (coder/websocket only inspects Header.Get,
-	// so duplicate headers or an empty-then-unsolicited pair would otherwise slip through).
+	if !validateWSSubprotocolResponse(subprotocols, resp, conn.Subprotocol()) {
+		if wp.onUpstreamError != nil {
+			wp.onUpstreamError()
+		}
+		_ = conn.CloseNow()
+		wp.writeError(stream, http.StatusBadGateway, rollbackDeltas)
+		_ = stream.Close()
+		return nil, nil, nil, false
+	}
+	conn.SetReadLimit(MaxWSFramePayloadBytes)
+	var setCookies []string
+	if resp != nil {
+		setCookies = resp.Header.Values("Set-Cookie")
+	}
+	return conn, setCookies, rawCapture, true
+}
+
+// validateWSSubprotocolResponse enforces WHATWG WebSockets / Fetch §4.5 & RFC 6455 §4.1
+// raw Sec-WebSocket-Protocol response header cardinality and exact token match (coder/websocket
+// only inspects Header.Get, so duplicate headers or an empty-then-unsolicited pair would slip through).
+func validateWSSubprotocolResponse(requested []string, resp *http.Response, negotiated string) bool {
 	var spVals []string
 	if resp != nil {
 		spVals = resp.Header.Values("Sec-WebSocket-Protocol")
 	}
-	if len(subprotocols) == 0 {
-		if len(spVals) > 0 || conn.Subprotocol() != "" {
-			if wp.onUpstreamError != nil {
-				wp.onUpstreamError()
-			}
-			_ = conn.CloseNow()
-			wp.writeError(stream, http.StatusBadGateway, rollbackDeltas)
-			_ = stream.Close()
-			return
-		}
-	} else {
-		negotiated := conn.Subprotocol()
-		matched := false
-		for _, sp := range subprotocols {
-			if sp == negotiated {
-				matched = true
-				break
-			}
-		}
-		if len(spVals) != 1 || spVals[0] == "" || negotiated != spVals[0] || !matched {
-			if wp.onUpstreamError != nil {
-				wp.onUpstreamError()
-			}
-			_ = conn.CloseNow()
-			wp.writeError(stream, http.StatusBadGateway, rollbackDeltas)
-			_ = stream.Close()
-			return
+	if len(requested) == 0 {
+		return len(spVals) == 0 && negotiated == ""
+	}
+	matched := false
+	for _, sp := range requested {
+		if sp == negotiated {
+			matched = true
+			break
 		}
 	}
-	conn.SetReadLimit(MaxWSFramePayloadBytes)
+	return len(spVals) == 1 && spVals[0] != "" && negotiated == spVals[0] && matched
+}
 
+func (wp *WSProxy) sendWSUpgradeResponse(
+	stream *mux.Stream,
+	dest *ResolvedDestination,
+	setCookies []string,
+	negotiatedSubprotocol string,
+	credentialsOmit bool,
+	jar *ProxyCookieJar,
+	rollbackDeltas []CookieDelta,
+) bool {
 	// Mark long-lived only after 101 Switching Protocols succeeds so failed upgrades never leak slots
 	// (Stream kind is already frozen as StreamKindWS by mux upon inbound HEADERS completion).
 	stream.SetLongLived(true)
@@ -235,13 +279,11 @@ func (wp *WSProxy) HandleStream(
 	if len(rollbackDeltas) > 0 {
 		wsDeltas = append(wsDeltas, rollbackDeltas...)
 	}
-	if resp != nil && !credentialsOmit {
-		if setCookies := resp.Header.Values("Set-Cookie"); len(setCookies) > 0 && jar != nil {
-			wsDeltas = append(wsDeltas, jar.SaveResponseCookies(wp.policy.CookieURL(dest.URL), setCookies)...)
-		}
+	if !credentialsOmit && len(setCookies) > 0 && jar != nil {
+		wsDeltas = append(wsDeltas, jar.SaveResponseCookies(wp.policy.CookieURL(dest.URL), setCookies)...)
 	}
-	if sp := conn.Subprotocol(); sp != "" {
-		respFields = append(respFields, protocol.HeaderField{Name: "sec-websocket-protocol", Value: sp})
+	if negotiatedSubprotocol != "" {
+		respFields = append(respFields, protocol.HeaderField{Name: "sec-websocket-protocol", Value: negotiatedSubprotocol})
 	}
 	respTLV, err := encodeBoundedResponseHeaders(
 		http.StatusSwitchingProtocols,
@@ -249,377 +291,432 @@ func (wp *WSProxy) HandleStream(
 		respFields,
 		prepareResponseCookieEntries(wsDeltas),
 	)
-	if err != nil || stream.WriteHeaders(respTLV, false) != nil {
-		_ = conn.CloseNow()
-		stream.Reset(protocol.ErrCodeInternalError)
-		return
-	}
+	return err == nil && stream.WriteHeaders(respTLV, false) == nil
+}
 
+type wsBridge struct {
+	stream     *mux.Stream
+	conn       *websocket.Conn
+	rawCapture *wsRawConnCapture
+	pumpCtx    context.Context
+	pumpCancel context.CancelFunc
+
+	closeOnce              sync.Once
+	wsCloseSentOnce        sync.Once
+	wsCloseSent            atomic.Bool
+	wsTxMu                 sync.Mutex
+	wsPartialMsgSent       bool
+	backendClosedClean     atomic.Bool
+	backendCloseMu         sync.Mutex
+	backendPeerCloseCode   uint16
+	backendPeerCloseReason string
+	backendHasPeerClose    bool
+}
+
+func newWSBridge(stream *mux.Stream, conn *websocket.Conn, rawCapture *wsRawConnCapture) *wsBridge {
 	pumpCtx, pumpCancel := context.WithCancel(stream.Context())
-	defer pumpCancel()
+	return &wsBridge{
+		stream:     stream,
+		conn:       conn,
+		rawCapture: rawCapture,
+		pumpCtx:    pumpCtx,
+		pumpCancel: pumpCancel,
+	}
+}
 
-	var closeOnce sync.Once
-	var wsCloseSentOnce sync.Once
-	var wsCloseSent atomic.Bool
-	var wsTxMu sync.Mutex
-	var wsPartialMsgSent bool
-	writeBackendChunk := func(op uint8, fin bool, payload []byte) error {
-		wsTxMu.Lock()
-		defer wsTxMu.Unlock()
-		if wsCloseSent.Load() {
-			return mux.ErrStreamClosed
-		}
-		if err := stream.WriteWSChunk(pumpCtx, op, fin, payload); err != nil {
-			return err
-		}
-		wsPartialMsgSent = !fin
-		return nil
-	}
-	sendWSClose := func(code uint16, reason string, allowPartial bool) {
-		wsCloseSentOnce.Do(func() {
-			wsTxMu.Lock()
-			wsCloseSent.Store(true)
-			partial := wsPartialMsgSent
-			wsTxMu.Unlock()
-			if partial && !allowPartial {
-				// Never emit a clean WS_CLOSE on top of an unterminated half-message (P1-7).
-				stream.Reset(protocol.ErrCodeCancel)
-				return
-			}
-			_ = stream.WriteWSClose(code, reason)
-		})
-	}
-	var backendClosedClean atomic.Bool
-	var backendCloseMu sync.Mutex
-	var backendPeerCloseCode uint16
-	var backendPeerCloseReason string
-	var backendHasPeerClose bool
-	closeBackend := func(code websocket.StatusCode, reason string) (bool, uint16, string) {
-		closeOnce.Do(func() {
-			reason = sanitizeUTF8CloseReason(reason, 120)
-			// Attempt a strictly bounded 1s RFC 6455 Close handshake BEFORE cancelling pumpCtx:
-			// coder/websocket's Reader(pumpCtx) registers context.AfterFunc -> c.close(), so calling
-			// pumpCancel() first tears down the TCP socket before conn.Close writes the Close frame (P1-1 / G19).
-			// While conn.Close writes the Close frame via writeFrameMu, Goroutine A reads the peer's
-			// Close reply and releases readMu. If the backend stalls, the 1s timer cancels pumpCtx
-			// and force-closes the raw net.Conn (bypassing coder/websocket's casClosing stall, H-10b).
-			done := make(chan error, 1)
-			go func() {
-				done <- conn.Close(code, reason)
-			}()
-			timer := time.NewTimer(1 * time.Second)
-			select {
-			case err := <-done:
-				timer.Stop()
-				var peerClose websocket.CloseError
-				if err == nil {
-					backendClosedClean.Store(true)
-				} else if errors.As(err, &peerClose) {
-					// coder/websocket returns a non-nil CloseError whenever the peer's Close reply
-					// code differs from our sent code (e.g., client sent empty 1005 and upstream
-					// replied 1000, or client sent 3000 and upstream replied 1000). This IS a clean
-					// RFC 6455 close handshake; capture the peer's code/reason to report to the browser.
-					replyCode := validPeerWSCloseCode(int(peerClose.Code))
-					replyReason := peerClose.Reason
-					if replyCode == uint16(websocket.StatusNoStatusRcvd) {
-						replyReason = ""
-					}
-					backendCloseMu.Lock()
-					backendPeerCloseCode = replyCode
-					backendPeerCloseReason = replyReason
-					backendHasPeerClose = true
-					backendCloseMu.Unlock()
-					backendClosedClean.Store(true)
-				} else {
-					pumpCancel()
-					rawCapture.forceClose()
-					_ = conn.CloseNow()
-				}
-			case <-timer.C:
-				pumpCancel()
-				rawCapture.forceClose()
-				_ = conn.CloseNow()
-			}
-			pumpCancel()
-		})
-		if !backendClosedClean.Load() {
-			return false, 0, ""
-		}
-		backendCloseMu.Lock()
-		defer backendCloseMu.Unlock()
-		if backendHasPeerClose {
-			return true, backendPeerCloseCode, backendPeerCloseReason
-		}
-		return true, validPeerWSCloseCode(int(code)), reason
-	}
+func (b *wsBridge) run() {
+	defer b.pumpCancel()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-
-	// Goroutine A: Backend WS -> Pooled P2PMux V8 stream (true O(1)-memory 16 KiB streaming with 1-chunk lookahead!).
 	go func() {
 		defer wg.Done()
-		defer pumpCancel()
-		bufA := make([]byte, wsStreamChunkSize)
-		bufB := make([]byte, wsStreamChunkSize)
-
-		handleBackendReadErr := func(err error) {
-			// Check peer-initiated RFC 6455 Close frames FIRST so an upstream `close(1009, customReason)`
-			// preserves its exact reason text instead of being mistaken for our local 16 MiB read limit.
-			var closeErr websocket.CloseError
-			if errors.As(err, &closeErr) {
-				peerCode := validPeerWSCloseCode(int(closeErr.Code))
-				peerReason := closeErr.Reason
-				if peerCode == uint16(websocket.StatusNoStatusRcvd) {
-					peerReason = ""
-				}
-				sendWSClose(peerCode, peerReason, false)
-				return
-			}
-			if isWSMessageTooBigErr(err) {
-				// Emit WS_CLOSE(1009) immediately even when streaming chunks already went out
-				// (browser WSStream.onInboundWSClose cleanly drops the partial assembly).
-				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
-				closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
-			}
-		}
-
-		for {
-			msgType, reader, rerr := conn.Reader(pumpCtx)
-			if rerr != nil {
-				handleBackendReadErr(rerr)
-				return
-			}
-
-			firstOp := protocol.TypeWSText
-			if msgType != websocket.MessageText {
-				firstOp = protocol.TypeWSBinary
-			}
-
-			curOp := firstOp
-			curBuf, nextBuf := bufA, bufB
-			totalBytes := 0
-
-			nCur, errCur := readChunkNonEmptyOrEOF(reader, curBuf)
-			if errCur != nil && errCur != io.EOF {
-				handleBackendReadErr(errCur)
-				return
-			}
-			totalBytes += nCur
-			if totalBytes > MaxWSFramePayloadBytes {
-				sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
-				var extra [1]byte
-				_, _ = reader.Read(extra[:])
-				closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
-				return
-			}
-			// Empty 0-byte WS message (e.g. `ws.send("")`) -> single final frame.
-			if nCur == 0 && errCur == io.EOF {
-				if werr := writeBackendChunk(firstOp, true, nil); werr != nil {
-					return
-				}
-				continue
-			}
-
-			for {
-				if errCur == io.EOF {
-					if werr := writeBackendChunk(curOp, true, curBuf[:nCur]); werr != nil {
-						return
-					}
-					break
-				}
-				// Peek next chunk to determine exact FlagMsgFin without ever emitting 0B non-final WS_CONT.
-				nNext, errNext := readChunkNonEmptyOrEOF(reader, nextBuf)
-				if errNext != nil && errNext != io.EOF {
-					handleBackendReadErr(errNext)
-					return
-				}
-				if nNext == 0 && errNext == io.EOF {
-					if werr := writeBackendChunk(curOp, true, curBuf[:nCur]); werr != nil {
-						return
-					}
-					break
-				}
-				totalBytes += nNext
-				if totalBytes > MaxWSFramePayloadBytes {
-					// Emit WS_CLOSE(1009) to the browser immediately, then trigger coder/websocket's
-					// limitReader (lr.n == 0) so the backend receives Close(1009) and releases readMu
-					// synchronously without waiting 1s in closeBackend.
-					sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
-					var extra [1]byte
-					_, _ = reader.Read(extra[:])
-					closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
-					return
-				}
-				if werr := writeBackendChunk(curOp, false, curBuf[:nCur]); werr != nil {
-					return
-				}
-				curBuf, nextBuf = nextBuf, curBuf
-				nCur, errCur = nNext, errNext
-			}
-		}
+		defer b.pumpCancel()
+		b.pumpBackendToStream()
 	}()
-
-	// Goroutine B: Pooled P2PMux V8 stream -> Backend WS (commits writer.Close ONLY on FlagMsgFin!).
-	// Enforces per-chunk progress deadlines instead of one fixed timeout across an entire 16 MiB message.
 	go func() {
 		defer wg.Done()
-		defer pumpCancel()
-		var curWriter io.WriteCloser
-		var curCancel context.CancelFunc
-		var curBytes int
-		abortWriter := func() {
-			if curCancel != nil {
-				curCancel()
-				curCancel = nil
-			}
-			// H-10a: NEVER call curWriter.Close() on abort — coder/websocket can acquire the write lock
-			// on a cancelled context and flush a truncated FIN=1 frame to the backend! Force-close raw socket instead.
-			if curWriter != nil {
-				curWriter = nil
-				if !rawCapture.forceClose() {
-					_ = conn.CloseNow()
-				}
-			}
-			curBytes = 0
-		}
-		defer abortWriter()
-
-		withWriteDeadline := func(cancel context.CancelFunc, fn func() error) error {
-			t := time.AfterFunc(wsBackendWriteTimeout, cancel)
-			err := fn()
-			t.Stop()
-			return err
-		}
-
-		for {
-			readCtx := pumpCtx
-			var readCancel context.CancelFunc
-			if curWriter != nil {
-				readCtx, readCancel = context.WithTimeout(pumpCtx, wsBackendWriteTimeout)
-			}
-			chunk, rerr := stream.ReadWSChunk(readCtx)
-			if readCancel != nil {
-				readCancel()
-			}
-			if rerr != nil {
-				return
-			}
-			if chunk.Op == protocol.TypeWSClose {
-				if curWriter != nil {
-					abortWriter()
-				}
-				code, reason, derr := protocol.DecodeWSClosePayload(chunk.Payload)
-				if derr != nil {
-					code = uint16(websocket.StatusNormalClosure)
-					reason = ""
-				}
-				validCode := validPeerWSCloseCode(int(code))
-				if validCode == uint16(websocket.StatusNoStatusRcvd) {
-					reason = ""
-				}
-				if clean, replyCode, replyReason := closeBackend(websocket.StatusCode(validCode), reason); clean {
-					// Echo RFC 6455 peer Close ack back to browser so CloseEvent.wasClean === true immediately!
-					sendWSClose(replyCode, replyReason, false)
-				}
-				return
-			}
-
-			if chunk.Op == protocol.TypeWSText || chunk.Op == protocol.TypeWSBinary {
-				if curWriter == nil {
-					wsType := websocket.MessageBinary
-					if chunk.Op == protocol.TypeWSText {
-						wsType = websocket.MessageText
-					}
-					// Fast path for complete single-chunk messages (<= 32 KiB): emit a single
-					// unfragmented RFC 6455 FIN=1 frame via conn.Write instead of FIN=0 + empty FIN=1.
-					if chunk.Fin {
-						if len(chunk.Payload) > MaxWSFramePayloadBytes {
-							closeBackend(websocket.StatusMessageTooBig, "client frame exceeds 16 MiB")
-							pumpCancel()
-							sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB", true)
-							return
-						}
-						wctx, wcancel := context.WithCancel(pumpCtx)
-						var writeTimedOut atomic.Bool
-						werr := withWriteDeadline(func() {
-							writeTimedOut.Store(true)
-							wcancel()
-						}, func() error {
-							return conn.Write(wctx, wsType, chunk.Payload)
-						})
-						wcancel()
-						if werr != nil {
-							if writeTimedOut.Load() {
-								if !rawCapture.forceClose() {
-									_ = conn.CloseNow()
-								}
-							}
-							return
-						}
-						continue
-					}
-					wctx, wcancel := context.WithCancel(pumpCtx)
-					var w io.WriteCloser
-					werr := withWriteDeadline(wcancel, func() error {
-						var err error
-						w, err = conn.Writer(wctx, wsType)
-						return err
-					})
-					if werr != nil {
-						wcancel()
-						return
-					}
-					curWriter = w
-					curCancel = wcancel
-					curBytes = 0
-				}
-			} else {
-				closeBackend(websocket.StatusUnsupportedData, "unknown ws opcode")
-				sendWSClose(uint16(websocket.StatusUnsupportedData), "unknown ws opcode", false)
-				return
-			}
-
-			curBytes += len(chunk.Payload)
-			if curBytes > MaxWSFramePayloadBytes {
-				abortWriter()
-				pumpCancel()
-				closeBackend(websocket.StatusMessageTooBig, "client frame exceeds 16 MiB")
-				sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB", true)
-				return
-			}
-			if len(chunk.Payload) > 0 {
-				werr := withWriteDeadline(curCancel, func() error {
-					_, err := curWriter.Write(chunk.Payload)
-					return err
-				})
-				if werr != nil {
-					abortWriter()
-					return
-				}
-			}
-			// ONLY call writer.Close() when chunk.Fin (FlagMsgFin) is explicitly set!
-			if chunk.Fin {
-				clErr := withWriteDeadline(curCancel, func() error {
-					return curWriter.Close()
-				})
-				curCancel()
-				curWriter = nil
-				curCancel = nil
-				curBytes = 0
-				if clErr != nil {
-					return
-				}
-			}
-		}
+		defer b.pumpCancel()
+		b.pumpStreamToBackend()
 	}()
 
 	wg.Wait()
-	closeBackend(websocket.StatusNormalClosure, "")
-	if !wsCloseSent.Load() && stream.Context().Err() == nil {
-		stream.Reset(protocol.ErrCodeInternalError)
+	b.closeBackend(websocket.StatusNormalClosure, "")
+	if !b.wsCloseSent.Load() && b.stream.Context().Err() == nil {
+		b.stream.Reset(protocol.ErrCodeInternalError)
 	}
-	_ = stream.Close()
+	_ = b.stream.Close()
+}
+
+func (b *wsBridge) writeBackendChunk(op uint8, fin bool, payload []byte) error {
+	b.wsTxMu.Lock()
+	defer b.wsTxMu.Unlock()
+	if b.wsCloseSent.Load() {
+		return mux.ErrStreamClosed
+	}
+	if err := b.stream.WriteWSChunk(b.pumpCtx, op, fin, payload); err != nil {
+		return err
+	}
+	b.wsPartialMsgSent = !fin
+	return nil
+}
+
+func (b *wsBridge) sendWSClose(code uint16, reason string, allowPartial bool) {
+	b.wsCloseSentOnce.Do(func() {
+		b.wsTxMu.Lock()
+		b.wsCloseSent.Store(true)
+		partial := b.wsPartialMsgSent
+		b.wsTxMu.Unlock()
+		if partial && !allowPartial {
+			// Never emit a clean WS_CLOSE on top of an unterminated half-message (P1-7).
+			b.stream.Reset(protocol.ErrCodeCancel)
+			return
+		}
+		_ = b.stream.WriteWSClose(code, reason)
+	})
+}
+
+func (b *wsBridge) closeBackend(code websocket.StatusCode, reason string) (bool, uint16, string) {
+	b.closeOnce.Do(func() {
+		reason = sanitizeUTF8CloseReason(reason, 120)
+		// Attempt a strictly bounded 1s RFC 6455 Close handshake BEFORE cancelling pumpCtx:
+		// coder/websocket's Reader(pumpCtx) registers context.AfterFunc -> c.close(), so calling
+		// pumpCancel() first tears down the TCP socket before conn.Close writes the Close frame (P1-1 / G19).
+		// While conn.Close writes the Close frame via writeFrameMu, Goroutine A reads the peer's
+		// Close reply and releases readMu. If the backend stalls, the 1s timer cancels pumpCtx
+		// and force-closes the raw net.Conn (bypassing coder/websocket's casClosing stall, H-10b).
+		done := make(chan error, 1)
+		go func() {
+			done <- b.conn.Close(code, reason)
+		}()
+		timer := time.NewTimer(1 * time.Second)
+		select {
+		case err := <-done:
+			timer.Stop()
+			b.handleBackendCloseResult(err)
+		case <-timer.C:
+			b.pumpCancel()
+			b.rawCapture.forceClose()
+			_ = b.conn.CloseNow()
+		}
+		b.pumpCancel()
+	})
+	if !b.backendClosedClean.Load() {
+		return false, 0, ""
+	}
+	b.backendCloseMu.Lock()
+	defer b.backendCloseMu.Unlock()
+	if b.backendHasPeerClose {
+		return true, b.backendPeerCloseCode, b.backendPeerCloseReason
+	}
+	return true, validPeerWSCloseCode(int(code)), reason
+}
+
+func (b *wsBridge) handleBackendCloseResult(err error) {
+	if err == nil {
+		b.backendClosedClean.Store(true)
+		return
+	}
+	var peerClose websocket.CloseError
+	if errors.As(err, &peerClose) {
+		// coder/websocket returns a non-nil CloseError whenever the peer's Close reply
+		// code differs from our sent code (e.g., client sent empty 1005 and upstream
+		// replied 1000, or client sent 3000 and upstream replied 1000). This IS a clean
+		// RFC 6455 close handshake; capture the peer's code/reason to report to the browser.
+		replyCode := validPeerWSCloseCode(int(peerClose.Code))
+		replyReason := peerClose.Reason
+		if replyCode == uint16(websocket.StatusNoStatusRcvd) {
+			replyReason = ""
+		}
+		b.backendCloseMu.Lock()
+		b.backendPeerCloseCode = replyCode
+		b.backendPeerCloseReason = replyReason
+		b.backendHasPeerClose = true
+		b.backendCloseMu.Unlock()
+		b.backendClosedClean.Store(true)
+		return
+	}
+	b.pumpCancel()
+	b.rawCapture.forceClose()
+	_ = b.conn.CloseNow()
+}
+
+func (b *wsBridge) handleBackendReadErr(err error) {
+	// Check peer-initiated RFC 6455 Close frames FIRST so an upstream `close(1009, customReason)`
+	// preserves its exact reason text instead of being mistaken for our local 16 MiB read limit.
+	var closeErr websocket.CloseError
+	if errors.As(err, &closeErr) {
+		peerCode := validPeerWSCloseCode(int(closeErr.Code))
+		peerReason := closeErr.Reason
+		if peerCode == uint16(websocket.StatusNoStatusRcvd) {
+			peerReason = ""
+		}
+		b.sendWSClose(peerCode, peerReason, false)
+		return
+	}
+	if isWSMessageTooBigErr(err) {
+		// Emit WS_CLOSE(1009) immediately even when streaming chunks already went out
+		// (browser WSStream.onInboundWSClose cleanly drops the partial assembly).
+		b.sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
+		b.closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
+	}
+}
+
+func (b *wsBridge) rejectOversizedBackendMessage(reader io.Reader) {
+	// Emit WS_CLOSE(1009) to the browser immediately, then trigger coder/websocket's
+	// limitReader (lr.n == 0) so the backend receives Close(1009) and releases readMu
+	// synchronously without waiting 1s in closeBackend.
+	b.sendWSClose(uint16(websocket.StatusMessageTooBig), "frame exceeds 16 MiB", true)
+	var extra [1]byte
+	_, _ = reader.Read(extra[:])
+	b.closeBackend(websocket.StatusMessageTooBig, "frame exceeds 16 MiB")
+}
+
+// pumpBackendToStream streams backend WS messages to P2PMux V8 with O(1)-memory 16 KiB chunks
+// and 1-chunk lookahead so FlagMsgFin is exact without emitting 0-byte non-final continuations.
+func (b *wsBridge) pumpBackendToStream() {
+	bufA := make([]byte, wsStreamChunkSize)
+	bufB := make([]byte, wsStreamChunkSize)
+
+	for {
+		msgType, reader, rerr := b.conn.Reader(b.pumpCtx)
+		if rerr != nil {
+			b.handleBackendReadErr(rerr)
+			return
+		}
+		if !b.forwardBackendMessage(msgType, reader, bufA, bufB) {
+			return
+		}
+	}
+}
+
+func (b *wsBridge) forwardBackendMessage(
+	msgType websocket.MessageType,
+	reader io.Reader,
+	bufA, bufB []byte,
+) bool {
+	curOp := protocol.TypeWSText
+	if msgType != websocket.MessageText {
+		curOp = protocol.TypeWSBinary
+	}
+
+	curBuf, nextBuf := bufA, bufB
+	nCur, errCur := readChunkNonEmptyOrEOF(reader, curBuf)
+	if errCur != nil && !errors.Is(errCur, io.EOF) {
+		b.handleBackendReadErr(errCur)
+		return false
+	}
+	totalBytes := nCur
+	if totalBytes > MaxWSFramePayloadBytes {
+		b.rejectOversizedBackendMessage(reader)
+		return false
+	}
+	// Empty 0-byte WS message (e.g. `ws.send("")`) -> single final frame.
+	if nCur == 0 && errors.Is(errCur, io.EOF) {
+		return b.writeBackendChunk(curOp, true, nil) == nil
+	}
+
+	for {
+		if errors.Is(errCur, io.EOF) {
+			return b.writeBackendChunk(curOp, true, curBuf[:nCur]) == nil
+		}
+		// Peek next chunk to determine exact FlagMsgFin without ever emitting 0B non-final WS_CONT.
+		nNext, errNext := readChunkNonEmptyOrEOF(reader, nextBuf)
+		if errNext != nil && !errors.Is(errNext, io.EOF) {
+			b.handleBackendReadErr(errNext)
+			return false
+		}
+		if nNext == 0 && errors.Is(errNext, io.EOF) {
+			return b.writeBackendChunk(curOp, true, curBuf[:nCur]) == nil
+		}
+		totalBytes += nNext
+		if totalBytes > MaxWSFramePayloadBytes {
+			b.rejectOversizedBackendMessage(reader)
+			return false
+		}
+		if b.writeBackendChunk(curOp, false, curBuf[:nCur]) != nil {
+			return false
+		}
+		curBuf, nextBuf = nextBuf, curBuf
+		nCur, errCur = nNext, errNext
+	}
+}
+
+func withWSWriteDeadline(cancel context.CancelFunc, fn func() error) error {
+	t := time.AfterFunc(wsBackendWriteTimeout, cancel)
+	err := fn()
+	t.Stop()
+	return err
+}
+
+type wsOutboundWriter struct {
+	bridge    *wsBridge
+	curWriter io.WriteCloser
+	curCancel context.CancelFunc
+	curBytes  int
+}
+
+func (w *wsOutboundWriter) abort() {
+	if w.curCancel != nil {
+		w.curCancel()
+		w.curCancel = nil
+	}
+	// H-10a: NEVER call curWriter.Close() on abort — coder/websocket can acquire the write lock
+	// on a cancelled context and flush a truncated FIN=1 frame to the backend! Force-close raw socket instead.
+	if w.curWriter != nil {
+		w.curWriter = nil
+		if !w.bridge.rawCapture.forceClose() {
+			_ = w.bridge.conn.CloseNow()
+		}
+	}
+	w.curBytes = 0
+}
+
+func (w *wsOutboundWriter) handleClientClose(payload []byte) {
+	if w.curWriter != nil {
+		w.abort()
+	}
+	code, reason, derr := protocol.DecodeWSClosePayload(payload)
+	if derr != nil {
+		code = uint16(websocket.StatusNormalClosure)
+		reason = ""
+	}
+	validCode := validPeerWSCloseCode(int(code))
+	if validCode == uint16(websocket.StatusNoStatusRcvd) {
+		reason = ""
+	}
+	if clean, replyCode, replyReason := w.bridge.closeBackend(websocket.StatusCode(validCode), reason); clean {
+		// Echo RFC 6455 peer Close ack back to browser so CloseEvent.wasClean === true immediately!
+		w.bridge.sendWSClose(replyCode, replyReason, false)
+	}
+}
+
+func (w *wsOutboundWriter) writeSingleChunk(wsType websocket.MessageType, payload []byte) bool {
+	if len(payload) > MaxWSFramePayloadBytes {
+		w.bridge.closeBackend(websocket.StatusMessageTooBig, "client frame exceeds 16 MiB")
+		w.bridge.pumpCancel()
+		w.bridge.sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB", true)
+		return false
+	}
+	wctx, wcancel := context.WithCancel(w.bridge.pumpCtx)
+	var writeTimedOut atomic.Bool
+	werr := withWSWriteDeadline(func() {
+		writeTimedOut.Store(true)
+		wcancel()
+	}, func() error {
+		return w.bridge.conn.Write(wctx, wsType, payload)
+	})
+	wcancel()
+	if werr != nil {
+		if writeTimedOut.Load() && !w.bridge.rawCapture.forceClose() {
+			_ = w.bridge.conn.CloseNow()
+		}
+		return false
+	}
+	return true
+}
+
+func (w *wsOutboundWriter) openStreamingWriter(wsType websocket.MessageType) bool {
+	wctx, wcancel := context.WithCancel(w.bridge.pumpCtx)
+	var writer io.WriteCloser
+	werr := withWSWriteDeadline(wcancel, func() error {
+		var err error
+		writer, err = w.bridge.conn.Writer(wctx, wsType)
+		return err
+	})
+	if werr != nil {
+		wcancel()
+		return false
+	}
+	w.curWriter = writer
+	w.curCancel = wcancel
+	w.curBytes = 0
+	return true
+}
+
+func (w *wsOutboundWriter) handleDataChunk(op uint8, fin bool, payload []byte) bool {
+	if op != protocol.TypeWSText && op != protocol.TypeWSBinary {
+		w.bridge.closeBackend(websocket.StatusUnsupportedData, "unknown ws opcode")
+		w.bridge.sendWSClose(uint16(websocket.StatusUnsupportedData), "unknown ws opcode", false)
+		return false
+	}
+
+	if w.curWriter == nil {
+		wsType := websocket.MessageBinary
+		if op == protocol.TypeWSText {
+			wsType = websocket.MessageText
+		}
+		// Fast path for complete single-chunk messages (<= 32 KiB): emit a single
+		// unfragmented RFC 6455 FIN=1 frame via conn.Write instead of FIN=0 + empty FIN=1.
+		if fin {
+			return w.writeSingleChunk(wsType, payload)
+		}
+		if !w.openStreamingWriter(wsType) {
+			return false
+		}
+	}
+
+	w.curBytes += len(payload)
+	if w.curBytes > MaxWSFramePayloadBytes {
+		w.abort()
+		w.bridge.pumpCancel()
+		w.bridge.closeBackend(websocket.StatusMessageTooBig, "client frame exceeds 16 MiB")
+		w.bridge.sendWSClose(uint16(websocket.StatusMessageTooBig), "client frame exceeds 16 MiB", true)
+		return false
+	}
+	if len(payload) > 0 {
+		werr := withWSWriteDeadline(w.curCancel, func() error {
+			_, err := w.curWriter.Write(payload)
+			return err
+		})
+		if werr != nil {
+			w.abort()
+			return false
+		}
+	}
+	// ONLY call writer.Close() when chunk.Fin (FlagMsgFin) is explicitly set!
+	if fin {
+		clErr := withWSWriteDeadline(w.curCancel, func() error {
+			return w.curWriter.Close()
+		})
+		w.curCancel()
+		w.curWriter = nil
+		w.curCancel = nil
+		w.curBytes = 0
+		if clErr != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// pumpStreamToBackend streams P2PMux V8 chunks to the backend WS, committing writer.Close
+// ONLY on FlagMsgFin and enforcing per-chunk progress deadlines.
+func (b *wsBridge) pumpStreamToBackend() {
+	out := &wsOutboundWriter{bridge: b}
+	defer out.abort()
+
+	for {
+		readCtx := b.pumpCtx
+		var readCancel context.CancelFunc
+		if out.curWriter != nil {
+			readCtx, readCancel = context.WithTimeout(b.pumpCtx, wsBackendWriteTimeout)
+		}
+		chunk, rerr := b.stream.ReadWSChunk(readCtx)
+		if readCancel != nil {
+			readCancel()
+		}
+		if rerr != nil {
+			return
+		}
+		if chunk.Op == protocol.TypeWSClose {
+			out.handleClientClose(chunk.Payload)
+			return
+		}
+		if !out.handleDataChunk(chunk.Op, chunk.Fin, chunk.Payload) {
+			return
+		}
+	}
 }
 
 func readChunkNonEmptyOrEOF(r io.Reader, buf []byte) (int, error) {

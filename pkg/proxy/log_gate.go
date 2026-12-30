@@ -112,7 +112,7 @@ func summarizeUpstreamError(err error) string {
 	cur := err
 	for range 8 {
 		var urlErr *url.Error
-		if !errors.As(cur, &urlErr) || urlErr.Err == nil || urlErr.Err == cur {
+		if !errors.As(cur, &urlErr) || urlErr.Err == nil || errors.Is(urlErr.Err, cur) {
 			break
 		}
 		cur = urlErr.Err
