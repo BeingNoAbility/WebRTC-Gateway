@@ -23,7 +23,7 @@ import {
 } from './presets.mjs'
 import { normalizeLocalPort, normalizeNodeId } from './validators.mjs'
 
-export const DEFAULT_IMAGE_TAG = 'v5.1.0'
+export const DEFAULT_IMAGE_TAG = 'v5.1.1'
 
 export { PRESETS, ROLE_PRESETS, buildAgentHandoffUrl, parseGeneratorQueryParams } from './presets.mjs'
 export { shQuote, yamlQuote } from './formatters.mjs'
