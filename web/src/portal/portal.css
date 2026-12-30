@@ -515,6 +515,9 @@ body.p2p-hud-dragging #appStage {
   overflow-wrap: anywhere;
   word-break: normal;
 }
+.p2p-pill-fp-group {
+  white-space: nowrap;
+}
 .p2p-pill-fp {
   white-space: nowrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

@@ -142,6 +142,7 @@ function makeFakeSmartPillDom() {
       this.scrollTop = 0;
       this.scrollHeight = 0;
       this._listeners = new Map();
+      this.capturedPointers = new Set();
       this._rect = { left: 1000, top: 700, width: 140, height: 32 };
       this.classList = new MockClassList(this);
       this.isConnected = true;
@@ -215,6 +216,21 @@ function makeFakeSmartPillDom() {
     focus() {
       doc.activeElement = this;
     }
+    setPointerCapture(pointerId) {
+      this.capturedPointers.add(pointerId);
+    }
+    releasePointerCapture(pointerId) {
+      this.capturedPointers.delete(pointerId);
+    }
+    closest(sel) {
+      const tags = sel.split(',').map((s) => s.trim().toUpperCase());
+      let cur = this;
+      while (cur) {
+        if (tags.includes(cur.tagName)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
     getBoundingClientRect() {
       const l = Number.parseFloat(this.style.left);
       const t = Number.parseFloat(this.style.top);
@@ -267,6 +283,7 @@ function makeFakeSmartPillDom() {
   const saved = {
     window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
     document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+    Element: Object.getOwnPropertyDescriptor(globalThis, 'Element'),
     localStorage: Object.getOwnPropertyDescriptor(globalThis, 'localStorage'),
     requestAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame'),
     cancelAnimationFrame: Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame'),
@@ -274,6 +291,7 @@ function makeFakeSmartPillDom() {
 
   Object.defineProperty(globalThis, 'window', { configurable: true, value: win });
   Object.defineProperty(globalThis, 'document', { configurable: true, value: doc });
+  Object.defineProperty(globalThis, 'Element', { configurable: true, value: MockEl });
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: localStorageMock });
   Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: undefined });
   Object.defineProperty(globalThis, 'cancelAnimationFrame', { configurable: true, value: undefined });
@@ -285,7 +303,14 @@ function makeFakeSmartPillDom() {
     }
   };
 
-  return { win, doc, localStorageMock, getInnerHtmlWrites: () => innerHtmlWrites, restore };
+  return {
+    win,
+    doc,
+    localStorageMock,
+    getInnerHtmlWrites: () => innerHtmlWrites,
+    getWindowListenerCount: (type) => winListeners.get(type)?.size ?? 0,
+    restore,
+  };
 }
 
 function makeSignedCapToken(payloadObj) {
@@ -694,8 +719,8 @@ test('BB-003 ① & ④: SmartPill wraps fingerprint in .p2p-pill-fp, persists co
     // 2. Drag + minimize persist to localStorage; 'hidden' is NEVER persisted!
     const pillBtn = host1.querySelector('.p2p-pill-btn');
     pillBtn.dispatchEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 1010, clientY: 710 });
-    pillBtn.dispatchEvent('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 160 });
-    pillBtn.dispatchEvent('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 160 });
+    dom.win.dispatchEvent('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 160 });
+    dom.win.dispatchEvent('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 210, clientY: 160 });
     const afterDragSaved = JSON.parse(dom.localStorageMock.getItem(SMART_PILL_PREFS_STORAGE_KEY));
     assert.equal(afterDragSaved.mode, 'pill');
     assert.equal(afterDragSaved.left, 200);
@@ -1243,6 +1268,7 @@ test('BB-006 & BB-009: bilingual capability reopen guidance, COI layout-independ
   const css = fs.readFileSync(path.join(REPO_ROOT, 'web/src/portal/portal.css'), 'utf8');
   assert.equal(css.includes('word-break: break-all'), false, 'BB-003 ①: must not use word-break: break-all');
   assert.match(css, /\.p2p-pill-meta,\s*\.p2p-pill-stats\s*\{[^}]*overflow-wrap:\s*anywhere;[^}]*word-break:\s*normal;/);
+  assert.match(css, /\.p2p-pill-fp-group\s*\{[^}]*white-space:\s*nowrap;/);
   assert.match(css, /\.p2p-pill-fp\s*\{[^}]*white-space:\s*nowrap;[^}]*font-family:[^}]*monospace;/);
   assert.match(
     css,
@@ -1252,4 +1278,234 @@ test('BB-006 & BB-009: bilingual capability reopen guidance, COI layout-independ
     css,
     /@media\s*\(max-width:\s*520px\)\s*\{[\s\S]*\.p2p-pill-btn\s*\{[^}]*max-width:/
   );
+});
+
+// ============================================================================
+// BB-011: Immediate pointerdown OOPIF shield + window-level drag tracking & cleanup
+// ============================================================================
+test('BB-011: SmartPill enables p2p-hud-dragging on pointerdown, tracks window pointermove/up across viewport, cleans up on pointercancel/blur/destroy, and preserves normal clicks', async () => {
+  const dom = makeFakeSmartPillDom();
+  const dragEvents = ['pointermove', 'pointerup', 'pointercancel', 'blur'];
+  const assertNoDragListeners = (label) => {
+    for (const ev of dragEvents) {
+      assert.equal(dom.getWindowListenerCount(ev), 0, `${label}: window ${ev} listener must be detached`);
+    }
+  };
+  try {
+    dom.localStorageMock.setItem('p2p_gw_lang', 'en');
+    const { SmartPill, SMART_PILL_PREFS_STORAGE_KEY } = await loadTsModule('web/src/portal/ui/smart_pill.ts', {
+      fresh: true,
+    });
+
+    const host = dom.doc.createElement('div');
+    dom.doc.body.appendChild(host);
+    const pill = new SmartPill(host, {
+      onShare: () => {},
+      onSettings: () => {},
+      onReconnect: () => {},
+    });
+
+    const pillBtn = host.querySelector('.p2p-pill-btn');
+    const dotBtn = host.querySelector('.p2p-pill-dot-btn');
+    const drawer = host.querySelector('.p2p-pill-drawer');
+    const drawerHead = host.querySelector('.p2p-pill-drawer-head');
+    const drawerMinBtn = host.querySelector('.p2p-pill-ctrl-btn');
+
+    // Secondary mouse button must be ignored (no body class, no window listeners)
+    pillBtn.dispatchEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 2, clientX: 1010, clientY: 710 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), false);
+    assertNoDragListeners('secondary mouse button');
+
+    // Interactive child button inside drawerHeadEl must be ignored (ignoreInteractiveChildren=true)
+    drawerHead.dispatchEvent('pointerdown', {
+      pointerId: 1,
+      pointerType: 'mouse',
+      button: 0,
+      target: drawerMinBtn,
+      clientX: 1010,
+      clientY: 710,
+    });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), false);
+    assertNoDragListeners('interactive drawer button');
+
+    // Normal click (< DRAG_THRESHOLD_PX): p2p-hud-dragging toggled immediately on pointerdown,
+    // p2p-hud-dragging-host NOT added, cleared on pointerup, click NOT suppressed!
+    pillBtn.dispatchEvent('pointerdown', { pointerId: 2, pointerType: 'mouse', button: 0, clientX: 1010, clientY: 710 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), true, 'BB-011: pointerdown must immediately add p2p-hud-dragging');
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), false, 'normal press must not flicker grabbing cursor');
+    assert.equal(pillBtn.capturedPointers.has(2), true);
+    for (const ev of dragEvents) {
+      assert.equal(dom.getWindowListenerCount(ev), 1, `pointerdown must attach window ${ev}`);
+    }
+    dom.win.dispatchEvent('pointermove', { pointerId: 2, pointerType: 'mouse', clientX: 1012, clientY: 711 });
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), false, '< 4px move must not enter dragging-host');
+    dom.win.dispatchEvent('pointerup', { pointerId: 2, pointerType: 'mouse', clientX: 1012, clientY: 711 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), false, 'pointerup must clear p2p-hud-dragging');
+    assert.equal(pillBtn.capturedPointers.has(2), false);
+    assertNoDragListeners('after normal click');
+    assert.equal(dom.localStorageMock.getItem(SMART_PILL_PREFS_STORAGE_KEY), null, 'normal click must not persist coords');
+
+    pillBtn.click();
+    assert.equal(drawer.style.display, 'flex', 'normal click (< 4px) MUST NOT suppress subsequent click');
+    assert.equal(pillBtn.getAttribute('aria-expanded'), 'true');
+    pillBtn.click();
+    assert.equal(drawer.style.display, 'none');
+
+    // Fast single-step drag across viewport via window pointermove + window pointerup moves & persists coords
+    pillBtn.dispatchEvent('pointerdown', { pointerId: 3, pointerType: 'mouse', button: 0, clientX: 1010, clientY: 710 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), true);
+    // Unrelated pointerId must be ignored
+    dom.win.dispatchEvent('pointermove', { pointerId: 99, pointerType: 'mouse', clientX: 50, clientY: 50 });
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), false);
+    // Fast jump straight across viewport onto OOPIF coordinates
+    dom.win.dispatchEvent('pointermove', { pointerId: 3, pointerType: 'mouse', clientX: 260, clientY: 220 });
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), true, 'moving >= 4px must apply p2p-hud-dragging-host');
+    assert.equal(host.style.left, '250px');
+    assert.equal(host.style.top, '210px');
+    dom.win.dispatchEvent('pointerup', { pointerId: 3, pointerType: 'mouse', clientX: 260, clientY: 220 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), false);
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), false);
+    assert.equal(pillBtn.capturedPointers.has(3), false);
+    assertNoDragListeners('after fast pill drag');
+    assert.deepEqual(JSON.parse(dom.localStorageMock.getItem(SMART_PILL_PREFS_STORAGE_KEY)), {
+      mode: 'pill',
+      left: 250,
+      top: 210,
+    });
+    // Immediate click right after drag MUST be suppressed (drawer stays closed)
+    pillBtn.click();
+    assert.equal(drawer.style.display, 'none', 'post-drag click must be suppressed');
+
+    // Minimized dot fast drag + pointercancel cleanup
+    pill.setViewMode('minimized');
+    dotBtn.dispatchEvent('pointerdown', { pointerId: 4, pointerType: 'touch', clientX: 260, clientY: 220 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), true);
+    dom.win.dispatchEvent('pointermove', { pointerId: 4, pointerType: 'touch', clientX: 460, clientY: 360 });
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), true);
+    dom.win.dispatchEvent('pointercancel', { pointerId: 4, pointerType: 'touch', clientX: 460, clientY: 360 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), false, 'pointercancel must clear p2p-hud-dragging');
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), false);
+    assert.equal(dotBtn.capturedPointers.has(4), false);
+    assertNoDragListeners('after pointercancel');
+
+    // Window blur mid-drag MUST clear p2p-hud-dragging & detach all window drag listeners
+    dotBtn.dispatchEvent('pointerdown', { pointerId: 5, pointerType: 'mouse', button: 0, clientX: 460, clientY: 360 });
+    dom.win.dispatchEvent('pointermove', { pointerId: 5, pointerType: 'mouse', clientX: 520, clientY: 400 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), true);
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), true);
+    dom.win.dispatchEvent('blur');
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), false, 'blur must clear p2p-hud-dragging');
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), false);
+    assert.equal(dotBtn.capturedPointers.has(5), false);
+    assertNoDragListeners('after window blur');
+
+    // destroy() mid-drag MUST clear p2p-hud-dragging & detach all window drag listeners
+    dotBtn.dispatchEvent('pointerdown', { pointerId: 6, pointerType: 'mouse', button: 0, clientX: 520, clientY: 400 });
+    dom.win.dispatchEvent('pointermove', { pointerId: 6, pointerType: 'mouse', clientX: 600, clientY: 450 });
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), true);
+    pill.destroy();
+    assert.equal(dom.doc.body.classList.contains('p2p-hud-dragging'), false, 'destroy() must clear p2p-hud-dragging');
+    assert.equal(host.classList.contains('p2p-hud-dragging-host'), false);
+    assert.equal(dotBtn.capturedPointers.has(6), false);
+    assertNoDragListeners('after destroy()');
+  } finally {
+    dom.restore();
+  }
+});
+
+// ============================================================================
+// R1 Honest TURN Relay Pill Status + BB-003 .p2p-pill-fp-group nowrap pairing
+// ============================================================================
+test('R1 & BB-003: SmartPill switches live between direct and TURN relay status (ZH/EN), resets relay on disconnect, and wraps keyVerified + .p2p-pill-fp inside .p2p-pill-fp-group', async () => {
+  const dom = makeFakeSmartPillDom();
+  try {
+    const baseStats = { rttMs: 35, txBps: 2048, rxBps: 4096, activeStreams: 2, poolSize: 4 };
+
+    // 1. English mode
+    dom.localStorageMock.setItem('p2p_gw_lang', 'en');
+    const enPillMod = await loadTsModule('web/src/portal/ui/smart_pill.ts', { fresh: true });
+    const hostEn = dom.doc.createElement('div');
+    dom.doc.body.appendChild(hostEn);
+    const pillEn = new enPillMod.SmartPill(hostEn, {
+      onShare: () => {},
+      onSettings: () => {},
+      onReconnect: () => {},
+    });
+    const labelEn = hostEn.querySelector('.p2p-pill-label');
+    const dotEn = hostEn.querySelector('.p2p-pill-dot-btn');
+
+    pillEn.setStatus('connecting', 'nas');
+    pillEn.updateStats({ ...baseStats, candidateType: 'relay' });
+    assert.equal(labelEn.textContent, 'nas · Connecting...', 'non-connected status must not display Connected (Relay)');
+
+    pillEn.setStatus('connected', 'nas');
+    assert.equal(labelEn.textContent, 'nas · Connected (Relay)');
+    assert.ok(dotEn.getAttribute('aria-label').startsWith('nas · Connected (Relay)'));
+
+    // Switching candidateType to non-relay updates pill back to Connected (E2E)
+    pillEn.updateStats({ ...baseStats, candidateType: 'srflx' });
+    assert.equal(labelEn.textContent, 'nas · Connected (E2E)');
+
+    // Live transition from direct -> relay updates collapsed pill immediately
+    pillEn.updateStats({ ...baseStats, candidateType: 'relay' });
+    assert.equal(labelEn.textContent, 'nas · Connected (Relay)');
+
+    // Disconnect clears lastStats so reconnect NEVER shows stale relay status
+    pillEn.setStatus('disconnected', 'nas');
+    assert.equal(labelEn.textContent, 'nas · Disconnected');
+    pillEn.setStatus('connected', 'nas');
+    assert.equal(labelEn.textContent, 'nas · Connected (E2E)', 'reconnect after disconnect must not show stale relay');
+
+    // BB-003: .p2p-pill-fp-group pairs keyVerified label + .p2p-pill-fp
+    pillEn.setSessionInfo({
+      nodeId: 'nas',
+      role: 'owner',
+      pkHash: 'AbCdEf1234567890XyZ',
+      version: 'v5.1.0',
+      sameSiteMode: false,
+    });
+    const groupEn = hostEn.querySelector('.p2p-pill-fp-group');
+    assert.ok(groupEn, 'BB-003: .p2p-pill-fp-group must exist');
+    assert.equal(groupEn.children.length, 2);
+    assert.equal(groupEn.children[0].textContent, 'Identity Verified: ');
+    assert.equal(groupEn.children[1].className, 'p2p-pill-fp');
+    assert.equal(groupEn.children[1].textContent, 'AbCdEf123456…');
+    pillEn.destroy();
+
+    // 2. Chinese mode
+    dom.localStorageMock.setItem('p2p_gw_lang', 'zh');
+    const zhPillMod = await loadTsModule('web/src/portal/ui/smart_pill.ts', { fresh: true });
+    const hostZh = dom.doc.createElement('div');
+    dom.doc.body.appendChild(hostZh);
+    const pillZh = new zhPillMod.SmartPill(hostZh, {
+      onShare: () => {},
+      onSettings: () => {},
+      onReconnect: () => {},
+    });
+    const labelZh = hostZh.querySelector('.p2p-pill-label');
+
+    pillZh.setStatus('connected', 'nas');
+    assert.equal(labelZh.textContent, 'nas · 已加密直连');
+    pillZh.updateStats({ ...baseStats, candidateType: 'relay' });
+    assert.equal(labelZh.textContent, 'nas · 已加密中继');
+    pillZh.updateStats({ ...baseStats, candidateType: 'host' });
+    assert.equal(labelZh.textContent, 'nas · 已加密直连');
+
+    pillZh.setSessionInfo({
+      nodeId: 'nas',
+      role: 'owner',
+      pkHash: 'AbCdEf1234567890XyZ',
+      version: 'v5.1.0',
+      sameSiteMode: false,
+    });
+    const groupZh = hostZh.querySelector('.p2p-pill-fp-group');
+    assert.ok(groupZh, 'BB-003: ZH .p2p-pill-fp-group must exist');
+    assert.equal(groupZh.children[0].textContent, '身份已校验: ');
+    assert.equal(groupZh.children[1].className, 'p2p-pill-fp');
+    assert.equal(groupZh.children[1].textContent, 'AbCdEf123456…');
+    assert.equal(dom.getInnerHtmlWrites(), 0);
+    pillZh.destroy();
+  } finally {
+    dom.restore();
+  }
 });
