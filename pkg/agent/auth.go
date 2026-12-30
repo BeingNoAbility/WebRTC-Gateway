@@ -266,7 +266,7 @@ func (s *CapabilityStore) loadFromDiskBody() error {
 		}
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	fi, serr := f.Stat()
 	raw, err := io.ReadAll(f)
 	if err != nil {
@@ -433,11 +433,11 @@ func (s *CapabilityStore) applyRevokeAndPersist(mutate func(nowUnix int64) error
 		raw, err := json.Marshal(snap)
 		if err != nil {
 			slog.Error("Marshal capability state failed", "component", "agent", "err", err)
-			return fmt.Errorf("%w: %v", ErrCapPersistFailed, err)
+			return fmt.Errorf("%w: %w", ErrCapPersistFailed, err)
 		}
 		if err := state.WriteAtomic(s.stateFile, raw, 0600); err != nil {
 			slog.Error("Persist capability state failed", "component", "agent", "err", err)
-			return fmt.Errorf("%w: %v", ErrCapPersistFailed, err)
+			return fmt.Errorf("%w: %w", ErrCapPersistFailed, err)
 		}
 		if fi, serr := os.Stat(s.stateFile); serr == nil {
 			s.mu.Lock()

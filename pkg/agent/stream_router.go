@@ -86,7 +86,7 @@ func (a *Agent) dispatchStream(sess *VisitorSession, stream *mux.Stream) {
 			return
 		}
 		if !sess.tryAcquireWSSlot() {
-			if ok, sup := a.errLogWSLimit.allow(agentErrorLogInterval); ok {
+			if ok, sup := a.errLogWSLimit.allow(); ok {
 				if sup > 0 {
 					slog.Warn("Rejected WebSocket stream: per-session limit reached",
 						"component", "agent", "limit", protocol.DefaultMaxWSConns, "session", sanitizeLogField(sess.signalSessionID), "suppressed", sup)

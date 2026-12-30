@@ -142,54 +142,187 @@ func agentStartupHint(err error) string {
 	}
 }
 
+type agentRawMetaFlags struct {
+	showVerShort bool
+	showVerLong  bool
+	cfgPath      string
+	logLevelRaw  string
+	logFormatRaw string
+}
+
+func bindAgentFlags(fs *flag.FlagSet, cfg *agentConfig, meta *agentRawMetaFlags) {
+	fs.BoolVar(&meta.showVerShort, "v", false, "Print version and exit")
+	fs.BoolVar(&meta.showVerLong, "version", false, "Print version and exit")
+	fs.BoolVar(&cfg.checkFlag, "check", false, "Validate configuration, credentials, and target/static setup, print resolved summary, and exit")
+	fs.StringVar(&meta.cfgPath, "config", "", "Explicit YAML/JSON config path (also CONFIG_FILE; never auto-loaded from CWD)")
+	fs.StringVar(&cfg.nodeID, "id", "", "Node ID (lowercase DNS-safe, default homeserver)")
+	fs.StringVar(&cfg.signalURL, "signal", "", "Signaling server base URL (e.g. wss://portal.example.com/ws)")
+	fs.StringVar(&cfg.signalSecretRaw, "signal-secret", "", "Shared signaling secret (>=16 bytes; prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET)")
+	fs.BoolVar(&cfg.allowInsecureSignal, "allow-insecure-signal", false, "Allow sending SIGNAL_SECRET over plaintext non-loopback ws:// (dev only)")
+	fs.BoolVar(&cfg.forceRekey, "force-rekey", false, "Force update bound Ed25519 key on signaling server (requires SIGNAL_SECRET)")
+	fs.StringVar(&cfg.accessSecretRaw, "access-secret", "", "Visitor access password (prefer ACCESS_SECRET_FILE or ACCESS_SECRET)")
+	fs.BoolVar(&cfg.allowPublic, "allow-public", false, "Explicitly permit visitor connections without ACCESS_SECRET")
+	fs.StringVar(&cfg.identityKey, "identity-key", "", "Path to persistent Ed25519 private key PEM")
+	fs.StringVar(&cfg.stateFile, "state-file", "", "Optional path for persistent capability revocation state JSON")
+	fs.BoolVar(&cfg.ephemeralID, "ephemeral-identity", false, "Use ephemeral in-memory Ed25519 identity (breaks pinned links across restarts)")
+	fs.StringVar(&cfg.targetURL, "target", "", "Backend HTTP/HTTPS target URL (e.g. http://127.0.0.1:8080)")
+	fs.StringVar(&cfg.dirPath, "dir", "", "Serve a local directory read-only via os.Root adapter")
+	fs.StringVar(&cfg.filePath, "file", "", "Serve a single local file read-only via os.Root adapter")
+	fs.BoolVar(&cfg.hideDotfiles, "hide-dotfiles", true, "Hide dotfiles and symlinks pointing to dotfiles in -dir/-file mode")
+	fs.BoolVar(&cfg.fileInlineActive, "file-inline-active", false, "Allow inline script execution on static files (disables CSP: sandbox)")
+	fs.BoolVar(&cfg.followSymlinks, "follow-symlinks", false, "Allow following in-root symlinks in -dir/-file mode (default false: Fail-Closed O_NOFOLLOW)")
+	fs.StringVar(&cfg.upstreamHost, "upstream-host", "", "Optional Host header override (RFC 9110 host[:port]) for virtual-host -target backends")
+	fs.StringVar(&cfg.proxyURLRaw, "proxy", "", "Optional outbound HTTP/SOCKS proxy URL for -target (use standard HTTPS_PROXY/HTTP_PROXY env vars for signaling egress)")
+	fs.StringVar(&cfg.sni, "sni", "", "Optional TLS SNI override for HTTPS -target")
+	fs.BoolVar(&cfg.insecureTarget, "insecure-target", false, "Skip TLS verification for self-signed HTTPS -target ONLY")
+	fs.BoolVar(&cfg.iceMDNS, "ice-mdns", true, "Obfuscate local LAN/Docker/VPN host ICE candidates via mDNS")
+	fs.StringVar(&cfg.stunServers, "stun-servers", "", "Comma-separated STUN server URLs (default built-in STUN; set 'none' to disable)")
+	fs.StringVar(&cfg.turnURL, "turn-url", "", "Optional TURN server URL (turn: or turns:)")
+	fs.StringVar(&cfg.turnUser, "turn-user", "", "Optional TURN username")
+	fs.StringVar(&cfg.turnPassRaw, "turn-pass", "", "Optional TURN password (prefer TURN_PASS_FILE or TURN_PASS)")
+	fs.IntVar(&cfg.maxStreams, "max-streams", 0, "Max concurrent global streams (default 512)")
+	fs.StringVar(&cfg.metricsAddr, "metrics-addr", "", "Optional Prometheus /metrics + /healthz listen address (prefer loopback)")
+	fs.StringVar(&cfg.portalURL, "portal-url", "", "Portal base URL for printing pinned/share links")
+	fs.BoolVar(&cfg.crossOriginIsolated, "cross-origin-isolated", false, "Request Cross-Origin Isolation (COOP/COEP for SharedArrayBuffer apps; default false)")
+	fs.StringVar(&cfg.readyFile, "ready-file", "", "Optional path to write compact 0600 JSON readiness payload on startup (removed on graceful exit)")
+	fs.BoolVar(&cfg.exitOnStdinEOF, "exit-on-stdin-eof", false, "Exit cleanly (code 0) when stdin reaches EOF (for supervisor/GUI integration; CLI-only)")
+	fs.StringVar(&meta.logLevelRaw, "log-level", "", "Log level: debug, info, warn, or error (default info)")
+	fs.StringVar(&meta.logFormatRaw, "log-format", "", "Log format: text or json (default text)")
+	fs.StringVar(&cfg.mintLink, "mint-link", "", "Mint a scoped Ed25519 capability share link with duration (e.g. 2h, 7d) and exit")
+	fs.StringVar(&cfg.mintPath, "mint-path", "", "Optional path prefix scope for -mint-link (e.g. /public)")
+	fs.BoolVar(&cfg.mintRO, "mint-readonly", false, "Restrict -mint-link to GET/HEAD/OPTIONS only (blocks WS)")
+	fs.IntVar(&cfg.mintMax, "mint-max-conns", 0, "Optional max concurrent connections for -mint-link")
+	fs.StringVar(&cfg.revokeCap, "revoke-cap", "", "Revoke a capability token by JTI in the persistent state file and exit")
+	fs.BoolVar(&cfg.healthFlag, "health", false, "Probe local Agent /healthz endpoint and exit")
+	fs.StringVar(&cfg.healthURL, "health-url", "", "Optional custom URL for -health")
+}
+
+func validateOneShotFlags(cfg *agentConfig, explicit map[string]bool) error {
+	if explicit["mint-link"] && strings.TrimSpace(cfg.mintLink) == "" {
+		return errors.New("-mint-link requires a non-empty duration (e.g. 2h, 7d) (Fail-Closed)")
+	}
+	if explicit["revoke-cap"] && strings.TrimSpace(cfg.revokeCap) == "" {
+		return errors.New("-revoke-cap requires a non-empty capability JTI (Fail-Closed)")
+	}
+	oneShotCount := 0
+	if cfg.checkFlag {
+		oneShotCount++
+	}
+	if cfg.healthFlag {
+		oneShotCount++
+	}
+	if explicit["mint-link"] || strings.TrimSpace(cfg.mintLink) != "" {
+		oneShotCount++
+	}
+	if explicit["revoke-cap"] || strings.TrimSpace(cfg.revokeCap) != "" {
+		oneShotCount++
+	}
+	if oneShotCount > 1 {
+		return errors.New("-check, -health, -mint-link, and -revoke-cap are mutually exclusive (Fail-Closed)")
+	}
+	if oneShotCount > 0 && explicit["ready-file"] {
+		return errors.New("-ready-file cannot be used with -check, -health, -mint-link, or -revoke-cap (Fail-Closed)")
+	}
+	if oneShotCount > 0 && explicit["exit-on-stdin-eof"] {
+		return errors.New("-exit-on-stdin-eof cannot be used with -check, -health, -mint-link, or -revoke-cap (Fail-Closed)")
+	}
+	if !explicit["mint-link"] && strings.TrimSpace(cfg.mintLink) == "" {
+		if explicit["mint-path"] || explicit["mint-readonly"] || explicit["mint-max-conns"] {
+			return errors.New("-mint-path, -mint-readonly, and -mint-max-conns require -mint-link (Fail-Closed)")
+		}
+	}
+	if !cfg.healthFlag && explicit["health-url"] {
+		return errors.New("-health-url requires -health (Fail-Closed)")
+	}
+	return nil
+}
+
+func resolveAgentBoolFlags(cfg *agentConfig, explicit map[string]bool, fileCfg agentFileConfig) error {
+	boolItems := []struct {
+		flagName   string
+		envName    string
+		cfgPtr     *bool
+		cfgBool    bool
+		defaultVal bool
+		dst        *bool
+		setDst     *bool
+	}{
+		{"allow-insecure-signal", "ALLOW_INSECURE_SIGNAL", nil, fileCfg.AllowInsecureSignal, false, &cfg.allowInsecureSignal, nil},
+		{"force-rekey", "FORCE_REKEY", nil, fileCfg.ForceRekey, false, &cfg.forceRekey, nil},
+		{"allow-public", "ALLOW_PUBLIC", nil, fileCfg.AllowPublic, false, &cfg.allowPublic, nil},
+		{"ephemeral-identity", "EPHEMERAL_IDENTITY", nil, fileCfg.EphemeralIdentity, false, &cfg.ephemeralID, nil},
+		{"hide-dotfiles", "HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, &cfg.hideDotfiles, &cfg.hideDotfilesSet},
+		{"file-inline-active", "FILE_INLINE_ACTIVE", nil, fileCfg.FileInlineActive, false, &cfg.fileInlineActive, &cfg.fileInlineActiveSet},
+		{"follow-symlinks", "FOLLOW_SYMLINKS", nil, fileCfg.FollowSymlinks, false, &cfg.followSymlinks, &cfg.followSymlinksSet},
+		{"insecure-target", "INSECURE_TARGET", nil, fileCfg.InsecureTarget, false, &cfg.insecureTarget, nil},
+		{"ice-mdns", "ICE_MDNS", fileCfg.ICEMDNS, false, true, &cfg.iceMDNS, nil},
+		{"cross-origin-isolated", "CROSS_ORIGIN_ISOLATED", nil, fileCfg.CrossOriginIsolated, false, &cfg.crossOriginIsolated, nil},
+	}
+	for _, b := range boolItems {
+		v, set, err := config.ResolveBool(*b.dst, explicit[b.flagName], b.envName, b.cfgPtr, b.cfgBool, b.defaultVal)
+		if err != nil {
+			return err
+		}
+		*b.dst = v
+		if b.setDst != nil {
+			*b.setDst = set
+		}
+	}
+	return nil
+}
+
+func resolveAgentConfigValues(cfg *agentConfig, explicit map[string]bool, fileCfg agentFileConfig, meta *agentRawMetaFlags) error {
+	resolveStr := func(flagName, envName, fileVal, defaultVal string, ptr *string) {
+		*ptr = config.ResolveString(*ptr, explicit[flagName], envName, fileVal, defaultVal)
+	}
+	resolveStr("id", "NODE_ID", fileCfg.NodeID, "homeserver", &cfg.nodeID)
+	resolveStr("signal", "SIGNAL_URL", fileCfg.SignalURL, "ws://127.0.0.1:8888/ws", &cfg.signalURL)
+	resolveStr("identity-key", "IDENTITY_KEY", fileCfg.IdentityKey, "", &cfg.identityKey)
+	resolveStr("state-file", "STATE_FILE", fileCfg.StateFile, "", &cfg.stateFile)
+	resolveStr("target", "TARGET_URL", fileCfg.TargetURL, "", &cfg.targetURL)
+	resolveStr("dir", "DIR_PATH", fileCfg.DirPath, "", &cfg.dirPath)
+	resolveStr("file", "FILE_PATH", fileCfg.FilePath, "", &cfg.filePath)
+	resolveStr("upstream-host", "UPSTREAM_HOST", fileCfg.UpstreamHost, "", &cfg.upstreamHost)
+	resolveStr("proxy", "PROXY_URL", fileCfg.ProxyURL, "", &cfg.proxyURLRaw)
+	resolveStr("sni", "SNI", fileCfg.SNI, "", &cfg.sni)
+	resolveStr("stun-servers", "STUN_SERVERS", fileCfg.STUNServers, defaultSTUNServers, &cfg.stunServers)
+	resolveStr("turn-url", "TURN_URL", fileCfg.TURNURL, "", &cfg.turnURL)
+	resolveStr("turn-user", "TURN_USER", fileCfg.TURNUser, "", &cfg.turnUser)
+	resolveStr("metrics-addr", "METRICS_ADDR", fileCfg.MetricsAddr, "", &cfg.metricsAddr)
+	resolveStr("portal-url", "PORTAL_URL", fileCfg.PortalURL, "", &cfg.portalURL)
+	resolveStr("ready-file", "READY_FILE", fileCfg.ReadyFile, "", &cfg.readyFile)
+	resolveStr("log-level", "LOG_LEVEL", fileCfg.LogLevel, "info", &meta.logLevelRaw)
+	resolveStr("log-format", "LOG_FORMAT", fileCfg.LogFormat, "text", &meta.logFormatRaw)
+
+	if err := resolveAgentBoolFlags(cfg, explicit, fileCfg); err != nil {
+		return err
+	}
+	v, err := config.ResolveIntPtr(cfg.maxStreams, explicit["max-streams"], "MAX_STREAMS", fileCfg.MaxStreams, agent.DefaultMaxGlobalStreams, 1, 16384)
+	if err != nil {
+		return err
+	}
+	cfg.maxStreams = v
+
+	cfg.identityKey = strings.TrimSpace(cfg.identityKey)
+	cfg.stateFile = strings.TrimSpace(cfg.stateFile)
+	cfg.targetURL = strings.TrimSpace(cfg.targetURL)
+	cfg.dirPath = strings.TrimSpace(cfg.dirPath)
+	cfg.filePath = strings.TrimSpace(cfg.filePath)
+	cfg.readyFile = strings.TrimSpace(cfg.readyFile)
+
+	cfg.logLevel, err = config.ParseLogLevel(meta.logLevelRaw)
+	if err != nil {
+		return err
+	}
+	cfg.logFormat, err = config.ParseLogFormat(meta.logFormatRaw)
+	return err
+}
+
 func parseAgentConfig(args []string) (*agentConfig, error) {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
-	showVerShort := fs.Bool("v", false, "Print version and exit")
-	showVerLong := fs.Bool("version", false, "Print version and exit")
-	checkFlag := fs.Bool("check", false, "Validate configuration, credentials, and target/static setup, print resolved summary, and exit")
-	cfgFlag := fs.String("config", "", "Explicit YAML/JSON config path (also CONFIG_FILE; never auto-loaded from CWD)")
-	nodeID := fs.String("id", "", "Node ID (lowercase DNS-safe, default homeserver)")
-	signalURL := fs.String("signal", "", "Signaling server base URL (e.g. wss://portal.example.com/ws)")
-	signalSecret := fs.String("signal-secret", "", "Shared signaling secret (>=16 bytes; prefer SIGNAL_SECRET_FILE or SIGNAL_SECRET)")
-	allowInsecureSignal := fs.Bool("allow-insecure-signal", false, "Allow sending SIGNAL_SECRET over plaintext non-loopback ws:// (dev only)")
-	forceRekey := fs.Bool("force-rekey", false, "Force update bound Ed25519 key on signaling server (requires SIGNAL_SECRET)")
-	accessSecret := fs.String("access-secret", "", "Visitor access password (prefer ACCESS_SECRET_FILE or ACCESS_SECRET)")
-	allowPublic := fs.Bool("allow-public", false, "Explicitly permit visitor connections without ACCESS_SECRET")
-	identityKey := fs.String("identity-key", "", "Path to persistent Ed25519 private key PEM")
-	stateFile := fs.String("state-file", "", "Optional path for persistent capability revocation state JSON")
-	ephemeralID := fs.Bool("ephemeral-identity", false, "Use ephemeral in-memory Ed25519 identity (breaks pinned links across restarts)")
-	targetURL := fs.String("target", "", "Backend HTTP/HTTPS target URL (e.g. http://127.0.0.1:8080)")
-	dirPath := fs.String("dir", "", "Serve a local directory read-only via os.Root adapter")
-	filePath := fs.String("file", "", "Serve a single local file read-only via os.Root adapter")
-	hideDotfiles := fs.Bool("hide-dotfiles", true, "Hide dotfiles and symlinks pointing to dotfiles in -dir/-file mode")
-	fileInlineActive := fs.Bool("file-inline-active", false, "Allow inline script execution on static files (disables CSP: sandbox)")
-	followSymlinks := fs.Bool("follow-symlinks", false, "Allow following in-root symlinks in -dir/-file mode (default false: Fail-Closed O_NOFOLLOW)")
-	upstreamHost := fs.String("upstream-host", "", "Optional Host header override (RFC 9110 host[:port]) for virtual-host -target backends")
-	proxyURLRaw := fs.String("proxy", "", "Optional outbound HTTP/SOCKS proxy URL for -target (use standard HTTPS_PROXY/HTTP_PROXY env vars for signaling egress)")
-	sni := fs.String("sni", "", "Optional TLS SNI override for HTTPS -target")
-	insecureTarget := fs.Bool("insecure-target", false, "Skip TLS verification for self-signed HTTPS -target ONLY")
-	iceMDNS := fs.Bool("ice-mdns", true, "Obfuscate local LAN/Docker/VPN host ICE candidates via mDNS")
-	stunServers := fs.String("stun-servers", "", "Comma-separated STUN server URLs (default built-in STUN; set 'none' to disable)")
-	turnURL := fs.String("turn-url", "", "Optional TURN server URL (turn: or turns:)")
-	turnUser := fs.String("turn-user", "", "Optional TURN username")
-	turnPass := fs.String("turn-pass", "", "Optional TURN password (prefer TURN_PASS_FILE or TURN_PASS)")
-	maxStreams := fs.Int("max-streams", 0, "Max concurrent global streams (default 512)")
-	metricsAddr := fs.String("metrics-addr", "", "Optional Prometheus /metrics + /healthz listen address (prefer loopback)")
-	portalURL := fs.String("portal-url", "", "Portal base URL for printing pinned/share links")
-	crossOriginIsolated := fs.Bool("cross-origin-isolated", false, "Request Cross-Origin Isolation (COOP/COEP for SharedArrayBuffer apps; default false)")
-	readyFile := fs.String("ready-file", "", "Optional path to write compact 0600 JSON readiness payload on startup (removed on graceful exit)")
-	exitOnStdinEOF := fs.Bool("exit-on-stdin-eof", false, "Exit cleanly (code 0) when stdin reaches EOF (for supervisor/GUI integration; CLI-only)")
-	logLevelRaw := fs.String("log-level", "", "Log level: debug, info, warn, or error (default info)")
-	logFormatRaw := fs.String("log-format", "", "Log format: text or json (default text)")
-
-	mintLink := fs.String("mint-link", "", "Mint a scoped Ed25519 capability share link with duration (e.g. 2h, 7d) and exit")
-	mintPath := fs.String("mint-path", "", "Optional path prefix scope for -mint-link (e.g. /public)")
-	mintReadonly := fs.Bool("mint-readonly", false, "Restrict -mint-link to GET/HEAD/OPTIONS only (blocks WS)")
-	mintMaxConns := fs.Int("mint-max-conns", 0, "Optional max concurrent connections for -mint-link")
-	revokeCap := fs.String("revoke-cap", "", "Revoke a capability token by JTI in the persistent state file and exit")
-
-	healthFlag := fs.Bool("health", false, "Probe local Agent /healthz endpoint and exit")
-	healthURL := fs.String("health-url", "", "Optional custom URL for -health")
+	cfg := &agentConfig{}
+	var meta agentRawMetaFlags
+	bindAgentFlags(fs, cfg, &meta)
 	fs.Usage = func() {
 		config.PrintGroupedFlagUsage(
 			fs.Output(),
@@ -205,7 +338,7 @@ func parseAgentConfig(args []string) (*agentConfig, error) {
 		return nil, err
 	}
 
-	if *showVerShort || *showVerLong {
+	if meta.showVerShort || meta.showVerLong {
 		return &agentConfig{showVersion: true}, nil
 	}
 	if fs.NArg() > 0 {
@@ -214,192 +347,22 @@ func parseAgentConfig(args []string) (*agentConfig, error) {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
-	if explicit["mint-link"] && strings.TrimSpace(*mintLink) == "" {
-		return nil, errors.New("-mint-link requires a non-empty duration (e.g. 2h, 7d) (Fail-Closed)")
-	}
-	if explicit["revoke-cap"] && strings.TrimSpace(*revokeCap) == "" {
-		return nil, errors.New("-revoke-cap requires a non-empty capability JTI (Fail-Closed)")
-	}
-	oneShotCount := 0
-	if *checkFlag {
-		oneShotCount++
-	}
-	if *healthFlag {
-		oneShotCount++
-	}
-	if explicit["mint-link"] || strings.TrimSpace(*mintLink) != "" {
-		oneShotCount++
-	}
-	if explicit["revoke-cap"] || strings.TrimSpace(*revokeCap) != "" {
-		oneShotCount++
-	}
-	if oneShotCount > 1 {
-		return nil, errors.New("-check, -health, -mint-link, and -revoke-cap are mutually exclusive (Fail-Closed)")
-	}
-	if oneShotCount > 0 && explicit["ready-file"] {
-		return nil, errors.New("-ready-file cannot be used with -check, -health, -mint-link, or -revoke-cap (Fail-Closed)")
-	}
-	if oneShotCount > 0 && explicit["exit-on-stdin-eof"] {
-		return nil, errors.New("-exit-on-stdin-eof cannot be used with -check, -health, -mint-link, or -revoke-cap (Fail-Closed)")
-	}
-	if !explicit["mint-link"] && strings.TrimSpace(*mintLink) == "" {
-		if explicit["mint-path"] || explicit["mint-readonly"] || explicit["mint-max-conns"] {
-			return nil, errors.New("-mint-path, -mint-readonly, and -mint-max-conns require -mint-link (Fail-Closed)")
-		}
-	}
-	if !*healthFlag && explicit["health-url"] {
-		return nil, errors.New("-health-url requires -health (Fail-Closed)")
+	if err := validateOneShotFlags(cfg, explicit); err != nil {
+		return nil, err
 	}
 
 	var fileCfg agentFileConfig
-	if cfgPath := config.ResolveExplicitConfigPath(*cfgFlag); cfgPath != "" {
+	if cfgPath := config.ResolveExplicitConfigPath(meta.cfgPath); cfgPath != "" {
 		if err := config.LoadYAMLFile(cfgPath, &fileCfg); err != nil {
 			return nil, fmt.Errorf("failed to load config: %w", err)
 		}
 	}
-
-	resolveStr := func(flagName, envName, fileVal, defaultVal string, ptr *string) {
-		*ptr = config.ResolveString(*ptr, explicit[flagName], envName, fileVal, defaultVal)
-	}
-	resolveBoolWithSet := func(flagName, envName string, cfgPtr *bool, cfgBool, defaultVal bool, ptr *bool) (bool, error) {
-		v, set, err := config.ResolveBool(*ptr, explicit[flagName], envName, cfgPtr, cfgBool, defaultVal)
-		if err != nil {
-			return false, err
-		}
-		*ptr = v
-		return set, nil
-	}
-	resolveBool := func(flagName, envName string, cfgPtr *bool, cfgBool, defaultVal bool, ptr *bool) error {
-		_, err := resolveBoolWithSet(flagName, envName, cfgPtr, cfgBool, defaultVal, ptr)
-		return err
-	}
-	resolveInt := func(flagName, envName string, fileVal *int, defaultVal, minVal, maxVal int, ptr *int) error {
-		v, err := config.ResolveIntPtr(*ptr, explicit[flagName], envName, fileVal, defaultVal, minVal, maxVal)
-		if err != nil {
-			return err
-		}
-		*ptr = v
-		return nil
-	}
-
-	resolveStr("id", "NODE_ID", fileCfg.NodeID, "homeserver", nodeID)
-	resolveStr("signal", "SIGNAL_URL", fileCfg.SignalURL, "ws://127.0.0.1:8888/ws", signalURL)
-	if err := resolveBool("allow-insecure-signal", "ALLOW_INSECURE_SIGNAL", nil, fileCfg.AllowInsecureSignal, false, allowInsecureSignal); err != nil {
+	if err := resolveAgentConfigValues(cfg, explicit, fileCfg, &meta); err != nil {
 		return nil, err
 	}
-	if err := resolveBool("force-rekey", "FORCE_REKEY", nil, fileCfg.ForceRekey, false, forceRekey); err != nil {
-		return nil, err
-	}
-	if err := resolveBool("allow-public", "ALLOW_PUBLIC", nil, fileCfg.AllowPublic, false, allowPublic); err != nil {
-		return nil, err
-	}
-	resolveStr("identity-key", "IDENTITY_KEY", fileCfg.IdentityKey, "", identityKey)
-	resolveStr("state-file", "STATE_FILE", fileCfg.StateFile, "", stateFile)
-	if err := resolveBool("ephemeral-identity", "EPHEMERAL_IDENTITY", nil, fileCfg.EphemeralIdentity, false, ephemeralID); err != nil {
-		return nil, err
-	}
-	resolveStr("target", "TARGET_URL", fileCfg.TargetURL, "", targetURL)
-	resolveStr("dir", "DIR_PATH", fileCfg.DirPath, "", dirPath)
-	resolveStr("file", "FILE_PATH", fileCfg.FilePath, "", filePath)
-	hideDotfilesSet, err := resolveBoolWithSet("hide-dotfiles", "HIDE_DOTFILES", fileCfg.HideDotfiles, false, true, hideDotfiles)
-	if err != nil {
-		return nil, err
-	}
-	fileInlineActiveSet, err := resolveBoolWithSet("file-inline-active", "FILE_INLINE_ACTIVE", nil, fileCfg.FileInlineActive, false, fileInlineActive)
-	if err != nil {
-		return nil, err
-	}
-	followSymlinksSet, err := resolveBoolWithSet("follow-symlinks", "FOLLOW_SYMLINKS", nil, fileCfg.FollowSymlinks, false, followSymlinks)
-	if err != nil {
-		return nil, err
-	}
-	*identityKey = strings.TrimSpace(*identityKey)
-	*stateFile = strings.TrimSpace(*stateFile)
-	*targetURL = strings.TrimSpace(*targetURL)
-	*dirPath = strings.TrimSpace(*dirPath)
-	*filePath = strings.TrimSpace(*filePath)
-	resolveStr("upstream-host", "UPSTREAM_HOST", fileCfg.UpstreamHost, "", upstreamHost)
-	resolveStr("proxy", "PROXY_URL", fileCfg.ProxyURL, "", proxyURLRaw)
-	resolveStr("sni", "SNI", fileCfg.SNI, "", sni)
-	if err := resolveBool("insecure-target", "INSECURE_TARGET", nil, fileCfg.InsecureTarget, false, insecureTarget); err != nil {
-		return nil, err
-	}
-	if err := resolveBool("ice-mdns", "ICE_MDNS", fileCfg.ICEMDNS, false, true, iceMDNS); err != nil {
-		return nil, err
-	}
-	resolveStr("stun-servers", "STUN_SERVERS", fileCfg.STUNServers, defaultSTUNServers, stunServers)
-	resolveStr("turn-url", "TURN_URL", fileCfg.TURNURL, "", turnURL)
-	resolveStr("turn-user", "TURN_USER", fileCfg.TURNUser, "", turnUser)
-	if err := resolveInt("max-streams", "MAX_STREAMS", fileCfg.MaxStreams, agent.DefaultMaxGlobalStreams, 1, 16384, maxStreams); err != nil {
-		return nil, err
-	}
-	resolveStr("metrics-addr", "METRICS_ADDR", fileCfg.MetricsAddr, "", metricsAddr)
-	resolveStr("portal-url", "PORTAL_URL", fileCfg.PortalURL, "", portalURL)
-	if err := resolveBool("cross-origin-isolated", "CROSS_ORIGIN_ISOLATED", nil, fileCfg.CrossOriginIsolated, false, crossOriginIsolated); err != nil {
-		return nil, err
-	}
-	resolveStr("ready-file", "READY_FILE", fileCfg.ReadyFile, "", readyFile)
-	*readyFile = strings.TrimSpace(*readyFile)
-	resolveStr("log-level", "LOG_LEVEL", fileCfg.LogLevel, "info", logLevelRaw)
-	resolveStr("log-format", "LOG_FORMAT", fileCfg.LogFormat, "text", logFormatRaw)
-
-	logLevel, err := config.ParseLogLevel(*logLevelRaw)
-	if err != nil {
-		return nil, err
-	}
-	logFormat, err := config.ParseLogFormat(*logFormatRaw)
-	if err != nil {
-		return nil, err
-	}
-
-	return &agentConfig{
-		checkFlag:           *checkFlag,
-		healthFlag:          *healthFlag,
-		healthURL:           *healthURL,
-		mintLink:            *mintLink,
-		mintPath:            *mintPath,
-		mintRO:              *mintReadonly,
-		mintMax:             *mintMaxConns,
-		revokeCap:           *revokeCap,
-		nodeID:              *nodeID,
-		signalURL:           *signalURL,
-		signalSecretRaw:     *signalSecret,
-		allowInsecureSignal: *allowInsecureSignal,
-		forceRekey:          *forceRekey,
-		accessSecretRaw:     *accessSecret,
-		allowPublic:         *allowPublic,
-		identityKey:         *identityKey,
-		stateFile:           *stateFile,
-		ephemeralID:         *ephemeralID,
-		targetURL:           *targetURL,
-		dirPath:             *dirPath,
-		filePath:            *filePath,
-		hideDotfiles:        *hideDotfiles,
-		hideDotfilesSet:     hideDotfilesSet,
-		fileInlineActive:    *fileInlineActive,
-		fileInlineActiveSet: fileInlineActiveSet,
-		followSymlinks:      *followSymlinks,
-		followSymlinksSet:   followSymlinksSet,
-		upstreamHost:        *upstreamHost,
-		proxyURLRaw:         *proxyURLRaw,
-		sni:                 *sni,
-		insecureTarget:      *insecureTarget,
-		iceMDNS:             *iceMDNS,
-		stunServers:         *stunServers,
-		turnURL:             *turnURL,
-		turnUser:            *turnUser,
-		turnPassRaw:         *turnPass,
-		maxStreams:          *maxStreams,
-		metricsAddr:         *metricsAddr,
-		portalURL:           *portalURL,
-		crossOriginIsolated: *crossOriginIsolated,
-		readyFile:           *readyFile,
-		exitOnStdinEOF:      *exitOnStdinEOF,
-		logLevel:            logLevel,
-		logFormat:           logFormat,
-		explicit:            explicit,
-		fileCfg:             fileCfg,
-	}, nil
+	cfg.explicit = explicit
+	cfg.fileCfg = fileCfg
+	return cfg, nil
 }
 
 func agentFlagGroups() []config.FlagGroup {

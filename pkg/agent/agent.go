@@ -192,11 +192,11 @@ type agentLogGate struct {
 	suppressed   atomic.Int64
 }
 
-func (g *agentLogGate) allow(interval time.Duration) (bool, int64) {
+func (g *agentLogGate) allow() (bool, int64) {
 	now := time.Since(agentLogGateEpoch).Nanoseconds() + 1
 	for {
 		prev := g.lastMonoNano.Load()
-		if prev != 0 && now >= prev && now-prev < interval.Nanoseconds() {
+		if prev != 0 && now >= prev && now-prev < agentErrorLogInterval.Nanoseconds() {
 			g.suppressed.Add(1)
 			return false, 0
 		}
@@ -218,24 +218,27 @@ func (s *VisitorSession) tryAcquireWSSlot() bool {
 	}
 }
 
-func New(cfg Config) (*Agent, error) {
+func validateAgentConfig(cfg *Config) error {
 	normNode, ok := signaling.NormalizeAndValidateNodeID(cfg.NodeID)
 	if !ok {
-		return nil, fmt.Errorf("agent: invalid node_id %q", cfg.NodeID)
+		return fmt.Errorf("agent: invalid node_id %q", cfg.NodeID)
 	}
 	cfg.NodeID = normNode
 
 	if cfg.AccessSecret == "" && !cfg.AllowPublic {
-		return nil, errors.New("agent: ACCESS_SECRET is required unless -allow-public is explicitly set (Fail-Closed)")
+		return errors.New("agent: ACCESS_SECRET is required unless -allow-public is explicitly set (Fail-Closed)")
 	}
 	if cfg.AccessSecret != "" && cfg.AllowPublic {
-		return nil, errors.New("agent: ACCESS_SECRET and -allow-public are mutually exclusive (Fail-Closed)")
+		return errors.New("agent: ACCESS_SECRET and -allow-public are mutually exclusive (Fail-Closed)")
+	}
+	if cfg.ForceRekey && cfg.SignalSecret == "" {
+		return errors.New("agent: -force-rekey requires SIGNAL_SECRET (Fail-Closed)")
 	}
 	if cfg.Identity == nil {
-		return nil, errors.New("agent: persistent Ed25519 Identity is required")
+		return errors.New("agent: persistent Ed25519 Identity is required")
 	}
 	if cfg.HTTPProxy == nil {
-		return nil, errors.New("agent: HTTPProxy is required")
+		return errors.New("agent: HTTPProxy is required")
 	}
 	if pol := cfg.HTTPProxy.Policy(); pol != nil {
 		pol.SetVirtualOrigin("http://" + cfg.NodeID + ".internal")
@@ -246,69 +249,68 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = protocol.DefaultPoolSize
 	}
+	if err := validateAgentSecrets(*cfg); err != nil {
+		return err
+	}
+	return validateAgentSignalURL(*cfg)
+}
 
+func validateAgentSecrets(cfg Config) error {
 	if cfg.SignalSecret != "" {
 		if err := config.ValidateBearerSecret("SIGNAL_SECRET", cfg.SignalSecret, signaling.MinSignalSecretBytes); err != nil {
-			return nil, fmt.Errorf("agent: %w", err)
+			return fmt.Errorf("agent: %w", err)
 		}
 	}
 	if cfg.AccessSecret != "" {
 		if err := config.ValidateSecret("ACCESS_SECRET", cfg.AccessSecret, 0); err != nil {
-			return nil, fmt.Errorf("agent: %w", err)
+			return fmt.Errorf("agent: %w", err)
 		}
 	}
 	if cfg.TURNPass != "" {
 		if err := config.ValidateSecret("TURN_PASS", cfg.TURNPass, 0); err != nil {
-			return nil, fmt.Errorf("agent: %w", err)
+			return fmt.Errorf("agent: %w", err)
 		}
 	}
+	return nil
+}
 
+func validateAgentSignalURL(cfg Config) error {
 	// Refuse sending SIGNAL_SECRET over plaintext non-loopback ws:// unless explicitly opted in.
 	// Always validate trimmed SignalURL Fail-Closed (matching BuildAgentSignalURL).
-	if strings.TrimSpace(cfg.SignalURL) != "" {
-		builtURL, _, berr := BuildAgentSignalURL(cfg.SignalURL, cfg.NodeID)
-		if berr != nil {
-			return nil, fmt.Errorf("agent: invalid signal URL: %w", berr)
-		}
-		if cfg.SignalSecret != "" && !cfg.AllowInsecureSignal {
-			u, uerr := url.Parse(builtURL)
-			if uerr != nil {
-				return nil, fmt.Errorf("agent: invalid parsed signal URL: %w", uerr)
-			}
-			sch := strings.ToLower(u.Scheme)
-			if (sch == "ws" || sch == "http") && !signaling.IsLoopbackBindAddr(u.Host) && !isLoopbackHost(u.Hostname()) {
-				return nil, fmt.Errorf("agent: refusing to send SIGNAL_SECRET over plaintext %s to non-loopback host %q (use wss:// or -allow-insecure-signal)", sch, u.Hostname())
-			}
-		}
+	if strings.TrimSpace(cfg.SignalURL) == "" {
+		return nil
 	}
-
-	// Precompute V7 SPAKE2+ verifier (w0, L=w1*G) salted with (nodeID, agentPKB64) ONCE at startup.
-	var spakeRec *SPAKE2PVerifierRecord
-	if cfg.AccessSecret != "" {
-		rec, err := DeriveSPAKE2PVerifier(cfg.AccessSecret, cfg.NodeID, cfg.Identity.PublicKeyBase64())
-		if err != nil {
-			return nil, fmt.Errorf("agent: derive SPAKE2+ verifier: %w", err)
-		}
-		spakeRec = rec
-		cfg.AccessSecret = "" // Wipe plaintext secret from memory after deriving verifier!
+	builtURL, _, berr := BuildAgentSignalURL(cfg.SignalURL, cfg.NodeID)
+	if berr != nil {
+		return fmt.Errorf("agent: invalid signal URL: %w", berr)
 	}
+	if cfg.SignalSecret == "" || cfg.AllowInsecureSignal {
+		return nil
+	}
+	u, uerr := url.Parse(builtURL)
+	if uerr != nil {
+		return fmt.Errorf("agent: invalid parsed signal URL: %w", uerr)
+	}
+	sch := strings.ToLower(u.Scheme)
+	if (sch == "ws" || sch == "http") && !signaling.IsLoopbackBindAddr(u.Host) && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("agent: refusing to send SIGNAL_SECRET over plaintext %s to non-loopback host %q (use wss:// or -allow-insecure-signal)", sch, u.Hostname())
+	}
+	return nil
+}
 
+func loadAgentCapabilityStore(cfg Config) (*CapabilityStore, error) {
 	// Persistent capability revocation store (defaults to sibling of persistent Identity key).
 	statePath := cfg.StateFile
 	if statePath == "" && cfg.Identity.KeyPath != "" {
 		statePath = cfg.Identity.KeyPath + ".state.json"
 	}
-	var capStore *CapabilityStore
-	var err error
 	if cfg.ReadOnly {
-		capStore, err = NewCapabilityStoreWithFileReadOnly(statePath)
-	} else {
-		capStore, err = NewCapabilityStoreWithFile(statePath)
+		return NewCapabilityStoreWithFileReadOnly(statePath)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("agent: load capability state: %w", err)
-	}
+	return NewCapabilityStoreWithFile(statePath)
+}
 
+func buildAgentWebRTC(cfg Config) (*webrtc.API, webrtc.Configuration) {
 	se := webrtc.SettingEngine{}
 	if cfg.ICEMDNS {
 		se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryAndGather)
@@ -329,6 +331,31 @@ func New(cfg Config) (*Agent, error) {
 			CredentialType: webrtc.ICECredentialTypePassword,
 		})
 	}
+	return api, webrtc.Configuration{ICEServers: iceServers}
+}
+
+func New(cfg Config) (*Agent, error) {
+	if err := validateAgentConfig(&cfg); err != nil {
+		return nil, err
+	}
+
+	// Precompute V7 SPAKE2+ verifier (w0, L=w1*G) salted with (nodeID, agentPKB64) ONCE at startup.
+	var spakeRec *SPAKE2PVerifierRecord
+	if cfg.AccessSecret != "" {
+		rec, err := DeriveSPAKE2PVerifier(cfg.AccessSecret, cfg.NodeID, cfg.Identity.PublicKeyBase64())
+		if err != nil {
+			return nil, fmt.Errorf("agent: derive SPAKE2+ verifier: %w", err)
+		}
+		spakeRec = rec
+		cfg.AccessSecret = "" // Wipe plaintext secret from memory after deriving verifier!
+	}
+
+	capStore, err := loadAgentCapabilityStore(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("agent: load capability state: %w", err)
+	}
+
+	api, webrtcCfg := buildAgentWebRTC(cfg)
 
 	metrics := cfg.Metrics
 	if metrics == nil {
@@ -342,7 +369,7 @@ func New(cfg Config) (*Agent, error) {
 	a := &Agent{
 		cfg:           cfg,
 		webrtcAPI:     api,
-		webrtcConfig:  webrtc.Configuration{ICEServers: iceServers},
+		webrtcConfig:  webrtcCfg,
 		spakeVerifier: spakeRec,
 		globalMem:     mux.NewMemoryBudget(mux.DefaultGlobalMemoryBudget),
 		cookieMgr:     proxy.NewSessionCookieManager(proxy.MaxCookieSessions),

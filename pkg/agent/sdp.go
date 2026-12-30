@@ -16,6 +16,87 @@ import (
 
 const defaultSynthesizedSessionID = "4611731400430051336"
 
+type sdpAttrCollector struct {
+	sessFP     string
+	mediaFP    string
+	ufrag      string
+	pwd        string
+	setup      string
+	mid        string
+	sctpPort   int
+	maxMsgSize int
+}
+
+func (c *sdpAttrCollector) applyFingerprint(raw string, isMedia bool) error {
+	fpHex, matched, err := parseSHA256FingerprintHex(raw)
+	if err != nil || !matched {
+		// Ignore non-sha-256 algorithms (e.g. sha-512) when sha-256 is also present.
+		return err
+	}
+	if isMedia {
+		if c.mediaFP != "" && c.mediaFP != fpHex {
+			return errors.New("multiple conflicting media fingerprints in SDP")
+		}
+		c.mediaFP = fpHex
+		return nil
+	}
+	if c.sessFP != "" && c.sessFP != fpHex {
+		return errors.New("multiple conflicting session fingerprints in SDP")
+	}
+	c.sessFP = fpHex
+	return nil
+}
+
+func (c *sdpAttrCollector) scan(attrs []sdp.Attribute, isMedia bool) error {
+	for _, a := range attrs {
+		switch a.Key {
+		case "fingerprint":
+			if err := c.applyFingerprint(a.Value, isMedia); err != nil {
+				return err
+			}
+		case "ice-ufrag":
+			c.ufrag = strings.TrimSpace(a.Value)
+		case "ice-pwd":
+			c.pwd = strings.TrimSpace(a.Value)
+		case "setup":
+			c.setup = strings.ToLower(strings.TrimSpace(a.Value))
+		case "mid":
+			if isMedia {
+				c.mid = strings.TrimSpace(a.Value)
+			}
+		case "sctp-port":
+			v, err := strconv.Atoi(strings.TrimSpace(a.Value))
+			if err != nil {
+				return fmt.Errorf("invalid sctp-port %q", a.Value)
+			}
+			c.sctpPort = v
+		case "max-message-size":
+			v, err := strconv.Atoi(strings.TrimSpace(a.Value))
+			if err != nil {
+				return fmt.Errorf("invalid max-message-size %q", a.Value)
+			}
+			c.maxMsgSize = v
+		}
+	}
+	return nil
+}
+
+func normalizeSDPMaxMsgSize(raw int) (int, error) {
+	// RFC 8841 §6.1: omitted max-message-size defaults to 65536 (64 KiB);
+	// explicit max-message-size:0 denotes unlimited -> clamp to our safe 256 KiB cap.
+	// Positive values below MinNegotiatedMaxMsgSize (4096) fail closed.
+	if raw == 0 {
+		return 262144, nil
+	}
+	if raw < protocol.MinNegotiatedMaxMsgSize {
+		return 0, fmt.Errorf("max-message-size %d below minimum %d", raw, protocol.MinNegotiatedMaxMsgSize)
+	}
+	if raw > 1073741824 {
+		return 1073741824, nil
+	}
+	return raw, nil
+}
+
 // ExtractSessionDescriptor strictly extracts DataChannel-only RFC 8841 parameters from a
 // locally generated Pion SDP. Supports multi-algorithm fingerprint lines (ignoring non-sha-256)
 // while rejecting multi-section SDPs, conflicting sha-256 fingerprints, or invalid attributes.
@@ -35,103 +116,44 @@ func ExtractSessionDescriptor(rawSDP string, sdpVer uint64) (*signaling.SessionD
 		return nil, fmt.Errorf("expected application media section, got %q", md.MediaName.Media)
 	}
 
-	var sessFP, mediaFP string
-	var ufrag, pwd, setup, mid string
-	sctpPort := 5000
-	maxMsgSize := 65536
-
-	scanAttrs := func(attrs []sdp.Attribute, isMedia bool) error {
-		for _, a := range attrs {
-			switch a.Key {
-			case "fingerprint":
-				fpHex, matched, err := parseSHA256FingerprintHex(a.Value)
-				if err != nil {
-					return err
-				}
-				if !matched {
-					continue // Ignore non-sha-256 algorithms (e.g. sha-512) when sha-256 is also present.
-				}
-				if isMedia {
-					if mediaFP != "" && mediaFP != fpHex {
-						return errors.New("multiple conflicting media fingerprints in SDP")
-					}
-					mediaFP = fpHex
-				} else {
-					if sessFP != "" && sessFP != fpHex {
-						return errors.New("multiple conflicting session fingerprints in SDP")
-					}
-					sessFP = fpHex
-				}
-			case "ice-ufrag":
-				ufrag = strings.TrimSpace(a.Value)
-			case "ice-pwd":
-				pwd = strings.TrimSpace(a.Value)
-			case "setup":
-				setup = strings.ToLower(strings.TrimSpace(a.Value))
-			case "mid":
-				if isMedia {
-					mid = strings.TrimSpace(a.Value)
-				}
-			case "sctp-port":
-				v, err := strconv.Atoi(strings.TrimSpace(a.Value))
-				if err != nil {
-					return fmt.Errorf("invalid sctp-port %q", a.Value)
-				}
-				sctpPort = v
-			case "max-message-size":
-				v, err := strconv.Atoi(strings.TrimSpace(a.Value))
-				if err != nil {
-					return fmt.Errorf("invalid max-message-size %q", a.Value)
-				}
-				maxMsgSize = v
-			}
-		}
-		return nil
-	}
-
-	if err := scanAttrs(sd.Attributes, false); err != nil {
+	col := sdpAttrCollector{sctpPort: 5000, maxMsgSize: 65536}
+	if err := col.scan(sd.Attributes, false); err != nil {
 		return nil, err
 	}
-	if err := scanAttrs(md.Attributes, true); err != nil {
+	if err := col.scan(md.Attributes, true); err != nil {
 		return nil, err
 	}
 
-	if sessFP != "" && mediaFP != "" && sessFP != mediaFP {
+	if col.sessFP != "" && col.mediaFP != "" && col.sessFP != col.mediaFP {
 		return nil, errors.New("conflicting session-level and media-level DTLS fingerprints")
 	}
-	fp := mediaFP
+	fp := col.mediaFP
 	if fp == "" {
-		fp = sessFP
+		fp = col.sessFP
 	}
+	mid := col.mid
 	if mid == "" {
 		mid = "0"
 	}
 	if sdpVer < 2 {
 		sdpVer = 2
 	}
-	// RFC 8841 §6.1: omitted max-message-size defaults to 65536 (64 KiB);
-	// explicit max-message-size:0 denotes unlimited -> clamp to our safe 256 KiB cap.
-	// Positive values below MinNegotiatedMaxMsgSize (4096) fail closed.
-	if maxMsgSize == 0 {
-		maxMsgSize = 262144
-	} else if maxMsgSize < protocol.MinNegotiatedMaxMsgSize {
-		return nil, fmt.Errorf("max-message-size %d below minimum %d", maxMsgSize, protocol.MinNegotiatedMaxMsgSize)
-	}
-	if maxMsgSize > 1073741824 {
-		maxMsgSize = 1073741824
+	maxMsgSize, err := normalizeSDPMaxMsgSize(col.maxMsgSize)
+	if err != nil {
+		return nil, err
 	}
 
 	desc := &signaling.SessionDescriptor{
 		FP:         fp,
-		IceUfrag:   ufrag,
-		IcePwd:     pwd,
-		Setup:      setup,
+		IceUfrag:   col.ufrag,
+		IcePwd:     col.pwd,
+		Setup:      col.setup,
 		Mid:        mid,
-		SCTPPort:   sctpPort,
+		SCTPPort:   col.sctpPort,
 		MaxMsgSize: maxMsgSize,
 		SDPVer:     sdpVer,
 	}
-	isOffer := setup == "actpass"
+	isOffer := col.setup == "actpass"
 	if err := desc.Validate(isOffer); err != nil {
 		return nil, err
 	}

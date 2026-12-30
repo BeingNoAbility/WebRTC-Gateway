@@ -18,7 +18,7 @@ type FlagGroup struct {
 // so no CLI flag can ever silently disappear from `-h` output.
 func PrintGroupedFlagUsage(out io.Writer, header string, fs *flag.FlagSet, groups []FlagGroup) {
 	if header != "" {
-		fmt.Fprintln(out, header)
+		_, _ = fmt.Fprintln(out, header)
 	}
 	printed := make(map[string]bool)
 	printFlag := func(f *flag.Flag) {
@@ -44,7 +44,7 @@ func PrintGroupedFlagUsage(out io.Writer, header string, fs *flag.FlagSet, group
 				line += fmt.Sprintf(" (default %v)", f.DefValue)
 			}
 		}
-		fmt.Fprintln(out, line)
+		_, _ = fmt.Fprintln(out, line)
 	}
 
 	for _, g := range groups {
@@ -57,7 +57,7 @@ func PrintGroupedFlagUsage(out io.Writer, header string, fs *flag.FlagSet, group
 		if len(present) == 0 {
 			continue
 		}
-		fmt.Fprintf(out, "\n%s:\n", g.Title)
+		_, _ = fmt.Fprintf(out, "\n%s:\n", g.Title)
 		for _, f := range present {
 			printFlag(f)
 		}
@@ -70,7 +70,7 @@ func PrintGroupedFlagUsage(out io.Writer, header string, fs *flag.FlagSet, group
 		}
 	})
 	if len(leftover) > 0 {
-		fmt.Fprintln(out, "\nOther:")
+		_, _ = fmt.Fprintln(out, "\nOther:")
 		for _, f := range leftover {
 			printFlag(f)
 		}

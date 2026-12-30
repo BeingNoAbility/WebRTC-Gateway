@@ -56,7 +56,7 @@ func loadIdentityFromFile(cleanPath, origPath string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if runtime.GOOS != "windows" {
 		if fi, serr := f.Stat(); serr == nil && fi.Mode().Perm()&0077 != 0 {
 			slog.Warn("Identity key has overly broad permissions; recommend chmod 0600",

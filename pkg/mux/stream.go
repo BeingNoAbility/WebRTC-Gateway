@@ -176,6 +176,9 @@ func (s *Stream) HasRequestBody() bool {
 
 // ReadResponseHeaders waits for assembled response headers (client helper for tests).
 func (s *Stream) ReadResponseHeaders(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		ctx = s.ctx
+	}
 	select {
 	case <-s.hdrReadyCh:
 		return s.TakeHeadersRaw(), nil
@@ -395,7 +398,7 @@ func (s *Stream) onInboundCredit(delta uint32) {
 	s.signalWindow()
 }
 
-func (s *Stream) onPeerReset(code protocol.ErrorCode) {
+func (s *Stream) onPeerReset() {
 	s.abortLocal(ErrStreamReset)
 }
 
@@ -505,6 +508,9 @@ func (s *Stream) Read(p []byte) (int, error) {
 
 // ReadWSChunk reads the next streaming WebSocket sub-frame (TypeWSText, TypeWSBinary, or TypeWSClose).
 func (s *Stream) ReadWSChunk(ctx context.Context) (WSChunk, error) {
+	if ctx == nil {
+		ctx = s.ctx
+	}
 	for {
 		s.inMu.Lock()
 		if len(s.inQueue) > 0 {
@@ -563,10 +569,13 @@ func (s *Stream) ReadWSChunk(ctx context.Context) (WSChunk, error) {
 // waitSCTPBackpressure waits for lane SCTP buffer to drain below watermark with a strict bounded
 // timeout (DefaultSCTPWriteTimeout = 30s) and immediate wake on s.ctx.Done() (fixes H-4 & M-8).
 func (s *Stream) waitSCTPBackpressure(ctx context.Context) error {
+	if ctx == nil {
+		ctx = s.ctx
+	}
 	if s.ctx.Err() != nil {
 		return ErrStreamClosed
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	s.lane.sendMu.Lock()
@@ -588,7 +597,7 @@ func (s *Stream) waitSCTPBackpressure(ctx context.Context) error {
 		if s.ctx.Err() != nil {
 			return ErrStreamClosed
 		}
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		s.lane.sendMu.Lock()
@@ -614,6 +623,9 @@ func (s *Stream) waitSCTPBackpressure(ctx context.Context) error {
 }
 
 func (s *Stream) acquireSendWindow(ctx context.Context, want int) (int, error) {
+	if ctx == nil {
+		ctx = s.ctx
+	}
 	if want <= 0 {
 		return 0, nil
 	}
@@ -621,7 +633,7 @@ func (s *Stream) acquireSendWindow(ctx context.Context, want int) (int, error) {
 		if s.ctx.Err() != nil {
 			return 0, ErrStreamClosed
 		}
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
 		s.winMu.Lock()
@@ -732,6 +744,9 @@ func (s *Stream) Write(p []byte) (int, error) {
 // WriteWSChunk sends one streaming WebSocket sub-frame (TypeWSText or TypeWSBinary) with pure
 // payload-byte flow control and bounded SCTP backpressure.
 func (s *Stream) WriteWSChunk(ctx context.Context, op uint8, fin bool, payload []byte) error {
+	if ctx == nil {
+		ctx = s.ctx
+	}
 	if (op != protocol.TypeWSText && op != protocol.TypeWSBinary) || !s.isWSMode() {
 		return protocol.ErrInvalidFrameType
 	}

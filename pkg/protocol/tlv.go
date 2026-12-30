@@ -343,22 +343,19 @@ func DecodeRequestHeaders(raw []byte) (*RequestHeaders, error) {
 	if len(raw) > MaxTotalHeadersSize {
 		return nil, ErrTLVTooLarge
 	}
-	pos := 0
 	if len(raw) < 3 {
 		return nil, ErrTLVTruncated
 	}
-	kind := raw[pos]
-	pos++
+	kind := raw[0]
 	if kind != StreamKindHTTP && kind != StreamKindWS {
 		return nil, ErrTLVInvalidKind
 	}
-	fetchCtx := raw[pos]
-	pos++
+	fetchCtx := raw[1]
 	if fetchCtx & ^FetchCtxValidMask != 0 {
 		return nil, ErrTLVInvalidFlags
 	}
-	mLen := int(raw[pos])
-	pos++
+	mLen := int(raw[2])
+	pos := 3
 	if mLen == 0 || mLen > MaxMethodLen || pos+mLen+6 > len(raw) {
 		return nil, ErrTLVInvalidMethod
 	}
