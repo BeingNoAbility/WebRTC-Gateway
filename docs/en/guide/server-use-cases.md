@@ -250,14 +250,15 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ### 6.1 Public VPS Running the Signaling Container Only
 
 ```bash
-# Replace 172.17.0.0/16 with your actual Docker Compose bridge CIDR if using a custom bridge subnet
+# 172.16.0.0/12 covers Docker's default Compose bridge pool; narrow to the exact bridge gateway IP via
+# docker network inspect if untrusted containers share the network, or match custom Docker default-address-pools (10.x/192.168.x)
 cat <<'EOF' > .env
 PORTAL_ORIGIN=https://portal.example.com
 SANDBOX_ORIGIN=https://*.sandbox.example.net
 SIGNAL_URL=wss://portal.example.com/ws
 SIGNAL_SECRET=replace-with-random-cluster-secret
 ACCESS_SECRET=unused-on-server-only-host
-TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16
+TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.16.0.0/12
 EOF
 
 docker compose up -d server

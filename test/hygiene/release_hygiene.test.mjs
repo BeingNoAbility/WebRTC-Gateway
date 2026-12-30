@@ -25,6 +25,7 @@ function createIsolatedFixtureRoot() {
     'CHANGELOG.md',
     'docker-compose.yml',
     'docs/.vitepress/theme/config-generator/generator.mjs',
+    'docs/.vitepress/theme/config-generator/server_proxy_yaml.mjs',
     'README.md',
     'README_en.md',
     'docs/guide/server-use-cases.md',
@@ -1193,4 +1194,126 @@ test('TD-OPS-01: docker-compose profiles isolate server and agent without cross-
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('OA-02: Release hygiene gate allows only standard Docker bridge CIDR literals (172.16.0.0/12 & 172.17.0.0/16) and fails closed on RFC 1918 host IPs & non-allowlisted subnets', () => {
+  const tmpRoot = createIsolatedFixtureRoot();
+  const sampleDoc = path.join(tmpRoot, 'docs', 'docker_proxy_hygiene_check.md');
+  try {
+    // Allowed: ONLY the exact two standard Docker bridge CIDR network literals.
+    const allowedSamples = [
+      'trusted_proxies: "127.0.0.0/8,::1/128,172.16.0.0/12"\n',
+      'TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16\n',
+      'Docker default bridge pool is 172.16.0.0/12. Legacy default bridge is 172.17.0.0/16.\n',
+    ];
+    for (const sample of allowedSamples) {
+      fs.writeFileSync(sampleDoc, sample);
+      const out = runGate([], { HYGIENE_ROOT_DIR: tmpRoot });
+      assert.ok(out.includes('All release hygiene and version parity checks PASSED'));
+    }
+
+    // Forbidden: host IPs, bare network IPs without prefix, non-allowlisted subnets, and malformed suffixes MUST fail closed.
+    const forbiddenSamples = [
+      'gateway: 172.16.0.1\n',
+      'gateway: 172.17.0.1\n',
+      'gateway: 172.18.0.1\n',
+      'gateway: 172.19.0.1\n',
+      'bare_net: 172.16.0.0\n',
+      'wrong_prefix: 172.16.0.0/16\n',
+      'wrong_prefix: 172.17.0.0/12\n',
+      'compose_subnet: 172.18.0.0/16\n',
+      'malformed_suffix: 172.16.0.0/120\n',
+      'malformed_dotted: 172.16.0.0/12.1\n',
+      'malformed_slash: 172.16.0.0/12/24\n',
+      'mixed_allow_and_host: "172.16.0.0/12,172.18.0.1"\n',
+      'lan_10: 10.0.0.1\n',
+      'lan_192: 192.168.1.1\n',
+    ];
+    for (const sample of forbiddenSamples) {
+      fs.writeFileSync(sampleDoc, sample);
+      assert.throws(
+        () => runGate([], { HYGIENE_ROOT_DIR: tmpRoot }),
+        (err) => ((err.stdout || '') + (err.stderr || '')).includes('RFC 1918 private IP'),
+        `expected Fail-Closed RFC 1918 rejection for sample: ${sample.trim()}`
+      );
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('OA-05: release.yml publish-release depends on build-docker alongside verify-release-readiness and build-matrix', () => {
+  const extractJobNeeds = (workflowYaml, jobName) => {
+    const lines = workflowYaml.split(/\r?\n/);
+    let inJobs = false;
+    let inTargetJob = false;
+    let jobIndent = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!inJobs) {
+        if (/^jobs:\s*$/.test(line)) inJobs = true;
+        continue;
+      }
+      if (!line.trim() || line.trim().startsWith('#')) continue;
+      if (/^\S/.test(line)) break;
+      const mJob = /^(\s+)([A-Za-z0-9_-]+):\s*$/.exec(line);
+      if (mJob) {
+        if (jobIndent === null) jobIndent = mJob[1].length;
+        if (mJob[1].length === jobIndent) {
+          if (inTargetJob) break;
+          if (mJob[2] === jobName) inTargetJob = true;
+          continue;
+        }
+      }
+      if (!inTargetJob) continue;
+      const mNeeds = /^(\s+)needs:\s*(.*)$/.exec(line);
+      if (!mNeeds || mNeeds[1].length <= jobIndent) continue;
+      const rest = mNeeds[2].replace(/\s+#.*$/, '').trim();
+      if (rest.startsWith('[') && rest.endsWith(']')) {
+        return rest
+          .slice(1, -1)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      if (rest) return [rest];
+      const items = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const sub = lines[j];
+        if (!sub.trim() || sub.trim().startsWith('#')) continue;
+        const mItem = /^(\s+)-\s+([A-Za-z0-9_-]+)\s*(?:#.*)?$/.exec(sub);
+        if (!mItem || mItem[1].length <= mNeeds[1].length) break;
+        items.push(mItem[2]);
+      }
+      return items;
+    }
+    return [];
+  };
+
+  const releaseYml = fs.readFileSync(path.join(rootDir, '.github', 'workflows', 'release.yml'), 'utf8');
+  const publishNeeds = extractJobNeeds(releaseYml, 'publish-release');
+  assert.ok(
+    publishNeeds.includes('verify-release-readiness'),
+    `publish-release.needs must include verify-release-readiness, got: ${JSON.stringify(publishNeeds)}`
+  );
+  assert.ok(
+    publishNeeds.includes('build-matrix'),
+    `publish-release.needs must include build-matrix, got: ${JSON.stringify(publishNeeds)}`
+  );
+  assert.ok(
+    publishNeeds.includes('build-docker'),
+    `OA-05 regression: publish-release.needs must include build-docker before publishing Docker pull notes, got: ${JSON.stringify(publishNeeds)}`
+  );
+
+  // Negative self-check: removing build-docker from publish-release.needs MUST fail the check.
+  const mutated = releaseYml.replace(
+    /needs:\s*\[\s*verify-release-readiness,\s*build-matrix,\s*build-docker\s*\]/,
+    'needs: [ verify-release-readiness, build-matrix ]'
+  );
+  assert.notEqual(mutated, releaseYml, 'self-check mutation must modify publish-release.needs');
+  assert.equal(
+    extractJobNeeds(mutated, 'publish-release').includes('build-docker'),
+    false,
+    'mutated release.yml without build-docker must fail the publish-release.needs dependency check'
+  );
 });

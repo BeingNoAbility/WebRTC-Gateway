@@ -78,8 +78,10 @@ services:
       - TLS_KEY=${TLS_KEY:-}
       - MAX_IP_CONNS=${MAX_IP_CONNS:-64}
       - MAX_IP_MSGS=${MAX_IP_MSGS:-120}
-      # When fronted by a host reverse proxy over Docker bridge, add the Docker bridge subnet (e.g. 172.17.0.0/16)
-      # or proxy container IP so X-Forwarded-For / CLIENT_IP_HEADER is honored for per-IP rate limiting.
+      # When fronted by a host reverse proxy over Docker Compose bridge, add Docker's default bridge pool
+      # (172.16.0.0/12; narrow to the exact bridge gateway IP via `docker network inspect` if untrusted
+      # containers share the network, or match custom Docker default-address-pools such as 10.x/192.168.x)
+      # so X-Forwarded-For / CLIENT_IP_HEADER is honored for per-IP rate limiting.
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-127.0.0.0/8,::1/128}
       - CLIENT_IP_HEADER=${CLIENT_IP_HEADER:-}
       - LOG_LEVEL=${LOG_LEVEL:-info}

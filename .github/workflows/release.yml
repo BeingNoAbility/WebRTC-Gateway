@@ -344,7 +344,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [ verify-release-readiness, build-matrix ]
+    needs: [ verify-release-readiness, build-matrix, build-docker ]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

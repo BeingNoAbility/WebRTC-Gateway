@@ -6,6 +6,8 @@
  * Zero DOM or Node.js runtime dependencies.
  */
 
+import { renderServerYaml, resolveServerProxyConfig } from './server_proxy_yaml.mjs'
+
 export const DEFAULT_IMAGE_TAG = 'v5.1.0'
 
 const DEFAULT_PAGE_BASE_URL = 'https://beingnoability.github.io/WebRTC-Gateway/guide/config-generator'
@@ -1703,16 +1705,14 @@ export function generateConfigBundle(rawInput = {}) {
   const serverYamlCertPath = serverIsDocker ? '/etc/webrtc-gateway/certs/fullchain.pem' : tlsCertPath
   const serverYamlKeyPath = serverIsDocker ? '/etc/webrtc-gateway/certs/privkey.pem' : tlsKeyPath
 
-  let trustedProxies = ''
-  let clientIpHeader = ''
-  if (!isLocal && scope !== 'agent') {
-    if (input.tlsMode === 'cdn') {
-      trustedProxies = String(input.cdnTrustedProxies || '192.0.2.0/24,198.51.100.0/24').trim()
-      clientIpHeader = String(input.cdnHeader || 'CF-Connecting-IP').trim()
-    } else if ((input.tlsMode === 'nginx' || input.tlsMode === 'caddy') && serverIsDocker) {
-      trustedProxies = '127.0.0.0/8,::1/128,172.17.0.0/16'
-    }
-  }
+  const { trustedProxies, clientIpHeader } = resolveServerProxyConfig({
+    isLocal,
+    scope,
+    tlsMode: input.tlsMode,
+    serverIsDocker,
+    cdnTrustedProxies: input.cdnTrustedProxies,
+    cdnHeader: input.cdnHeader,
+  })
 
   const serverEntries = isLocal
     ? [
@@ -1747,14 +1747,12 @@ export function generateConfigBundle(rawInput = {}) {
         ...(serverLogFormat === 'json' ? [['log_format', 'json']] : []),
       ]
 
-  const serverYaml = [
-    '# WebRTC Gateway Signaling Server configuration',
-    useNodeSecrets
-      ? '# Per-node admission secrets are loaded from node_secrets_file (chmod 0600, never commit to Git).'
-      : '# Pass SIGNAL_SECRET via SIGNAL_SECRET_FILE or environment variable (never store secrets in Git).',
-    buildYamlLines(serverEntries),
-    '',
-  ].join('\n')
+  const serverYaml = renderServerYaml({
+    useNodeSecrets,
+    entries: serverEntries,
+    trustedProxies,
+    yamlQuote,
+  })
 
   const hasServerEnv = !useNodeSecrets
   const serverEnv = hasServerEnv ? `SIGNAL_SECRET=${envValue(signalSecret)}\n` : ''

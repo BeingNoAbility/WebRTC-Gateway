@@ -452,7 +452,7 @@ test('ConfigGenerator: Docker non-root port, Docker Desktop rewrite, and escapin
 
   // Nginx behind Docker includes Docker bridge subnet in trusted_proxies and reverse proxy snippet
   const dockerNginx = generateConfigBundle(withTestSecrets('tier1-dual-domain'))
-  assert.match(dockerNginx.server.yaml, /trusted_proxies: "127\.0\.0\.0\/8,::1\/128,172\.17\.0\.0\/16"/)
+  assert.match(dockerNginx.server.yaml, /trusted_proxies: "127\.0\.0\.0\/8,::1\/128,172\.16\.0\.0\/12"/)
   assert.match(dockerNginx.server.reverseProxyConfig, /proxy_set_header Host \$http_host;/)
   assert.doesNotMatch(dockerNginx.server.reverseProxyConfig, /proxy_set_header Host \$host;/)
 

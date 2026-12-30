@@ -250,14 +250,15 @@ SIGNAL_SECRET_FILE=/etc/webrtc-gateway/signal.secret \
 ### 6.1 公网 VPS 仅启动信令容器
 
 ```bash
-# 若宿主机反代使用自定义 Docker Compose 网桥子网，请将 172.17.0.0/16 替换为实际网桥 CIDR
+# 172.16.0.0/12 覆盖 Docker 默认 Compose 网桥池；若同网桥存在非受信容器，请用 docker network inspect
+# 收窄为精确网桥网关 IP；若定制了 Docker default-address-pools（如 10.x/192.168.x），请改为对应网段
 cat <<'EOF' > .env
 PORTAL_ORIGIN=https://portal.example.com
 SANDBOX_ORIGIN=https://*.sandbox.example.net
 SIGNAL_URL=wss://portal.example.com/ws
 SIGNAL_SECRET=replace-with-random-cluster-secret
 ACCESS_SECRET=unused-on-server-only-host
-TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.17.0.0/16
+TRUSTED_PROXIES=127.0.0.0/8,::1/128,172.16.0.0/12
 EOF
 
 docker compose up -d server
