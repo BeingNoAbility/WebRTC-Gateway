@@ -110,6 +110,47 @@ export function isStreamFrameType(type: number): boolean {
   );
 }
 
+function validateControlJsonMeta(streamId: number, flags: number, payloadLen: number): void {
+  if (streamId !== 0) throw new Error('control JSON frame requires streamId === 0');
+  if ((flags & ~FrameFlag.MORE) !== 0) throw new Error('invalid flags on control JSON frame');
+  if (payloadLen === 0 && (flags & FrameFlag.MORE) !== 0) {
+    throw new Error('non-final 0-byte control JSON chunk is forbidden');
+  }
+}
+
+function validateHeadersMeta(streamId: number, flags: number, payloadLen: number): void {
+  if (streamId === 0) throw new Error('HEADERS requires streamId > 0');
+  if ((flags & ~(FrameFlag.FIN | FrameFlag.MORE)) !== 0) {
+    throw new Error('invalid flags on HEADERS');
+  }
+  if ((flags & (FrameFlag.FIN | FrameFlag.MORE)) === (FrameFlag.FIN | FrameFlag.MORE)) {
+    throw new Error('non-final HEADERS chunk cannot carry FlagFin');
+  }
+  if (payloadLen === 0 && (flags & FrameFlag.MORE) !== 0) {
+    throw new Error('non-final 0-byte HEADERS chunk is forbidden');
+  }
+}
+
+function validateDataMeta(streamId: number, flags: number, payloadLen: number): void {
+  if (streamId === 0) throw new Error('DATA requires streamId > 0');
+  if ((flags & ~FrameFlag.FIN) !== 0) {
+    throw new Error('invalid flags on DATA');
+  }
+  if (payloadLen === 0 && (flags & FrameFlag.FIN) === 0) {
+    throw new Error('non-final 0-byte DATA is forbidden');
+  }
+}
+
+function validateWsDataMeta(streamId: number, flags: number, payloadLen: number): void {
+  if (streamId === 0) throw new Error('WS frame requires streamId > 0');
+  if ((flags & ~FrameFlag.MSG_FIN) !== 0) {
+    throw new Error('invalid flags on WS frame');
+  }
+  if (payloadLen === 0 && (flags & FrameFlag.MSG_FIN) === 0) {
+    throw new Error('non-final 0-byte WS chunk is forbidden');
+  }
+}
+
 export function validateFrameMeta(streamId: number, type: number, flags: number, payloadLen: number): void {
   if (!Number.isInteger(streamId) || streamId < 0 || streamId > 0xffffffff) {
     throw new RangeError(`invalid streamId: ${streamId}`);
@@ -127,11 +168,7 @@ export function validateFrameMeta(streamId: number, type: number, flags: number,
     case FrameType.AUTH_RESULT:
     case FrameType.CAP_REQ:
     case FrameType.CAP_RESP:
-      if (streamId !== 0) throw new Error('control JSON frame requires streamId === 0');
-      if ((flags & ~FrameFlag.MORE) !== 0) throw new Error('invalid flags on control JSON frame');
-      if (payloadLen === 0 && (flags & FrameFlag.MORE) !== 0) {
-        throw new Error('non-final 0-byte control JSON chunk is forbidden');
-      }
+      validateControlJsonMeta(streamId, flags, payloadLen);
       break;
     case FrameType.PING:
     case FrameType.PONG:
@@ -151,35 +188,14 @@ export function validateFrameMeta(streamId: number, type: number, flags: number,
       }
       break;
     case FrameType.HEADERS:
-      if (streamId === 0) throw new Error('HEADERS requires streamId > 0');
-      if ((flags & ~(FrameFlag.FIN | FrameFlag.MORE)) !== 0) {
-        throw new Error('invalid flags on HEADERS');
-      }
-      if ((flags & (FrameFlag.FIN | FrameFlag.MORE)) === (FrameFlag.FIN | FrameFlag.MORE)) {
-        throw new Error('non-final HEADERS chunk cannot carry FlagFin');
-      }
-      if (payloadLen === 0 && (flags & FrameFlag.MORE) !== 0) {
-        throw new Error('non-final 0-byte HEADERS chunk is forbidden');
-      }
+      validateHeadersMeta(streamId, flags, payloadLen);
       break;
     case FrameType.DATA:
-      if (streamId === 0) throw new Error('DATA requires streamId > 0');
-      if ((flags & ~FrameFlag.FIN) !== 0) {
-        throw new Error('invalid flags on DATA');
-      }
-      if (payloadLen === 0 && (flags & FrameFlag.FIN) === 0) {
-        throw new Error('non-final 0-byte DATA is forbidden');
-      }
+      validateDataMeta(streamId, flags, payloadLen);
       break;
     case FrameType.WS_TEXT:
     case FrameType.WS_BINARY:
-      if (streamId === 0) throw new Error('WS frame requires streamId > 0');
-      if ((flags & ~FrameFlag.MSG_FIN) !== 0) {
-        throw new Error('invalid flags on WS frame');
-      }
-      if (payloadLen === 0 && (flags & FrameFlag.MSG_FIN) === 0) {
-        throw new Error('non-final 0-byte WS chunk is forbidden');
-      }
+      validateWsDataMeta(streamId, flags, payloadLen);
       break;
     case FrameType.WS_CLOSE:
       if (streamId === 0 || flags !== FrameFlag.NONE || payloadLen < 2 || payloadLen > MAX_WS_CLOSE_PAYLOAD_BYTES) {
