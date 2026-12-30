@@ -38,7 +38,7 @@ func ExtractSessionDescriptor(rawSDP string, sdpVer uint64) (*signaling.SessionD
 	var sessFP, mediaFP string
 	var ufrag, pwd, setup, mid string
 	sctpPort := 5000
-	maxMsgSize := 262144
+	maxMsgSize := 65536
 
 	scanAttrs := func(attrs []sdp.Attribute, isMedia bool) error {
 		for _, a := range attrs {
@@ -109,7 +109,8 @@ func ExtractSessionDescriptor(rawSDP string, sdpVer uint64) (*signaling.SessionD
 	if sdpVer < 2 {
 		sdpVer = 2
 	}
-	// RFC 8841 §6.6: max-message-size:0 denotes unlimited -> clamp to our safe 256 KiB cap.
+	// RFC 8841 §6.1: omitted max-message-size defaults to 65536 (64 KiB);
+	// explicit max-message-size:0 denotes unlimited -> clamp to our safe 256 KiB cap.
 	// Positive values below MinNegotiatedMaxMsgSize (4096) fail closed.
 	if maxMsgSize == 0 {
 		maxMsgSize = 262144

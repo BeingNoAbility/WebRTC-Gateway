@@ -243,13 +243,7 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 	sess.mux = m
 	sess.mu.Unlock()
 
-	ctrlDC.OnMessage(func(dm webrtc.DataChannelMessage) {
-		a.metrics.RxBytesTotal.Add(uint64(len(dm.Data)))
-		m.HandleControlMessage(dm.Data)
-	})
-	ctrlDC.OnOpen(func() {
-		a.onControlChannelOpen(sess, pc, m)
-	})
+	a.attachControlChannelHandlers(sess, pc, m, ctrlDC)
 
 	var emittedCands atomic.Int32
 	var droppedMDNSHosts atomic.Int32
@@ -390,6 +384,19 @@ func (a *Agent) completeOffer(msg signaling.OfferRelayDTO, offerSDP string, sess
 
 	a.completeOfferAndDrainCandidates(sess)
 	go a.serveMuxStreams(sess, m)
+}
+
+func (a *Agent) attachControlChannelHandlers(sess *VisitorSession, pc *webrtc.PeerConnection, m *mux.Mux, ctrlDC *webrtc.DataChannel) {
+	ctrlDC.OnMessage(func(dm webrtc.DataChannelMessage) {
+		a.metrics.RxBytesTotal.Add(uint64(len(dm.Data)))
+		m.HandleControlMessage(dm.Data)
+	})
+	ctrlDC.OnOpen(func() {
+		a.onControlChannelOpen(sess, pc, m)
+	})
+	ctrlDC.OnClose(func() {
+		go a.closeSession(sess)
+	})
 }
 
 func (a *Agent) onControlChannelOpen(sess *VisitorSession, pc *webrtc.PeerConnection, m *mux.Mux) {

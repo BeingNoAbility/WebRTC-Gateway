@@ -17,7 +17,7 @@ import {
   type Frame,
 } from '../../protocol/frame';
 import { PoolMux, type DataChannelLike } from '../../protocol/mux';
-import { base64UrlDecode, randomBase64Url } from '../../shared/crypto';
+import { base64UrlDecode, isSmallOrderEd25519PublicKey, randomBase64Url } from '../../shared/crypto';
 import { verifyPinnedOrTofuKey, type KeyVerifyResult } from '../../shared/identity';
 import {
   extractSessionDescriptor,
@@ -192,10 +192,17 @@ export class PeerSession {
     this.joinedAgentPk = '';
 
     // Fail-Closed fast-fail BEFORE opening signaling or prompting for Owner password:
-    // if `relayOnly` was persisted across a full reload while the RAM-only TURN password was cleared,
-    // immediately surface an actionable error without stranding the non-dismissible auth modal.
+    // if `relayOnly` was persisted across a full reload while the RAM-only TURN password was cleared
+    // (or if a legacy persisted TURN URI is invalid), immediately surface an actionable error without
+    // falling back to default STUN or stranding the non-dismissible auth modal.
     if (this.icePrefs.relayOnly && buildIceServers(this.icePrefs).length === 0) {
-      const reason = 'TURN Relay Only requires re-entering the TURN password in ICE Settings';
+      const hasTurnCreds =
+        this.icePrefs.turnUrl.trim().length > 0 &&
+        this.icePrefs.turnUser.trim().length > 0 &&
+        this.icePrefs.turnPass.trim().length > 0;
+      const reason = hasTurnCreds
+        ? 'TURN Relay Only requires a valid TURN URI in ICE Settings'
+        : 'TURN Relay Only requires re-entering the TURN password in ICE Settings';
       this.callbacks.onLog(`[Tunnel] ${reason}`);
       this.callbacks.onStatus('error', reason);
       return;
@@ -320,8 +327,8 @@ export class PeerSession {
       if (agentPk) {
         this.joinedAgentPk = agentPk;
         const pkBytes = base64UrlDecode(agentPk);
-        if (pkBytes.byteLength !== 32) {
-          throw new Error('Invalid agent_pk length from signaling');
+        if (pkBytes.byteLength !== 32 || isSmallOrderEd25519PublicKey(pkBytes)) {
+          throw new Error('Invalid agent_pk from signaling');
         }
         const preCheck = await verifyPinnedOrTofuKey(
           this.portalOrigin,
@@ -503,7 +510,13 @@ export class PeerSession {
 
     const iceServers = buildIceServers(this.icePrefs);
     if (this.icePrefs.relayOnly && iceServers.length === 0) {
-      const reason = 'TURN Relay Only requires re-entering the TURN password in ICE Settings';
+      const hasTurnCreds =
+        this.icePrefs.turnUrl.trim().length > 0 &&
+        this.icePrefs.turnUser.trim().length > 0 &&
+        this.icePrefs.turnPass.trim().length > 0;
+      const reason = hasTurnCreds
+        ? 'TURN Relay Only requires a valid TURN URI in ICE Settings'
+        : 'TURN Relay Only requires re-entering the TURN password in ICE Settings';
       this.callbacks.onLog(`[Tunnel] ${reason}`);
       this.cancelSilentReconnect();
       this.closeSignaling();
@@ -519,7 +532,19 @@ export class PeerSession {
       iceServers,
       iceTransportPolicy: this.icePrefs.relayOnly ? 'relay' : 'all',
     };
-    const pc = new RTCPeerConnection(rtcConfig);
+    let pc: RTCPeerConnection;
+    try {
+      pc = new RTCPeerConnection(rtcConfig);
+    } catch (err) {
+      // Fail-Closed: never silently fall back to default STUN (especially when relayOnly === true).
+      const detail = err instanceof Error && err.message ? err.message : String(err);
+      const reason = `Failed to initialize WebRTC ICE/TURN configuration (${detail}) — check ICE Settings`;
+      this.callbacks.onLog(`[Tunnel] ${reason}`);
+      this.cancelSilentReconnect();
+      this.closeSignaling();
+      this.callbacks.onStatus('error', reason);
+      return;
+    }
     this.pc = pc;
 
     const watchdogMs = this.everAuthenticated

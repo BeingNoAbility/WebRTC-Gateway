@@ -188,8 +188,8 @@ func (b *SignalBroker) loadBoundKeysFromPathLocked(filePath string) error {
 		if !ok {
 			continue
 		}
-		pkBytes, err := base64.RawURLEncoding.DecodeString(entry.PK)
-		if err != nil || len(pkBytes) != ed25519.PublicKeySize {
+		pkBytes, err := DecodeStrictBase64URL(entry.PK)
+		if err != nil || len(pkBytes) != ed25519.PublicKeySize || IsSmallOrderEd25519PublicKey(pkBytes) {
 			continue
 		}
 		lastOff := now
@@ -270,6 +270,9 @@ func (b *SignalBroker) RegisterAgent(sess *Session, pk ed25519.PublicKey, requir
 // RegisterAgentWithOptions registers an authenticated Agent with an optional Cross-Origin
 // Isolation preference advertised to Portal before visitor authentication.
 func (b *SignalBroker) RegisterAgentWithOptions(sess *Session, pk ed25519.PublicKey, requireVisitorAuth, crossOriginIsolated, allowForceRekey bool) error {
+	if len(pk) != ed25519.PublicKeySize || IsSmallOrderEd25519PublicKey(pk) {
+		return errors.New("signaling: invalid ed25519 public key")
+	}
 	now := time.Now()
 	b.mu.Lock()
 	if b.closed {

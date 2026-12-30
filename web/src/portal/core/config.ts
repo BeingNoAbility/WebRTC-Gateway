@@ -1,5 +1,5 @@
 /**
- * Portal Configuration, Hash Parsing, Secret Scrubbing, and RFC 7065 ICE Validation
+ * Portal Configuration, Hash Parsing, Secret Scrubbing, and RFC 7064/7065 ICE Validation
  * - Connects strictly to same-origin signaling (`location.origin`).
  * - Scrubs `cap=` from `location.hash` via `history.replaceState` immediately after parsing.
  * - Decodes percent-encoded parameter names before redacting sensitive values in logs.
@@ -36,26 +36,96 @@ export interface IcePreferences {
 const ICE_PREFS_STORAGE_KEY = 'p2p_gw_ice_prefs';
 const LANG_STORAGE_KEY = 'p2p_gw_lang';
 
-const RFC7065_ICE_URI_RE =
-  /^(stuns?|turns?):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?(?:\?transport=(udp|tcp))?$/i;
+const ASCII_CTL_RE = /[\x00-\x1f\x7f]/;
+const RFC7064_STUN_URI_RE = /^(stuns?):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?$/i;
+const RFC7065_TURN_URI_RE = /^(turns?):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?(?:\?transport=(udp|tcp))?$/i;
 
-export function validateIceServerUrl(raw: string): { ok: boolean; normalized: string; error?: string } {
-  const s = raw.trim();
-  if (!s) return { ok: false, normalized: '', error: 'empty ICE URI' };
-  if (s.includes('://')) {
-    return { ok: false, normalized: '', error: 'RFC 7065 STUN/TURN URI must not contain "://"' };
+function isValidIPv6Literal(raw: string): boolean {
+  const s = raw.toLowerCase();
+  if (!s || !s.includes(':') || !/^[0-9a-f:]+$/.test(s) || s.includes(':::')) {
+    return false;
   }
-  const m = RFC7065_ICE_URI_RE.exec(s);
-  if (!m) {
-    return { ok: false, normalized: '', error: `invalid STUN/TURN URI: ${s}` };
+  const halves = s.split('::');
+  if (halves.length > 2) return false;
+  const parseGroups = (side: string): number => {
+    if (!side) return 0;
+    const parts = side.split(':');
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return -1;
+    }
+    return parts.length;
+  };
+  if (halves.length === 1) {
+    return parseGroups(halves[0]) === 8;
   }
-  if (m[3]) {
-    const port = Number(m[3]);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return { ok: false, normalized: '', error: `invalid ICE port: ${m[3]}` };
+  const left = parseGroups(halves[0]);
+  const right = parseGroups(halves[1]);
+  return left >= 0 && right >= 0 && left + right < 8;
+}
+
+function isValidIceHost(host: string): boolean {
+  if (!host || host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+    return false;
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    return isValidIPv6Literal(host.slice(1, -1));
+  }
+  if (host.includes('[') || host.includes(']')) {
+    return false;
+  }
+  for (const label of host.split('.')) {
+    if (!label || !/^[A-Za-z0-9-]+$/.test(label)) {
+      return false;
     }
   }
-  return { ok: true, normalized: s };
+  return true;
+}
+
+function isValidIcePort(portStr: string): boolean {
+  if (!/^[1-9]\d{0,4}$/.test(portStr)) return false;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+export function validateIceServerUrl(
+  raw: string,
+  expectedKind?: 'stun' | 'turn'
+): { ok: boolean; normalized: string; error?: string } {
+  if (ASCII_CTL_RE.test(raw)) {
+    return { ok: false, normalized: '', error: 'ICE URI contains forbidden control characters' };
+  }
+  const s = raw.trim();
+  if (!s) return { ok: false, normalized: '', error: 'empty ICE URI' };
+  if (s.includes('//')) {
+    const rfc = /^stuns?:/i.test(s) ? 'RFC 7064 STUN' : 'RFC 7065 TURN';
+    return { ok: false, normalized: '', error: `${rfc} URI must not contain "//"` };
+  }
+  const isStunScheme = /^stuns?:/i.test(s);
+  const isTurnScheme = /^turns?:/i.test(s);
+  if (expectedKind === 'stun' && !isStunScheme) {
+    return { ok: false, normalized: '', error: `invalid STUN URI: ${s}` };
+  }
+  if (expectedKind === 'turn' && !isTurnScheme) {
+    return { ok: false, normalized: '', error: `invalid TURN URI: ${s}` };
+  }
+  const m = isStunScheme
+    ? RFC7064_STUN_URI_RE.exec(s)
+    : isTurnScheme
+      ? RFC7065_TURN_URI_RE.exec(s)
+      : null;
+  if (!m) {
+    if (isStunScheme && s.includes('?')) {
+      return { ok: false, normalized: '', error: `RFC 7064 STUN URI must not contain query parameters: ${s}` };
+    }
+    return { ok: false, normalized: '', error: `invalid STUN/TURN URI: ${s}` };
+  }
+  if (!isValidIceHost(m[2])) {
+    return { ok: false, normalized: '', error: `invalid ICE host: ${m[2]}` };
+  }
+  if (m[3] && !isValidIcePort(m[3])) {
+    return { ok: false, normalized: '', error: `invalid ICE port: ${m[3]}` };
+  }
+  return { ok: true, normalized: s.toLowerCase() };
 }
 
 export type IcePrefsValidationErrorKey =
@@ -71,17 +141,17 @@ export interface IcePrefsValidationResult {
 
 /**
  * Strictly validates user-submitted ICE / TURN preferences Fail-Closed:
- * - Every STUN entry must be a valid RFC 7065 `stun:` / `stuns:` URI (no empty trailing commas).
- * - A TURN URI MUST include both non-empty username and non-whitespace password; orphan credentials
- *   without a TURN URI are likewise rejected instead of being silently dropped.
+ * - Every STUN entry must be a valid RFC 7064 `stun:` / `stuns:` URI (no query params or empty trailing commas).
+ * - A TURN URI must be a valid RFC 7065 `turn:` / `turns:` URI and MUST include both non-empty username
+ *   and non-whitespace password; orphan credentials without a TURN URI are likewise rejected.
  * - `relayOnly` requires a valid TURN URI together with both username and password.
  */
 export function validateIcePreferences(prefs: IcePreferences): IcePrefsValidationResult {
   const rawStun = prefs.customStun.trim();
   if (rawStun) {
     for (const item of rawStun.split(',')) {
-      const check = validateIceServerUrl(item);
-      if (!check.ok || !/^stuns?:/i.test(check.normalized)) {
+      const check = validateIceServerUrl(item, 'stun');
+      if (!check.ok) {
         return { ok: false, error: check.error || `Invalid STUN URI: ${item}` };
       }
     }
@@ -92,8 +162,8 @@ export function validateIcePreferences(prefs: IcePreferences): IcePrefsValidatio
   const hasPass = prefs.turnPass.trim().length > 0;
 
   if (rawTurn) {
-    const check = validateIceServerUrl(rawTurn);
-    if (!check.ok || !/^turns?:/i.test(check.normalized)) {
+    const check = validateIceServerUrl(rawTurn, 'turn');
+    if (!check.ok) {
       return { ok: false, error: check.error || `Invalid TURN URI: ${rawTurn}` };
     }
     if (!rawUser || !hasPass) {
@@ -129,8 +199,8 @@ export function buildIceServers(prefs: IcePreferences): RTCIceServer[] {
     const stunList: string[] = [];
     if (prefs.customStun.trim()) {
       for (const part of prefs.customStun.split(',')) {
-        const check = validateIceServerUrl(part);
-        if (check.ok && /^stuns?:/i.test(check.normalized)) {
+        const check = validateIceServerUrl(part, 'stun');
+        if (check.ok) {
           stunList.push(check.normalized);
         }
       }
@@ -142,8 +212,8 @@ export function buildIceServers(prefs: IcePreferences): RTCIceServer[] {
   }
 
   if (prefs.turnUrl.trim() && prefs.turnUser.trim() && prefs.turnPass.trim()) {
-    const check = validateIceServerUrl(prefs.turnUrl);
-    if (check.ok && /^turns?:/i.test(check.normalized)) {
+    const check = validateIceServerUrl(prefs.turnUrl, 'turn');
+    if (check.ok) {
       // P1-6 (G29): Only emit a TURN entry when BOTH username and credential are present;
       // browsers throw InvalidAccessError in new RTCPeerConnection() if TURN credentials are missing
       // (e.g. after reload when in-memory turnPass is intentionally cleared).

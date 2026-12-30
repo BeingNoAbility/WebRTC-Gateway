@@ -108,7 +108,7 @@ export function extractSessionDescriptor(rawSdp: string, sdpVer = 2): SessionDes
   let setup = '';
   let mid = '';
   let sctpPort = 5000;
-  let maxMsgSize = 262144;
+  let maxMsgSize = 65536;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -182,7 +182,8 @@ export function extractSessionDescriptor(rawSdp: string, sdpVer = 2): SessionDes
   }
   const fp = mediaFP || sessFP;
   if (!mid) mid = '0';
-  // RFC 8841 §6.6: max-message-size:0 denotes unlimited -> normalize to 262144;
+  // RFC 8841 §6.1: omitted max-message-size defaults to 65536 (64 KiB);
+  // explicit max-message-size:0 denotes unlimited -> normalize to 262144;
   // positive values below MIN_NEGOTIATED_MAX_MSG_SIZE (4096) fail closed.
   let normalizedMMS: number;
   if (maxMsgSize === 0) {

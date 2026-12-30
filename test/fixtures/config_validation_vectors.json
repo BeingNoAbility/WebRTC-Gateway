@@ -76,24 +76,80 @@
       "del\u007fpass"
     ]
   },
+  "stun_url": {
+    "valid": [
+      "stun:stun.cloudflare.com:3478",
+      "stuns:stun.example.com:5349",
+      "stun:stun.example.com",
+      "STUN:STUN.EXAMPLE.COM:3478",
+      "stuns:[2001:DB8::1]:5349",
+      "stun:[::1]:3478",
+      "stun:198.51.100.10:3478"
+    ],
+    "invalid": [
+      "http://stun.example.com:3478",
+      "stun://stun.example.com:3478",
+      "stuns://stun.example.com:5349",
+      "stun:stun.cloudflare.com:3478?transport=udp",
+      "stuns:stun.example.com:5349?transport=tcp",
+      "stun:stun.example.com?transport=udp",
+      "stun:stun.example.com:3478?foo=bar",
+      "turn:turn.example.com:3478",
+      "turns:turn.example.com:5349?transport=tcp",
+      "stun:stun.example.com:0",
+      "stun:stun.example.com:03478",
+      "stun:stun.example.com:65536",
+      "stun:stun.example.com:70000",
+      "stun:stun.example.com:",
+      "stun:[::::]:3478",
+      "stun:[2001:db8::1::2]:3478",
+      "stun:[12345::1]:3478",
+      "stun:[invalid-v6]:3478",
+      "stun:[deadbeef]:3478",
+      "stun:.example.com:3478",
+      "stun:example.com.:3478",
+      "stun:..:3478",
+      "stun:.:3478",
+      "stun:a..b.example.com:3478",
+      "stun:user@stun.example.com:3478",
+      "stun:stun.example.com/path",
+      "stun:bad host.example.com:3478"
+    ]
+  },
   "turn_url": {
     "valid": [
       "turn:turn.example.com:3478?transport=udp",
       "turns:turn.example.com:5349?transport=tcp",
       "turn:turn.example.com",
-      "turns:[2001:db8::1]:5349?transport=tcp"
+      "turns:[2001:db8::1]:5349?transport=tcp",
+      "TURN:Turn.Example.Com:3478?TRANSPORT=UDP",
+      "turn:turn.example.com:3478?transport=UDP",
+      "turns:[2001:DB8::1]:5349?TRANSPORT=TCP"
     ],
     "invalid": [
       "http://turn.example.com:3478",
       "turn://turn.example.com:3478",
+      "turns://turn.example.com:5349",
+      "stun:stun.example.com:3478",
       "turn:turn.example.com:0",
       "turn:turn.example.com:03478",
+      "turn:turn.example.com:65536",
       "turn:turn.example.com:70000",
+      "turn:turn.example.com:",
       "turn:turn.example.com:3478?transport=sctp",
+      "turn:turn.example.com:3478?foo=bar",
+      "turn:[::::]:3478",
+      "turn:[2001:db8::1::2]:3478",
+      "turn:[12345::1]:3478",
+      "turn:[deadbeef]:3478",
       "turn:.leading.example:3478",
       "turn:trailing.example.:3478",
       "turn:..double.example:3478",
-      "turn:.:3478"
+      "turn:..:3478",
+      "turn:a..b.example:3478",
+      "turn:.:3478",
+      "turn:user@turn.example.com:3478",
+      "turn:turn.example.com/path"
     ]
   },
   "proxy_url": {
