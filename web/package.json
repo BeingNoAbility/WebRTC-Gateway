@@ -5,7 +5,7 @@
   "description": "Zero-Client WebRTC P2P Gateway Web Portal & Service Worker",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
-    "lint": "oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.json --ignore-pattern 'src/sw/**' src && oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.sw.json src/sw src/shared src/protocol/tlv.ts && oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.worker.json src/patch/worker_esm_patch.ts src/patch/worker_fetch_patch.ts src/shared/url_rewrite.ts src/shared/upload_progress.ts",
+    "lint": "oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.json --ignore-pattern 'src/sw/**' src && oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.sw.json src/sw src/shared src/protocol/tlv.ts && oxlint --type-aware -c .oxlintrc.json --tsconfig tsconfig.worker.json src/patch/eventsource_patch.ts src/patch/worker_esm_patch.ts src/patch/worker_fetch_patch.ts src/patch/xhr_patch.ts src/patch/xhr_upload_progress.ts src/shared/http_headers.ts src/shared/upload_progress.ts src/shared/url_rewrite.ts",
     "build": "npm run typecheck && node esbuild.config.mjs",
     "watch": "node esbuild.config.mjs --watch",
     "test": "node --test ../test/web/*.test.mjs",

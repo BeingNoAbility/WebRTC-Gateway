@@ -329,6 +329,147 @@ function stripInheritedNestedEsmMarker(
   return isNonHttpBase || rel.startsWith('//') ? `${parsed.origin}${rel}` : rel;
 }
 
+function isSameOriginWorkerUrl(nextUrl: string, baseHref: string, curOrigin: string): boolean {
+  if (!curOrigin) return false;
+  try {
+    const parsed = new URL(nextUrl, baseHref);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.origin === curOrigin
+    );
+  } catch {
+    return false;
+  }
+}
+
+function mergeWorkerFetchInit(
+  init: RequestInit | undefined,
+  baseHeaders: HeadersInit | undefined,
+  extraHeaders: Record<string, string> | undefined,
+  stripCallerBodyLen: boolean,
+  dropKeepalive: boolean
+): RequestInit {
+  const nextInit: RequestInit = { ...init };
+  if (dropKeepalive) nextInit.keepalive = false;
+  if (extraHeaders || stripCallerBodyLen) {
+    const headers = new Headers(baseHeaders);
+    if (extraHeaders) {
+      headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
+    } else {
+      headers.delete(BODY_LENGTH_HEADER);
+    }
+    nextInit.headers = headers;
+  }
+  return nextInit;
+}
+
+function dispatchPatchedWorkerFetch(
+  origFetch: typeof globalThis.fetch,
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  isReq: boolean,
+  nextUrl: string,
+  baseHref: string,
+  extraHeaders: Record<string, string> | undefined,
+  stripCallerBodyLen: boolean,
+  dropKeepalive: boolean,
+  forceGeckoBodyMaterialize: boolean | undefined
+): Promise<Response> {
+  const needsInitOverride = Boolean(extraHeaders || stripCallerBodyLen || dropKeepalive);
+  if (!isReq) {
+    if (!needsInitOverride) return origFetch(nextUrl, init);
+    return origFetch(
+      nextUrl,
+      mergeWorkerFetchInit(init, init?.headers, extraHeaders, stripCallerBodyLen, dropKeepalive)
+    );
+  }
+  const reqInput = input as Request;
+  if (isSameCanonicalRequestUrl(nextUrl, reqInput.url, baseHref)) {
+    if (!needsInitOverride) return origFetch(reqInput, init);
+    return origFetch(
+      reqInput,
+      mergeWorkerFetchInit(
+        init,
+        init?.headers ?? reqInput.headers,
+        extraHeaders,
+        stripCallerBodyLen,
+        dropKeepalive
+      )
+    );
+  }
+  const rebuilt = rebuildPatchedRequest(
+    nextUrl,
+    reqInput,
+    init,
+    extraHeaders,
+    dropKeepalive,
+    Request,
+    forceGeckoBodyMaterialize
+  );
+  return rebuilt instanceof Promise ? rebuilt.then((req) => origFetch(req)) : origFetch(rebuilt);
+}
+
+function installNestedWorkerCtorPatch(cfg: WorkerFetchPatchConfig): void {
+  // Wrap nested `new Worker(url, opts)` inside Worker scopes (where `navigator.serviceWorker`
+  // does not exist): rewrite `backendOrigin`, tag same-origin `{ type: 'module' }` spawns with
+  // `__p2p_gw_esm=1` strictly before `#hash` (stripped by SW strictly on `destination === 'worker'`),
+  // and strip any inherited `__p2p_gw_esm=1` when spawning a nested Classic Worker.
+  if (typeof globalThis.Worker !== 'function') return;
+  const OrigWorker = globalThis.Worker;
+  const PatchedWorker = function (
+    this: unknown,
+    scriptURL: string | URL,
+    workerOpts?: WorkerOptions
+  ): Worker {
+    if (!new.target) {
+      throw new TypeError(
+        "Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+      );
+    }
+    if (arguments.length === 0) {
+      return Reflect.construct(OrigWorker, [], new.target) as Worker;
+    }
+    const raw = String(scriptURL);
+    const ctx = makeWorkerRewriteCtx(cfg);
+    const effectiveBase = ctx.baseHref || (ctx.currentOrigin ? `${ctx.currentOrigin}/` : '');
+    const hasCredentials = hasUrlCredentials(raw, effectiveBase);
+    let finalUrl = raw;
+    if (!hasCredentials) {
+      finalUrl = rewriteBackendUrl(raw, ctx);
+      if (workerOpts && typeof workerOpts === 'object' && workerOpts.type === 'module') {
+        finalUrl = appendNestedModuleWorkerMarker(finalUrl, effectiveBase, ctx.currentOrigin);
+      } else {
+        finalUrl = stripInheritedNestedEsmMarker(finalUrl, effectiveBase, ctx.currentOrigin);
+      }
+    }
+    const nextArg = finalUrl !== raw ? finalUrl : scriptURL;
+    return Reflect.construct(
+      OrigWorker,
+      arguments.length < 2 ? [nextArg] : [nextArg, workerOpts],
+      new.target
+    ) as Worker;
+  } as unknown as typeof Worker;
+  PatchedWorker.prototype = OrigWorker.prototype;
+  try {
+    Object.setPrototypeOf(PatchedWorker, OrigWorker);
+  } catch {
+    // ignore
+  }
+  try {
+    Object.defineProperty(globalThis, 'Worker', {
+      configurable: true,
+      writable: true,
+      value: PatchedWorker,
+    });
+  } catch {
+    try {
+      globalThis.Worker = PatchedWorker;
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function installWorkerFetchPatch(
   cfg: WorkerFetchPatchConfig,
   opts: { stripSameOriginKeepalive?: boolean; forceGeckoBodyMaterialize?: boolean } = {}
@@ -343,16 +484,7 @@ export function installWorkerFetchPatch(
       const nextUrl = rewriteBackendUrl(rawUrl, ctx);
       const curOrigin = ctx.currentOrigin;
       const baseHref = ctx.baseHref || (curOrigin ? `${curOrigin}/` : '');
-      let isSameOrigin = false;
-      try {
-        const parsed = new URL(nextUrl, baseHref);
-        isSameOrigin =
-          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-          Boolean(curOrigin) &&
-          parsed.origin === curOrigin;
-      } catch {
-        isSameOrigin = false;
-      }
+      const isSameOrigin = isSameOriginWorkerUrl(nextUrl, baseHref, curOrigin);
       const method = init?.method ?? (isReq ? input.method : 'GET');
       const exactBodyLen = isSameOrigin ? computeExactFetchBodyLength(method, init) : null;
       const extraHeaders =
@@ -364,112 +496,22 @@ export function installWorkerFetchPatch(
       const wantsKeepalive = Boolean(init?.keepalive ?? (isReq ? input.keepalive : false));
       const dropKeepalive = isSameOrigin && stripKeepaliveOnSameOrigin && wantsKeepalive;
 
-      if (!isReq) {
-        if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
-          return origFetch(nextUrl, init);
-        }
-        const nextInit: RequestInit = { ...init };
-        if (dropKeepalive) nextInit.keepalive = false;
-        if (extraHeaders || stripCallerBodyLen) {
-          const headers = new Headers(init?.headers);
-          if (extraHeaders) {
-            headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
-          } else {
-            headers.delete(BODY_LENGTH_HEADER);
-          }
-          nextInit.headers = headers;
-        }
-        return origFetch(nextUrl, nextInit);
-      }
-      if (isSameCanonicalRequestUrl(nextUrl, input.url, baseHref)) {
-        if (!extraHeaders && !stripCallerBodyLen && !dropKeepalive) {
-          return origFetch(input, init);
-        }
-        const nextInit: RequestInit = { ...init };
-        if (dropKeepalive) nextInit.keepalive = false;
-        if (extraHeaders || stripCallerBodyLen) {
-          const headers = new Headers(init?.headers ?? input.headers);
-          if (extraHeaders) {
-            headers.set(BODY_LENGTH_HEADER, extraHeaders[BODY_LENGTH_HEADER]);
-          } else {
-            headers.delete(BODY_LENGTH_HEADER);
-          }
-          nextInit.headers = headers;
-        }
-        return origFetch(input, nextInit);
-      }
-      const rebuilt = rebuildPatchedRequest(
-        nextUrl,
+      return dispatchPatchedWorkerFetch(
+        origFetch,
         input,
         init,
+        isReq,
+        nextUrl,
+        baseHref,
         extraHeaders,
+        stripCallerBodyLen,
         dropKeepalive,
-        Request,
         opts.forceGeckoBodyMaterialize
       );
-      return rebuilt instanceof Promise ? rebuilt.then((req) => origFetch(req)) : origFetch(rebuilt);
     } catch (err) {
       return Promise.reject(err);
     }
   };
 
-  // Wrap nested `new Worker(url, opts)` inside Worker scopes (where `navigator.serviceWorker`
-  // does not exist): rewrite `backendOrigin`, tag same-origin `{ type: 'module' }` spawns with
-  // `__p2p_gw_esm=1` strictly before `#hash` (stripped by SW strictly on `destination === 'worker'`),
-  // and strip any inherited `__p2p_gw_esm=1` when spawning a nested Classic Worker.
-  if (typeof globalThis.Worker === 'function') {
-    const OrigWorker = globalThis.Worker;
-    const PatchedWorker = function (
-      this: unknown,
-      scriptURL: string | URL,
-      workerOpts?: WorkerOptions
-    ): Worker {
-      if (!new.target) {
-        throw new TypeError(
-          "Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
-        );
-      }
-      if (arguments.length === 0) {
-        return Reflect.construct(OrigWorker, [], new.target) as Worker;
-      }
-      const raw = String(scriptURL);
-      const ctx = makeWorkerRewriteCtx(cfg);
-      const effectiveBase = ctx.baseHref || (ctx.currentOrigin ? `${ctx.currentOrigin}/` : '');
-      const hasCredentials = hasUrlCredentials(raw, effectiveBase);
-      let finalUrl = raw;
-      if (!hasCredentials) {
-        finalUrl = rewriteBackendUrl(raw, ctx);
-        if (workerOpts && typeof workerOpts === 'object' && workerOpts.type === 'module') {
-          finalUrl = appendNestedModuleWorkerMarker(finalUrl, effectiveBase, ctx.currentOrigin);
-        } else {
-          finalUrl = stripInheritedNestedEsmMarker(finalUrl, effectiveBase, ctx.currentOrigin);
-        }
-      }
-      const nextArg = finalUrl !== raw ? finalUrl : scriptURL;
-      return Reflect.construct(
-        OrigWorker,
-        arguments.length < 2 ? [nextArg] : [nextArg, workerOpts],
-        new.target
-      ) as Worker;
-    } as unknown as typeof Worker;
-    PatchedWorker.prototype = OrigWorker.prototype;
-    try {
-      Object.setPrototypeOf(PatchedWorker, OrigWorker);
-    } catch {
-      // ignore
-    }
-    try {
-      Object.defineProperty(globalThis, 'Worker', {
-        configurable: true,
-        writable: true,
-        value: PatchedWorker,
-      });
-    } catch {
-      try {
-        globalThis.Worker = PatchedWorker;
-      } catch {
-        // ignore
-      }
-    }
-  }
+  installNestedWorkerCtorPatch(cfg);
 }

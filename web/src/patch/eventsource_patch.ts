@@ -1,5 +1,5 @@
 /**
- * WHATWG HTML §9.2 EventSource Compatibility Wrapper (Fetch-backed)
+ * WHATWG HTML §9.2 EventSource Compatibility Wrapper (Fetch-backed, WebWorker-safe)
  * - Works around Chromium's Service Worker platform bug where `EventSource` automatic
  *   reconnections drop the `Last-Event-ID` header before `FetchEvent` dispatch.
  * - Rewrites explicit `backendOrigin` SSE URLs to the sandbox origin and delegates
@@ -9,7 +9,6 @@
 
 import { GATEWAY_INTERNAL_HEADERS } from '../shared/http_headers';
 import { rewriteBackendUrl } from '../shared/url_rewrite';
-import type { RuntimePatchConfig } from './types';
 
 const DEFAULT_RECONNECT_MS = 3_000;
 const MAX_RECONNECT_MS = 86_400_000;
@@ -18,6 +17,19 @@ const TUNNEL_UNAVAILABLE_MIN_RECONNECT_MS = 1_000;
 const MAX_SSE_EVENT_CHARS = 16 * 1024 * 1024;
 
 const textEncoder = new TextEncoder();
+
+export interface EventSourcePatchConfig {
+  backendOrigin: string;
+  currentOrigin?: string;
+  portalOrigin?: string;
+  nodeId?: string;
+  pinnedPk?: string;
+}
+
+function readGlobalDocumentBaseUri(): string {
+  const doc = (globalThis as { document?: { baseURI?: unknown } }).document;
+  return doc && typeof doc.baseURI === 'string' ? doc.baseURI : '';
+}
 
 function encodeUtf8ByteString(str: string): string {
   for (let i = 0; i < str.length; i++) {
@@ -31,6 +43,118 @@ function encodeUtf8ByteString(str: string): string {
     }
   }
   return str;
+}
+
+interface SseParserCallbacks {
+  getLastEventIdBuffer: () => string;
+  setLastEventIdBuffer: (val: string) => void;
+  commitLastEventId: () => string;
+  onRetryMs: (ms: number) => void;
+  onEvent: (type: string, data: string, lastEventId: string) => void;
+  isStopped: () => boolean;
+}
+
+class SseStreamParser {
+  private pendingLine = '';
+  private lastWasCR = false;
+  private dataBuf = '';
+  private eventType = '';
+  eventTooLarge = false;
+
+  constructor(private readonly cb: SseParserCallbacks) {}
+
+  private exceedsBufferCap(): boolean {
+    return (
+      this.pendingLine.length +
+        this.dataBuf.length +
+        this.eventType.length +
+        this.cb.getLastEventIdBuffer().length >
+      MAX_SSE_EVENT_CHARS
+    );
+  }
+
+  private dispatchBufferedEvent(): void {
+    // Step 1: Always commit lastEventIdBuffer to lastEventId before empty-data check (WHATWG §9.2.6).
+    const committedId = this.cb.commitLastEventId();
+    if (this.dataBuf === '') {
+      this.eventType = '';
+      return;
+    }
+    const data = this.dataBuf.endsWith('\n') ? this.dataBuf.slice(0, -1) : this.dataBuf;
+    const type = this.eventType || 'message';
+    this.dataBuf = '';
+    this.eventType = '';
+    if (this.cb.isStopped()) return;
+    this.cb.onEvent(type, data, committedId);
+  }
+
+  private applyField(field: string, value: string): void {
+    if (field === 'event') {
+      this.eventType = value;
+      if (this.exceedsBufferCap()) this.eventTooLarge = true;
+    } else if (field === 'data') {
+      this.dataBuf += `${value}\n`;
+      if (this.exceedsBufferCap()) this.eventTooLarge = true;
+    } else if (field === 'id') {
+      if (!value.includes('\0')) {
+        this.cb.setLastEventIdBuffer(value);
+        if (this.exceedsBufferCap()) this.eventTooLarge = true;
+      }
+    } else if (field === 'retry' && /^\d+$/.test(value)) {
+      const parsedRetry = Number.parseInt(value, 10);
+      if (Number.isFinite(parsedRetry) && parsedRetry >= 0) {
+        this.cb.onRetryMs(Math.min(parsedRetry, MAX_RECONNECT_MS));
+      }
+    }
+  }
+
+  private processLine(line: string): void {
+    if (line === '') {
+      this.dispatchBufferedEvent();
+      return;
+    }
+    if (line.startsWith(':')) return;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) {
+      this.applyField(line, '');
+      return;
+    }
+    const field = line.slice(0, colonIdx);
+    const rawVal = line.slice(colonIdx + 1);
+    this.applyField(field, rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal);
+  }
+
+  consumeText(chunk: string): boolean {
+    let start = 0;
+    if (this.lastWasCR) {
+      this.lastWasCR = false;
+      if (chunk.startsWith('\n')) start = 1;
+    }
+    for (let i = start; i < chunk.length; i++) {
+      const code = chunk.charCodeAt(i);
+      if (code !== 0x0d && code !== 0x0a) continue;
+      const line = this.pendingLine + chunk.slice(start, i);
+      this.pendingLine = '';
+      this.processLine(line);
+      if (this.eventTooLarge || this.cb.isStopped()) return false;
+      if (code === 0x0d) {
+        if (i + 1 < chunk.length && chunk.charCodeAt(i + 1) === 0x0a) {
+          i++;
+        } else if (i + 1 === chunk.length) {
+          this.lastWasCR = true;
+        }
+      }
+      start = i + 1;
+    }
+    if (start < chunk.length) {
+      this.pendingLine += chunk.slice(start);
+    }
+    if (this.exceedsBufferCap()) {
+      this.eventTooLarge = true;
+      return false;
+    }
+    return true;
+  }
 }
 
 export interface EventSourcePatchDeps {
@@ -51,8 +175,17 @@ type EventSourceHandlerMap = {
   error: ((this: EventSource, ev: Event) => unknown) | null;
 };
 
+function resolveResponseStreamOrigin(resp: Response, fallbackOrigin: string): string {
+  if (!resp.url) return fallbackOrigin;
+  try {
+    return new URL(resp.url).origin;
+  } catch {
+    return fallbackOrigin;
+  }
+}
+
 export function createVirtualEventSourceClass(
-  cfg: RuntimePatchConfig,
+  cfg: EventSourcePatchConfig,
   deps: EventSourcePatchDeps = {}
 ): typeof EventSource {
   type RealmEventCtors = {
@@ -66,7 +199,8 @@ export function createVirtualEventSourceClass(
   const BaseEventTarget = targetG.EventTarget || EventTarget;
   const EventCtor = targetG.Event || Event;
   const MessageEventCtor = targetG.MessageEvent || MessageEvent;
-  const DOMExceptionCtor = targetG.DOMException || (typeof DOMException === 'function' ? DOMException : undefined);
+  const DOMExceptionCtor =
+    targetG.DOMException || (typeof DOMException === 'function' ? DOMException : undefined);
   const NativeES = deps.NativeEventSource ?? targetG.EventSource;
   const openSources = new Set<VirtualEventSource>();
 
@@ -163,21 +297,28 @@ export function createVirtualEventSourceClass(
     constructor(rawUrl: string | URL, eventSourceInitDict?: EventSourceInit) {
       super();
       const urlStr = String(rawUrl);
-      const curOrigin =
-        deps.currentOrigin ?? (typeof location !== 'undefined' ? location.origin : '');
+      const locOrigin =
+        typeof location !== 'undefined' &&
+        location &&
+        typeof location.origin === 'string' &&
+        location.origin !== 'null'
+          ? location.origin
+          : '';
+      const curOrigin = deps.currentOrigin ?? (locOrigin || cfg.currentOrigin || '');
+      const docBase = readGlobalDocumentBaseUri();
+      const locHref =
+        typeof location !== 'undefined' && location && typeof location.href === 'string'
+          ? location.href
+          : '';
       const baseHref =
         deps.getBaseHref?.() ??
         deps.baseHref ??
-        (typeof document !== 'undefined'
-          ? document.baseURI
-          : typeof location !== 'undefined'
-            ? location.href
-            : `${curOrigin}/`);
+        (docBase || locHref || (curOrigin ? `${curOrigin}/` : ''));
 
       const ctx = {
         currentOrigin: curOrigin,
-        portalOrigin: cfg.portalOrigin,
-        nodeId: cfg.nodeId,
+        portalOrigin: cfg.portalOrigin ?? '',
+        nodeId: cfg.nodeId ?? '',
         targetOrigin: cfg.backendOrigin,
         pinnedPk: cfg.pinnedPk,
         baseHref,
@@ -210,7 +351,7 @@ export function createVirtualEventSourceClass(
       const hasCreds = rawHasCreds || Boolean(parsed.username || parsed.password);
       if (!isHttp || parsed.origin !== curOrigin || isGatewayAsset || hasCreds) {
         if (NativeES) {
-          return new NativeES(rawUrl, eventSourceInitDict) as unknown as VirtualEventSource;
+          return new NativeES(urlStr, eventSourceInitDict) as unknown as VirtualEventSource;
         }
       }
 
@@ -247,6 +388,10 @@ export function createVirtualEventSourceClass(
       }
     }
 
+    private isInactive(gen: number): boolean {
+      return this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen;
+    }
+
     private failConnection(): void {
       if (this.readyState === VirtualEventSource.CLOSED) return;
       this.close();
@@ -254,17 +399,119 @@ export function createVirtualEventSourceClass(
     }
 
     private scheduleReconnect(gen: number, minDelayMs = 0): void {
-      if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) return;
+      if (this.isInactive(gen)) return;
       this.readyState = VirtualEventSource.CONNECTING;
       this.dispatchEvent(new EventCtor('error'));
-      if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) return;
+      if (this.isInactive(gen)) return;
       const delay = Math.max(minDelayMs, Math.min(this.reconnectionTimeMs, MAX_RECONNECT_MS));
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
-        if (this.readyState !== VirtualEventSource.CLOSED && gen === this.connGen) {
+        if (!this.isInactive(gen)) {
           void this.connect();
         }
       }, delay);
+    }
+
+    private handleConnectResponse(
+      resp: Response,
+      gen: number,
+      ctrl: AbortController
+    ): { streamOrigin: string } | null {
+      // Transient SW eviction 503: notify Portal and reconnect with a bounded floor even if retry:0 was sent.
+      if (resp.status === 503 && resp.headers.get(GATEWAY_INTERNAL_HEADERS.SW_EVICTED) === '1') {
+        void resp.body?.cancel().catch(() => {});
+        deps.notifyPortalSwEvicted?.();
+        if (this.abortCtrl === ctrl) this.abortCtrl = null;
+        this.scheduleReconnect(gen, SW_EVICTED_MIN_RECONNECT_MS);
+        return null;
+      }
+
+      // Transient P2P data-plane interruption synthesized by the SW/Bridge (never spoofable by upstream):
+      // keep EventSource in CONNECTING state and retry until the tunnel recovers, while genuine
+      // upstream HTTP 503/502/504 responses (without this gateway header) still close per WHATWG HTML §9.2.
+      if (
+        (resp.status === 502 || resp.status === 503 || resp.status === 504) &&
+        resp.headers.get(GATEWAY_INTERNAL_HEADERS.TUNNEL_UNAVAILABLE) === '1'
+      ) {
+        void resp.body?.cancel().catch(() => {});
+        if (this.abortCtrl === ctrl) this.abortCtrl = null;
+        this.scheduleReconnect(gen, TUNNEL_UNAVAILABLE_MIN_RECONNECT_MS);
+        return null;
+      }
+
+      const ctEssence = (resp.headers.get('content-type') || '')
+        .split(';', 1)[0]
+        .trim()
+        .toLowerCase();
+      if (resp.status === 204 || resp.status !== 200 || ctEssence !== 'text/event-stream') {
+        void resp.body?.cancel().catch(() => {});
+        this.failConnection();
+        return null;
+      }
+
+      // WHATWG HTML §9.2.6: MessageEvent.origin reflects the final response URL origin (after redirects).
+      return { streamOrigin: resolveResponseStreamOrigin(resp, this.eventOrigin) };
+    }
+
+    private async pumpEventStream(
+      body: ReadableStream<Uint8Array>,
+      gen: number,
+      streamOrigin: string
+    ): Promise<'closed' | 'too_large' | 'eof'> {
+      const reader = body.getReader();
+      // WHATWG HTML §9.2.6: ignoreBOM=false strips a single leading UTF-8 BOM (EF BB BF).
+      const decoder = new TextDecoder('utf-8', { ignoreBOM: false });
+      const parser = new SseStreamParser({
+        getLastEventIdBuffer: () => this.lastEventIdBuffer,
+        setLastEventIdBuffer: (val) => {
+          this.lastEventIdBuffer = val;
+        },
+        commitLastEventId: () => {
+          this.lastEventId = this.lastEventIdBuffer;
+          return this.lastEventId;
+        },
+        onRetryMs: (ms) => {
+          this.reconnectionTimeMs = ms;
+        },
+        onEvent: (type, data, lastEventId) => {
+          this.dispatchEvent(
+            new MessageEventCtor(type, { data, origin: streamOrigin, lastEventId })
+          );
+        },
+        isStopped: () => this.isInactive(gen),
+      });
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (this.isInactive(gen)) {
+            void reader.cancel().catch(() => {});
+            return 'closed';
+          }
+          if (done) {
+            const tail = decoder.decode();
+            if (tail) parser.consumeText(tail);
+            break;
+          }
+          if (value && value.byteLength > 0) {
+            const text = decoder.decode(value, { stream: true });
+            if (text && !parser.consumeText(text)) {
+              void reader.cancel().catch(() => {});
+              if (parser.eventTooLarge) return 'too_large';
+              return this.isInactive(gen) ? 'closed' : 'eof';
+            }
+          }
+        }
+      } catch {
+        // Stream read error / abort -> fall through to reconnect if still open
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      return parser.eventTooLarge ? 'too_large' : 'eof';
     }
 
     private async connect(): Promise<void> {
@@ -300,57 +547,18 @@ export function createVirtualEventSourceClass(
         return;
       }
 
-      if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) {
+      if (this.isInactive(gen)) {
         void resp.body?.cancel().catch(() => {});
         return;
       }
 
-      // Transient SW eviction 503: notify Portal and reconnect with a bounded floor even if retry:0 was sent.
-      if (resp.status === 503 && resp.headers.get(GATEWAY_INTERNAL_HEADERS.SW_EVICTED) === '1') {
-        void resp.body?.cancel().catch(() => {});
-        deps.notifyPortalSwEvicted?.();
-        if (this.abortCtrl === ctrl) this.abortCtrl = null;
-        this.scheduleReconnect(gen, SW_EVICTED_MIN_RECONNECT_MS);
-        return;
-      }
-
-      // Transient P2P data-plane interruption synthesized by the SW/Bridge (never spoofable by upstream):
-      // keep EventSource in CONNECTING state and retry until the tunnel recovers, while genuine
-      // upstream HTTP 503/502/504 responses (without this gateway header) still close per WHATWG HTML §9.2.
-      if (
-        (resp.status === 502 || resp.status === 503 || resp.status === 504) &&
-        resp.headers.get(GATEWAY_INTERNAL_HEADERS.TUNNEL_UNAVAILABLE) === '1'
-      ) {
-        void resp.body?.cancel().catch(() => {});
-        if (this.abortCtrl === ctrl) this.abortCtrl = null;
-        this.scheduleReconnect(gen, TUNNEL_UNAVAILABLE_MIN_RECONNECT_MS);
-        return;
-      }
-
-      const ctEssence = (resp.headers.get('content-type') || '')
-        .split(';', 1)[0]
-        .trim()
-        .toLowerCase();
-      if (resp.status === 204 || resp.status !== 200 || ctEssence !== 'text/event-stream') {
-        void resp.body?.cancel().catch(() => {});
-        this.failConnection();
-        return;
-      }
-
-      // WHATWG HTML §9.2.6: MessageEvent.origin reflects the final response URL origin (after redirects).
-      let streamOrigin = this.eventOrigin;
-      if (resp.url) {
-        try {
-          streamOrigin = new URL(resp.url).origin;
-        } catch {
-          // keep initial origin
-        }
-      }
+      const accepted = this.handleConnectResponse(resp, gen, ctrl);
+      if (!accepted) return;
 
       this.readyState = VirtualEventSource.OPEN;
       this.lastEventIdBuffer = this.lastEventId;
       this.dispatchEvent(new EventCtor('open'));
-      if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) {
+      if (this.isInactive(gen)) {
         void resp.body?.cancel().catch(() => {});
         return;
       }
@@ -361,164 +569,9 @@ export function createVirtualEventSourceClass(
         return;
       }
 
-      const reader = resp.body.getReader();
-      // WHATWG HTML §9.2.6: ignoreBOM=false strips a single leading UTF-8 BOM (EF BB BF).
-      const decoder = new TextDecoder('utf-8', { ignoreBOM: false });
-      let pendingLine = '';
-      let lastWasCR = false;
-      let dataBuf = '';
-      let eventType = '';
-      let eventTooLarge = false;
-
-      const exceedsBufferCap = () =>
-        pendingLine.length + dataBuf.length + eventType.length + this.lastEventIdBuffer.length >
-        MAX_SSE_EVENT_CHARS;
-
-      const dispatchBufferedEvent = () => {
-        // Step 1: Always commit lastEventIdBuffer to lastEventId before empty-data check (WHATWG §9.2.6).
-        this.lastEventId = this.lastEventIdBuffer;
-        if (dataBuf === '') {
-          eventType = '';
-          return;
-        }
-        const data = dataBuf.endsWith('\n') ? dataBuf.slice(0, -1) : dataBuf;
-        const type = eventType || 'message';
-        dataBuf = '';
-        eventType = '';
-        if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) return;
-        this.dispatchEvent(
-          new MessageEventCtor(type, {
-            data,
-            origin: streamOrigin,
-            lastEventId: this.lastEventId,
-          })
-        );
-      };
-
-      const processLine = (line: string) => {
-        if (line === '') {
-          dispatchBufferedEvent();
-          return;
-        }
-        if (line.startsWith(':')) {
-          return;
-        }
-        const colonIdx = line.indexOf(':');
-        let field: string;
-        let value: string;
-        if (colonIdx === -1) {
-          field = line;
-          value = '';
-        } else {
-          field = line.slice(0, colonIdx);
-          value = line.slice(colonIdx + 1);
-          if (value.startsWith(' ')) {
-            value = value.slice(1);
-          }
-        }
-        switch (field) {
-          case 'event':
-            eventType = value;
-            if (exceedsBufferCap()) eventTooLarge = true;
-            break;
-          case 'data':
-            dataBuf += `${value}\n`;
-            if (exceedsBufferCap()) eventTooLarge = true;
-            break;
-          case 'id':
-            if (!value.includes('\0')) {
-              this.lastEventIdBuffer = value;
-              if (exceedsBufferCap()) eventTooLarge = true;
-            }
-            break;
-          case 'retry':
-            if (/^\d+$/.test(value)) {
-              const parsedRetry = Number.parseInt(value, 10);
-              if (Number.isFinite(parsedRetry) && parsedRetry >= 0) {
-                this.reconnectionTimeMs = Math.min(parsedRetry, MAX_RECONNECT_MS);
-              }
-            }
-            break;
-        }
-      };
-
-      const consumeText = (chunk: string): boolean => {
-        let start = 0;
-        if (lastWasCR) {
-          lastWasCR = false;
-          if (chunk.startsWith('\n')) {
-            start = 1;
-          }
-        }
-        for (let i = start; i < chunk.length; i++) {
-          const code = chunk.charCodeAt(i);
-          if (code === 0x0d || code === 0x0a) {
-            const line = pendingLine + chunk.slice(start, i);
-            pendingLine = '';
-            processLine(line);
-            if (eventTooLarge || this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) {
-              return false;
-            }
-            if (code === 0x0d) {
-              if (i + 1 < chunk.length && chunk.charCodeAt(i + 1) === 0x0a) {
-                i++;
-              } else if (i + 1 === chunk.length) {
-                lastWasCR = true;
-              }
-            }
-            start = i + 1;
-          }
-        }
-        if (start < chunk.length) {
-          pendingLine += chunk.slice(start);
-        }
-        if (exceedsBufferCap()) {
-          eventTooLarge = true;
-          return false;
-        }
-        return true;
-      };
-
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) {
-            void reader.cancel().catch(() => {});
-            return;
-          }
-          if (done) {
-            const tail = decoder.decode();
-            if (tail) {
-              consumeText(tail);
-            }
-            break;
-          }
-          if (value && value.byteLength > 0) {
-            const text = decoder.decode(value, { stream: true });
-            if (text && !consumeText(text)) {
-              void reader.cancel().catch(() => {});
-              if (eventTooLarge) {
-                this.failConnection();
-                return;
-              }
-              if (this.readyState === VirtualEventSource.CLOSED || gen !== this.connGen) {
-                return;
-              }
-              break;
-            }
-          }
-        }
-      } catch {
-        // Stream read error / abort -> fall through to reconnect if still open
-      } finally {
-        try {
-          reader.releaseLock();
-        } catch {
-          // ignore
-        }
-      }
-
-      if (eventTooLarge) {
+      const outcome = await this.pumpEventStream(resp.body, gen, accepted.streamOrigin);
+      if (outcome === 'closed') return;
+      if (outcome === 'too_large') {
         this.failConnection();
         return;
       }
@@ -538,7 +591,7 @@ export function createVirtualEventSourceClass(
 }
 
 export function installEventSourcePatch(
-  cfg: RuntimePatchConfig,
+  cfg: EventSourcePatchConfig,
   deps: EventSourcePatchDeps = {}
 ): void {
   const targetG = (deps.targetGlobal ?? globalThis) as typeof globalThis & {

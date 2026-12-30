@@ -22,9 +22,13 @@
   },
   "include": [
     "src/env.d.ts",
+    "src/patch/eventsource_patch.ts",
     "src/patch/worker_esm_patch.ts",
     "src/patch/worker_fetch_patch.ts",
-    "src/shared/url_rewrite.ts",
-    "src/shared/upload_progress.ts"
+    "src/patch/xhr_patch.ts",
+    "src/patch/xhr_upload_progress.ts",
+    "src/shared/http_headers.ts",
+    "src/shared/upload_progress.ts",
+    "src/shared/url_rewrite.ts"
   ]
 }
