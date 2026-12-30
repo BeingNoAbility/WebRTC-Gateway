@@ -545,8 +545,22 @@ test('Release hygiene & bump-version: enforce v5.2.0 hard-sunset fuse Fail-Close
       (err) => ((err.stdout || '') + (err.stderr || '')).includes('Missing required .code-ratchet.json')
     );
 
-    // 2. Restore current non-empty baseline: bump-version to 5.2.0-rc.1, 5.2.0, and 5.9.0 must fail closed.
-    fs.copyFileSync(path.join(rootDir, '.code-ratchet.json'), ratchetPath);
+    // 2. Synthetic non-empty baseline: bump-version to 5.2.0-rc.1, 5.2.0, and 5.9.0 must fail closed.
+    const liveRatchet = JSON.parse(fs.readFileSync(path.join(rootDir, '.code-ratchet.json'), 'utf8'));
+    fs.writeFileSync(
+      ratchetPath,
+      JSON.stringify(
+        {
+          ...liveRatchet,
+          files: { 'pkg/proxy/cookie_jar.go': 1276 },
+          functions: { 'pkg/proxy/ws_proxy.go::(*WSProxy).HandleStream': { sloc: 466, cog: 259 } },
+          goLint: { 'pkg/proxy/ws_proxy.go::errorlint': 5 },
+          goCoverageFloors: { ...liveRatchet.goCoverageFloors, 'pkg/agent': 73 },
+        },
+        null,
+        2
+      ) + '\n'
+    );
     for (const target of ['5.2.0-rc.1', '5.2.0', '5.9.0']) {
       assert.throws(
         () => runBump([target], { BUMP_ROOT_DIR: tmpRoot }),
@@ -555,38 +569,8 @@ test('Release hygiene & bump-version: enforce v5.2.0 hard-sunset fuse Fail-Close
     }
     assert.equal(fs.readFileSync(path.join(tmpRoot, 'VERSION'), 'utf8'), beforeVer);
 
-    // 3. Retired baseline with all 6 core security package coverage floors >= 79 allows bump to 5.2.0 & passes gate.
-    fs.writeFileSync(
-      ratchetPath,
-      JSON.stringify(
-        {
-          schemaVersion: 1,
-          sunsetVersion: '5.2.0',
-          coreSecurityPackages: [
-            'pkg/protocol',
-            'pkg/mux',
-            'pkg/agent',
-            'pkg/proxy',
-            'pkg/signaling',
-            'pkg/state',
-          ],
-          exemptions: { stateMachines: [] },
-          files: {},
-          functions: {},
-          goLint: {},
-          goCoverageFloors: {
-            'pkg/protocol': 79,
-            'pkg/mux': 79,
-            'pkg/agent': 79,
-            'pkg/proxy': 82,
-            'pkg/signaling': 79,
-            'pkg/state': 79,
-          },
-        },
-        null,
-        2
-      ) + '\n'
-    );
+    // 3. Live zero-debt .code-ratchet.json (all 6 core security package floors >= 79) allows bump to 5.2.0 & passes gate.
+    fs.copyFileSync(path.join(rootDir, '.code-ratchet.json'), ratchetPath);
     const out = runBump(['5.2.0'], { BUMP_ROOT_DIR: tmpRoot });
     assert.ok(out.includes('-> 5.2.0 (v5.2.0)'));
     fs.writeFileSync(

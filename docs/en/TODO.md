@@ -10,19 +10,11 @@
 
 ---
 
-## Track A: `< v5.2.0` Frontend & Config Generator Ratchet Burn-Down and Type Hygiene
+## Track A: `v5.2+` Opportunistic Frontend Type Hygiene and Helper Deduplication
 
-> Goal: With **zero wire-protocol changes and zero behavior regressions**, burn down all `.code-ratchet.json` debt entries (`prod-logic` `900` SLOC, `data-ui` `1,500` SLOC, functions `150` SLOC / Cognitive Complexity `45`, and legacy giant test files `2,000` SLOC) across focused waves **before `v5.2.0`** under the enforced hard-sunset fuse.
+> Context: All pre-`v5.2.0` frontend and config-generator ratchet debt (`TD-DOCS-01`, `TD-FE-02`, `TD-FE-03`, `TD-FE-04`, and all 8 legacy giant JS test files) has been retired (`.code-ratchet.json` `files=0, functions=0, goLint=0`); the remaining low-priority cleanup stays opportunistic for `v5.2+`.
 
-### 1. Mandatory `< v5.2.0` Ratchet Burn-Down Decomposition
-
-- **`TD-FE-02` (`< v5.2.0` Ratchet Burn-Down) Decompose `web/src/sw/session_registry.ts` (1,732 SLOC)**: Extract `enter_nonce_store.ts`, `download_token_store.ts`, `child_nav_queue.ts`, and `client_pruner.ts` with a shared bounded TTL eviction helper.
-- **`TD-FE-03` (`< v5.2.0` Ratchet Burn-Down) Decompose patch files (`object_embed_patch.ts`, `cookie_patch.ts`, `nav_patch.ts`, plus over-limit functions in `child_iframe_patch.ts`) and 8 legacy `> 2,000` SLOC JS test files**: Extract focused sub-modules (MIME/CSP allowlist, W3C CookieStore polyfill, `ChildRealmBridge` class, and download/form/worker sub-patches) and split the legacy giant test files by domain.
-- **`TD-FE-04` (`< v5.2.0` Ratchet Burn-Down) Decompose `portal/core/bridge.ts`, `portal/portal_controller.ts`, `protocol/mux.ts` (mirroring Go `stream.ts` + `mux.ts`), and over-limit SW/Portal functions**: Bring `bridge.ts`, `portal_controller.ts`, `protocol/mux.ts`, and remaining `.code-ratchet.json` frontend functions within `<= 900` SLOC / `<= 150` SLOC / `Cog <= 45`.
-
-### 2. Remaining Type Hygiene and Helper Deduplication
-
-- **`TD-FE-06` (Deferred / Opportunistic `v5.2+`) Remaining frontend helper deduplication and `RealmWindow` typing**: Following delivery of `shared/csp.ts`, `env.d.ts`, `GATEWAY_INTERNAL_HEADERS`, shared cookie path hygiene, and core IPC discriminated unions, fold remaining helper deduplication (`MessageChannel` timeout RPC wrapper, descriptor save/restore, `setIdlHandler`, and a `RealmWindow` type eliminating remaining `as unknown as` casts) into hotspot refactors.
+- **`TD-FE-06` (Deferred / Opportunistic `v5.2+`) Remaining frontend helper deduplication and `RealmWindow` typing**: Following delivery of `shared/csp.ts`, `env.d.ts`, `GATEWAY_INTERNAL_HEADERS`, shared cookie path hygiene, and core IPC discriminated unions, fold remaining helper deduplication (`MessageChannel` timeout RPC wrapper, descriptor save/restore, `setIdlHandler`, and a `RealmWindow` type eliminating remaining `as unknown as` casts) into future hotspot work.
 
 ---
 

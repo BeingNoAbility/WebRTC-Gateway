@@ -10,19 +10,11 @@
 
 ---
 
-## Track A：`< v5.2.0` 前端与配置生成器棘轮清零拆解及类型卫生
+## Track A：`v5.2+` 前端按需类型契约与辅助收口
 
-> 目标：在**零协议变更、零行为回归**前提下，依托 `.code-ratchet.json` 单向自动收紧棘轮（`v5.2.0` 硬日落熔断），于 **`v5.2.0` 之前**分波次清零所有超硬顶单文件（`prod-logic` `900` SLOC、`data-ui` `1,500` SLOC、函数 `150` SLOC / 认知复杂度 `45`）与历史巨型测试文件（`2,000` SLOC）。
+> 背景：`< v5.2.0` 前端与配置生成器全部棘轮债（`TD-DOCS-01`、`TD-FE-02`、`TD-FE-03`、`TD-FE-04` 及 8 个历史巨型 JS 测试文件）已清零（`.code-ratchet.json` `files=0, functions=0, goLint=0`）；以下低优先级整理保留至 `v5.2+` 按需收口。
 
-### 1. 强制 `< v5.2.0` 棘轮清零拆解
-
-- **`TD-FE-02`（`< v5.2.0` 棘轮清零）拆解 `web/src/sw/session_registry.ts`（1,732 SLOC）**：抽离 `enter_nonce_store.ts`、`download_token_store.ts`、`child_nav_queue.ts` 与 `client_pruner.ts`，统一泛型有界 TTL 集合淘汰逻辑。
-- **`TD-FE-03`（`< v5.2.0` 棘轮清零）拆解补丁单文件（`object_embed_patch.ts`、`cookie_patch.ts`、`nav_patch.ts`，含 `child_iframe_patch.ts` 超限函数）与 8 个超 2,000 SLOC 历史 JS 测试文件**：按关注点拆出子模块（MIME/CSP 白名单、W3C CookieStore Polyfill、`ChildRealmBridge` 类与下载/表单/Worker 子补丁）并同步将巨型测试文件按领域拆清。
-- **`TD-FE-04`（`< v5.2.0` 棘轮清零）拆解 `portal/core/bridge.ts`、`portal/portal_controller.ts`、`protocol/mux.ts`（对齐 Go `stream.ts` + `mux.ts`）与超限 SW/Portal 巨石函数**：将 `bridge.ts`、`portal_controller.ts`、`protocol/mux.ts` 及 `.code-ratchet.json` 中登记的剩余前端超限函数压降至 `<= 900` SLOC / `<= 150` SLOC / `Cog <= 45`。
-
-### 2. 剩余类型契约与辅助收口
-
-- **`TD-FE-06`（延后 / 按需 `v5.2+`）收口剩余前端重复工具与 `RealmWindow` 类型**：在 `shared/csp.ts`、`env.d.ts`、`GATEWAY_INTERNAL_HEADERS`、Cookie 路径卫生与核心 IPC 联合类型落地后，剩余项（`MessageChannel` 带超时 RPC 封装、属性描述符保存恢复、`setIdlHandler` 与 `RealmWindow` 类型消除剩余 `as unknown as` 强转）随热点模块拆解顺势收口。
+- **`TD-FE-06`（延后 / 按需 `v5.2+`）收口剩余前端重复工具与 `RealmWindow` 类型**：在 `shared/csp.ts`、`env.d.ts`、`GATEWAY_INTERNAL_HEADERS`、Cookie 路径卫生与核心 IPC 联合类型落地后，剩余项（`MessageChannel` 带超时 RPC 封装、属性描述符保存恢复、`setIdlHandler` 与 `RealmWindow` 类型消除剩余 `as unknown as` 强转）随热点模块迭代顺势收口。
 
 ---
 
